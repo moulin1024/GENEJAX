@@ -15,6 +15,7 @@ import numpy as np
 
 from .config import PartitionConfig
 from .midpoints import build_midpoint_records, build_midpoint_splines, write_midpoint_bundle
+from .subface_topology import build_subface_topology
 from .xpoint.self_intersecting import run as run_self_intersecting_midpoints
 from .spline_io import write_stage_pickle_from_h5
 from .straight.common import as_jsonable
@@ -155,6 +156,18 @@ def run_partition(config: PartitionConfig) -> dict[str, Any]:
         }
         final_data = _write_final_json(subfaces_json, output_json, spectrax_summary)
         _write_final_h5(final_data, config.output_h5, spectrax_summary)
+        base_topology_h5 = stage_dir / "faces_16.h5"
+        if base_topology_h5.exists():
+            shutil.copy2(base_topology_h5, config.output_h5.with_name(config.output_h5.stem + "_base.h5"))
+        subface_base_h5 = config.output_h5.with_name(config.output_h5.stem + "_subface_base.h5")
+        try:
+            build_subface_topology(
+                base_geometry=faces,
+                midpoint_records=records,
+                output_h5=subface_base_h5,
+            )
+        except Exception as exc:  # keep the public partition output even if the topology write fails
+            print(f"warning: subface spline topology build failed: {exc}")
         if config.output_png is not None:
             config.output_png.parent.mkdir(parents=True, exist_ok=True)
             if subfaces_png is None:

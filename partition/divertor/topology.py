@@ -11,7 +11,7 @@ from ..cuts import midpoint_rotated_breaks_from_first_layer, tune_center_adjacen
 from ..ring.area import smooth_strip_area_breaks
 from ..ring.curve import curve_arclength, recompute_cut_metrics
 from ..straight.cad import reverse_bspline
-from .subdivision import width_guided_breaks_from_endpoint
+from .subdivision import gradual_step_breaks
 
 
 @dataclass(frozen=True)
@@ -46,31 +46,27 @@ def build_divertor_breaks(
     right_outer_curve = base["L2"]
     right_inner_curve = reverse_bspline(base["L4"])
 
+    left_l8_first_layer = center_edge_first_layer_fraction * curve_arclength(base["L8"])
+    right_l9_first_layer = center_edge_first_layer_fraction * curve_arclength(base["L9"])
     divertor_auto = divertor_quads is None
-    left_initial_metadata = right_initial_metadata = None
-    if divertor_auto:
-        left_initial_outer, left_initial_inner, left_initial_metadata = width_guided_breaks_from_endpoint(
-            left_outer_curve,
-            left_inner_curve,
-            endpoint_at="start",
-            target_step_width_fraction=1.0,
-            reserved_opposite_end_arclength=center_edge_first_layer_fraction * curve_arclength(base["L8"]),
-            min_segments=3,
-        )
-        right_initial_outer, right_initial_inner, right_initial_metadata = width_guided_breaks_from_endpoint(
-            right_outer_curve,
-            right_inner_curve,
-            endpoint_at="end",
-            target_step_width_fraction=1.0,
-            reserved_opposite_end_arclength=center_edge_first_layer_fraction * curve_arclength(base["L9"]),
-            min_segments=3,
-        )
-        left_divertor_quads = int(left_initial_outer.size - 1)
-        right_divertor_quads = int(right_initial_outer.size - 1)
-    else:
-        left_initial_outer = left_initial_inner = None
-        right_initial_outer = right_initial_inner = None
-        left_divertor_quads = right_divertor_quads = int(divertor_quads)
+    left_initial_outer, left_initial_inner, left_initial_metadata = gradual_step_breaks(
+        left_outer_curve,
+        left_inner_curve,
+        endpoint_at="start",
+        center_edge_first_layer_arclength=left_l8_first_layer,
+        n_segments=None if divertor_auto else int(divertor_quads),
+        min_segments=3,
+    )
+    right_initial_outer, right_initial_inner, right_initial_metadata = gradual_step_breaks(
+        right_outer_curve,
+        right_inner_curve,
+        endpoint_at="end",
+        center_edge_first_layer_arclength=right_l9_first_layer,
+        n_segments=None if divertor_auto else int(divertor_quads),
+        min_segments=3,
+    )
+    left_divertor_quads = int(left_initial_outer.size - 1)
+    right_divertor_quads = int(right_initial_outer.size - 1)
 
     left_outer_breaks, left_inner_breaks, left_divertor_meta = midpoint_rotated_breaks_from_first_layer(
         left_outer_curve,
