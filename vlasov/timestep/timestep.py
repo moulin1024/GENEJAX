@@ -27,6 +27,7 @@ from paccx_py.field_eq import BND_TYPE_DIRICHLET_ZERO, build_paccx_system
 
 from vlasov.initialization import DeviceVlasovInitialization, VlasovInitialization, load_config, load_device_restart_h5
 from vlasov.timestep.boundary import apply_boundary_conditions
+from vlasov.timestep.moments import compute_density_and_charge
 from vlasov.timestep.static_rhs import compute_full_genex_static_rhs
 
 jax.config.update("jax_enable_x64", True)
@@ -309,12 +310,39 @@ class PaccxFieldSolver:
         return potentials, time.perf_counter() - t0
 
 
-def solve_fields(state: JaxState, context: RuntimeContext, solver: PaccxFieldSolver) -> tuple[JaxState, float]:
-    charge_density = jnp.tensordot(context.charges, state.density, axes=(0, 0))
+def _velocity_weights(init: DeviceVlasovInitialization | VlasovInitialization) -> tuple[jax.Array, jax.Array]:
+    vp_weights = (
+        init.vp_weights
+        if isinstance(init, DeviceVlasovInitialization) and init.vp_weights is not None
+        else jnp.asarray(init.velocity_grid.vp_weights)
+    )
+    mu_weights = (
+        init.mu_weights
+        if isinstance(init, DeviceVlasovInitialization) and init.mu_weights is not None
+        else jnp.asarray(init.velocity_grid.mu_weights)
+    )
+    return vp_weights, mu_weights
+
+
+def solve_fields(
+    init: DeviceVlasovInitialization | VlasovInitialization,
+    state: JaxState,
+    context: RuntimeContext,
+    solver: PaccxFieldSolver,
+) -> tuple[JaxState, float]:
+    vp_weights, mu_weights = _velocity_weights(init)
+    density, charge_density = compute_density_and_charge(
+        distribution=state.distribution,
+        mesh=init.mesh,
+        config=init.config,
+        context=context,
+        vp_weights=vp_weights,
+        mu_weights=mu_weights,
+    )
     potentials, elapsed = solver.solve(np.asarray(charge_density))
     return JaxState(
         distribution=state.distribution,
-        density=state.density,
+        density=density,
         temperature=state.temperature,
         electrostatic_potential=jnp.asarray(potentials),
         parallel_vector_potential=state.parallel_vector_potential,
@@ -326,9 +354,10 @@ def step_finish(
     initial: JaxState,
     context: RuntimeContext,
     solver: PaccxFieldSolver,
+    init: DeviceVlasovInitialization | VlasovInitialization,
 ) -> tuple[JaxState, float]:
     state = apply_boundary_conditions(state, initial, context)
-    state, elapsed = solve_fields(state, context, solver)
+    state, elapsed = solve_fields(init, state, context, solver)
     state = apply_boundary_conditions(state, initial, context)
     return state, elapsed
 
@@ -340,37 +369,28 @@ def rk4_step(
     solver: PaccxFieldSolver,
 ) -> tuple[JaxState, float]:
     dt = _timestep_dt(init)
-    vp_weights = (
-        init.vp_weights
-        if isinstance(init, DeviceVlasovInitialization) and init.vp_weights is not None
-        else jnp.asarray(init.velocity_grid.vp_weights)
-    )
-    mu_weights = (
-        init.mu_weights
-        if isinstance(init, DeviceVlasovInitialization) and init.mu_weights is not None
-        else jnp.asarray(init.velocity_grid.mu_weights)
-    )
+    vp_weights, mu_weights = _velocity_weights(init)
     initial = state
 
     k1 = step_evolve_jax(init, initial, context, vp_weights, mu_weights)
     state_out = _state_add(initial, dt / 6.0, k1)
 
     inc = _state_lin_comb(1.0, initial, 0.5 * dt, k1)
-    inc, _ = step_finish(inc, initial, context, solver)
+    inc, _ = step_finish(inc, initial, context, solver, init)
     k2 = step_evolve_jax(init, inc, context, vp_weights, mu_weights)
     state_out = _state_add(state_out, dt / 3.0, k2)
 
     inc = _state_lin_comb(1.0, initial, 0.5 * dt, k2)
-    inc, _ = step_finish(inc, initial, context, solver)
+    inc, _ = step_finish(inc, initial, context, solver, init)
     k3 = step_evolve_jax(init, inc, context, vp_weights, mu_weights)
     state_out = _state_add(state_out, dt / 3.0, k3)
 
     inc = _state_lin_comb(1.0, initial, dt, k3)
-    inc, _ = step_finish(inc, initial, context, solver)
+    inc, _ = step_finish(inc, initial, context, solver, init)
     k4 = step_evolve_jax(init, inc, context, vp_weights, mu_weights)
     state_out = _state_add(state_out, dt / 6.0, k4)
 
-    state_out, field_time = step_finish(state_out, initial, context, solver)
+    state_out, field_time = step_finish(state_out, initial, context, solver, init)
     return state_out, field_time
 
 
@@ -397,7 +417,7 @@ def run(init: DeviceVlasovInitialization | VlasovInitialization, config: TimeSte
     initial = state
     context = build_runtime_context(init, config.boundary_condition)
     solver = PaccxFieldSolver(init, config.field_solve)
-    state, field_time = step_finish(state, initial, context, solver)
+    state, field_time = step_finish(state, initial, context, solver, init)
     diagnostics: list[StepDiagnostics] = [
         _diagnostics(0, 0.0, _timestep_dt(init), state, field_time),
     ]

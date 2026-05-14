@@ -98,6 +98,10 @@ def check_full_static_rhs_ready(init: Any, context: Any) -> StaticRhsReadiness:
         for name in required_config_fields
         if config is None or getattr(config, name, None) is None
     ]
+    if config is not None and getattr(config, "with_bpar", False):
+        state_has_bpar = getattr(init.state, "parallel_magnetic_perturbation", None) is not None
+        if not state_has_bpar:
+            missing_config.append("state.parallel_magnetic_perturbation required when static_rhs.with_bpar=true")
     return StaticRhsReadiness(
         ready=not missing_mesh and not missing_context and not missing_config,
         missing_mesh_fields=missing_mesh,
@@ -686,10 +690,16 @@ def _full_rhs_finalize(
 
 @jax.jit
 def recompute_moments(distribution: jax.Array, mu_weights: jax.Array, vp_weights: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """Return low-order moments of an RHS distribution.
+
+    The temperature slot is intentionally zero until the GENEX energy moment
+    path is wired in. GENEX's static RHS operator updates only the distribution;
+    density/temperature must be recomputed by the field/diagnostic moment
+    operators, not by treating density as energy.
+    """
     weights = vp_weights[None, None, None, :, None] * mu_weights[None, None, None, None, :]
     density = jnp.sum(distribution * weights, axis=(3, 4))
-    energy = jnp.sum(distribution * weights * (0.5 * distribution * 0.0 + 1.0), axis=(3, 4))
-    temperature = jnp.where(density > 0.0, energy / jnp.maximum(density, 1.0e-300), 0.0)
+    temperature = jnp.zeros_like(density)
     return density, temperature
 
 

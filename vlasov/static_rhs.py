@@ -110,8 +110,9 @@ def compute_static_rhs(
     )
     solver = PaccxFieldSolver(init, time_config.field_solve)
 
-    state, field_solve_time = step_finish(initial_state, initial_state, context, solver)
+    state, field_solve_time = step_finish(initial_state, initial_state, context, solver, init)
     rhs = step_evolve_jax(
+        init,
         state,
         context,
         jnp.asarray(init.velocity_grid.vp_weights),
