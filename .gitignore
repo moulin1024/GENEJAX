@@ -3,3 +3,10 @@ data
 *.png
 *.pyc
 *.json
+*.npz
+*.h5
+*.pdf
+paccx_py/doc
+paccx_py/iter
+case
+tracx

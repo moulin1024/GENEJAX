@@ -577,7 +577,7 @@ def default_output(_case: str) -> Path:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--data", choices=("iter", "aug"), help="Use spectrax/data/<case>/partition.h5.")
+    parser.add_argument("--data", choices=("iter", "aug"), help="Use data/<case>/partition.h5.")
     parser.add_argument("--geometry", type=Path, help="Input partition HDF5.")
     parser.add_argument("--output", type=Path, help="Output center_quad_edges.h5 path.")
     parser.add_argument("--center-face", default=CENTER_FACE)

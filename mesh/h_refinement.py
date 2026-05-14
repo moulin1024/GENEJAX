@@ -13,12 +13,12 @@ from pathlib import Path
 import h5py
 import numpy as np
 
-from spectrax.solver.multiblock import LocalBlock, MultiBlockSystem, plot_result, solve_multiblock
-from spectrax.solver.basis import gll_rule, interpolation_and_derivative_matrix
-from spectrax.solver.operator import assemble_rhs, make_sem_operator
-from spectrax.solver.single_mms import coefficients_and_rhs, manufactured_solution
-from spectrax.solver.types import SemBlock
-from spectrax.mesh.mms import (
+from solver.multiblock import LocalBlock, MultiBlockSystem, plot_result, solve_multiblock
+from solver.basis import gll_rule, interpolation_and_derivative_matrix
+from solver.operator import assemble_rhs, make_sem_operator
+from solver.single_mms import coefficients_and_rhs, manufactured_solution
+from solver.types import SemBlock
+from mesh.mms import (
     block_edges,
     coordinate_key,
     edge_key,

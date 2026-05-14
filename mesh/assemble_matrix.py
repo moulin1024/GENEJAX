@@ -11,9 +11,9 @@ import h5py
 import numpy as np
 from scipy.sparse import save_npz
 
-from spectrax.mesh.gll import build_gll_mesh, list_faces, write_bundle_h5
-from spectrax.mesh.mms import build_system
-from spectrax.solver.matrix import assemble_global_matrix, extract_free_matrix, lifted_free_rhs, matrix_diagnostics
+from mesh.gll import build_gll_mesh, list_faces, write_bundle_h5
+from mesh.mms import build_system
+from solver.matrix import assemble_global_matrix, extract_free_matrix, lifted_free_rhs, matrix_diagnostics
 
 
 def build_mesh_from_partition(partition: Path, output: Path, order: int) -> Path:
@@ -70,7 +70,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--order", type=int, default=6)
     parser.add_argument("--quadrature-order", type=int, default=12)
     parser.add_argument("--merge-tolerance", type=float, default=1.0e-10)
-    parser.add_argument("--output-dir", type=Path, default=Path("spectrax/data/aug"))
+    parser.add_argument("--output-dir", type=Path, default=Path("data/aug"))
     parser.add_argument("--mesh-output", type=Path, help="Where to save the generated p-order mesh when --partition is used.")
     parser.add_argument("--full-matrix", type=Path, help="Output NPZ for the full matrix.")
     parser.add_argument("--free-matrix", type=Path, help="Output NPZ for the free/free Dirichlet matrix.")

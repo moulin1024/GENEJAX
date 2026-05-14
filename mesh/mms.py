@@ -14,7 +14,7 @@ import h5py
 import numpy as np
 from scipy.sparse.linalg import LinearOperator, gmres
 
-from spectrax.solver.multiblock import (
+from solver.multiblock import (
     LocalBlock,
     MultiBlockSystem,
     apply_global,
@@ -23,16 +23,16 @@ from spectrax.solver.multiblock import (
     plot_result,
     solve_multiblock,
 )
-from spectrax.solver.basis import gll_rule
-from spectrax.solver.lor import make_lor_amg_preconditioner
-from spectrax.solver.operator import assemble_rhs, make_sem_operator
-from spectrax.solver.p_multigrid import (
+from solver.basis import gll_rule
+from solver.lor import make_lor_amg_preconditioner
+from solver.operator import assemble_rhs, make_sem_operator
+from solver.p_multigrid import (
     make_block_pmg_preconditioner,
     make_global_multilevel_pmg_preconditioner,
     make_global_two_level_pmg_preconditioner,
 )
-from spectrax.solver.single_mms import coefficients_and_rhs, manufactured_solution
-from spectrax.solver.types import SemBlock
+from solver.single_mms import coefficients_and_rhs, manufactured_solution
+from solver.types import SemBlock
 
 _cache_root = Path(os.environ.get("PACCX_MPL_CACHE", tempfile.gettempdir())) / "paccx_mpl_cache"
 (_cache_root / "matplotlib").mkdir(parents=True, exist_ok=True)

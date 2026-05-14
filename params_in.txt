@@ -1,0 +1,197 @@
+! Parameters for an TCV-X21 simulation
+
+!-----------------------------------------------------------------------------
+!
+! Parameters for controlling the C++ layer and GPU features
+! NOTE:
+!   -  gpu_offload_backend:
+!      -  0 : CPU with OpenMP
+!      -  1 : GPU with OpenACC
+!      -  2 : GPU with OpenMP offload
+!
+!   - parallax_gpu_offload_backend and parallax_gpu_data_backend:
+!      -  0 : CPU
+!      -  1 : GPU with CUDA
+!-----------------------------------------------------------------------------
+&params_gpu_offload
+    use_gpu_offload                = .true.
+    gpu_offload_backend            = 2
+    use_parallax_gpu_offload       = .true.
+    parallax_gpu_offload_backend   = 5
+    use_parallax_gpu_data_explicit = .true.
+
+/
+
+!-----------------------------------------------------------------------------
+!
+! Parameters for the normalization
+! NOTE: the units are
+!       [L_ref] = m
+!       [B_ref] = T
+!       [T_ref] = keV
+!       [n_ref] = 10^19 / m^3
+!
+!-----------------------------------------------------------------------------
+&params_normalization
+    L_ref                   = 0.906   ! m
+    B_ref                   = 0.929    ! T
+    T_ref                   = 0.02   ! keV
+    n_ref                   = 1.0    ! 10^19 / m^3
+/
+
+!-----------------------------------------------------------------------------
+!
+! Parameters controlling the MMS verification of the code
+!
+!-----------------------------------------------------------------------------
+&params_mms
+/
+
+!-----------------------------------------------------------------------------
+!
+! Parameters for the magnetic equilibrium and the simulation mesh
+! NOTE: The available equilibrium types are
+!       0 = CARTHY
+!       1 = CERFONS
+!       2 = CIRCULAR
+!       3 = NUMERICAL
+!       4 = SLAB
+!       5 = SALPHA
+!
+!-----------------------------------------------------------------------------
+&params_mesh
+    equilibrium_type    = 3
+    spacing_RZ          = 0.005
+    n_points_phi        = 16
+    n_points_vp         = 8
+    n_points_mu         = 8
+    n_points_sp         = 2
+    length_vp           = 8
+    length_mu           = 64
+    quad_type_vp        = "simpson"
+    grid_type_mu        = "gauss-laguerre"
+    n_levels            = 1
+/
+
+&equi_numerical_params
+    equilibrium_case        = "TCV-X21"
+    path_to_netcdf          = "."
+    flip_Z                  = .true.
+    set_rhomin		    = .true.
+    rhomin 		    = 0.74
+    set_exclusion_polygon   = .true.
+    exclusion_polygon_N_pts = 5
+    exclusion_polygon_X_pts = 0.675, 1.26250217, 1.26250217, 0.675, 0.675
+    exclusion_polygon_Y_pts = -0.84, -0.84, 0.55, 0.55, -0.84
+/
+
+!-----------------------------------------------------------------------------
+!
+! Parameters for the parallelization
+!
+!-----------------------------------------------------------------------------
+&params_parallelization
+    n_procs_phi             =  32
+    n_procs_vp              =  1
+    n_procs_mu              =  2
+    n_procs_sp              =  2
+/
+
+!-----------------------------------------------------------------------------
+!
+! Parameters specifying the species present in the simulation
+!
+!-----------------------------------------------------------------------------
+&params_species
+    masses                  = 2.0  0.0005486
+    charges                 = 1.0 -1.0
+    names                   = "ions" "electrons"
+/
+
+!-----------------------------------------------------------------------------
+!
+! Parameters specifying the gyrokinetic system solved
+!
+!-----------------------------------------------------------------------------
+&params_gyrokinetic_system
+    with_em_flutter = .true.
+/
+
+!-----------------------------------------------------------------------------
+!
+! Parameters specifying the initial condition in the simulation
+!
+!-----------------------------------------------------------------------------
+&params_initial_condition
+    initial_perturbation = "noise"
+    use_canonical_maxw   = .true.
+/
+
+&params_set_blob
+/
+
+&params_set_mode
+/
+
+!-----------------------------------------------------------------------------
+!
+! Parameters controlling the main time step loop
+!
+!-----------------------------------------------------------------------------
+&params_time_loop
+    dt                      = 0.0004
+    n_timesteps             = 1 !7000!27000 !14000
+    steps_diagnostics       = 10
+    steps_checkpoint        = 1000
+    time_stepping_scheme    = "rk4"
+    start_from_checkpoint   = .false.
+    wrap_up_time            = 60
+/
+
+!-----------------------------------------------------------------------------
+!
+! Parameters controlling the numerical scheme
+!
+!-----------------------------------------------------------------------------
+&params_numerical_scheme
+    hyp_y             = 0.06 !0.04-16pl; 0.06-24pl
+    hyp_xz            = 5.0
+    hyp_vp            = 0.025 !0.025
+    buf_zone_size     = 2
+    buf_zone_strength = 200.0
+/
+
+!-----------------------------------------------------------------------------
+!
+! Parameters controlling for the field solver
+!
+!-----------------------------------------------------------------------------
+&params_field_solve
+    smoother = "GSRB"
+    maxiter  = 15
+    reuse_preconditioner_local_planes = .true.
+/
+
+!-----------------------------------------------------------------------------
+!
+! Parameters for the collision operator
+!
+!-----------------------------------------------------------------------------
+&params_collisions
+    coll_type  = "bgk"
+    relx_type  = "et"
+    dens_floor = 0.25
+    temp_floor = 0.25
+/
+
+!-----------------------------------------------------------------------------
+!
+! Parameters for the source
+!
+!-----------------------------------------------------------------------------
+&params_source
+    source_type             = "none"
+/
+
+&params_source_lapd
+/

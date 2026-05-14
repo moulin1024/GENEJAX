@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate and inspect GLL curved meshes from partition.h5."""
+"""Generate GLL block meshes or Cartesian finite-difference grids."""
 
 from __future__ import annotations
 
@@ -23,8 +23,12 @@ os.environ.setdefault("XDG_CACHE_HOME", str(_cache_root / "xdg"))
 
 import matplotlib.pyplot as plt
 from matplotlib.colors import LogNorm
+from matplotlib.path import Path as MplPath
 
-from spectrax.solver.basis import differentiation_matrix
+try:
+    from .basis import differentiation_matrix
+except ImportError:  # pragma: no cover - supports direct `python mesh/gll.py`
+    from basis import differentiation_matrix
 
 
 @dataclass(frozen=True)
@@ -42,12 +46,46 @@ def gll_rule(order: int) -> GLLRule:
     return GLLRule(x=0.5 * (x_ref + 1.0), d=2.0 * differentiation_matrix(x_ref))
 
 
+def uniform_rule(order: int) -> GLLRule:
+    """Equispaced nodes and Lagrange differentiation matrix on [0, 1]."""
+    if order < 2:
+        raise ValueError("--order must be >= 2")
+    x_ref = np.linspace(-1.0, 1.0, order + 1)
+    return GLLRule(x=0.5 * (x_ref + 1.0), d=2.0 * differentiation_matrix(x_ref))
+
+
+def node_rule(order: int, nodes: str) -> GLLRule:
+    if nodes == "gll":
+        return gll_rule(order)
+    if nodes == "uniform":
+        return uniform_rule(order)
+    raise ValueError(f"unknown nodes: {nodes}")
+
+
 def read_curve(group: h5py.Group) -> BSpline:
     return BSpline(
         np.asarray(group["knots"], dtype=float),
         np.asarray(group["control_points"], dtype=float),
         int(group.attrs["degree"]),
     )
+
+
+def curve_domain_from_group(group: h5py.Group) -> tuple[float, float]:
+    if "domain" in group.attrs:
+        domain = np.asarray(group.attrs["domain"], dtype=float)
+        return float(domain[0]), float(domain[1])
+    degree = int(group.attrs["degree"])
+    knots = np.asarray(group["knots"], dtype=float)
+    return float(knots[degree]), float(knots[-degree - 1])
+
+
+def sample_curve_group(group: h5py.Group, samples: int, *, reverse: bool = False) -> np.ndarray:
+    curve = read_curve(group)
+    u0, u1 = curve_domain_from_group(group)
+    u = np.linspace(u0, u1, samples)
+    if reverse:
+        u = u[::-1]
+    return np.asarray(curve(u), dtype=float)
 
 
 def oriented_value(curve: BSpline, orientation: int, u: np.ndarray) -> np.ndarray:
@@ -100,6 +138,264 @@ def list_faces(path: Path) -> list[str]:
         return sorted(h5["topology/faces"].keys(), key=natural_face_key)
 
 
+def _close_polygon(points: np.ndarray) -> np.ndarray:
+    points = np.asarray(points, dtype=float)
+    if points.ndim != 2 or points.shape[1] != 2:
+        raise ValueError(f"expected polygon with shape (n, 2), got {points.shape}")
+    if len(points) < 3:
+        raise ValueError("polygon needs at least three points")
+    if np.linalg.norm(points[0] - points[-1]) < 1.0e-12:
+        return points
+    return np.vstack((points, points[0]))
+
+
+def polygon_area(points: np.ndarray) -> float:
+    points = _close_polygon(points)
+    return float(
+        0.5 * np.sum(points[:-1, 0] * points[1:, 1] - points[1:, 0] * points[:-1, 1])
+    )
+
+
+def load_boundary_spline_area(
+    path: Path,
+    *,
+    samples_per_curve: int = 2000,
+) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
+    """Build the plasma-domain area directly from the five boundary splines."""
+    with h5py.File(path, "r") as h5:
+        if "boundary_splines" not in h5:
+            raise ValueError(f"{path} does not contain /boundary_splines")
+        boundary = h5["boundary_splines"]
+        required = ("d813", "d817", "d818", "d819_left", "d819_right")
+        missing = [name for name in required if name not in boundary]
+        if missing:
+            raise ValueError(f"{path} is missing boundary spline groups: {missing}")
+        outer_segments = [
+            sample_curve_group(boundary["d817"], samples_per_curve),
+            sample_curve_group(boundary["d819_right"], samples_per_curve, reverse=True),
+            sample_curve_group(boundary["d818"], samples_per_curve, reverse=True),
+            sample_curve_group(boundary["d819_left"], samples_per_curve, reverse=True),
+        ]
+        outer = _close_polygon(np.vstack([segment[:-1] for segment in outer_segments]))
+        inner = _close_polygon(sample_curve_group(boundary["d813"], samples_per_curve))
+    return {"boundary_outer": outer}, {"boundary_inner": inner}
+
+
+def load_area_geometry(path: Path) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray], str]:
+    """Load area include/exclude polygons from splines, public partition, or topology HDF5."""
+    include: dict[str, np.ndarray] = {}
+    exclude: dict[str, np.ndarray] = {}
+    with h5py.File(path, "r") as h5:
+        if "boundary_splines" in h5:
+            pass
+        elif "subfaces" in h5:
+            for name in sorted(h5["subfaces"].keys(), key=natural_face_key):
+                include[name] = _close_polygon(
+                    np.asarray(h5[f"subfaces/{name}/polygon"], dtype=float)
+                )
+            return include, exclude, "subfaces"
+        elif "topology/faces" in h5:
+            for name in sorted(h5["topology/faces"].keys(), key=natural_face_key):
+                face = h5[f"topology/faces/{name}"]
+                if "boundary_sample_xy" not in face:
+                    raise ValueError(f"topology face {name} does not contain boundary_sample_xy")
+                include[name] = _close_polygon(np.asarray(face["boundary_sample_xy"], dtype=float))
+            return include, exclude, "topology/faces"
+        else:
+            raise ValueError(f"{path} contains neither /boundary_splines, /subfaces, nor /topology/faces")
+    include, exclude = load_boundary_spline_area(path)
+    return include, exclude, "boundary_splines"
+
+
+def _cartesian_dimensions(
+    bounds: tuple[float, float, float, float],
+    *,
+    spacing: float | None,
+    nx: int | None,
+    ny: int | None,
+) -> tuple[int, int]:
+    xmin, ymin, xmax, ymax = bounds
+    width = xmax - xmin
+    height = ymax - ymin
+    if width <= 0.0 or height <= 0.0:
+        raise ValueError("partition area has empty bounding box")
+    if spacing is not None:
+        if spacing <= 0.0:
+            raise ValueError("--cartesian-spacing must be positive")
+        return max(1, int(np.ceil(width / spacing))), max(1, int(np.ceil(height / spacing)))
+    if nx is None and ny is None:
+        nx = 64
+    if nx is None:
+        if ny is None or ny <= 0:
+            raise ValueError("--cartesian-ny must be positive")
+        dx = height / ny
+        nx = max(1, int(np.ceil(width / dx)))
+    if ny is None:
+        if nx <= 0:
+            raise ValueError("--cartesian-nx must be positive")
+        dx = width / nx
+        ny = max(1, int(np.ceil(height / dx)))
+    if nx <= 0 or ny <= 0:
+        raise ValueError("cartesian grid dimensions must be positive")
+    return int(nx), int(ny)
+
+
+def cartesian_node_mask(
+    include_polygons: dict[str, np.ndarray],
+    exclude_polygons: dict[str, np.ndarray],
+    x: np.ndarray,
+    y: np.ndarray,
+) -> np.ndarray:
+    xx, yy = np.meshgrid(x, y, indexing="ij")
+    points = np.column_stack((xx.ravel(), yy.ravel()))
+    inside = np.zeros(points.shape[0], dtype=bool)
+    for polygon in include_polygons.values():
+        inside |= MplPath(polygon).contains_points(points, radius=1.0e-12)
+    for polygon in exclude_polygons.values():
+        inside &= ~MplPath(polygon).contains_points(points, radius=-1.0e-12)
+    return inside.reshape(len(x), len(y))
+
+
+def ghost_node_mask(active: np.ndarray, layers: int) -> np.ndarray:
+    if layers < 0:
+        raise ValueError("--ghost-layers must be non-negative")
+    if layers == 0:
+        return np.zeros_like(active, dtype=bool)
+    padded = np.pad(active, layers, mode="constant", constant_values=False)
+    expanded = np.zeros_like(active, dtype=bool)
+    nx, ny = active.shape
+    for di in range(-layers, layers + 1):
+        for dj in range(-layers, layers + 1):
+            expanded |= padded[
+                layers + di : layers + di + nx,
+                layers + dj : layers + dj + ny,
+            ]
+    return expanded & ~active
+
+
+def build_cartesian_fd_grid(
+    path: Path,
+    *,
+    spacing: float | None = None,
+    nx: int | None = None,
+    ny: int | None = None,
+    ghost_layers: int = 1,
+) -> dict[str, np.ndarray | dict]:
+    include_polygons, exclude_polygons, area_source = load_area_geometry(path)
+    points = np.concatenate(list(include_polygons.values()), axis=0)
+    xmin, ymin = np.min(points, axis=0)
+    xmax, ymax = np.max(points, axis=0)
+    cell_nx, cell_ny = _cartesian_dimensions(
+        (float(xmin), float(ymin), float(xmax), float(ymax)),
+        spacing=spacing,
+        nx=None if nx is None else max(1, nx - 1),
+        ny=None if ny is None else max(1, ny - 1),
+    )
+    core_x = np.linspace(float(xmin), float(xmax), cell_nx + 1)
+    core_y = np.linspace(float(ymin), float(ymax), cell_ny + 1)
+    dx = float(core_x[1] - core_x[0])
+    dy = float(core_y[1] - core_y[0])
+    x = np.linspace(
+        float(xmin) - ghost_layers * dx,
+        float(xmax) + ghost_layers * dx,
+        cell_nx + 1 + 2 * ghost_layers,
+    )
+    y = np.linspace(
+        float(ymin) - ghost_layers * dy,
+        float(ymax) + ghost_layers * dy,
+        cell_ny + 1 + 2 * ghost_layers,
+    )
+    xx, yy = np.meshgrid(x, y, indexing="ij")
+    active = cartesian_node_mask(include_polygons, exclude_polygons, x, y)
+    if not np.any(active):
+        raise ValueError("cartesian grid did not select any nodes inside the spline-defined area")
+    ghost = ghost_node_mask(active, ghost_layers)
+    computational = active | ghost
+    metadata = {
+        "mode": "cartesian_fd",
+        "area_source": area_source,
+        "nx": int(len(x)),
+        "ny": int(len(y)),
+        "dx": dx,
+        "dy": dy,
+        "requested_spacing": None if spacing is None else float(spacing),
+        "ghost_layers": int(ghost_layers),
+        "physical_xmin": float(xmin),
+        "physical_xmax": float(xmax),
+        "physical_ymin": float(ymin),
+        "physical_ymax": float(ymax),
+        "grid_xmin": float(x[0]),
+        "grid_xmax": float(x[-1]),
+        "grid_ymin": float(y[0]),
+        "grid_ymax": float(y[-1]),
+        "active_nodes": int(np.count_nonzero(active)),
+        "ghost_nodes": int(np.count_nonzero(ghost)),
+        "computational_nodes": int(np.count_nonzero(computational)),
+        "total_nodes": int(active.size),
+        "include_polygons": len(include_polygons),
+        "exclude_polygons": len(exclude_polygons),
+    }
+    return {
+        "x": x,
+        "y": y,
+        "xx": xx,
+        "yy": yy,
+        "active_mask": active,
+        "ghost_mask": ghost,
+        "computational_mask": computational,
+        "include_polygons": include_polygons,
+        "exclude_polygons": exclude_polygons,
+        "metadata": metadata,
+    }
+
+
+def write_cartesian_grid_h5(path: Path, grid: dict[str, np.ndarray | dict], *, source: Path) -> None:
+    metadata = dict(grid["metadata"])
+    with h5py.File(path, "w") as h5:
+        h5.attrs["schema"] = "genejax.cartesian_fd_grid.v1"
+        h5.attrs["source_geometry"] = str(source)
+        h5.attrs["mesh_mode"] = "cartesian_fd"
+        h5.attrs["nx"] = metadata["nx"]
+        h5.attrs["ny"] = metadata["ny"]
+        h5.attrs["dx"] = metadata["dx"]
+        h5.attrs["dy"] = metadata["dy"]
+        h5.create_dataset("x", data=np.asarray(grid["x"]))
+        h5.create_dataset("y", data=np.asarray(grid["y"]))
+        h5.create_dataset("xx", data=np.asarray(grid["xx"]))
+        h5.create_dataset("yy", data=np.asarray(grid["yy"]))
+        h5.create_dataset("active_mask", data=np.asarray(grid["active_mask"], dtype=np.uint8))
+        h5.create_dataset("ghost_mask", data=np.asarray(grid["ghost_mask"], dtype=np.uint8))
+        h5.create_dataset("computational_mask", data=np.asarray(grid["computational_mask"], dtype=np.uint8))
+        boundaries = h5.create_group("boundaries")
+        for name, polygon in grid["include_polygons"].items():
+            boundaries.create_dataset(f"include_{name}", data=np.asarray(polygon))
+        for name, polygon in grid["exclude_polygons"].items():
+            boundaries.create_dataset(f"exclude_{name}", data=np.asarray(polygon))
+        h5.create_dataset("metadata_json", data=json.dumps(metadata, indent=2), dtype=h5py.string_dtype("utf-8"))
+
+
+def plot_cartesian_grid(path: Path, grid: dict[str, np.ndarray | dict]) -> None:
+    active = np.asarray(grid["active_mask"], dtype=bool)
+    ghost = np.asarray(grid["ghost_mask"], dtype=bool)
+    inactive = ~(active | ghost)
+    xx = np.asarray(grid["xx"], dtype=float)
+    yy = np.asarray(grid["yy"], dtype=float)
+    fig, ax = plt.subplots(figsize=(8.0, 8.0), dpi=220, constrained_layout=True)
+    ax.scatter(xx[inactive], yy[inactive], s=0.6, color="#d0d0d0", linewidths=0)
+    ax.scatter(xx[ghost], yy[ghost], s=1.0, color="#ff7f0e", linewidths=0)
+    ax.scatter(xx[active], yy[active], s=1.2, color="#1f77b4", linewidths=0)
+    for polygon in grid["include_polygons"].values():
+        ax.plot(polygon[:, 0], polygon[:, 1], color="#111111", lw=0.8)
+    for polygon in grid["exclude_polygons"].values():
+        ax.plot(polygon[:, 0], polygon[:, 1], color="#d62728", lw=0.8)
+    metadata = grid["metadata"]
+    ax.set_title(f"Cartesian FD grid {metadata['nx']} x {metadata['ny']}, ghosts={metadata['ghost_layers']}")
+    ax.set_aspect("equal", adjustable="box")
+    ax.grid(True, lw=0.25, alpha=0.35)
+    fig.savefig(path)
+    plt.close(fig)
+
+
 def harmonic_smooth(x: np.ndarray, y: np.ndarray, d: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Solve a tensor-product harmonic map with fixed boundary GLL nodes."""
     n = x.shape[0]
@@ -133,6 +429,7 @@ def build_gll_mesh_from_sides(
     *,
     side_parameter: str = "arclength",
     smoothing: str = "harmonic",
+    nodes: str = "gll",
 ) -> dict[str, np.ndarray | dict]:
     u = rule.x
     if side_parameter not in {"native", "arclength"}:
@@ -202,6 +499,7 @@ def build_gll_mesh_from_sides(
             for i, (_, orientation, edge, name) in enumerate(sides)
         },
         "mesh_options": {
+            "nodes": nodes,
             "side_parameter": side_parameter,
             "smoothing": smoothing,
         },
@@ -215,10 +513,11 @@ def build_gll_mesh(
     *,
     side_parameter: str = "arclength",
     smoothing: str = "harmonic",
+    nodes: str = "gll",
 ) -> dict[str, np.ndarray | dict]:
-    rule = gll_rule(order)
+    rule = node_rule(order, nodes)
     sides = load_sstruct_sides(path, face)
-    return build_gll_mesh_from_sides(sides, rule, side_parameter=side_parameter, smoothing=smoothing)
+    return build_gll_mesh_from_sides(sides, rule, side_parameter=side_parameter, smoothing=smoothing, nodes=nodes)
 
 
 def write_h5(path: Path, mesh: dict[str, np.ndarray | dict], *, source: Path, face: str, order: int) -> None:
@@ -244,6 +543,7 @@ def write_bundle_h5(
     order: int,
     side_parameter: str,
     smoothing: str,
+    extra_metadata: dict | None = None,
 ) -> None:
     with h5py.File(path, "w") as h5:
         h5.attrs["schema"] = "spectrax.gll_mesh_bundle.v1"
@@ -251,6 +551,9 @@ def write_bundle_h5(
         h5.attrs["order"] = order
         h5.attrs["side_parameter"] = side_parameter
         h5.attrs["smoothing"] = smoothing
+        sample_options = next(iter(meshes.values())).get("mesh_options", {}) if meshes else {}
+        h5.attrs["mesh_mode"] = str(sample_options.get("mode", "curved"))
+        h5.attrs["nodes"] = str(sample_options.get("nodes", "gll"))
         faces_group = h5.create_group("faces")
         face_summaries = {}
         for face, mesh in meshes.items():
@@ -269,6 +572,7 @@ def write_bundle_h5(
             "faces": list(meshes.keys()),
             "summary": summarize_bundle(meshes),
             "face_summaries": face_summaries,
+            **({"cartesian": extra_metadata} if extra_metadata is not None else {}),
         }, indent=2), dtype=h5py.string_dtype("utf-8"))
 
 
@@ -285,7 +589,10 @@ def plot_mesh(path: Path, mesh: dict[str, np.ndarray | dict], *, face: str, orde
     ax.plot(x, y, color="#222222", lw=0.8, alpha=0.85)
     ax.scatter(x, y, s=9, color="#d62728", zorder=3)
     opts = mesh.get("mesh_options", {})
-    ax.set_title(f"{face} GLL mesh, p={order}\n{opts.get('side_parameter', '')} + {opts.get('smoothing', '')}")
+    ax.set_title(
+        f"{face} {opts.get('nodes', 'gll')} mesh, p={order}\n"
+        f"{opts.get('side_parameter', '')} + {opts.get('smoothing', '')}"
+    )
     ax.set_aspect("equal", adjustable="box")
     ax.grid(True, lw=0.25, alpha=0.45)
 
@@ -370,7 +677,9 @@ def plot_bundle(path: Path, meshes: dict[str, dict[str, np.ndarray | dict]], *, 
 
     fig, axes = plt.subplots(2, 2, figsize=(12.5, 12.0), dpi=220, constrained_layout=True)
     mesh_ax, jac_ax, risk_ax, shear_ax = axes.ravel()
-    mesh_ax.set_title(f"all-part GLL mesh, p={order}")
+    sample_opts = next(iter(meshes.values())).get("mesh_options", {})
+    nodes_label = sample_opts.get("nodes", "gll")
+    mesh_ax.set_title(f"all-part {nodes_label} mesh, p={order}")
     jac_ax.set_title("|Jacobian|")
     risk_ax.set_title("SEM/GLL risk score")
     shear_ax.set_title("shear cosine")
@@ -387,7 +696,15 @@ def plot_bundle(path: Path, meshes: dict[str, dict[str, np.ndarray | dict]], *, 
         y = np.asarray(mesh["y"])
         mesh_ax.plot(x.T, y.T, color="#222222", lw=0.35, alpha=0.85)
         mesh_ax.plot(x, y, color="#222222", lw=0.35, alpha=0.85)
-        mesh_ax.text(float(np.mean(x)), float(np.mean(y)), face[1:], ha="center", va="center", fontsize=5.5, color="#d62728")
+        mesh_ax.text(
+            float(np.mean(x)),
+            float(np.mean(y)),
+            face[1:],
+            ha="center",
+            va="center",
+            fontsize=5.5,
+            color="#d62728",
+        )
         jac_pc = jac_ax.pcolormesh(x, y, np.asarray(mesh["jacobian"]), shading="gouraud", cmap="viridis", norm=jac_norm)
         risk_pc = risk_ax.pcolormesh(
             x,
@@ -460,21 +777,108 @@ def summarize_bundle(meshes: dict[str, dict[str, np.ndarray | dict]]) -> dict[st
     return summary
 
 
+def load_cli_config(path: Path) -> dict:
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError(f"{path} must contain a JSON object")
+    aliases = {
+        "cartesian_spacing": "cartesian_spacing",
+        "spacing": "cartesian_spacing",
+        "input_splines": "input_splines",
+        "input-splines": "input_splines",
+        "ghost_layers": "ghost_layers",
+        "ghost-layers": "ghost_layers",
+        "output_h5": "output_h5",
+        "output-h5": "output_h5",
+        "side_parameter": "side_parameter",
+        "side-parameter": "side_parameter",
+    }
+    path_keys = {"partition", "input_splines", "output_h5", "plot"}
+    config = {}
+    for key, value in raw.items():
+        normalized = aliases.get(key, key.replace("-", "_"))
+        if normalized in path_keys and value is not None:
+            config[normalized] = Path(value)
+        else:
+            config[normalized] = value
+    return config
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--partition", type=Path, required=True)
+    pre_parser = argparse.ArgumentParser(add_help=False)
+    pre_parser.add_argument("--config", type=Path, help="JSON mesh configuration file.")
+    pre_args, _ = pre_parser.parse_known_args()
+
+    parser = argparse.ArgumentParser(description=__doc__, parents=[pre_parser])
+    parser.add_argument("--partition", type=Path, help="Partition HDF5 path.")
+    parser.add_argument("--input-splines", type=Path, help="Boundary spline HDF5 path for --mode cartesian.")
+    parser.add_argument(
+        "--mode",
+        choices=("curved", "cartesian"),
+        default="curved",
+        help="curved uses per-face spline sides; cartesian writes a finite-difference grid and domain mask.",
+    )
     parser.add_argument("--face", default="F9")
     parser.add_argument("--all", action="store_true", help="generate GLL meshes for every face in the partition")
     parser.add_argument("--order", type=int, default=10)
     parser.add_argument("--side-parameter", choices=("native", "arclength"), default="arclength")
     parser.add_argument("--smoothing", choices=("none", "harmonic"), default="harmonic")
+    parser.add_argument(
+        "--nodes",
+        choices=("gll", "uniform"),
+        default="gll",
+        help="Reference-element node distribution: GLL (default) or equispaced.",
+    )
+    parser.add_argument(
+        "--spacing",
+        "--cartesian-spacing",
+        dest="cartesian_spacing",
+        type=float,
+        help="Target Cartesian grid spacing for --mode cartesian.",
+    )
+    parser.add_argument(
+        "--ghost-layers",
+        type=int,
+        choices=(0, 1, 2),
+        default=1,
+        help="Number of inactive ghost-node layers around the physical FD domain.",
+    )
     parser.add_argument("--output-h5", type=Path)
     parser.add_argument("--plot", type=Path)
+    if pre_args.config is not None:
+        parser.set_defaults(**load_cli_config(pre_args.config))
     args = parser.parse_args()
 
-    suffix = f"{args.side_parameter}_{args.smoothing}"
+    source_path = args.input_splines or args.partition
+    if source_path is None:
+        parser.error("pass --partition, or pass --input-splines with --mode cartesian")
+    if args.mode == "curved" and args.partition is None:
+        parser.error("--mode curved requires --partition")
+
+    suffix = f"{args.nodes}_{args.side_parameter}_{args.smoothing}"
+    if args.mode == "cartesian":
+        if args.cartesian_spacing is None:
+            parser.error("--mode cartesian requires --spacing")
+        grid = build_cartesian_fd_grid(
+            source_path,
+            spacing=args.cartesian_spacing,
+            ghost_layers=args.ghost_layers,
+        )
+        cartesian_metadata = grid["metadata"]
+        grid_suffix = f"spacing{args.cartesian_spacing:.4g}_ghost{args.ghost_layers}"
+        output_h5 = args.output_h5 or Path(f"cartesian_fd_grid_{grid_suffix}.h5")
+        plot_path = args.plot or Path(f"cartesian_fd_grid_{grid_suffix}.png")
+        write_cartesian_grid_h5(output_h5, grid, source=source_path)
+        plot_cartesian_grid(plot_path, grid)
+        print(json.dumps({
+            "grid": str(output_h5),
+            "plot": str(plot_path),
+            "cartesian": cartesian_metadata,
+        }, indent=2))
+        return
+
     if args.all:
-        rule = gll_rule(args.order)
+        rule = node_rule(args.order, args.nodes)
         with h5py.File(args.partition, "r") as h5:
             faces = sorted(h5["topology/faces"].keys(), key=natural_face_key)
             meshes = {
@@ -483,6 +887,7 @@ def main() -> None:
                     rule,
                     side_parameter=args.side_parameter,
                     smoothing=args.smoothing,
+                    nodes=args.nodes,
                 )
                 for face in faces
             }
@@ -510,6 +915,7 @@ def main() -> None:
         args.order,
         side_parameter=args.side_parameter,
         smoothing=args.smoothing,
+        nodes=args.nodes,
     )
     output_h5 = args.output_h5 or args.partition.with_name(f"{args.face.lower()}_gll_p{args.order}_{suffix}.h5")
     plot_path = args.plot or args.partition.with_name(f"{args.face.lower()}_gll_p{args.order}_{suffix}_quality.png")

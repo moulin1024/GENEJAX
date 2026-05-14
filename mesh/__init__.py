@@ -2,6 +2,7 @@
 
 __all__ = [
     "block_metrics",
+    "build_cartesian_fd_grid",
     "build_gll_mesh",
     "list_faces",
     "risk_score",
@@ -10,7 +11,7 @@ __all__ = [
 
 
 def __getattr__(name: str):
-    if name in {"build_gll_mesh", "list_faces", "write_bundle_h5"}:
+    if name in {"build_cartesian_fd_grid", "build_gll_mesh", "list_faces", "write_bundle_h5"}:
         from . import gll
 
         return getattr(gll, name)

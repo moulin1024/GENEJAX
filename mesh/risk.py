@@ -13,7 +13,10 @@ import h5py
 import numpy as np
 from numpy.polynomial.legendre import Legendre
 
-from spectrax.solver.basis import differentiation_matrix
+try:
+    from .basis import differentiation_matrix
+except ImportError:  # pragma: no cover - supports direct `python mesh/risk.py`
+    from basis import differentiation_matrix
 
 
 def natural_face_key(face: str) -> tuple[str, int]:

@@ -1,6 +1,6 @@
 # Spectrax partition
 
-`spectrax.partition` generates a quadrilateral tokamak partition from the
+`partition` generates a quadrilateral tokamak partition from the
 trimmed five-boundary spline HDF5 bundle.
 
 The supported backend is the center-quadrilateral straight-cut partition plus
@@ -76,11 +76,8 @@ arclength width and only rotates the cut direction.
 AUG has an additional endpoint cleanup step for the rounded/sliver divertor
 tips.  It trims both terminal ends of the outer and bottom splines by
 arclength and replaces the two divertor terminal pieces by straight cap
-splines:
-
-```bash
-python -m spectrax.tools.trim_divertor_end_splines --data aug --trim-length 0.035
-```
+splines.  Use a pre-trimmed boundary spline bundle when running the partition
+pipeline.
 
 The AUG partition also prefers `data/aug/center_quad_edges_divertor_trimmed.h5`
 when present, so the center quadrilateral remains consistent with the
@@ -91,6 +88,18 @@ endpoint-trimmed boundary.
 `partition.h5`, `partition.json`, and `partition.png` are written to the
 current working directory.  Expected subface count: ITER → 84 (41 base × 2 +
 center × 2 extra for the figure-8 cut); AUG → 66 (33 base × 2 + center × 2).
+
+The boundary spline bundle can be converted directly into a Cartesian
+finite-difference grid and domain mask:
+
+```bash
+python -m mesh.gll \
+  --input-splines data/iter/boundary_splines_trimmed.h5 \
+  --mode cartesian --spacing 0.01 --ghost-layers 2
+```
+
+The Cartesian grid HDF5 and PNG plot are written to the directory where the
+command is launched unless `--output-h5` or `--plot` is passed.
 
 ## Center-Quadrilateral Optimization
 

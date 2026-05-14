@@ -13,12 +13,12 @@ from pathlib import Path
 
 import numpy as np
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from spectrax.mesh.gll import build_gll_mesh, list_faces, write_bundle_h5  # noqa: E402
-from spectrax.mesh.mms import build_system, solve_gmres, write_output  # noqa: E402
+from mesh.gll import build_gll_mesh, list_faces, write_bundle_h5  # noqa: E402
+from mesh.mms import build_system, solve_gmres, write_output  # noqa: E402
 
 _cache_root = Path(os.environ.get("PACCX_MPL_CACHE", tempfile.gettempdir())) / "paccx_mpl_cache"
 (_cache_root / "matplotlib").mkdir(parents=True, exist_ok=True)

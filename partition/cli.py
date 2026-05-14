@@ -12,7 +12,7 @@ from .pipeline import run_partition
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Generate a final quadrilateral partition from trimmed tokamak boundary splines.")
-    parser.add_argument("--data", choices=("iter", "aug"), help="Use bundled spectrax/data/<case>/boundary_splines_trimmed.h5.")
+    parser.add_argument("--data", choices=("iter", "aug"), help="Use bundled data/<case>/boundary_splines_trimmed.h5.")
     parser.add_argument("--input-splines", type=Path, help="Explicit trimmed boundary spline HDF5 file.")
     parser.add_argument("--output", type=Path, help="Final partition HDF5 path.")
     parser.add_argument("--plot", action="store_true", help="Also write final partition overview PNG.")
