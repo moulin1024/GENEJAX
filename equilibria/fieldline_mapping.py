@@ -7,6 +7,7 @@ import argparse
 import json
 import os
 import tempfile
+import time
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -684,10 +685,18 @@ def main() -> int:
     parser.add_argument("--plot", action="store_true")
     parser.add_argument("--plot-output", type=Path, default=Path("fieldline_mapping.png"))
     parser.add_argument("--plot-deformation-scale", type=float, default=1.0)
+    parser.add_argument("--json", action="store_true", help="Print the full machine-readable mapping summary.")
     args = parser.parse_args()
 
+    total_t0 = time.perf_counter()
+    timings: dict[str, float] = {}
+    t0 = time.perf_counter()
     domain = load_domain(args.domain)
+    timings["load_domain_seconds"] = time.perf_counter() - t0
+    t0 = time.perf_counter()
     field = load_equilibrium_field(args.equilibrium, poloidal_field_factor=args.poloidal_field_factor)
+    timings["load_equilibrium_field_seconds"] = time.perf_counter() - t0
+    t0 = time.perf_counter()
     trace = trace_rk4(
         domain,
         field,
@@ -695,18 +704,21 @@ def main() -> int:
         n_steps=int(args.steps),
         field_interpolation_order=int(args.field_interpolation_order),
     )
+    timings["fieldline_trace_rk4_seconds"] = time.perf_counter() - t0
     if args.interpolation_order is None:
         mapping_order = int(args.mapping_order)
         interpolation_order = interpolation_order_from_mapping_order(mapping_order)
     else:
         interpolation_order = int(args.interpolation_order)
         mapping_order = mapping_order_from_interpolation_order(interpolation_order)
+    t0 = time.perf_counter()
     matrix = build_lagrange_mapping(
         domain,
         trace,
         interpolation_order=interpolation_order,
         matrix_build_backend=str(args.matrix_build),
     )
+    timings["mapping_matrix_seconds"] = time.perf_counter() - t0
     row_sums = np.asarray(matrix.sum(axis=1)).ravel()
     row_nnz = np.diff(matrix.indptr)
     metadata = {
@@ -738,13 +750,32 @@ def main() -> int:
         if trace.source_r.size
         else 0.0,
     }
+    metadata["timings"] = timings
+    t0 = time.perf_counter()
     write_mapping_h5(args.output, domain, trace, matrix, metadata)
+    timings["write_mapping_h5_seconds"] = time.perf_counter() - t0
     if args.plot:
+        t0 = time.perf_counter()
         plot_mapping(args.output, args.plot_output, deformation_scale=float(args.plot_deformation_scale))
+        timings["plot_mapping_seconds"] = time.perf_counter() - t0
+    timings["total_seconds"] = time.perf_counter() - total_t0
     payload = {"output": str(args.output), **metadata}
     if args.plot:
         payload["plot"] = str(args.plot_output)
-    print(json.dumps(payload, indent=2))
+    if args.json:
+        print(json.dumps(payload, indent=2, sort_keys=True))
+    else:
+        print("Field-line mapping")
+        print(f"  JAX backend: {jax.default_backend()}")
+        print(f"  JAX devices: {', '.join(str(device) for device in jax.devices())}")
+        print(f"  equilibrium: {args.equilibrium}")
+        print(f"  domain: {args.domain}")
+        print(f"  output: {args.output}")
+        print(f"  active rows: {matrix.shape[0]}")
+        print(f"  nnz: {matrix.nnz}")
+        print(f"  trace time: {timings['fieldline_trace_rk4_seconds']:.3f} s")
+        print(f"  matrix time: {timings['mapping_matrix_seconds']:.3f} s")
+        print(f"  total time: {timings['total_seconds']:.3f} s")
 
 
 if __name__ == "__main__":
