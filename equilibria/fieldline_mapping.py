@@ -738,7 +738,13 @@ def main() -> int:
     parser.add_argument("--plot-output", type=Path, default=Path("fieldline_mapping.png"))
     parser.add_argument("--plot-deformation-scale", type=float, default=1.0)
     parser.add_argument("--json", action="store_true", help="Print the full machine-readable mapping summary.")
+    parser.add_argument("--warmup", type=int, default=0, help="Untimed trace/mapping runs to trigger JAX compilation.")
+    parser.add_argument("--repeat", type=int, default=1, help="Timed trace/mapping repetitions; report mean timings.")
     args = parser.parse_args()
+    if args.warmup < 0:
+        raise ValueError("--warmup must be non-negative")
+    if args.repeat <= 0:
+        raise ValueError("--repeat must be positive")
 
     total_t0 = time.perf_counter()
     timings: dict[str, float] = {}
@@ -748,31 +754,66 @@ def main() -> int:
     t0 = time.perf_counter()
     field = load_equilibrium_field(args.equilibrium, poloidal_field_factor=args.poloidal_field_factor)
     timings["load_equilibrium_field_seconds"] = time.perf_counter() - t0
-    t0 = time.perf_counter()
-    trace: TraceResult | DeviceTraceResult
-    trace = trace_rk4_device(
-        domain,
-        field,
-        dphi=float(args.dphi),
-        n_steps=int(args.steps),
-        field_interpolation_order=int(args.field_interpolation_order),
-    )
-    trace.target_r.block_until_ready()
-    timings["fieldline_trace_rk4_seconds"] = time.perf_counter() - t0
     if args.interpolation_order is None:
         mapping_order = int(args.mapping_order)
         interpolation_order = interpolation_order_from_mapping_order(mapping_order)
     else:
         interpolation_order = int(args.interpolation_order)
         mapping_order = mapping_order_from_interpolation_order(interpolation_order)
-    t0 = time.perf_counter()
-    matrix = build_lagrange_mapping(
-        domain,
-        trace,
-        interpolation_order=interpolation_order,
-        matrix_build_backend=str(args.matrix_build),
-    )
-    timings["mapping_matrix_seconds"] = time.perf_counter() - t0
+
+    warmup_t0 = time.perf_counter()
+    for _ in range(int(args.warmup)):
+        warmup_trace = trace_rk4_device(
+            domain,
+            field,
+            dphi=float(args.dphi),
+            n_steps=int(args.steps),
+            field_interpolation_order=int(args.field_interpolation_order),
+        )
+        warmup_trace.target_r.block_until_ready()
+        warmup_matrix = build_lagrange_mapping(
+            domain,
+            warmup_trace,
+            interpolation_order=interpolation_order,
+            matrix_build_backend=str(args.matrix_build),
+        )
+        _ = warmup_matrix.nnz
+    timings["warmup_seconds"] = time.perf_counter() - warmup_t0
+
+    trace_times: list[float] = []
+    matrix_times: list[float] = []
+    trace: TraceResult | DeviceTraceResult | None = None
+    matrix: sparse.csr_matrix | None = None
+    for _ in range(int(args.repeat)):
+        t0 = time.perf_counter()
+        trace = trace_rk4_device(
+            domain,
+            field,
+            dphi=float(args.dphi),
+            n_steps=int(args.steps),
+            field_interpolation_order=int(args.field_interpolation_order),
+        )
+        trace.target_r.block_until_ready()
+        trace_times.append(time.perf_counter() - t0)
+
+        t0 = time.perf_counter()
+        matrix = build_lagrange_mapping(
+            domain,
+            trace,
+            interpolation_order=interpolation_order,
+            matrix_build_backend=str(args.matrix_build),
+        )
+        matrix_times.append(time.perf_counter() - t0)
+
+    if trace is None or matrix is None:
+        raise RuntimeError("internal error: no trace/mapping repetition was executed")
+    timings["repeat_count"] = int(args.repeat)
+    timings["fieldline_trace_rk4_seconds"] = float(trace_times[-1])
+    timings["fieldline_trace_rk4_mean_seconds"] = float(np.mean(trace_times))
+    timings["fieldline_trace_rk4_min_seconds"] = float(np.min(trace_times))
+    timings["mapping_matrix_seconds"] = float(matrix_times[-1])
+    timings["mapping_matrix_mean_seconds"] = float(np.mean(matrix_times))
+    timings["mapping_matrix_min_seconds"] = float(np.min(matrix_times))
     row_sums = np.asarray(matrix.sum(axis=1)).ravel()
     row_nnz = np.diff(matrix.indptr)
     metadata = {
@@ -831,8 +872,11 @@ def main() -> int:
         print(f"  output: {args.output}")
         print(f"  active rows: {matrix.shape[0]}")
         print(f"  nnz: {matrix.nnz}")
-        print(f"  trace time: {timings['fieldline_trace_rk4_seconds']:.3f} s")
-        print(f"  matrix time: {timings['mapping_matrix_seconds']:.3f} s")
+        if int(args.warmup):
+            print(f"  warmup: {int(args.warmup)} run(s), {timings['warmup_seconds']:.3f} s")
+        print(f"  repeats: {int(args.repeat)}")
+        print(f"  trace time: {timings['fieldline_trace_rk4_mean_seconds']:.3f} s mean, {timings['fieldline_trace_rk4_min_seconds']:.3f} s min")
+        print(f"  matrix time: {timings['mapping_matrix_mean_seconds']:.3f} s mean, {timings['mapping_matrix_min_seconds']:.3f} s min")
         print(f"  total time: {timings['total_seconds']:.3f} s")
 
 
