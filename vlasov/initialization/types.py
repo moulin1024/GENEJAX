@@ -229,6 +229,7 @@ class DeviceVlasovInitialization:
     config: VlasovConfig
     mesh: EquilibriumMesh
     fieldline_mapping: FieldlineMapping | None
+    fieldline_mapping_metadata: dict[str, Any]
     mapping_bcoo: Any
     velocity_grid: VelocityGrid
     phi_grid: PhiGrid

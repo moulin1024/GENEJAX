@@ -27,6 +27,7 @@ from equilibria.domain import build_equilibrium_domain
 from equilibria.fieldline_mapping import (
     DomainGrid,
     build_lagrange_mapping,
+    build_lagrange_mapping_bcoo_jax,
     interpolation_order_from_mapping_order,
     load_equilibrium_field,
     trace_rk4_device,
@@ -60,7 +61,12 @@ def _print_cli_report(init: VlasovInitialization, *, output: Path | None, wrote_
     print(f"  JAX backend: {jax.default_backend()}")
     print(f"  JAX devices: {devices}")
     print(f"  equilibrium: {init.mesh.path}")
-    print(f"  mapping: {init.fieldline_mapping.path if init.fieldline_mapping is not None else 'none'}")
+    mapping_source = (
+        init.fieldline_mapping.path
+        if init.fieldline_mapping is not None
+        else init.fieldline_mapping_metadata.get("source_domain", "none")
+    )
+    print(f"  mapping: {mapping_source}")
     print(f"  points: {init.mesh.n_points} total, {init.mesh.active_points.size} active")
     print(f"  state shape: {tuple(init.timestep.state.distribution.shape)}")
     if wrote_output and output is not None:
@@ -214,6 +220,86 @@ def _load_mesh_and_mapping(config: VlasovConfig, timings: dict[str, float]) -> t
     return mesh, fieldline_mapping
 
 
+def _load_mesh_and_runtime_mapping(config: VlasovConfig, timings: dict[str, float]) -> tuple:
+    source = config.equilibrium_source
+    if source.path is None:
+        mesh = load_equilibrium_mesh(config.equilibrium_domain)
+        mapping = load_fieldline_mapping(config.fieldline_mapping.path) if config.fieldline_mapping.required else None
+        mapping_bcoo = _scipy_to_bcoo(mapping.matrix.tocsr()) if mapping is not None else None
+        if mapping_bcoo is not None:
+            mapping_bcoo.data.block_until_ready()
+        metadata = dict(mapping.metadata) if mapping is not None else {}
+        return mesh, mapping, metadata, mapping_bcoo
+
+    if source.spacing is None:
+        raise ValueError("equilibrium_source.spacing is required when equilibrium_source.path is set")
+    t0 = time.perf_counter()
+    domain = build_equilibrium_domain(
+        source.path,
+        spacing=float(source.spacing),
+        ghost_layers=int(source.ghost_layers),
+        require_vessel=bool(source.require_vessel),
+    )
+    timings["build_equilibrium_domain_seconds"] = _elapsed_since(t0)
+    t0 = time.perf_counter()
+    mesh = mesh_from_domain(source.path, domain)
+    timings["build_vlasov_mesh_seconds"] = _elapsed_since(t0)
+    if not config.fieldline_mapping.required:
+        return mesh, None, {}, None
+
+    dphi = config.fieldline_mapping.dphi
+    if dphi is None:
+        dphi = config.phi.phi_max / max(1, config.phi.n_phi)
+    domain_grid = _domain_grid_from_domain(domain)
+    t0 = time.perf_counter()
+    field = load_equilibrium_field(
+        source.path,
+        poloidal_field_factor=config.fieldline_mapping.poloidal_field_factor,
+    )
+    timings["load_equilibrium_field_seconds"] = _elapsed_since(t0)
+    t0 = time.perf_counter()
+    trace = trace_rk4_device(
+        domain_grid,
+        field,
+        dphi=float(dphi),
+        n_steps=int(config.fieldline_mapping.steps),
+        field_interpolation_order=int(config.fieldline_mapping.field_interpolation_order),
+    )
+    trace.target_r.block_until_ready()
+    timings["fieldline_trace_rk4_seconds"] = _elapsed_since(t0)
+    interpolation_order = config.fieldline_mapping.interpolation_order
+    if interpolation_order is None:
+        interpolation_order = interpolation_order_from_mapping_order(config.fieldline_mapping.mapping_order)
+    t0 = time.perf_counter()
+    mapping_bcoo = build_lagrange_mapping_bcoo_jax(
+        domain_grid,
+        trace,
+        interpolation_order=int(interpolation_order),
+    )
+    mapping_bcoo.data.block_until_ready()
+    timings["fieldline_mapping_bcoo_seconds"] = _elapsed_since(t0)
+    metadata = {
+        "source_equilibrium": str(source.path),
+        "source_domain": "in-memory",
+        "dphi": float(dphi),
+        "steps": int(config.fieldline_mapping.steps),
+        "method": "jax-rk4",
+        "matrix_build_backend": "jax-bcoo",
+        "field_interpolation_order": int(config.fieldline_mapping.field_interpolation_order),
+        "mapping_order": int(config.fieldline_mapping.mapping_order),
+        "interpolation_order": int(interpolation_order),
+        "nrow": int(mapping_bcoo.shape[0]),
+        "ncol": int(mapping_bcoo.shape[1]),
+        "nse": int(mapping_bcoo.nse),
+    }
+    timings["build_fieldline_mapping_total_seconds"] = (
+        timings.get("load_equilibrium_field_seconds", 0.0)
+        + timings.get("fieldline_trace_rk4_seconds", 0.0)
+        + timings.get("fieldline_mapping_bcoo_seconds", 0.0)
+    )
+    return mesh, None, metadata, mapping_bcoo
+
+
 def initialize(config: VlasovConfig) -> VlasovInitialization:
     timings: dict[str, float] = {}
     total_t0 = time.perf_counter()
@@ -282,11 +368,12 @@ def initialize_runtime_jax(config: VlasovConfig) -> DeviceVlasovInitialization:
     """
     timings: dict[str, float] = {}
     total_t0 = time.perf_counter()
-    mesh, fieldline_mapping = _load_mesh_and_mapping(config, timings)
-    if fieldline_mapping is not None:
-        t0 = time.perf_counter()
-        validate_fieldline_mapping(fieldline_mapping, n_active=mesh.active_points.size)
-        timings["validate_fieldline_mapping_seconds"] = _elapsed_since(t0)
+    mesh, fieldline_mapping, fieldline_mapping_metadata, mapping_bcoo = _load_mesh_and_runtime_mapping(config, timings)
+    if mapping_bcoo is not None and mapping_bcoo.shape != (mesh.active_points.size, mesh.active_points.size):
+        raise ValueError(
+            "runtime field-line mapping shape does not match active mesh points: "
+            f"mapping={mapping_bcoo.shape}, active=({mesh.active_points.size}, {mesh.active_points.size})"
+        )
 
     t0 = time.perf_counter()
     velocity_grid = build_velocity_grid(config.velocity)
@@ -298,7 +385,7 @@ def initialize_runtime_jax(config: VlasovConfig) -> DeviceVlasovInitialization:
     profiles = tuple(build_profile(mesh, sp.profile) for sp in config.species)
     timings["build_profiles_seconds"] = _elapsed_since(t0)
     t0 = time.perf_counter()
-    operators = build_operators(fieldline_mapping)
+    operators = build_operators(fieldline_mapping, has_parallel_mapping=mapping_bcoo is not None)
     timings["build_operators_seconds"] = _elapsed_since(t0)
 
     t0 = time.perf_counter()
@@ -327,12 +414,6 @@ def initialize_runtime_jax(config: VlasovConfig) -> DeviceVlasovInitialization:
     timings["build_state_vector_seconds"] = _elapsed_since(t0)
 
     t0 = time.perf_counter()
-    mapping_bcoo = _scipy_to_bcoo(fieldline_mapping.matrix.tocsr()) if fieldline_mapping is not None else None
-    if mapping_bcoo is not None:
-        mapping_bcoo.data.block_until_ready()
-    timings["mapping_to_bcoo_seconds"] = _elapsed_since(t0)
-
-    t0 = time.perf_counter()
     active_points = jnp.asarray(mesh.active_points, dtype=jnp.int32)
     boundary_points = jnp.asarray(mesh.boundary_points, dtype=jnp.int32)
     ghost_points = jnp.asarray(mesh.ghost_points, dtype=jnp.int32)
@@ -350,6 +431,7 @@ def initialize_runtime_jax(config: VlasovConfig) -> DeviceVlasovInitialization:
         config=config,
         mesh=mesh,
         fieldline_mapping=fieldline_mapping,
+        fieldline_mapping_metadata=fieldline_mapping_metadata,
         mapping_bcoo=mapping_bcoo,
         velocity_grid=velocity_grid,
         phi_grid=phi_grid,
@@ -401,7 +483,11 @@ def main(argv: list[str] | None = None) -> int:
         total_seconds = _elapsed_since(cli_t0)
         result = {
             "equilibrium_domain": str(runtime.mesh.path),
-            "fieldline_mapping": str(runtime.fieldline_mapping.path) if runtime.fieldline_mapping is not None else None,
+            "fieldline_mapping": (
+                str(runtime.fieldline_mapping.path)
+                if runtime.fieldline_mapping is not None
+                else runtime.fieldline_mapping_metadata
+            ),
             "initialization_backend": "jax-device-runtime",
             "jax_default_backend": jax.default_backend(),
             "jax_devices": [str(device) for device in jax.devices()],

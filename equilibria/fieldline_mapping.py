@@ -18,6 +18,7 @@ import jax
 import jax.numpy as jnp
 import netCDF4
 import numpy as np
+from jax.experimental import sparse as jsparse
 from scipy import sparse
 from scipy.spatial import cKDTree
 
@@ -514,6 +515,152 @@ def _build_lagrange_mapping_jax(domain: DomainGrid, trace: TraceResult | DeviceT
     cols = np.concatenate(cols_parts) if cols_parts else np.zeros(0, dtype=np.int64)
     vals = np.concatenate(vals_parts) if vals_parts else np.zeros(0, dtype=np.float64)
     return sparse.coo_matrix((vals, (rows, cols)), shape=(n, n)).tocsr()
+
+
+@partial(jax.jit, static_argnames=("interpolation_order", "nearest_width"))
+def _lagrange_bcoo_entries_jax(
+    active_to_col: jax.Array,
+    r_axis: jax.Array,
+    z_axis: jax.Array,
+    target_r: jax.Array,
+    target_z: jax.Array,
+    *,
+    interpolation_order: int,
+    nearest_width: int,
+) -> tuple[jax.Array, jax.Array]:
+    cols_all, vals_all, complete = _lagrange_entries_jax(
+        active_to_col,
+        r_axis,
+        z_axis,
+        target_r,
+        target_z,
+        interpolation_order=interpolation_order,
+    )
+    nrow = target_r.shape[0]
+    stencil_size = (interpolation_order + 1) ** 2
+
+    dr = r_axis[1] - r_axis[0]
+    dz = z_axis[1] - z_axis[0]
+    ri = (target_r - r_axis[0]) / dr
+    zj = (target_z - z_axis[0]) / dz
+    isw = jnp.floor(ri).astype(jnp.int32) - nearest_width // 2 + 1
+    jsw = jnp.floor(zj).astype(jnp.int32) - nearest_width // 2 + 1
+    offset_i = jnp.tile(jnp.arange(nearest_width, dtype=jnp.int32), nearest_width)
+    offset_j = jnp.repeat(jnp.arange(nearest_width, dtype=jnp.int32), nearest_width)
+    cand_i = isw[:, None] + offset_i[None, :]
+    cand_j = jsw[:, None] + offset_j[None, :]
+    valid = (
+        (cand_i >= 0)
+        & (cand_i < active_to_col.shape[0])
+        & (cand_j >= 0)
+        & (cand_j < active_to_col.shape[1])
+    )
+    safe_i = jnp.clip(cand_i, 0, active_to_col.shape[0] - 1)
+    safe_j = jnp.clip(cand_j, 0, active_to_col.shape[1] - 1)
+    nearest_candidates = active_to_col[safe_i, safe_j]
+    candidate_valid = valid & (nearest_candidates >= 0)
+    dr2 = target_r[:, None] - r_axis[safe_i]
+    dz2 = target_z[:, None] - z_axis[safe_j]
+    dist2 = jnp.where(candidate_valid, dr2 * dr2 + dz2 * dz2, jnp.inf)
+    nearest_idx = jnp.argmin(dist2, axis=1)
+    nearest_cols = jnp.take_along_axis(nearest_candidates, nearest_idx[:, None], axis=1)[:, 0]
+    nearest_cols = jnp.where(jnp.isfinite(jnp.min(dist2, axis=1)), nearest_cols, 0)
+
+    fallback_cols = jnp.broadcast_to(nearest_cols[:, None], (nrow, stencil_size)).astype(jnp.int64)
+    fallback_vals = jnp.zeros((nrow, stencil_size), dtype=jnp.float64).at[:, 0].set(1.0)
+    cols = jnp.where(complete[:, None], cols_all, fallback_cols)
+    vals = jnp.where(complete[:, None], vals_all, fallback_vals)
+
+    rows = jnp.repeat(jnp.arange(nrow, dtype=jnp.int32), stencil_size)
+    indices = jnp.stack((rows, cols.reshape(-1).astype(jnp.int32)), axis=1)
+    return indices, vals.reshape(-1)
+
+
+@partial(jax.jit, static_argnames=("stencil_size",))
+def _bcoo_entries_from_lagrange_jax(
+    cols_all: jax.Array,
+    vals_all: jax.Array,
+    complete: jax.Array,
+    fallback_cols: jax.Array,
+    *,
+    stencil_size: int,
+) -> tuple[jax.Array, jax.Array]:
+    nrow = cols_all.shape[0]
+    fallback_cols_all = jnp.broadcast_to(fallback_cols[:, None], (nrow, stencil_size)).astype(jnp.int64)
+    fallback_vals = jnp.zeros((nrow, stencil_size), dtype=jnp.float64).at[:, 0].set(1.0)
+    cols = jnp.where(complete[:, None], cols_all, fallback_cols_all)
+    vals = jnp.where(complete[:, None], vals_all, fallback_vals)
+    rows = jnp.repeat(jnp.arange(nrow, dtype=jnp.int32), stencil_size)
+    indices = jnp.stack((rows, cols.reshape(-1).astype(jnp.int32)), axis=1)
+    return indices, vals.reshape(-1)
+
+
+def build_lagrange_mapping_bcoo_jax(
+    domain: DomainGrid,
+    trace: TraceResult | DeviceTraceResult,
+    *,
+    interpolation_order: int = 3,
+    nearest_width: int = 6,
+) -> jsparse.BCOO:
+    if interpolation_order not in (1, 3):
+        raise ValueError("interpolation_order must be 1 or 3")
+    active_i, active_j = np.nonzero(domain.active_mask)
+    n = int(active_i.size)
+    active_to_col = np.full(domain.active_mask.shape, -1, dtype=np.int32)
+    active_to_col[active_i, active_j] = np.arange(n, dtype=np.int32)
+    active_to_col_device = jnp.asarray(active_to_col, dtype=jnp.int32)
+    target_r = jnp.asarray(trace.target_r, dtype=jnp.float64)
+    target_z = jnp.asarray(trace.target_z, dtype=jnp.float64)
+    cols_all, vals_all, complete_device = _lagrange_entries_jax(
+        active_to_col_device,
+        jnp.asarray(domain.r, dtype=jnp.float64),
+        jnp.asarray(domain.z, dtype=jnp.float64),
+        target_r,
+        target_z,
+        interpolation_order=int(interpolation_order),
+    )
+    complete = np.asarray(complete_device, dtype=bool)
+    fallback_cols = np.zeros(n, dtype=np.int32)
+    incomplete_rows = np.nonzero(~complete)[0]
+    if incomplete_rows.size:
+        active_points = np.column_stack((domain.r[active_i], domain.z[active_j]))
+        active_tree = cKDTree(active_points)
+        target_r_incomplete, target_z_incomplete = jax.device_get((target_r[incomplete_rows], target_z[incomplete_rows]))
+        endpoints = np.column_stack((target_r_incomplete, target_z_incomplete))
+        _, fallback = active_tree.query(endpoints, k=1)
+        fallback_cols[incomplete_rows] = np.asarray(fallback, dtype=np.int32)
+    stencil_size = (interpolation_order + 1) ** 2
+    indices, data = _bcoo_entries_from_lagrange_jax(
+        cols_all,
+        vals_all,
+        complete_device,
+        jnp.asarray(fallback_cols, dtype=jnp.int32),
+        stencil_size=stencil_size,
+    )
+    return jsparse.BCOO((data, indices), shape=(n, n))
+
+
+def build_lagrange_mapping_bcoo_local_fallback_jax(
+    domain: DomainGrid,
+    trace: TraceResult | DeviceTraceResult,
+    *,
+    interpolation_order: int = 3,
+    nearest_width: int = 6,
+) -> jsparse.BCOO:
+    active_i, active_j = np.nonzero(domain.active_mask)
+    n = int(active_i.size)
+    active_to_col = np.full(domain.active_mask.shape, -1, dtype=np.int32)
+    active_to_col[active_i, active_j] = np.arange(n, dtype=np.int32)
+    indices, data = _lagrange_bcoo_entries_jax(
+        jnp.asarray(active_to_col, dtype=jnp.int32),
+        jnp.asarray(domain.r, dtype=jnp.float64),
+        jnp.asarray(domain.z, dtype=jnp.float64),
+        jnp.asarray(trace.target_r, dtype=jnp.float64),
+        jnp.asarray(trace.target_z, dtype=jnp.float64),
+        interpolation_order=int(interpolation_order),
+        nearest_width=int(nearest_width),
+    )
+    return jsparse.BCOO((data, indices), shape=(n, n))
 
 
 def _build_lagrange_mapping_cpu(domain: DomainGrid, trace: TraceResult | DeviceTraceResult, *, interpolation_order: int) -> sparse.csr_matrix:
