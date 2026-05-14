@@ -314,6 +314,7 @@ def run(args: argparse.Namespace) -> int:
         timings.append((f"warmup_step_{warmup + 1}", time.perf_counter() - t0))
     initial = state
 
+    solver.clear_timestep_preconditioners()
     k1 = _profile_step_evolve("rk1", init, initial, context, solver, vp_weights, mu_weights, timings, iteration_rows)
     state_out = _time_block("rk1.accumulate", timings, lambda: _state_add(initial, dt / 6.0, k1))
 

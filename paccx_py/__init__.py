@@ -22,6 +22,7 @@ Public entry points
 """
 
 from .field_eq import (
+    BND_TYPE_DIRICHLET_IMMERSED,
     BND_TYPE_DIRICHLET_ZERO,
     BND_TYPE_NEUMANN,
     PINFO_BOUNDARY,
@@ -38,6 +39,7 @@ from .field_eq import (
 from .equilibrium_adapter import load_equilibrium_domain_as_paccx_mesh
 
 __all__ = [
+    "BND_TYPE_DIRICHLET_IMMERSED",
     "BND_TYPE_DIRICHLET_ZERO",
     "BND_TYPE_NEUMANN",
     "PINFO_BOUNDARY",

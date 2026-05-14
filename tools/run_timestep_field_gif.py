@@ -35,6 +35,7 @@ import numpy as np
 from matplotlib.animation import FuncAnimation, PillowWriter
 
 from vlasov.initialization import initialize_runtime_jax, load_config
+from vlasov.initialization.output import load_device_restart_h5
 from vlasov.timestep.timestep import (
     CpuFieldEquationSolver,
     StepDiagnostics,
@@ -367,7 +368,7 @@ def run(args: argparse.Namespace) -> None:
     )
 
     t0 = time.perf_counter()
-    init = initialize_runtime_jax(config)
+    init = load_device_restart_h5(args.restart, config) if args.restart is not None else initialize_runtime_jax(config)
     exact_metadata = _load_exact_metadata(args.exact_h5)
     state = _to_jax_state(init)
     initial = state
@@ -405,6 +406,8 @@ def run(args: argparse.Namespace) -> None:
     print(f"  steps: {args.n_steps}")
     print(f"  sample interval: {args.sample_interval}")
     print(f"  field: {args.field}")
+    if args.restart is not None:
+        print(f"  restart: {args.restart}")
     if args.exact != "none":
         print(f"  exact solution: {args.exact}")
     print(f"  dt: {_timestep_dt(init):.6g}")
@@ -478,6 +481,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=Path("case/tcv-21/vlasov_config.json"))
     parser.add_argument("--n-steps", type=int, default=100)
+    parser.add_argument("--restart", type=Path, default=None, help="Load a device-runtime restart instead of running initialization.")
     parser.add_argument("--sample-interval", type=int, default=10)
     parser.add_argument("--field", choices=("phi", "apar", "bpar", "epar"), default="phi")
     parser.add_argument("--phi-index", type=int, default=0)

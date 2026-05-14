@@ -158,6 +158,33 @@ def polygon_mask(points: np.ndarray, polygon: np.ndarray | None, *, invert: bool
     return ~inside if invert else inside
 
 
+def _chaikin_closed_curve(polygon: np.ndarray | None, *, iterations: int = 2) -> np.ndarray | None:
+    """Return a closed, piecewise-smooth boundary curve sampled from a polygon.
+
+    This is intentionally conservative: it smooths the polygon used by the
+    equilibrium file without changing the mask classification.  Sharp vessel
+    features can be recovered later by lowering ``iterations`` or adding
+    corner-preservation metadata.
+    """
+
+    if polygon is None:
+        return None
+    pts = np.asarray(polygon, dtype=np.float64)
+    if pts.ndim != 2 or pts.shape[1] != 2 or pts.shape[0] < 3:
+        return None
+    if np.allclose(pts[0], pts[-1]):
+        pts = pts[:-1]
+    curve = pts.copy()
+    for _ in range(max(0, int(iterations))):
+        nxt = np.roll(curve, -1, axis=0)
+        q = 0.75 * curve + 0.25 * nxt
+        r = 0.25 * curve + 0.75 * nxt
+        curve = np.empty((2 * curve.shape[0], 2), dtype=np.float64)
+        curve[0::2] = q
+        curve[1::2] = r
+    return np.vstack((curve, curve[0]))
+
+
 def ghost_node_mask(active: np.ndarray, layers: int) -> np.ndarray:
     if layers < 0:
         raise ValueError("ghost_layers must be non-negative")
@@ -407,6 +434,8 @@ def build_equilibrium_domain(
     in_vessel = polygon_mask(points, eq.divertor_polygon, invert=eq.divertor_invert).reshape(rr.shape)
     target_mask = (~in_vessel) & np.isin(district_without_vessel_clip, [DISTRICT_SOL, DISTRICT_PRIVFLUX])
     canonical = _canonical_equilibrium_fields(eq, r, z)
+    smooth_divertor_boundary = _chaikin_closed_curve(eq.divertor_polygon, iterations=2)
+    smooth_exclusion_boundary = _chaikin_closed_curve(eq.exclusion_polygon, iterations=2)
     active = np.isin(district, [DISTRICT_CLOSED, DISTRICT_SOL, DISTRICT_PRIVFLUX])
     ghost = ghost_node_mask(active, ghost_layers)
     computational = active | ghost
@@ -429,6 +458,13 @@ def build_equilibrium_domain(
         "computational_nodes": int(np.count_nonzero(computational)),
         "target_nodes": int(np.count_nonzero(target_mask)),
         "target_mask_policy": "GENEX axisymmetric: outside vessel and district in {SOL, PRIVFLUX}",
+        "smooth_boundary": {
+            "available": bool(smooth_divertor_boundary is not None or smooth_exclusion_boundary is not None),
+            "source": "equilibrium polygon",
+            "fit": "closed Chaikin piecewise-smooth curve",
+            "chaikin_iterations": 2,
+            "alpha_policy": "ray intersection from Cartesian boundary point along discrete outward normal",
+        },
         "rho_min": eq.rho_min,
         "rho_max": eq.rho_max,
         "psi_axis": eq.psi_axis,
@@ -481,6 +517,8 @@ def build_equilibrium_domain(
         "metadata": metadata,
         "divertor_polygon": eq.divertor_polygon,
         "exclusion_polygon": eq.exclusion_polygon,
+        "smooth_divertor_boundary": smooth_divertor_boundary,
+        "smooth_exclusion_boundary": smooth_exclusion_boundary,
     }
 
 
@@ -520,6 +558,10 @@ def write_domain_h5(path: Path, domain: dict[str, np.ndarray | dict]) -> None:
             h5.create_dataset("divertor_polygon", data=np.asarray(domain["divertor_polygon"]))
         if domain["exclusion_polygon"] is not None:
             h5.create_dataset("exclusion_polygon", data=np.asarray(domain["exclusion_polygon"]))
+        if domain["smooth_divertor_boundary"] is not None:
+            h5.create_dataset("smooth_divertor_boundary", data=np.asarray(domain["smooth_divertor_boundary"]))
+        if domain["smooth_exclusion_boundary"] is not None:
+            h5.create_dataset("smooth_exclusion_boundary", data=np.asarray(domain["smooth_exclusion_boundary"]))
         h5.create_dataset("metadata_json", data=json.dumps(metadata, indent=2), dtype=h5py.string_dtype("utf-8"))
 
 

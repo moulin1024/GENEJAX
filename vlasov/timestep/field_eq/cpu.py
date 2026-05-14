@@ -10,7 +10,12 @@ import numpy as np
 import pyamg
 
 from paccx_py.equilibrium_adapter import equilibrium_mesh_as_paccx_mesh
-from paccx_py.field_eq import BND_TYPE_DIRICHLET_ZERO, BND_TYPE_NEUMANN, build_paccx_system
+from paccx_py.field_eq import (
+    BND_TYPE_DIRICHLET_IMMERSED,
+    BND_TYPE_DIRICHLET_ZERO,
+    BND_TYPE_NEUMANN,
+    build_paccx_system,
+)
 
 
 @dataclass(frozen=True)
@@ -114,12 +119,30 @@ class CpuFieldEquationSolver:
         self.config = config
         if str(getattr(config, "solver", "pyamg-fgmres")) != "pyamg-fgmres":
             raise ValueError("CPU field_eq currently supports only field_solve.solver='pyamg-fgmres'")
-        if config.boundary not in ("dirichlet-zero", "genex-dirichlet", "sheath", "neumann"):
-            raise ValueError("field_solve.boundary must be 'dirichlet-zero', 'genex-dirichlet', 'sheath', or 'neumann'")
+        valid_boundaries = (
+            "dirichlet-zero",
+            "genex-dirichlet",
+            "sheath",
+            "neumann",
+            "immersed-dirichlet",
+            "ghost-dirichlet",
+        )
+        if config.boundary not in valid_boundaries:
+            raise ValueError(f"field_solve.boundary must be one of {valid_boundaries}")
         self.mesh = equilibrium_mesh_as_paccx_mesh(init.mesh)
+        self.mesh.metadata = dict(getattr(self.mesh, "metadata", {}))
+        self.mesh.metadata["immersed_dirichlet_alpha"] = float(
+            getattr(config, "immersed_dirichlet_alpha", 0.5)
+        )
+        if hasattr(self.mesh, "immersed_dirichlet_alpha_by_boundary"):
+            alpha = np.asarray(self.mesh.immersed_dirichlet_alpha_by_boundary, dtype=np.float64)
+            fallback_alpha = float(getattr(config, "immersed_dirichlet_alpha", 0.5))
+            self.mesh.immersed_dirichlet_alpha_by_boundary = np.where(np.isfinite(alpha), alpha, fallback_alpha)
         self.boundary_values = np.zeros(self.mesh.n_points_boundary, dtype=np.float64)
         if config.boundary == "neumann":
             bnd_type = BND_TYPE_NEUMANN
+        elif config.boundary in ("immersed-dirichlet", "ghost-dirichlet"):
+            bnd_type = BND_TYPE_DIRICHLET_IMMERSED
         else:
             bnd_type = BND_TYPE_DIRICHLET_ZERO
         self.boundary_types = np.full(self.mesh.n_points_boundary, bnd_type, dtype=np.int32)
@@ -149,9 +172,31 @@ class CpuFieldEquationSolver:
         self._ampere_preconditioner = build_amg_preconditioner(self._ampere_A, amg=self._amg)
         self._ohms_co = np.asarray(init.mesh.point_r, dtype=np.float64)
         self._ohms_xi = self._build_ohms_xi(init)
+        self._variable_qn_preconditioners: list[Any | None] = []
+        self._ohms_preconditioners: list[Any | None] = []
         self.last_quasineutrality_iterations: tuple[int, ...] = ()
         self.last_ampere_iterations: tuple[int, ...] = ()
         self.last_ohms_iterations: tuple[int, ...] = ()
+
+    def _cached_plane_preconditioner(self, cache: list[Any | None], plane: int, matrix: Any) -> Any:
+        """Return a plane-local AMG preconditioner, building it on first use."""
+
+        while len(cache) <= int(plane):
+            cache.append(None)
+        if cache[int(plane)] is None:
+            cache[int(plane)] = build_amg_preconditioner(matrix, amg=self._amg)
+        return cache[int(plane)]
+
+    def clear_timestep_preconditioners(self) -> None:
+        """Drop nonlinear field preconditioners before a new full timestep.
+
+        Quasineutrality and Ohm matrices depend on the evolving state, so their
+        AMG preconditioners are reused only within one RK timestep. Ampere's
+        preconditioner is not cleared here because its matrix is fixed.
+        """
+
+        self._variable_qn_preconditioners.clear()
+        self._ohms_preconditioners.clear()
 
     def _target_aware_inner_coefficients(
         self,
@@ -266,7 +311,7 @@ class CpuFieldEquationSolver:
             result = solve_csr_pyamg_fgmres(
                 matrix,
                 np.asarray(system.b, dtype=np.float64),
-                preconditioner=None,
+                preconditioner=self._cached_plane_preconditioner(self._variable_qn_preconditioners, k, matrix),
                 amg=self._amg,
                 tol=self._tol,
                 maxiter=self._maxiter,
@@ -328,7 +373,7 @@ class CpuFieldEquationSolver:
             result = solve_csr_pyamg_fgmres(
                 matrix,
                 np.asarray(system.b, dtype=np.float64),
-                preconditioner=None,
+                preconditioner=self._cached_plane_preconditioner(self._variable_qn_preconditioners, k, matrix),
                 amg=self._amg,
                 tol=self._tol,
                 maxiter=self._maxiter,
@@ -562,7 +607,7 @@ class CpuFieldEquationSolver:
             result = solve_csr_pyamg_fgmres(
                 matrix,
                 np.asarray(system.b, dtype=np.float64),
-                preconditioner=None,
+                preconditioner=self._cached_plane_preconditioner(self._ohms_preconditioners, k, matrix),
                 amg=self._amg,
                 tol=self._tol,
                 maxiter=self._maxiter,
@@ -632,7 +677,7 @@ class CpuFieldEquationSolver:
             result = solve_csr_pyamg_fgmres(
                 matrix,
                 np.asarray(system.b, dtype=np.float64),
-                preconditioner=None,
+                preconditioner=self._cached_plane_preconditioner(self._ohms_preconditioners, k, matrix),
                 amg=self._amg,
                 tol=self._tol,
                 maxiter=self._maxiter,

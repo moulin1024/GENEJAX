@@ -25,6 +25,11 @@ STATIC_GEOMETRY_FIELD_NAMES = (
     "dgyzdx_over_g",
 )
 
+SMOOTH_BOUNDARY_FIELD_NAMES = (
+    "smooth_divertor_boundary",
+    "smooth_exclusion_boundary",
+)
+
 NOT_BUF_ZONE = 0
 BUF_ZONE_BOUNDARY_IN = 1
 BUF_ZONE_BOUNDARY_OUT = 2
@@ -64,6 +69,105 @@ def active_boundary_mask(active: np.ndarray) -> np.ndarray:
         & padded[1:-1, 2:]
     )
     return active & ~direct_neighbors_active
+
+
+def _ray_segment_distance(origin: np.ndarray, direction: np.ndarray, curve: np.ndarray) -> float:
+    """Return smallest positive ray/closed-polyline intersection distance."""
+
+    pts = np.asarray(curve, dtype=np.float64)
+    if pts.ndim != 2 or pts.shape[1] != 2 or pts.shape[0] < 2:
+        return float("nan")
+    if not np.allclose(pts[0], pts[-1]):
+        pts = np.vstack((pts, pts[0]))
+    seg_a = pts[:-1]
+    seg_b = pts[1:]
+    seg = seg_b - seg_a
+    rel = seg_a - origin[None, :]
+    cross = direction[0] * seg[:, 1] - direction[1] * seg[:, 0]
+    valid = np.abs(cross) > 1.0e-14
+    if not np.any(valid):
+        return float("nan")
+    relv = rel[valid]
+    segv = seg[valid]
+    crossv = cross[valid]
+    t = (relv[:, 0] * segv[:, 1] - relv[:, 1] * segv[:, 0]) / crossv
+    u = (relv[:, 0] * direction[1] - relv[:, 1] * direction[0]) / crossv
+    hit = (t >= 0.0) & (u >= -1.0e-12) & (u <= 1.0 + 1.0e-12)
+    if not np.any(hit):
+        return float("nan")
+    return float(np.min(t[hit]))
+
+
+def _boundary_outward_direction(active_mask: np.ndarray, i: int, j: int, dr: float, dz: float) -> np.ndarray | None:
+    nr, nz = active_mask.shape
+    vec = np.zeros(2, dtype=np.float64)
+    for di, dj in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+        ii = i + di
+        jj = j + dj
+        outside = ii < 0 or ii >= nr or jj < 0 or jj >= nz or not bool(active_mask[ii, jj])
+        if outside:
+            vec += np.array([di * dr, dj * dz], dtype=np.float64)
+    if np.linalg.norm(vec) == 0.0:
+        for di in (-1, 0, 1):
+            for dj in (-1, 0, 1):
+                if di == 0 and dj == 0:
+                    continue
+                ii = i + di
+                jj = j + dj
+                outside = ii < 0 or ii >= nr or jj < 0 or jj >= nz or not bool(active_mask[ii, jj])
+                if outside:
+                    vec += np.array([di * dr, dj * dz], dtype=np.float64)
+    norm = float(np.linalg.norm(vec))
+    if norm == 0.0:
+        return None
+    return vec / norm
+
+
+def build_immersed_boundary_geometry(
+    *,
+    active_mask: np.ndarray,
+    included_mask: np.ndarray,
+    point_i: np.ndarray,
+    point_j: np.ndarray,
+    point_r: np.ndarray,
+    point_z: np.ndarray,
+    boundary_points: np.ndarray,
+    spacing_r: float,
+    spacing_z: float,
+    smooth_boundary_curves: tuple[np.ndarray, ...],
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute per-point immersed Dirichlet geometry from smooth boundaries.
+
+    ``alpha`` is the outward distance to the fitted boundary divided by the
+    local grid spacing. Points whose outward normal does not intersect a fitted
+    boundary keep ``NaN`` so the field solver can use its configured fallback.
+    """
+
+    alpha = np.full(point_i.size, np.nan, dtype=np.float64)
+    distance = np.full(point_i.size, np.nan, dtype=np.float64)
+    if not smooth_boundary_curves:
+        return alpha, distance
+    spacing = 0.5 * (float(spacing_r) + float(spacing_z))
+    for p in np.asarray(boundary_points, dtype=np.int64):
+        i = int(point_i[p])
+        j = int(point_j[p])
+        direction = _boundary_outward_direction(active_mask, i, j, spacing_r, spacing_z)
+        if direction is None:
+            continue
+        origin = np.array([point_r[p], point_z[p]], dtype=np.float64)
+        hits = [
+            _ray_segment_distance(origin, direction, curve)
+            for curve in smooth_boundary_curves
+            if curve is not None and np.asarray(curve).size
+        ]
+        finite_hits = [hit for hit in hits if np.isfinite(hit)]
+        if not finite_hits:
+            continue
+        dist = min(finite_hits)
+        if dist <= 2.0 * max(spacing_r, spacing_z):
+            distance[p] = dist
+            alpha[p] = dist / max(spacing, 1.0e-300)
+    return alpha, distance
 
 
 def build_neighbor_indices(included_mask: np.ndarray, point_i: np.ndarray, point_j: np.ndarray) -> np.ndarray:
@@ -185,6 +289,7 @@ def build_equilibrium_mesh(
     dgyzdy_over_g: np.ndarray | None = None,
     dgyxdz_over_g: np.ndarray | None = None,
     dgyzdx_over_g: np.ndarray | None = None,
+    smooth_boundary_curves: tuple[np.ndarray, ...] = (),
 ) -> EquilibriumMesh:
     path = Path(path)
     r = np.asarray(r, dtype=np.float64)
@@ -274,7 +379,25 @@ def build_equilibrium_mesh(
         f"point_{name}": None if values is None else np.asarray(values[included_mask], dtype=np.float64)
         for name, values in optional_static_fields.items()
     }
+    spacing_r = uniform_spacing(r, "r")
+    spacing_z = uniform_spacing(z, "z")
     neighbor_indices = build_neighbor_indices(included_mask, point_i, point_j)
+    point_immersed_alpha, point_immersed_boundary_distance = build_immersed_boundary_geometry(
+        active_mask=active_mask,
+        included_mask=included_mask,
+        point_i=point_i,
+        point_j=point_j,
+        point_r=rr[included_mask].astype(np.float64),
+        point_z=zz[included_mask].astype(np.float64),
+        boundary_points=boundary_points,
+        spacing_r=spacing_r,
+        spacing_z=spacing_z,
+        smooth_boundary_curves=tuple(
+            np.asarray(curve, dtype=np.float64)
+            for curve in smooth_boundary_curves
+            if curve is not None and np.asarray(curve).size
+        ),
+    )
     buf_zone = build_buffer_zone(
         active_mask=active_mask,
         included_mask=included_mask,
@@ -297,6 +420,13 @@ def build_equilibrium_mesh(
             "parcon": BUF_ZONE_PARCON,
         },
         "neighbor_stencil": {"radius": 2, "axis_order": "dR,dZ,point", "index_base": 0},
+        "immersed_boundary": {
+            "available": bool(np.any(np.isfinite(point_immersed_alpha[boundary_points]))),
+            "alpha_source": "smooth equilibrium boundary ray intersection",
+            "fallback": "field_solve.immersed_dirichlet_alpha",
+            "finite_boundary_points": int(np.count_nonzero(np.isfinite(point_immersed_alpha[boundary_points]))),
+            "total_boundary_points": int(boundary_points.size),
+        },
     }
 
     return EquilibriumMesh(
@@ -325,9 +455,11 @@ def build_equilibrium_mesh(
         ghost_points=ghost_points,
         boundary_points=boundary_points,
         inner_points=inner_points,
-        spacing_r=uniform_spacing(r, "r"),
-        spacing_z=uniform_spacing(z, "z"),
+        spacing_r=spacing_r,
+        spacing_z=spacing_z,
         metadata=metadata,
+        point_immersed_alpha=point_immersed_alpha,
+        point_immersed_boundary_distance=point_immersed_boundary_distance,
         neighbor_indices=neighbor_indices,
         buf_zone=buf_zone,
         **point_static_fields,
@@ -339,6 +471,11 @@ def mesh_from_domain(path: Path, domain: dict[str, Any]) -> EquilibriumMesh:
         name: np.asarray(domain[name], dtype=np.float64) if name in domain else None
         for name in STATIC_GEOMETRY_FIELD_NAMES
     }
+    smooth_curves = tuple(
+        np.asarray(domain[name], dtype=np.float64)
+        for name in SMOOTH_BOUNDARY_FIELD_NAMES
+        if name in domain and domain[name] is not None
+    )
     return build_equilibrium_mesh(
         path=path,
         r=np.asarray(domain["r"], dtype=np.float64),
@@ -359,6 +496,7 @@ def mesh_from_domain(path: Path, domain: dict[str, Any]) -> EquilibriumMesh:
         active_mask=np.asarray(domain["active_mask"], dtype=bool),
         ghost_mask=np.asarray(domain["ghost_mask"], dtype=bool),
         metadata=dict(domain.get("metadata", {})),
+        smooth_boundary_curves=smooth_curves,
         **static_kwargs,
     )
 
@@ -370,6 +508,11 @@ def load_equilibrium_mesh(path: Path) -> EquilibriumMesh:
             name: np.asarray(h5[name], dtype=np.float64) if name in h5 else None
             for name in STATIC_GEOMETRY_FIELD_NAMES
         }
+        smooth_curves = tuple(
+            np.asarray(h5[name], dtype=np.float64)
+            for name in SMOOTH_BOUNDARY_FIELD_NAMES
+            if name in h5
+        )
         return build_equilibrium_mesh(
             path=path,
             r=np.asarray(h5["r"], dtype=np.float64),
@@ -390,5 +533,6 @@ def load_equilibrium_mesh(path: Path) -> EquilibriumMesh:
             active_mask=np.asarray(h5["active_mask"], dtype=bool),
             ghost_mask=np.asarray(h5["ghost_mask"], dtype=bool),
             metadata=read_metadata(h5),
+            smooth_boundary_curves=smooth_curves,
             **static_kwargs,
         )

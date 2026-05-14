@@ -169,7 +169,7 @@ def build_paccx_mesh_from_arrays(
         district = np.asarray(district_grid[grid_i, grid_j], dtype=np.int32)
         district[pinfo == PINFO_BOUNDARY] = DISTRICT_WALL
 
-    return SimpleNamespace(
+    mesh = SimpleNamespace(
         lvl=1,
         lvst=1,
         spacing_f=float(spacing),
@@ -194,6 +194,7 @@ def build_paccx_mesh_from_arrays(
         n_points_ghost=int(ghost_indices.size),
         metadata=metadata,
     )
+    return mesh
 
 
 def equilibrium_mesh_as_paccx_mesh(
@@ -204,7 +205,7 @@ def equilibrium_mesh_as_paccx_mesh(
 ) -> SimpleNamespace:
     district_grid = np.full(mesh.active_mask.shape, DISTRICT_WALL, dtype=np.int32)
     district_grid[mesh.point_i, mesh.point_j] = np.asarray(mesh.point_district, dtype=np.int32)
-    return build_paccx_mesh_from_arrays(
+    out = build_paccx_mesh_from_arrays(
         r=np.asarray(mesh.r, dtype=np.float64),
         z=np.asarray(mesh.z, dtype=np.float64),
         active=np.asarray(mesh.active_mask, dtype=bool),
@@ -214,3 +215,18 @@ def equilibrium_mesh_as_paccx_mesh(
         size_neighbor=size_neighbor,
         spacing_rtol=spacing_rtol,
     )
+    point_alpha = getattr(mesh, "point_immersed_alpha", None)
+    if point_alpha is not None:
+        point_alpha = np.asarray(point_alpha, dtype=np.float64)
+        if point_alpha.shape[0] == out.n_points:
+            out.immersed_dirichlet_alpha_by_boundary = point_alpha[
+                np.asarray(out.boundary_indices, dtype=np.int64) - 1
+            ]
+    point_distance = getattr(mesh, "point_immersed_boundary_distance", None)
+    if point_distance is not None:
+        point_distance = np.asarray(point_distance, dtype=np.float64)
+        if point_distance.shape[0] == out.n_points:
+            out.immersed_boundary_distance_by_boundary = point_distance[
+                np.asarray(out.boundary_indices, dtype=np.int64) - 1
+            ]
+    return out

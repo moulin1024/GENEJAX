@@ -47,6 +47,7 @@ class FieldSolveConfig:
     coefficient: float = 1.0
     lambda_value: float = 0.0
     boundary: str = "dirichlet-zero"
+    immersed_dirichlet_alpha: float = 0.5
     solver: str = "pyamg-fgmres"
     amg: str = "smoothed_aggregation"
     tol: float = 1.0e-10
@@ -653,6 +654,7 @@ def rk4_step(
     solver: CpuFieldEquationSolver,
     t: float = 0.0,
 ) -> tuple[JaxState, float]:
+    solver.clear_timestep_preconditioners()
     dt = _timestep_dt(init)
     vp_weights, mu_weights = _velocity_weights(init)
     initial = state
@@ -750,6 +752,7 @@ def _load_timestep_config(raw: dict[str, Any], *, base: Path) -> TimeSteppingCon
             coefficient=float(field_section.get("coefficient", 1.0)),
             lambda_value=float(field_section.get("lambda_value", 0.0)),
             boundary=str(field_section.get("boundary", "dirichlet-zero")),
+            immersed_dirichlet_alpha=float(field_section.get("immersed_dirichlet_alpha", 0.5)),
             solver=str(field_section.get("solver", "pyamg-fgmres")),
             amg=str(field_section.get("amg", "smoothed_aggregation")),
             tol=float(field_section.get("tol", 1.0e-10)),

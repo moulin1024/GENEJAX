@@ -178,6 +178,8 @@ class EquilibriumMesh:
     point_dgyzdy_over_g: np.ndarray | None = None
     point_dgyxdz_over_g: np.ndarray | None = None
     point_dgyzdx_over_g: np.ndarray | None = None
+    point_immersed_alpha: np.ndarray | None = None
+    point_immersed_boundary_distance: np.ndarray | None = None
     neighbor_indices: np.ndarray | None = None
     buf_zone: np.ndarray | None = None
 

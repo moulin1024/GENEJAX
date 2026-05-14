@@ -21,6 +21,7 @@ PINFO_GHOST = 3
 
 BND_TYPE_DIRICHLET_ZERO = 1
 BND_TYPE_NEUMANN = 2
+BND_TYPE_DIRICHLET_IMMERSED = 3
 
 
 @dataclass
@@ -158,19 +159,46 @@ def compute_bnd_matrix_rows(
     bnd_nbx        : (n_boundary,)   int   — discrete normal x-component
     bnd_nby        : (n_boundary,)   int   — discrete normal y-component
     vals_neumann   : (n_boundary, 3) float — Neumann row values
-    vals_dirichlet : (n_boundary, 3) float — Dirichlet row values
+    vals_dirichlet : (n_boundary, 3) float — grid-point Dirichlet row values
+    vals_immersed  : (n_boundary, 3) float — first-order ghost-cell Dirichlet rows
     """
     bnd_indices = np.asarray(mesh.boundary_indices, dtype=np.int32)
     n_bnd = bnd_indices.size
     spacing = float(mesh.spacing_c)
 
-    bnd_cols = np.zeros((n_bnd, 3), dtype=np.int32)
+    max_bnd_row_nnz = 3
+    bnd_cols = np.zeros((n_bnd, max_bnd_row_nnz), dtype=np.int32)
     bnd_nz = np.zeros(n_bnd, dtype=np.int32)
     bnd_dist = np.zeros(n_bnd, dtype=np.float64)
     bnd_nbx = np.zeros(n_bnd, dtype=np.int32)
     bnd_nby = np.zeros(n_bnd, dtype=np.int32)
-    vals_neumann = np.zeros((n_bnd, 3), dtype=np.float64)
-    vals_dirichlet = np.zeros((n_bnd, 3), dtype=np.float64)
+    vals_neumann = np.zeros((n_bnd, max_bnd_row_nnz), dtype=np.float64)
+    vals_dirichlet = np.zeros((n_bnd, max_bnd_row_nnz), dtype=np.float64)
+    vals_immersed = np.zeros((n_bnd, max_bnd_row_nnz), dtype=np.float64)
+    alpha_by_boundary = getattr(mesh, "immersed_dirichlet_alpha_by_boundary", None)
+    if alpha_by_boundary is None:
+        alpha_by_boundary = np.full(
+            n_bnd,
+            float(getattr(mesh, "metadata", {}).get("immersed_dirichlet_alpha", 0.5)),
+            dtype=np.float64,
+        )
+    else:
+        alpha_by_boundary = np.asarray(alpha_by_boundary, dtype=np.float64)
+        if alpha_by_boundary.shape != (n_bnd,):
+            raise ValueError(
+                "immersed_dirichlet_alpha_by_boundary must have shape "
+                f"({n_bnd},), got {alpha_by_boundary.shape}"
+            )
+    if np.any(alpha_by_boundary < 0.0):
+        raise ValueError("immersed Dirichlet alpha values must be non-negative")
+    distance_by_boundary = getattr(mesh, "immersed_boundary_distance_by_boundary", None)
+    if distance_by_boundary is not None:
+        distance_by_boundary = np.asarray(distance_by_boundary, dtype=np.float64)
+        if distance_by_boundary.shape != (n_bnd,):
+            raise ValueError(
+                "immersed_boundary_distance_by_boundary must have shape "
+                f"({n_bnd},), got {distance_by_boundary.shape}"
+            )
 
     for kb in range(n_bnd):
         ind = int(bnd_indices[kb])
@@ -209,8 +237,18 @@ def compute_bnd_matrix_rows(
                 f"nbx={nbx}, nby={nby}, b1={ind_b1}, b2={ind_b2}"
             )
 
-        for ii in range(3):
+        for ii in range(max_bnd_row_nnz):
             vals_dirichlet[kb, ii] = 1.0 if bnd_cols[kb, ii] == ind else 0.0
+        if distance_by_boundary is not None and np.isfinite(distance_by_boundary[kb]):
+            alpha = float(distance_by_boundary[kb]) / d_phys
+        else:
+            alpha = float(alpha_by_boundary[kb])
+        vals_immersed[kb, 0] = 1.0 + alpha
+        if ind_b2 == 0:
+            vals_immersed[kb, 1] = -alpha
+        else:
+            vals_immersed[kb, 1] = -0.5 * alpha
+            vals_immersed[kb, 2] = -0.5 * alpha
 
     return (
         bnd_cols,
@@ -220,6 +258,7 @@ def compute_bnd_matrix_rows(
         bnd_nby,
         vals_neumann,
         vals_dirichlet,
+        vals_immersed,
     )
 
 
@@ -334,6 +373,7 @@ def _fill_boundary_values(
     bnd_nz: np.ndarray,
     vals_neumann: np.ndarray,
     vals_dirichlet: np.ndarray,
+    vals_immersed: np.ndarray,
     bnd_type: np.ndarray,
 ) -> None:
     """Fill boundary CSR rows. Mirrors build_field_eq_cpu.cxx::build_boundary_points_cpu."""
@@ -344,6 +384,8 @@ def _fill_boundary_values(
         bt = int(bnd_type[kb])
         if bt == BND_TYPE_DIRICHLET_ZERO:
             row_vals = vals_dirichlet[kb, :nz]
+        elif bt == BND_TYPE_DIRICHLET_IMMERSED:
+            row_vals = vals_immersed[kb, :nz]
         elif bt == BND_TYPE_NEUMANN:
             row_vals = vals_neumann[kb, :nz]
         else:
@@ -392,17 +434,20 @@ def build_paccx_system(
         Right-hand side at inner points (length n_points; only inner entries
         are read).
     bnd_type_per_row
-        Per-boundary-row applied type (BND_TYPE_DIRICHLET_ZERO or BND_TYPE_NEUMANN).
+        Per-boundary-row applied type (BND_TYPE_DIRICHLET_ZERO,
+        BND_TYPE_DIRICHLET_IMMERSED, or BND_TYPE_NEUMANN).
         Length = n_boundary.  Different rows may have different types.
     bnd_value_per_row
         Per-boundary-row right-hand-side value:
-            * Dirichlet: target value (``u(grid_point) = bval``).
+            * Dirichlet: target value.
+              For immersed Dirichlet, ``bval`` is applied at the extrapolated
+              true boundary outside the boundary grid point.
             * Neumann:   directional derivative along the discrete inward
               normal (``(u_upstream - u_p)/d_upstream = bval``).
         Length = n_boundary.
     """
     fes = compute_field_equation_stencil(mesh)
-    bnd_cols, bnd_nz, bnd_dist, bnd_nbx, bnd_nby, vals_n, vals_d = (
+    bnd_cols, bnd_nz, bnd_dist, bnd_nbx, bnd_nby, vals_n, vals_d, vals_i = (
         compute_bnd_matrix_rows(mesh)
     )
     indptr, indices, row_order = allocate_eq_matrix(mesh, fes, bnd_cols, bnd_nz)
@@ -420,6 +465,7 @@ def build_paccx_system(
         bnd_nz,
         vals_n,
         vals_d,
+        vals_i,
         np.asarray(bnd_type_per_row, dtype=np.int32),
     )
     _fill_ghost_values(val, indptr, mesh)

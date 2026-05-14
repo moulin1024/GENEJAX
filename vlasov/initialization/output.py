@@ -35,6 +35,8 @@ STATIC_RESTART_MESH_FIELDS = (
     "point_dgyzdy_over_g",
     "point_dgyxdz_over_g",
     "point_dgyzdx_over_g",
+    "point_immersed_alpha",
+    "point_immersed_boundary_distance",
     "neighbor_indices",
     "buf_zone",
 )
@@ -200,6 +202,14 @@ def _load_mesh_restart(group: h5py.Group) -> EquilibriumMesh:
         ),
         point_dgyzdx_over_g=(
             np.asarray(group["point_dgyzdx_over_g"], dtype=np.float64) if "point_dgyzdx_over_g" in group else None
+        ),
+        point_immersed_alpha=(
+            np.asarray(group["point_immersed_alpha"], dtype=np.float64) if "point_immersed_alpha" in group else None
+        ),
+        point_immersed_boundary_distance=(
+            np.asarray(group["point_immersed_boundary_distance"], dtype=np.float64)
+            if "point_immersed_boundary_distance" in group
+            else None
         ),
         neighbor_indices=np.asarray(group["neighbor_indices"], dtype=np.int32) if "neighbor_indices" in group else None,
         buf_zone=np.asarray(group["buf_zone"], dtype=np.int16) if "buf_zone" in group else None,
