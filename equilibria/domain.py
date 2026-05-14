@@ -402,6 +402,10 @@ def build_equilibrium_domain(
     r, z = grid_from_spacing(eq, spacing, ghost_layers)
     rr, zz = np.meshgrid(r, z, indexing="ij")
     district, rho = classify_districts(eq, r, z, require_vessel=require_vessel)
+    district_without_vessel_clip, _ = classify_districts(eq, r, z, require_vessel=False)
+    points = np.column_stack((rr.ravel(), zz.ravel()))
+    in_vessel = polygon_mask(points, eq.divertor_polygon, invert=eq.divertor_invert).reshape(rr.shape)
+    target_mask = (~in_vessel) & np.isin(district_without_vessel_clip, [DISTRICT_SOL, DISTRICT_PRIVFLUX])
     canonical = _canonical_equilibrium_fields(eq, r, z)
     active = np.isin(district, [DISTRICT_CLOSED, DISTRICT_SOL, DISTRICT_PRIVFLUX])
     ghost = ghost_node_mask(active, ghost_layers)
@@ -423,6 +427,8 @@ def build_equilibrium_domain(
         "active_nodes": int(np.count_nonzero(active)),
         "ghost_nodes": int(np.count_nonzero(ghost)),
         "computational_nodes": int(np.count_nonzero(computational)),
+        "target_nodes": int(np.count_nonzero(target_mask)),
+        "target_mask_policy": "GENEX axisymmetric: outside vessel and district in {SOL, PRIVFLUX}",
         "rho_min": eq.rho_min,
         "rho_max": eq.rho_max,
         "psi_axis": eq.psi_axis,
@@ -468,6 +474,7 @@ def build_equilibrium_domain(
         "dabsBdy": canonical["dabsBdy"],
         "dabsBdz": canonical["dabsBdz"],
         "district": district,
+        "target_mask": target_mask,
         "active_mask": active,
         "ghost_mask": ghost,
         "computational_mask": computational,
@@ -507,7 +514,7 @@ def write_domain_h5(path: Path, domain: dict[str, np.ndarray | dict]) -> None:
         ):
             h5.create_dataset(name, data=np.asarray(domain[name]))
         h5.create_dataset("district", data=np.asarray(domain["district"], dtype=np.int16))
-        for name in ("active_mask", "ghost_mask", "computational_mask"):
+        for name in ("active_mask", "ghost_mask", "computational_mask", "target_mask"):
             h5.create_dataset(name, data=np.asarray(domain[name], dtype=np.uint8))
         if domain["divertor_polygon"] is not None:
             h5.create_dataset("divertor_polygon", data=np.asarray(domain["divertor_polygon"]))

@@ -55,6 +55,12 @@ def _format_seconds(value: float) -> str:
     return f"{value:.3f} s"
 
 
+def _target_count(init: VlasovInitialization | DeviceVlasovInitialization) -> int | None:
+    if init.mesh.point_not_in_target is None:
+        return None
+    return int(np.count_nonzero(np.asarray(init.mesh.point_not_in_target) == 0))
+
+
 def _print_cli_report(init: VlasovInitialization, *, output: Path | None, wrote_output: bool, total_seconds: float) -> None:
     devices = ", ".join(str(device) for device in jax.devices())
     print("Vlasov initialization")
@@ -68,6 +74,9 @@ def _print_cli_report(init: VlasovInitialization, *, output: Path | None, wrote_
     )
     print(f"  mapping: {mapping_source}")
     print(f"  points: {init.mesh.n_points} total, {init.mesh.active_points.size} active")
+    target_count = _target_count(init)
+    if target_count is not None:
+        print(f"  target points: {target_count}")
     print(f"  state shape: {tuple(init.timestep.state.distribution.shape)}")
     if wrote_output and output is not None:
         print(f"  HDF5 diagnostic: {output}")
@@ -92,6 +101,9 @@ def _print_runtime_cli_report(
     print(f"  mapping: {init.fieldline_mapping.path if init.fieldline_mapping is not None else 'none'}")
     print(f"  mapping runtime: {'JAX BCOO' if init.mapping_bcoo is not None else 'none'}")
     print(f"  points: {init.mesh.n_points} total, {init.mesh.active_points.size} active")
+    target_count = _target_count(init)
+    if target_count is not None:
+        print(f"  target points: {target_count}")
     print(f"  state shape: {tuple(init.state.distribution.shape)}")
     if loaded_restart is not None:
         print(f"  restart input: {loaded_restart}")

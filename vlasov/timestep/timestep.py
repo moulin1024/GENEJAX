@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -20,15 +19,13 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from jax.experimental import sparse as jsparse
-from scipy.sparse.linalg import spsolve
-
-from paccx_py.equilibrium_adapter import equilibrium_mesh_as_paccx_mesh
-from paccx_py.field_eq import BND_TYPE_DIRICHLET_ZERO, build_paccx_system
 
 from vlasov.initialization import DeviceVlasovInitialization, VlasovInitialization, load_config, load_device_restart_h5
 from vlasov.timestep.boundary import apply_boundary_conditions
-from vlasov.timestep.moments import compute_density_and_charge
-from vlasov.timestep.static_rhs import compute_full_genex_static_rhs
+from vlasov.timestep.dynamic import compute_dynamic_rhs, compute_ohms_law_moments
+from vlasov.timestep.field_eq import CpuFieldEquationSolver, build_quasineutrality_system, solve_b_parallel
+from vlasov.timestep.moments import compute_ampere_rhs, compute_b_parallel_rhs, compute_density_and_charge
+from vlasov.timestep.static_rhs import compute_full_genex_static_rhs, recompute_moments
 
 jax.config.update("jax_enable_x64", True)
 
@@ -39,6 +36,11 @@ class FieldSolveConfig:
     coefficient: float = 1.0
     lambda_value: float = 0.0
     boundary: str = "dirichlet-zero"
+    solver: str = "pyamg-fgmres"
+    amg: str = "smoothed_aggregation"
+    tol: float = 1.0e-10
+    maxiter: int = 200
+    restart: int = 30
 
 
 @dataclass(frozen=True)
@@ -61,6 +63,8 @@ class JaxState:
     temperature: jax.Array
     electrostatic_potential: jax.Array
     parallel_vector_potential: jax.Array
+    parallel_magnetic_perturbation: jax.Array
+    parallel_electric_field: jax.Array
 
 
 @dataclass(frozen=True)
@@ -142,6 +146,12 @@ def _to_jax_state(init: DeviceVlasovInitialization | VlasovInitialization) -> Ja
         temperature=jnp.asarray(state.temperature),
         electrostatic_potential=jnp.asarray(state.electrostatic_potential),
         parallel_vector_potential=jnp.asarray(state.parallel_vector_potential),
+        parallel_magnetic_perturbation=jnp.asarray(
+            getattr(state, "parallel_magnetic_perturbation", jnp.zeros_like(state.electrostatic_potential))
+        ),
+        parallel_electric_field=jnp.asarray(
+            getattr(state, "parallel_electric_field", jnp.zeros_like(state.electrostatic_potential))
+        ),
     )
 
 
@@ -152,6 +162,8 @@ def _zero_like_state(state: JaxState) -> JaxState:
         temperature=jnp.zeros_like(state.temperature),
         electrostatic_potential=jnp.zeros_like(state.electrostatic_potential),
         parallel_vector_potential=jnp.zeros_like(state.parallel_vector_potential),
+        parallel_magnetic_perturbation=jnp.zeros_like(state.parallel_magnetic_perturbation),
+        parallel_electric_field=jnp.zeros_like(state.parallel_electric_field),
     )
 
 
@@ -162,6 +174,8 @@ def _state_add(a: JaxState, scale: float, b: JaxState) -> JaxState:
         temperature=a.temperature + scale * b.temperature,
         electrostatic_potential=a.electrostatic_potential + scale * b.electrostatic_potential,
         parallel_vector_potential=a.parallel_vector_potential + scale * b.parallel_vector_potential,
+        parallel_magnetic_perturbation=a.parallel_magnetic_perturbation + scale * b.parallel_magnetic_perturbation,
+        parallel_electric_field=a.parallel_electric_field + scale * b.parallel_electric_field,
     )
 
 
@@ -172,6 +186,10 @@ def _state_lin_comb(a_scale: float, a: JaxState, b_scale: float, b: JaxState) ->
         temperature=a_scale * a.temperature + b_scale * b.temperature,
         electrostatic_potential=a_scale * a.electrostatic_potential + b_scale * b.electrostatic_potential,
         parallel_vector_potential=a_scale * a.parallel_vector_potential + b_scale * b.parallel_vector_potential,
+        parallel_magnetic_perturbation=(
+            a_scale * a.parallel_magnetic_perturbation + b_scale * b.parallel_magnetic_perturbation
+        ),
+        parallel_electric_field=a_scale * a.parallel_electric_field + b_scale * b.parallel_electric_field,
     )
 
 
@@ -263,10 +281,11 @@ def step_evolve_jax(
     init: DeviceVlasovInitialization | VlasovInitialization,
     state: JaxState,
     context: RuntimeContext,
+    solver: CpuFieldEquationSolver,
     vp_weights: jax.Array,
     mu_weights: jax.Array,
 ) -> JaxState:
-    return compute_full_genex_static_rhs(
+    static_rhs = compute_full_genex_static_rhs(
         init=init,
         state=state,
         context=context,
@@ -274,40 +293,36 @@ def step_evolve_jax(
         vp_weights=vp_weights,
         mu_weights=mu_weights,
     )
+    if not init.config.static_rhs.with_em_flutter:
+        return static_rhs
 
-
-class PaccxFieldSolver:
-    def __init__(self, init: DeviceVlasovInitialization | VlasovInitialization, config: FieldSolveConfig) -> None:
-        self.enabled = bool(config.enabled)
-        self.config = config
-        if config.boundary not in ("dirichlet-zero", "genex-dirichlet", "sheath"):
-            raise ValueError("field_solve.boundary must be 'dirichlet-zero', 'genex-dirichlet', or 'sheath'")
-        self.mesh = equilibrium_mesh_as_paccx_mesh(init.mesh)
-        self.inner0 = np.asarray(self.mesh.inner_indices, dtype=np.int64) - 1
-        self.boundary_values = np.zeros(self.mesh.n_points_boundary, dtype=np.float64)
-        self.boundary_types = np.full(self.mesh.n_points_boundary, BND_TYPE_DIRICHLET_ZERO, dtype=np.int32)
-        self.co = np.full(self.mesh.n_points, float(config.coefficient), dtype=np.float64)
-        self.xi = np.full(self.mesh.n_points_inner, 1.0, dtype=np.float64)
-        self.lambda_ = np.full(self.mesh.n_points_inner, float(config.lambda_value), dtype=np.float64)
-
-    def solve(self, charge_density_by_phi: np.ndarray) -> tuple[np.ndarray, float]:
-        if not self.enabled:
-            return np.zeros_like(charge_density_by_phi), 0.0
-        t0 = time.perf_counter()
-        potentials = np.zeros_like(charge_density_by_phi, dtype=np.float64)
-        for k in range(charge_density_by_phi.shape[0]):
-            source = np.asarray(charge_density_by_phi[k], dtype=np.float64)
-            system = build_paccx_system(
-                self.mesh,
-                co=self.co,
-                xi=self.xi,
-                lambda_=self.lambda_,
-                source=source,
-                bnd_type_per_row=self.boundary_types,
-                bnd_value_per_row=self.boundary_values,
-            )
-            potentials[k] = spsolve(system.A.tocsr(), system.b)
-        return potentials, time.perf_counter() - t0
+    lambda_ohms, b_ohms = compute_ohms_law_moments(
+        distribution=state.distribution,
+        static_rhs_distribution=static_rhs.distribution,
+        mesh=init.mesh,
+        config=init.config,
+        context=context,
+        vp_weights=vp_weights,
+        mu_weights=mu_weights,
+    )
+    ohms = solver.solve_ohms_law(np.asarray(lambda_ohms), np.asarray(b_ohms), init)
+    dynamic_distribution = compute_dynamic_rhs(
+        distribution=state.distribution,
+        e_parallel=jnp.asarray(ohms.parallel_electric_field),
+        config=init.config,
+        context=context,
+    )
+    rhs_distribution = static_rhs.distribution + dynamic_distribution
+    rhs_density, rhs_temperature = recompute_moments(rhs_distribution, mu_weights, vp_weights)
+    return JaxState(
+        distribution=rhs_distribution,
+        density=rhs_density,
+        temperature=rhs_temperature,
+        electrostatic_potential=static_rhs.electrostatic_potential,
+        parallel_vector_potential=static_rhs.parallel_vector_potential,
+        parallel_magnetic_perturbation=static_rhs.parallel_magnetic_perturbation,
+        parallel_electric_field=jnp.zeros_like(state.parallel_electric_field),
+    )
 
 
 def _velocity_weights(init: DeviceVlasovInitialization | VlasovInitialization) -> tuple[jax.Array, jax.Array]:
@@ -328,7 +343,7 @@ def solve_fields(
     init: DeviceVlasovInitialization | VlasovInitialization,
     state: JaxState,
     context: RuntimeContext,
-    solver: PaccxFieldSolver,
+    solver: CpuFieldEquationSolver,
 ) -> tuple[JaxState, float]:
     vp_weights, mu_weights = _velocity_weights(init)
     density, charge_density = compute_density_and_charge(
@@ -339,13 +354,57 @@ def solve_fields(
         vp_weights=vp_weights,
         mu_weights=mu_weights,
     )
-    potentials, elapsed = solver.solve(np.asarray(charge_density))
+    qn = build_quasineutrality_system(
+        distribution=state.distribution,
+        charge_density=charge_density,
+        mesh=init.mesh,
+        config=init.config,
+        paccx_mesh=solver.mesh,
+        context=context,
+        vp_weights=vp_weights,
+        mu_weights=mu_weights,
+    )
+    result = solver.solve(
+        np.asarray(qn.rhs),
+        co_by_phi=np.asarray(qn.co),
+        xi=qn.xi,
+        lambda_=qn.lambda_,
+    )
+    if init.config.static_rhs.with_em_flutter:
+        ampere_rhs = compute_ampere_rhs(
+            distribution=state.distribution,
+            mesh=init.mesh,
+            config=init.config,
+            context=context,
+            vp_weights=vp_weights,
+            mu_weights=mu_weights,
+        )
+        ampere = solver.solve_ampere(np.asarray(ampere_rhs))
+        apar = jnp.asarray(ampere.parallel_vector_potential)
+        elapsed = result.elapsed_s + ampere.elapsed_s
+    else:
+        apar = state.parallel_vector_potential
+        elapsed = result.elapsed_s
+    if init.config.static_rhs.with_bpar:
+        bpar = compute_b_parallel_rhs(
+            distribution=state.distribution,
+            mesh=init.mesh,
+            config=init.config,
+            context=context,
+            vp_weights=vp_weights,
+            mu_weights=mu_weights,
+        )
+        bpar = solve_b_parallel(bpar)
+    else:
+        bpar = jnp.zeros_like(state.parallel_magnetic_perturbation)
     return JaxState(
         distribution=state.distribution,
         density=density,
         temperature=state.temperature,
-        electrostatic_potential=jnp.asarray(potentials),
-        parallel_vector_potential=state.parallel_vector_potential,
+        electrostatic_potential=jnp.asarray(result.potential),
+        parallel_vector_potential=apar,
+        parallel_magnetic_perturbation=bpar,
+        parallel_electric_field=state.parallel_electric_field,
     ), elapsed
 
 
@@ -353,7 +412,7 @@ def step_finish(
     state: JaxState,
     initial: JaxState,
     context: RuntimeContext,
-    solver: PaccxFieldSolver,
+    solver: CpuFieldEquationSolver,
     init: DeviceVlasovInitialization | VlasovInitialization,
 ) -> tuple[JaxState, float]:
     state = apply_boundary_conditions(state, initial, context)
@@ -366,28 +425,28 @@ def rk4_step(
     state: JaxState,
     init: DeviceVlasovInitialization | VlasovInitialization,
     context: RuntimeContext,
-    solver: PaccxFieldSolver,
+    solver: CpuFieldEquationSolver,
 ) -> tuple[JaxState, float]:
     dt = _timestep_dt(init)
     vp_weights, mu_weights = _velocity_weights(init)
     initial = state
 
-    k1 = step_evolve_jax(init, initial, context, vp_weights, mu_weights)
+    k1 = step_evolve_jax(init, initial, context, solver, vp_weights, mu_weights)
     state_out = _state_add(initial, dt / 6.0, k1)
 
     inc = _state_lin_comb(1.0, initial, 0.5 * dt, k1)
     inc, _ = step_finish(inc, initial, context, solver, init)
-    k2 = step_evolve_jax(init, inc, context, vp_weights, mu_weights)
+    k2 = step_evolve_jax(init, inc, context, solver, vp_weights, mu_weights)
     state_out = _state_add(state_out, dt / 3.0, k2)
 
     inc = _state_lin_comb(1.0, initial, 0.5 * dt, k2)
     inc, _ = step_finish(inc, initial, context, solver, init)
-    k3 = step_evolve_jax(init, inc, context, vp_weights, mu_weights)
+    k3 = step_evolve_jax(init, inc, context, solver, vp_weights, mu_weights)
     state_out = _state_add(state_out, dt / 3.0, k3)
 
     inc = _state_lin_comb(1.0, initial, dt, k3)
     inc, _ = step_finish(inc, initial, context, solver, init)
-    k4 = step_evolve_jax(init, inc, context, vp_weights, mu_weights)
+    k4 = step_evolve_jax(init, inc, context, solver, vp_weights, mu_weights)
     state_out = _state_add(state_out, dt / 6.0, k4)
 
     state_out, field_time = step_finish(state_out, initial, context, solver, init)
@@ -409,6 +468,8 @@ def write_state_h5(path: Path, init: DeviceVlasovInitialization | VlasovInitiali
         h5.create_dataset("temperature", data=np.asarray(state.temperature), compression="gzip")
         h5.create_dataset("electrostatic_potential", data=np.asarray(state.electrostatic_potential), compression="gzip")
         h5.create_dataset("parallel_vector_potential", data=np.asarray(state.parallel_vector_potential), compression="gzip")
+        h5.create_dataset("parallel_magnetic_perturbation", data=np.asarray(state.parallel_magnetic_perturbation), compression="gzip")
+        h5.create_dataset("parallel_electric_field", data=np.asarray(state.parallel_electric_field), compression="gzip")
         h5.create_dataset("diagnostics_json", data=json.dumps([diag.__dict__ for diag in diagnostics], indent=2))
 
 
@@ -416,7 +477,7 @@ def run(init: DeviceVlasovInitialization | VlasovInitialization, config: TimeSte
     state = _to_jax_state(init)
     initial = state
     context = build_runtime_context(init, config.boundary_condition)
-    solver = PaccxFieldSolver(init, config.field_solve)
+    solver = CpuFieldEquationSolver(init, config.field_solve)
     state, field_time = step_finish(state, initial, context, solver, init)
     diagnostics: list[StepDiagnostics] = [
         _diagnostics(0, 0.0, _timestep_dt(init), state, field_time),
@@ -456,6 +517,11 @@ def _load_timestep_config(raw: dict[str, Any], *, base: Path) -> TimeSteppingCon
             coefficient=float(field_section.get("coefficient", 1.0)),
             lambda_value=float(field_section.get("lambda_value", 0.0)),
             boundary=str(field_section.get("boundary", "dirichlet-zero")),
+            solver=str(field_section.get("solver", "pyamg-fgmres")),
+            amg=str(field_section.get("amg", "smoothed_aggregation")),
+            tol=float(field_section.get("tol", 1.0e-10)),
+            maxiter=int(field_section.get("maxiter", 200)),
+            restart=int(field_section.get("restart", 30)),
         ),
         boundary_condition=BoundaryConditionConfig(
             type=str(boundary_section.get("type", section.get("boundary", "genex-dirichlet"))),

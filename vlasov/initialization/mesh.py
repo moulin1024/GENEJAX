@@ -171,6 +171,7 @@ def build_equilibrium_mesh(
     normb_tor_times_r: np.ndarray | None,
     curl_normb_y: np.ndarray | None,
     district: np.ndarray | None,
+    target_mask: np.ndarray | None,
     active_mask: np.ndarray,
     ghost_mask: np.ndarray,
     metadata: dict[str, Any],
@@ -194,6 +195,7 @@ def build_equilibrium_mesh(
     active_mask = np.asarray(active_mask, dtype=bool)
     ghost_mask = np.asarray(ghost_mask, dtype=bool)
     district = None if district is None else np.asarray(district, dtype=np.int16)
+    target_mask = None if target_mask is None else np.asarray(target_mask, dtype=bool)
     if active_mask.shape != (r.size, z.size):
         raise ValueError("active_mask shape must be (len(r), len(z))")
     if rho.shape != active_mask.shape:
@@ -202,6 +204,8 @@ def build_equilibrium_mesh(
         raise ValueError("ghost_mask shape must match active_mask")
     if district is not None and district.shape != active_mask.shape:
         raise ValueError("district shape must match active_mask")
+    if target_mask is not None and target_mask.shape != active_mask.shape:
+        raise ValueError("target_mask shape must match active_mask")
     required_fields = {
         "psi_norm": psi_norm,
         "absB": absB,
@@ -241,6 +245,10 @@ def build_equilibrium_mesh(
     boundary_mask = active_boundary_mask(active_mask)
     boundary_points = np.nonzero(boundary_mask[point_i, point_j])[0].astype(np.int64)
     inner_points = np.nonzero(active_mask[point_i, point_j] & ~boundary_mask[point_i, point_j])[0].astype(np.int64)
+    if target_mask is None:
+        point_not_in_target = np.ones(point_i.size, dtype=np.int16)
+    else:
+        point_not_in_target = np.where(target_mask[included_mask], 0, 1).astype(np.int16)
 
     if district is None:
         point_district = np.zeros(point_i.size, dtype=np.int16)
@@ -312,6 +320,7 @@ def build_equilibrium_mesh(
         point_absB=point_absB,
         point_normb_tor_times_r=point_normb_tor_times_r,
         point_curl_normb_y=point_curl_normb_y,
+        point_not_in_target=point_not_in_target,
         active_points=active_points,
         ghost_points=ghost_points,
         boundary_points=boundary_points,
@@ -346,6 +355,7 @@ def mesh_from_domain(path: Path, domain: dict[str, Any]) -> EquilibriumMesh:
         ),
         curl_normb_y=np.asarray(domain["curl_normb_y"], dtype=np.float64) if "curl_normb_y" in domain else None,
         district=np.asarray(domain["district"], dtype=np.int16) if "district" in domain else None,
+        target_mask=np.asarray(domain["target_mask"], dtype=bool) if "target_mask" in domain else None,
         active_mask=np.asarray(domain["active_mask"], dtype=bool),
         ghost_mask=np.asarray(domain["ghost_mask"], dtype=bool),
         metadata=dict(domain.get("metadata", {})),
@@ -376,6 +386,7 @@ def load_equilibrium_mesh(path: Path) -> EquilibriumMesh:
             ),
             curl_normb_y=np.asarray(h5["curl_normb_y"], dtype=np.float64) if "curl_normb_y" in h5 else None,
             district=np.asarray(h5["district"], dtype=np.int16) if "district" in h5 else None,
+            target_mask=np.asarray(h5["target_mask"], dtype=bool) if "target_mask" in h5 else None,
             active_mask=np.asarray(h5["active_mask"], dtype=bool),
             ghost_mask=np.asarray(h5["ghost_mask"], dtype=bool),
             metadata=read_metadata(h5),

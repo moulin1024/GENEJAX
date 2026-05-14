@@ -46,6 +46,8 @@ def apply_genex_dirichlet_boundary(state: Any, initial: Any, context: Any) -> An
             state_out,
             electrostatic_potential=state_out.electrostatic_potential.at[:, non_compute].set(0.0),
             parallel_vector_potential=state_out.parallel_vector_potential.at[:, non_compute].set(0.0),
+            parallel_magnetic_perturbation=state_out.parallel_magnetic_perturbation.at[:, non_compute].set(0.0),
+            parallel_electric_field=state_out.parallel_electric_field.at[:, non_compute].set(0.0),
         )
     return state_out
 
@@ -62,6 +64,8 @@ def apply_ghost_zero_boundary(state: Any, context: Any) -> Any:
         temperature=state.temperature.at[:, :, ghosts].set(0.0),
         electrostatic_potential=state.electrostatic_potential.at[:, ghosts].set(0.0),
         parallel_vector_potential=state.parallel_vector_potential.at[:, ghosts].set(0.0),
+        parallel_magnetic_perturbation=state.parallel_magnetic_perturbation.at[:, ghosts].set(0.0),
+        parallel_electric_field=state.parallel_electric_field.at[:, ghosts].set(0.0),
     )
 
 

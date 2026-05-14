@@ -729,6 +729,8 @@ def compute_parallel_streaming_static_rhs(
         temperature=rhs_temperature,
         electrostatic_potential=jnp.zeros_like(state.electrostatic_potential),
         parallel_vector_potential=jnp.zeros_like(state.parallel_vector_potential),
+        parallel_magnetic_perturbation=jnp.zeros_like(state.parallel_magnetic_perturbation),
+        parallel_electric_field=jnp.zeros_like(state.parallel_electric_field),
     )
 
 
@@ -744,6 +746,7 @@ def _jitted_full_rhs_kernel(init: Any, context: Any) -> Callable[..., tuple[jax.
         distribution: jax.Array,
         electrostatic_potential: jax.Array,
         parallel_vector_potential: jax.Array,
+        parallel_magnetic_perturbation: jax.Array,
         vp_weights: jax.Array,
         mu_weights: jax.Array,
     ) -> tuple[jax.Array, jax.Array, jax.Array]:
@@ -754,7 +757,7 @@ def _jitted_full_rhs_kernel(init: Any, context: Any) -> Callable[..., tuple[jax.
                 distribution,
                 electrostatic_potential,
                 parallel_vector_potential,
-                jnp.zeros_like(electrostatic_potential),
+                parallel_magnetic_perturbation,
                 mesh=init.mesh,
                 config=init.config,
                 context=context,
@@ -775,6 +778,7 @@ def compute_full_genex_static_rhs(*, init: Any, state: Any, context: Any, state_
         state.distribution,
         state.electrostatic_potential,
         state.parallel_vector_potential,
+        state.parallel_magnetic_perturbation,
         vp_weights,
         mu_weights,
     )
@@ -784,4 +788,6 @@ def compute_full_genex_static_rhs(*, init: Any, state: Any, context: Any, state_
         temperature=rhs_temperature,
         electrostatic_potential=jnp.zeros_like(state.electrostatic_potential),
         parallel_vector_potential=jnp.zeros_like(state.parallel_vector_potential),
+        parallel_magnetic_perturbation=jnp.zeros_like(state.parallel_magnetic_perturbation),
+        parallel_electric_field=jnp.zeros_like(state.parallel_electric_field),
     )

@@ -65,6 +65,8 @@ def write_initialization_h5(path: Path, init: VlasovInitialization) -> None:
         h5.create_dataset("point_absB", data=init.mesh.point_absB)
         h5.create_dataset("point_normb_tor_times_r", data=init.mesh.point_normb_tor_times_r)
         h5.create_dataset("point_curl_normb_y", data=init.mesh.point_curl_normb_y)
+        if init.mesh.point_not_in_target is not None:
+            h5.create_dataset("point_not_in_target", data=init.mesh.point_not_in_target)
         h5.create_dataset("active_points", data=init.mesh.active_points)
         h5.create_dataset("ghost_points", data=init.mesh.ghost_points)
         h5.create_dataset("boundary_points", data=init.mesh.boundary_points)
@@ -81,6 +83,8 @@ def write_initialization_h5(path: Path, init: VlasovInitialization) -> None:
         h5.create_dataset("temperature", data=state.temperature, compression="gzip")
         h5.create_dataset("electrostatic_potential", data=state.electrostatic_potential)
         h5.create_dataset("parallel_vector_potential", data=state.parallel_vector_potential)
+        h5.create_dataset("parallel_magnetic_perturbation", data=state.parallel_magnetic_perturbation)
+        h5.create_dataset("parallel_electric_field", data=state.parallel_electric_field)
         if init.canonical_rho is not None:
             h5.create_dataset("canonical_rho", data=init.canonical_rho, compression="gzip")
         if init.fieldline_mapping is not None:
@@ -138,6 +142,8 @@ def _write_mesh_restart(group: h5py.Group, mesh: EquilibriumMesh) -> None:
         "inner_points",
     ):
         group.create_dataset(name, data=getattr(mesh, name))
+    if mesh.point_not_in_target is not None:
+        group.create_dataset("point_not_in_target", data=mesh.point_not_in_target)
     for name in STATIC_RESTART_MESH_FIELDS:
         value = getattr(mesh, name, None)
         if value is not None:
@@ -167,6 +173,9 @@ def _load_mesh_restart(group: h5py.Group) -> EquilibriumMesh:
         point_absB=np.asarray(group["point_absB"], dtype=np.float64),
         point_normb_tor_times_r=np.asarray(group["point_normb_tor_times_r"], dtype=np.float64),
         point_curl_normb_y=np.asarray(group["point_curl_normb_y"], dtype=np.float64),
+        point_not_in_target=(
+            np.asarray(group["point_not_in_target"], dtype=np.int16) if "point_not_in_target" in group else None
+        ),
         active_points=np.asarray(group["active_points"], dtype=np.int64),
         ghost_points=np.asarray(group["ghost_points"], dtype=np.int64),
         boundary_points=np.asarray(group["boundary_points"], dtype=np.int64),
@@ -231,13 +240,15 @@ def write_device_restart_h5(path: Path, init: DeviceVlasovInitialization) -> Non
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     state = init.state
-    distribution, density, temperature, electrostatic_potential, parallel_vector_potential = jax.device_get(
+    distribution, density, temperature, electrostatic_potential, parallel_vector_potential, parallel_magnetic_perturbation, parallel_electric_field = jax.device_get(
         (
             state.distribution,
             state.density,
             state.temperature,
             state.electrostatic_potential,
             state.parallel_vector_potential,
+            state.parallel_magnetic_perturbation,
+            state.parallel_electric_field,
         )
     )
     with h5py.File(path, "w") as h5:
@@ -264,6 +275,8 @@ def write_device_restart_h5(path: Path, init: DeviceVlasovInitialization) -> Non
         state_group.create_dataset("temperature", data=np.asarray(temperature, dtype=np.float64))
         state_group.create_dataset("electrostatic_potential", data=np.asarray(electrostatic_potential, dtype=np.float64))
         state_group.create_dataset("parallel_vector_potential", data=np.asarray(parallel_vector_potential, dtype=np.float64))
+        state_group.create_dataset("parallel_magnetic_perturbation", data=np.asarray(parallel_magnetic_perturbation, dtype=np.float64))
+        state_group.create_dataset("parallel_electric_field", data=np.asarray(parallel_electric_field, dtype=np.float64))
 
         _write_bcoo_group(h5, "mapping_bcoo", init.mapping_bcoo)
         _write_bcoo_group(h5, "mapping_positive1", init.mapping_positive1)
@@ -308,6 +321,16 @@ def load_device_restart_h5(path: Path, config: VlasovConfig) -> DeviceVlasovInit
             temperature=jnp.asarray(np.asarray(state_group["temperature"], dtype=np.float64)),
             electrostatic_potential=jnp.asarray(np.asarray(state_group["electrostatic_potential"], dtype=np.float64)),
             parallel_vector_potential=jnp.asarray(np.asarray(state_group["parallel_vector_potential"], dtype=np.float64)),
+            parallel_magnetic_perturbation=(
+                jnp.asarray(np.asarray(state_group["parallel_magnetic_perturbation"], dtype=np.float64))
+                if "parallel_magnetic_perturbation" in state_group
+                else jnp.zeros_like(jnp.asarray(np.asarray(state_group["electrostatic_potential"], dtype=np.float64)))
+            ),
+            parallel_electric_field=(
+                jnp.asarray(np.asarray(state_group["parallel_electric_field"], dtype=np.float64))
+                if "parallel_electric_field" in state_group
+                else jnp.zeros_like(jnp.asarray(np.asarray(state_group["electrostatic_potential"], dtype=np.float64)))
+            ),
         )
         mapping_bcoo = _read_bcoo_group(h5, "mapping_bcoo")
         mapping_positive1 = _read_bcoo_group(h5, "mapping_positive1")
@@ -349,6 +372,8 @@ def load_device_restart_h5(path: Path, config: VlasovConfig) -> DeviceVlasovInit
             state.temperature,
             state.electrostatic_potential,
             state.parallel_vector_potential,
+            state.parallel_magnetic_perturbation,
+            state.parallel_electric_field,
             active_points,
             boundary_points,
             ghost_points,
@@ -430,7 +455,14 @@ def device_restart_summary(init: DeviceVlasovInitialization) -> dict[str, Any]:
         "n_inner": int(init.mesh.inner_points.size),
         "n_boundary": int(init.mesh.boundary_points.size),
         "n_ghost": int(init.mesh.ghost_points.size),
+        "n_target": (
+            int(np.count_nonzero(np.asarray(init.mesh.point_not_in_target) == 0))
+            if init.mesh.point_not_in_target is not None
+            else None
+        ),
         "state_shape": list(init.state.distribution.shape),
+        "has_parallel_magnetic_perturbation": True,
+        "has_parallel_electric_field": True,
         "static_rhs": {
             "int_order": init.config.static_rhs.int_order,
             "hyp_y": init.config.static_rhs.hyp_y,
@@ -464,6 +496,11 @@ def summary(init: VlasovInitialization) -> dict[str, Any]:
         "n_inner": int(init.mesh.inner_points.size),
         "n_boundary": int(init.mesh.boundary_points.size),
         "n_ghost": int(init.mesh.ghost_points.size),
+        "n_target": (
+            int(np.count_nonzero(np.asarray(init.mesh.point_not_in_target) == 0))
+            if init.mesh.point_not_in_target is not None
+            else None
+        ),
         "spacing_r": init.mesh.spacing_r,
         "spacing_z": init.mesh.spacing_z,
         "n_phi": int(init.phi_grid.phi.size),

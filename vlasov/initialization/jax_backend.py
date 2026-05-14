@@ -248,6 +248,8 @@ def build_state_vector_device_jax(
         temperature=temperature,
         electrostatic_potential=jnp.zeros((n_phi, n_points), dtype=jnp.float64),
         parallel_vector_potential=jnp.zeros((n_phi, n_points), dtype=jnp.float64),
+        parallel_magnetic_perturbation=jnp.zeros((n_phi, n_points), dtype=jnp.float64),
+        parallel_electric_field=jnp.zeros((n_phi, n_points), dtype=jnp.float64),
     )
 
 
@@ -283,15 +285,27 @@ def build_state_vector_device_jit_jax(
             state.temperature,
             state.electrostatic_potential,
             state.parallel_vector_potential,
+            state.parallel_magnetic_perturbation,
+            state.parallel_electric_field,
         )
 
-    distribution, density, temperature, electrostatic_potential, parallel_vector_potential = jax.jit(_kernel)()
+    (
+        distribution,
+        density,
+        temperature,
+        electrostatic_potential,
+        parallel_vector_potential,
+        parallel_magnetic_perturbation,
+        parallel_electric_field,
+    ) = jax.jit(_kernel)()
     return DeviceStateVector(
         distribution=distribution,
         density=density,
         temperature=temperature,
         electrostatic_potential=electrostatic_potential,
         parallel_vector_potential=parallel_vector_potential,
+        parallel_magnetic_perturbation=parallel_magnetic_perturbation,
+        parallel_electric_field=parallel_electric_field,
     )
 
 
@@ -313,13 +327,15 @@ def build_state_vector_jax(
         initial_condition,
         normalization,
     )
-    distribution_np, density_np, temperature_np, electrostatic_np, parallel_np = jax.device_get(
+    distribution_np, density_np, temperature_np, electrostatic_np, parallel_np, parallel_magnetic_np, parallel_electric_np = jax.device_get(
         (
             state_device.distribution,
             state_device.density,
             state_device.temperature,
             state_device.electrostatic_potential,
             state_device.parallel_vector_potential,
+            state_device.parallel_magnetic_perturbation,
+            state_device.parallel_electric_field,
         )
     )
     return StateVector(
@@ -328,4 +344,6 @@ def build_state_vector_jax(
         temperature=np.asarray(temperature_np, dtype=np.float64),
         electrostatic_potential=np.asarray(electrostatic_np, dtype=np.float64),
         parallel_vector_potential=np.asarray(parallel_np, dtype=np.float64),
+        parallel_magnetic_perturbation=np.asarray(parallel_magnetic_np, dtype=np.float64),
+        parallel_electric_field=np.asarray(parallel_electric_np, dtype=np.float64),
     )

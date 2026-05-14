@@ -41,7 +41,7 @@ def active_runtime_arrays(state: Any, context: Any) -> StaticRhsStageInputs:
     distribution = state.distribution
     phi = state.electrostatic_potential
     apar = state.parallel_vector_potential
-    bpar = jnp.zeros_like(phi)
+    bpar = state.parallel_magnetic_perturbation
     active_points = context.active_points
     active_to_row = jnp.full((distribution.shape[2],), -1, dtype=jnp.int32).at[active_points].set(
         jnp.arange(active_points.size, dtype=jnp.int32)

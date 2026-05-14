@@ -22,9 +22,9 @@ import numpy as np
 from vlasov.initialization import initialize, load_config
 from vlasov.timestep.jax_cpu import (
     BoundaryConditionConfig,
+    CpuFieldEquationSolver,
     FieldSolveConfig,
     JaxState,
-    PaccxFieldSolver,
     TimeSteppingConfig,
     _to_jax_state,
     build_runtime_context,
@@ -88,6 +88,8 @@ def apply_genex_noise_perturbation(state: JaxState, compute_points: Any, *, ampl
         temperature=state.temperature,
         electrostatic_potential=state.electrostatic_potential,
         parallel_vector_potential=state.parallel_vector_potential,
+        parallel_magnetic_perturbation=state.parallel_magnetic_perturbation,
+        parallel_electric_field=state.parallel_electric_field,
     )
 
 
@@ -108,13 +110,14 @@ def compute_static_rhs(
         amplitude=float(noise_amplitude),
         seed=int(noise_seed),
     )
-    solver = PaccxFieldSolver(init, time_config.field_solve)
+    solver = CpuFieldEquationSolver(init, time_config.field_solve)
 
     state, field_solve_time = step_finish(initial_state, initial_state, context, solver, init)
     rhs = step_evolve_jax(
         init,
         state,
         context,
+        solver,
         jnp.asarray(init.velocity_grid.vp_weights),
         jnp.asarray(init.velocity_grid.mu_weights),
     )

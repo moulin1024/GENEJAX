@@ -86,6 +86,10 @@ class NormalizationConfig:
         c_ref = 9.787151386e3 * np.sqrt((self.t_ref * 1.0e3) / self.m_ref)
         return c_ref * self.m_ref / self.b_ref * 1.043968492e-8
 
+    @property
+    def beta_ref(self) -> float:
+        return 403.0e-5 * self.n_ref * self.t_ref / (self.b_ref * self.b_ref)
+
 
 @dataclass(frozen=True)
 class TimestepConfig:
@@ -155,6 +159,7 @@ class EquilibriumMesh:
     point_absB: np.ndarray
     point_normb_tor_times_r: np.ndarray
     point_curl_normb_y: np.ndarray
+    point_not_in_target: np.ndarray | None
     active_points: np.ndarray
     ghost_points: np.ndarray
     boundary_points: np.ndarray
@@ -218,6 +223,8 @@ class StateVector:
     temperature: np.ndarray
     electrostatic_potential: np.ndarray
     parallel_vector_potential: np.ndarray
+    parallel_magnetic_perturbation: np.ndarray
+    parallel_electric_field: np.ndarray
 
 
 @dataclass
@@ -252,6 +259,8 @@ class DeviceStateVector:
     temperature: Any
     electrostatic_potential: Any
     parallel_vector_potential: Any
+    parallel_magnetic_perturbation: Any
+    parallel_electric_field: Any
 
 
 @dataclass(frozen=True)

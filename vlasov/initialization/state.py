@@ -52,6 +52,8 @@ def build_state_vector(
         temperature=temperature,
         electrostatic_potential=np.zeros((n_phi, mesh.n_points), dtype=np.float64),
         parallel_vector_potential=np.zeros((n_phi, mesh.n_points), dtype=np.float64),
+        parallel_magnetic_perturbation=np.zeros((n_phi, mesh.n_points), dtype=np.float64),
+        parallel_electric_field=np.zeros((n_phi, mesh.n_points), dtype=np.float64),
     )
     apply_quasineutrality_correction(state, mesh, velocity_grid, species, normalization)
     recompute_density_moments(state, mesh, velocity_grid, species, normalization)
@@ -193,6 +195,8 @@ def zero_like_state(state: StateVector) -> StateVector:
         temperature=np.zeros_like(state.temperature),
         electrostatic_potential=np.zeros_like(state.electrostatic_potential),
         parallel_vector_potential=np.zeros_like(state.parallel_vector_potential),
+        parallel_magnetic_perturbation=np.zeros_like(state.parallel_magnetic_perturbation),
+        parallel_electric_field=np.zeros_like(state.parallel_electric_field),
     )
 
 
