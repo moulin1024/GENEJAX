@@ -40,7 +40,6 @@ from .grids import build_phi_grid, build_velocity_grid
 from .jax_backend import (
     build_state_vector_device_jax,
     build_state_vector_jax,
-    canonical_rho_all_species_device_jax,
     canonical_rho_all_species_jax,
 )
 from .mesh import load_equilibrium_mesh, mesh_from_domain
@@ -389,18 +388,6 @@ def initialize_runtime_jax(config: VlasovConfig) -> DeviceVlasovInitialization:
     timings["build_operators_seconds"] = _elapsed_since(t0)
 
     t0 = time.perf_counter()
-    canonical_rho = canonical_rho_all_species_device_jax(
-        mesh,
-        velocity_grid,
-        config.species,
-        config.normalization,
-        config.initial_condition.use_canonical_maxw,
-    )
-    if canonical_rho is not None:
-        canonical_rho.block_until_ready()
-    timings["canonical_rho_seconds"] = _elapsed_since(t0)
-
-    t0 = time.perf_counter()
     state = build_state_vector_device_jax(
         mesh,
         phi_grid,
@@ -438,7 +425,7 @@ def initialize_runtime_jax(config: VlasovConfig) -> DeviceVlasovInitialization:
         profiles=profiles,
         operators=operators,
         state=state,
-        canonical_rho=canonical_rho,
+        canonical_rho=None,
         active_points=active_points,
         boundary_points=boundary_points,
         ghost_points=ghost_points,

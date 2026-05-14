@@ -156,11 +156,16 @@ def _velocity_area_weights_device(
     return vpw[None, None, :, None] * muw[None, None, None, :] * bps * jnp.pi
 
 
-def _deterministic_noise_factors_device(shape: tuple[int, int, int, int, int], inner_points: np.ndarray, noise_level: float, seed: int) -> jax.Array:
-    n_species, n_phi, n_points, n_vp, n_mu = shape
+def _deterministic_noise_subset_device(
+    shape: tuple[int, int, int, int, int],
+    perturbed_points: np.ndarray,
+    noise_level: float,
+    seed: int,
+) -> jax.Array:
+    n_species, n_phi, _, n_vp, n_mu = shape
     species_i = jnp.arange(1, n_species + 1, dtype=jnp.int64)[:, None, None, None, None]
     phi_i = jnp.arange(1, n_phi + 1, dtype=jnp.int64)[None, :, None, None, None]
-    point_i = jnp.arange(1, n_points + 1, dtype=jnp.int64)[None, None, :, None, None]
+    point_i = (jnp.asarray(perturbed_points, dtype=jnp.int64) + 1)[None, None, :, None, None]
     vp_i = jnp.arange(1, n_vp + 1, dtype=jnp.int64)[None, None, None, :, None]
     mu_i = jnp.arange(1, n_mu + 1, dtype=jnp.int64)[None, None, None, None, :]
     key = (
@@ -173,8 +178,7 @@ def _deterministic_noise_factors_device(shape: tuple[int, int, int, int, int], i
     )
     random_int = jnp.mod(key * jnp.int64(1_103_515_245) + jnp.int64(12_345), jnp.int64(2_147_483_648))
     random_unit = random_int.astype(jnp.float64) / 2_147_483_648.0
-    mask = jnp.zeros(n_points, dtype=bool).at[jnp.asarray(inner_points, dtype=jnp.int32)].set(True)
-    return jnp.where(mask[None, None, :, None, None], 1.0 + float(noise_level) * random_unit, 1.0)
+    return 1.0 + float(noise_level) * random_unit
 
 
 def build_state_vector_device_jax(
@@ -206,29 +210,32 @@ def build_state_vector_device_jax(
     vp2 = jnp.asarray(velocity_grid.vp, dtype=jnp.float64)[None, None, :, None] ** 2
     mu_b = jnp.asarray(mesh.point_absB, dtype=jnp.float64)[None, :, None, None] * jnp.asarray(velocity_grid.mu, dtype=jnp.float64)[None, None, None, :]
     distribution_base = density_profile * (jnp.pi * temp) ** -1.5 * jnp.exp(-(mu_b + vp2) / temp)
-    distribution = jnp.broadcast_to(distribution_base[:, None, :, :, :], (n_species, n_phi, n_points, velocity_grid.vp.size, velocity_grid.mu.size))
 
     area = _velocity_area_weights_device(mesh, velocity_grid, species, normalization)
     charges = jnp.asarray([float(sp.charge) for sp in species], dtype=jnp.float64)
-    charge_moment = jnp.sum(distribution * area[:, None, :, :, :], axis=(3, 4)) * jnp.abs(charges)[:, None, None]
+    charge_moment = jnp.sum(distribution_base * area, axis=(2, 3)) * jnp.abs(charges)[:, None]
     electron_mask = charges == -1.0
-    ion_charge_density = jnp.sum(jnp.where(electron_mask[:, None, None], 0.0, charge_moment), axis=0)
-    electron_charge_density = jnp.sum(jnp.where(electron_mask[:, None, None], charge_moment, 0.0), axis=0)
+    ion_charge_density = jnp.sum(jnp.where(electron_mask[:, None], 0.0, charge_moment), axis=0)
+    electron_charge_density = jnp.sum(jnp.where(electron_mask[:, None], charge_moment, 0.0), axis=0)
     ratio = jnp.where(electron_charge_density > jnp.finfo(jnp.float64).eps, ion_charge_density / electron_charge_density, 1.0)
-    distribution = jnp.where(electron_mask[:, None, None, None, None], distribution * ratio[None, :, :, None, None], distribution)
+    distribution_base = jnp.where(electron_mask[:, None, None, None], distribution_base * ratio[None, :, None, None], distribution_base)
+    distribution = jnp.broadcast_to(distribution_base[:, None, :, :, :], (n_species, n_phi, n_points, velocity_grid.vp.size, velocity_grid.mu.size))
 
     if initial_condition.initial_perturbation == "deterministic_noise":
-        distribution = distribution * _deterministic_noise_factors_device(
+        inner_points = jnp.asarray(mesh.inner_points, dtype=jnp.int32)
+        noise_factors = _deterministic_noise_subset_device(
             distribution.shape,
-            mesh.inner_points,
+            inner_points,
             float(initial_condition.noise_level),
             int(initial_condition.noise_seed),
         )
+        distribution = distribution.at[:, :, inner_points, :, :].multiply(noise_factors)
     elif initial_condition.initial_perturbation == "noise":
         key = jax.random.PRNGKey(int(initial_condition.noise_seed))
-        random_unit = jax.random.uniform(key, distribution.shape, dtype=jnp.float64)
-        mask = jnp.zeros(n_points, dtype=bool).at[jnp.asarray(mesh.inner_points, dtype=jnp.int32)].set(True)
-        distribution = distribution * jnp.where(mask[None, None, :, None, None], 1.0 + float(initial_condition.noise_level) * random_unit, 1.0)
+        inner_points = jnp.asarray(mesh.inner_points, dtype=jnp.int32)
+        random_shape = (n_species, n_phi, inner_points.size, velocity_grid.vp.size, velocity_grid.mu.size)
+        random_unit = jax.random.uniform(key, random_shape, dtype=jnp.float64)
+        distribution = distribution.at[:, :, inner_points, :, :].multiply(1.0 + float(initial_condition.noise_level) * random_unit)
     elif initial_condition.initial_perturbation != "none":
         raise ValueError(f"unsupported initial_perturbation: {initial_condition.initial_perturbation!r}")
 
