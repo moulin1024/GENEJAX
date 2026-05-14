@@ -299,7 +299,8 @@ def _compute_full_genex_static_rhs_arrays(
         axis=1,
     )
     w_cd_y = _derivative_weights(lengths, 1)
-    w_hyp_y = float(static.hyp_y) * _derivative_weights(lengths, 4)
+    use_hyp_y = float(static.hyp_y) != 0.0
+    w_hyp_y = float(static.hyp_y) * _derivative_weights(lengths, 4) if use_hyp_y else None
     active_to_row = jnp.full((n_points,), -1, dtype=jnp.int32).at[active_points].set(jnp.arange(active_points.size, dtype=jnp.int32))
     compute_rows = active_to_row[compute_points]
     n_compute = int(compute_points.size)
@@ -341,10 +342,11 @@ def _compute_full_genex_static_rhs_arrays(
     h2_pp = scalar_map_to_compute(active_h2, -2, "positive2")
 
     w1 = w_cd_y[compute_rows]
-    wh = w_hyp_y[compute_rows]
     f0a = active_distribution[:, :, compute_rows, :, :]
     dfdy = w1[None, None, :, 2, None, None] * f0a
-    hyp_y = wh[None, None, :, 2, None, None] * f0a
+    if use_hyp_y:
+        wh = w_hyp_y[compute_rows]
+        hyp_y = wh[None, None, :, 2, None, None] * f0a
     for weight_index, shift, mapping in (
         (0, 2, _compute_mapping(context, "negative2")),
         (1, 1, _compute_mapping(context, "negative1")),
@@ -354,8 +356,9 @@ def _compute_full_genex_static_rhs_arrays(
         mapped = apply_mapping_to_planes(jnp.roll(active_distribution, shift=shift, axis=1), mapping)
         mapped = _select_compute_rows(mapped, compute_rows, n_compute, axis=2)
         dfdy = dfdy + w1[None, None, :, weight_index, None, None] * mapped
-        hyp_y = hyp_y + wh[None, None, :, weight_index, None, None] * mapped
-    hyp_y = -hyp_y
+        if use_hyp_y:
+            hyp_y = hyp_y + wh[None, None, :, weight_index, None, None] * mapped
+    hyp_y = -hyp_y if use_hyp_y else jnp.zeros_like(f0a)
 
     scalar_y = {}
     for base, mm, m, p, pp in (
