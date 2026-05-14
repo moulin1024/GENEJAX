@@ -100,6 +100,7 @@ class TimestepConfig:
 @dataclass(frozen=True)
 class StaticRhsConfig:
     int_order: int = 3
+    advection_scheme: str = "centered"
     hyp_y: float = 0.0
     hyp_xz: float = 0.0
     hyp_vp: float = 0.0

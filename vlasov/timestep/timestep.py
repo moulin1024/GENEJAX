@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -23,8 +23,19 @@ from jax.experimental import sparse as jsparse
 from vlasov.initialization import DeviceVlasovInitialization, VlasovInitialization, load_config, load_device_restart_h5
 from vlasov.timestep.boundary import apply_boundary_conditions
 from vlasov.timestep.dynamic import compute_dynamic_rhs, compute_ohms_law_moments
-from vlasov.timestep.field_eq import CpuFieldEquationSolver, build_quasineutrality_system, solve_b_parallel
+from vlasov.timestep.field_eq import (
+    CpuFieldEquationSolver,
+    build_quasineutrality_system,
+    solve_b_parallel,
+    stabilize_charge_density_rhie_chow,
+)
 from vlasov.timestep.moments import compute_ampere_rhs, compute_b_parallel_rhs, compute_density_and_charge
+from vlasov.timestep.mms import (
+    CircularMmsConfig,
+    circular_exact_state,
+    circular_field_equation_sources,
+    circular_source_corrected_rhs,
+)
 from vlasov.timestep.static_rhs import compute_full_genex_static_rhs, recompute_moments
 
 jax.config.update("jax_enable_x64", True)
@@ -41,6 +52,9 @@ class FieldSolveConfig:
     tol: float = 1.0e-10
     maxiter: int = 200
     restart: int = 30
+    rhie_chow_enabled: bool = False
+    rhie_chow_epsilon: float = 0.02
+    rhie_chow_passes: int = 1
 
 
 @dataclass(frozen=True)
@@ -52,8 +66,9 @@ class BoundaryConditionConfig:
 class TimeSteppingConfig:
     n_steps: int = 1
     output_h5: Path = Path("vlasov_timestep_state.h5")
-    field_solve: FieldSolveConfig = FieldSolveConfig()
-    boundary_condition: BoundaryConditionConfig = BoundaryConditionConfig()
+    field_solve: FieldSolveConfig = field(default_factory=FieldSolveConfig)
+    boundary_condition: BoundaryConditionConfig = field(default_factory=BoundaryConditionConfig)
+    mms: CircularMmsConfig = field(default_factory=CircularMmsConfig)
 
 
 @dataclass
@@ -284,7 +299,11 @@ def step_evolve_jax(
     solver: CpuFieldEquationSolver,
     vp_weights: jax.Array,
     mu_weights: jax.Array,
+    t: float = 0.0,
 ) -> JaxState:
+    mms = getattr(solver, "mms", CircularMmsConfig())
+    exact_state = None
+    exact_static = None
     static_rhs = compute_full_genex_static_rhs(
         init=init,
         state=state,
@@ -293,35 +312,116 @@ def step_evolve_jax(
         vp_weights=vp_weights,
         mu_weights=mu_weights,
     )
-    if not init.config.static_rhs.with_em_flutter:
-        return static_rhs
+    if init.config.static_rhs.with_em_flutter:
+        lambda_ohms, b_ohms = compute_ohms_law_moments(
+            distribution=state.distribution,
+            static_rhs_distribution=static_rhs.distribution,
+            mesh=init.mesh,
+            config=init.config,
+            context=context,
+            vp_weights=vp_weights,
+            mu_weights=mu_weights,
+        )
+        if mms.enabled:
+            exact_state = circular_exact_state(init, JaxState, mms, t, vp_weights, mu_weights)
+            exact_static = compute_full_genex_static_rhs(
+                init=init,
+                state=exact_state,
+                context=context,
+                state_factory=JaxState,
+                vp_weights=vp_weights,
+                mu_weights=mu_weights,
+            )
+            exact_lambda_ohms, _ = compute_ohms_law_moments(
+                distribution=exact_state.distribution,
+                static_rhs_distribution=exact_static.distribution,
+                mesh=init.mesh,
+                config=init.config,
+                context=context,
+                vp_weights=vp_weights,
+                mu_weights=mu_weights,
+            )
+            sources = circular_field_equation_sources(
+                init=init,
+                context=context,
+                cfg=mms,
+                t=t,
+                qn_co=jnp.zeros_like(state.electrostatic_potential),
+                qn_xi=np.zeros(init.mesh.inner_points.size, dtype=np.float64),
+                qn_lambda=np.zeros(init.mesh.inner_points.size, dtype=np.float64),
+                ohms_lambda=exact_lambda_ohms,
+            )
+            ohms = solver.solve_manufactured_ohms_law(
+                np.asarray(lambda_ohms),
+                np.asarray(exact_state.parallel_electric_field),
+                np.asarray(sources.ohms_law),
+                init,
+            )
+        else:
+            ohms = solver.solve_ohms_law(np.asarray(lambda_ohms), np.asarray(b_ohms), init)
+        dynamic_distribution = compute_dynamic_rhs(
+            distribution=state.distribution,
+            e_parallel=jnp.asarray(ohms.parallel_electric_field),
+            config=init.config,
+            context=context,
+        )
+        rhs_distribution = static_rhs.distribution + dynamic_distribution
+        rhs_density, rhs_temperature = recompute_moments(rhs_distribution, mu_weights, vp_weights)
+        raw_rhs = JaxState(
+            distribution=rhs_distribution,
+            density=rhs_density,
+            temperature=rhs_temperature,
+            electrostatic_potential=static_rhs.electrostatic_potential,
+            parallel_vector_potential=static_rhs.parallel_vector_potential,
+            parallel_magnetic_perturbation=static_rhs.parallel_magnetic_perturbation,
+            parallel_electric_field=jnp.zeros_like(state.parallel_electric_field),
+        )
+    else:
+        raw_rhs = static_rhs
 
-    lambda_ohms, b_ohms = compute_ohms_law_moments(
-        distribution=state.distribution,
-        static_rhs_distribution=static_rhs.distribution,
-        mesh=init.mesh,
-        config=init.config,
-        context=context,
+    if not (mms.enabled and mms.source_distribution):
+        return raw_rhs
+    if exact_state is None:
+        exact_state = circular_exact_state(init, JaxState, mms, t, vp_weights, mu_weights)
+    if exact_static is None:
+        exact_static = compute_full_genex_static_rhs(
+            init=init,
+            state=exact_state,
+            context=context,
+            state_factory=JaxState,
+            vp_weights=vp_weights,
+            mu_weights=mu_weights,
+        )
+    if init.config.static_rhs.with_em_flutter:
+        exact_dynamic_distribution = compute_dynamic_rhs(
+            distribution=exact_state.distribution,
+            e_parallel=exact_state.parallel_electric_field,
+            config=init.config,
+            context=context,
+        )
+        exact_distribution_rhs = exact_static.distribution + exact_dynamic_distribution
+        exact_rhs_density, exact_rhs_temperature = recompute_moments(exact_distribution_rhs, mu_weights, vp_weights)
+        exact_rhs = JaxState(
+            distribution=exact_distribution_rhs,
+            density=exact_rhs_density,
+            temperature=exact_rhs_temperature,
+            electrostatic_potential=exact_static.electrostatic_potential,
+            parallel_vector_potential=exact_static.parallel_vector_potential,
+            parallel_magnetic_perturbation=exact_static.parallel_magnetic_perturbation,
+            parallel_electric_field=jnp.zeros_like(exact_state.parallel_electric_field),
+        )
+    else:
+        exact_rhs = exact_static
+    return circular_source_corrected_rhs(
+        init=init,
+        state=state,
+        raw_rhs=raw_rhs,
+        exact_rhs=exact_rhs,
+        state_factory=JaxState,
+        cfg=mms,
+        t=t,
         vp_weights=vp_weights,
         mu_weights=mu_weights,
-    )
-    ohms = solver.solve_ohms_law(np.asarray(lambda_ohms), np.asarray(b_ohms), init)
-    dynamic_distribution = compute_dynamic_rhs(
-        distribution=state.distribution,
-        e_parallel=jnp.asarray(ohms.parallel_electric_field),
-        config=init.config,
-        context=context,
-    )
-    rhs_distribution = static_rhs.distribution + dynamic_distribution
-    rhs_density, rhs_temperature = recompute_moments(rhs_distribution, mu_weights, vp_weights)
-    return JaxState(
-        distribution=rhs_distribution,
-        density=rhs_density,
-        temperature=rhs_temperature,
-        electrostatic_potential=static_rhs.electrostatic_potential,
-        parallel_vector_potential=static_rhs.parallel_vector_potential,
-        parallel_magnetic_perturbation=static_rhs.parallel_magnetic_perturbation,
-        parallel_electric_field=jnp.zeros_like(state.parallel_electric_field),
     )
 
 
@@ -346,6 +446,17 @@ def solve_fields(
     solver: CpuFieldEquationSolver,
 ) -> tuple[JaxState, float]:
     vp_weights, mu_weights = _velocity_weights(init)
+    mms = getattr(solver, "mms", CircularMmsConfig())
+    exact_state = None
+    if mms.enabled:
+        exact_state = circular_exact_state(
+            init,
+            JaxState,
+            mms,
+            getattr(solver, "current_time", 0.0),
+            vp_weights,
+            mu_weights,
+        )
     density, charge_density = compute_density_and_charge(
         distribution=state.distribution,
         mesh=init.mesh,
@@ -354,6 +465,14 @@ def solve_fields(
         vp_weights=vp_weights,
         mu_weights=mu_weights,
     )
+    if solver.config.rhie_chow_enabled:
+        charge_density = stabilize_charge_density_rhie_chow(
+            charge_density,
+            mesh=init.mesh,
+            compute_points=context.compute_points,
+            epsilon=solver.config.rhie_chow_epsilon,
+            passes=solver.config.rhie_chow_passes,
+        )
     qn = build_quasineutrality_system(
         distribution=state.distribution,
         charge_density=charge_density,
@@ -364,22 +483,69 @@ def solve_fields(
         vp_weights=vp_weights,
         mu_weights=mu_weights,
     )
-    result = solver.solve(
-        np.asarray(qn.rhs),
-        co_by_phi=np.asarray(qn.co),
-        xi=qn.xi,
-        lambda_=qn.lambda_,
-    )
-    if init.config.static_rhs.with_em_flutter:
-        ampere_rhs = compute_ampere_rhs(
-            distribution=state.distribution,
+    qn_source = qn
+    if mms.enabled and not mms.force_fields_exact:
+        qn_source = build_quasineutrality_system(
+            distribution=exact_state.distribution,
+            charge_density=jnp.zeros_like(charge_density),
             mesh=init.mesh,
             config=init.config,
+            paccx_mesh=solver.mesh,
             context=context,
             vp_weights=vp_weights,
             mu_weights=mu_weights,
         )
-        ampere = solver.solve_ampere(np.asarray(ampere_rhs))
+    mms_sources = None
+    if mms.enabled and not mms.force_fields_exact:
+        mms_sources = circular_field_equation_sources(
+            init=init,
+            context=context,
+            cfg=mms,
+            t=getattr(solver, "current_time", 0.0),
+            qn_co=qn_source.co,
+            qn_xi=qn_source.xi,
+            qn_lambda=qn_source.lambda_,
+        )
+        result = solver.solve_manufactured_quasineutrality(
+            np.asarray(exact_state.electrostatic_potential),
+            source_by_phi=np.asarray(mms_sources.quasineutrality),
+            co_by_phi=np.asarray(qn.co),
+            xi=qn.xi,
+            lambda_=qn.lambda_,
+        )
+    else:
+        result = solver.solve(
+            np.asarray(qn.rhs),
+            co_by_phi=np.asarray(qn.co),
+            xi=qn.xi,
+            lambda_=qn.lambda_,
+        )
+    if init.config.static_rhs.with_em_flutter:
+        if mms.enabled and not mms.force_fields_exact:
+            if mms_sources is None:
+                mms_sources = circular_field_equation_sources(
+                    init=init,
+                    context=context,
+                    cfg=mms,
+                    t=getattr(solver, "current_time", 0.0),
+                    qn_co=qn_source.co,
+                    qn_xi=qn_source.xi,
+                    qn_lambda=qn_source.lambda_,
+                )
+            ampere = solver.solve_manufactured_ampere(
+                np.asarray(exact_state.parallel_vector_potential),
+                np.asarray(mms_sources.ampere),
+            )
+        else:
+            ampere_rhs = compute_ampere_rhs(
+                distribution=state.distribution,
+                mesh=init.mesh,
+                config=init.config,
+                context=context,
+                vp_weights=vp_weights,
+                mu_weights=mu_weights,
+            )
+            ampere = solver.solve_ampere(np.asarray(ampere_rhs))
         apar = jnp.asarray(ampere.parallel_vector_potential)
         elapsed = result.elapsed_s + ampere.elapsed_s
     else:
@@ -397,15 +563,61 @@ def solve_fields(
         bpar = solve_b_parallel(bpar)
     else:
         bpar = jnp.zeros_like(state.parallel_magnetic_perturbation)
+    if mms.enabled and mms.force_fields_exact:
+        result_potential = exact_state.electrostatic_potential
+        apar = exact_state.parallel_vector_potential
+        bpar = exact_state.parallel_magnetic_perturbation
+        epar_out = exact_state.parallel_electric_field
+    else:
+        result_potential = jnp.asarray(result.potential)
+        epar_out = state.parallel_electric_field
     return JaxState(
         distribution=state.distribution,
         density=density,
         temperature=state.temperature,
-        electrostatic_potential=jnp.asarray(result.potential),
+        electrostatic_potential=result_potential,
         parallel_vector_potential=apar,
         parallel_magnetic_perturbation=bpar,
-        parallel_electric_field=state.parallel_electric_field,
+        parallel_electric_field=epar_out,
     ), elapsed
+
+
+def _apply_mms_boundary_values(state: JaxState, exact: JaxState, context: RuntimeContext) -> JaxState:
+    """Inject time-dependent MMS values on Vlasov and field boundaries."""
+
+    state_out = state
+    boundary_distribution_points = jnp.concatenate((context.boundary_points, context.ghost_points))
+    if int(boundary_distribution_points.size):
+        points = boundary_distribution_points
+        state_out = JaxState(
+            distribution=state_out.distribution.at[:, :, points, :, :].set(exact.distribution[:, :, points, :, :]),
+            density=state_out.density.at[:, :, points].set(exact.density[:, :, points]),
+            temperature=state_out.temperature.at[:, :, points].set(exact.temperature[:, :, points]),
+            electrostatic_potential=state_out.electrostatic_potential,
+            parallel_vector_potential=state_out.parallel_vector_potential,
+            parallel_magnetic_perturbation=state_out.parallel_magnetic_perturbation,
+            parallel_electric_field=state_out.parallel_electric_field,
+        )
+    if int(context.non_compute_points.size):
+        points = context.non_compute_points
+        state_out = JaxState(
+            distribution=state_out.distribution,
+            density=state_out.density,
+            temperature=state_out.temperature,
+            electrostatic_potential=state_out.electrostatic_potential.at[:, points].set(
+                exact.electrostatic_potential[:, points]
+            ),
+            parallel_vector_potential=state_out.parallel_vector_potential.at[:, points].set(
+                exact.parallel_vector_potential[:, points]
+            ),
+            parallel_magnetic_perturbation=state_out.parallel_magnetic_perturbation.at[:, points].set(
+                exact.parallel_magnetic_perturbation[:, points]
+            ),
+            parallel_electric_field=state_out.parallel_electric_field.at[:, points].set(
+                exact.parallel_electric_field[:, points]
+            ),
+        )
+    return state_out
 
 
 def step_finish(
@@ -414,10 +626,23 @@ def step_finish(
     context: RuntimeContext,
     solver: CpuFieldEquationSolver,
     init: DeviceVlasovInitialization | VlasovInitialization,
+    t: float = 0.0,
 ) -> tuple[JaxState, float]:
-    state = apply_boundary_conditions(state, initial, context)
+    setattr(solver, "current_time", float(t))
+    mms = getattr(solver, "mms", CircularMmsConfig())
+    boundary_reference = initial
+    mms_exact = None
+    if mms.enabled:
+        vp_weights, mu_weights = _velocity_weights(init)
+        mms_exact = circular_exact_state(init, JaxState, mms, t, vp_weights, mu_weights)
+        boundary_reference = mms_exact
+    state = apply_boundary_conditions(state, boundary_reference, context)
+    if mms_exact is not None:
+        state = _apply_mms_boundary_values(state, mms_exact, context)
     state, elapsed = solve_fields(init, state, context, solver)
-    state = apply_boundary_conditions(state, initial, context)
+    state = apply_boundary_conditions(state, boundary_reference, context)
+    if mms_exact is not None:
+        state = _apply_mms_boundary_values(state, mms_exact, context)
     return state, elapsed
 
 
@@ -426,30 +651,31 @@ def rk4_step(
     init: DeviceVlasovInitialization | VlasovInitialization,
     context: RuntimeContext,
     solver: CpuFieldEquationSolver,
+    t: float = 0.0,
 ) -> tuple[JaxState, float]:
     dt = _timestep_dt(init)
     vp_weights, mu_weights = _velocity_weights(init)
     initial = state
 
-    k1 = step_evolve_jax(init, initial, context, solver, vp_weights, mu_weights)
+    k1 = step_evolve_jax(init, initial, context, solver, vp_weights, mu_weights, t=t)
     state_out = _state_add(initial, dt / 6.0, k1)
 
     inc = _state_lin_comb(1.0, initial, 0.5 * dt, k1)
-    inc, _ = step_finish(inc, initial, context, solver, init)
-    k2 = step_evolve_jax(init, inc, context, solver, vp_weights, mu_weights)
+    inc, _ = step_finish(inc, initial, context, solver, init, t=t + 0.5 * dt)
+    k2 = step_evolve_jax(init, inc, context, solver, vp_weights, mu_weights, t=t + 0.5 * dt)
     state_out = _state_add(state_out, dt / 3.0, k2)
 
     inc = _state_lin_comb(1.0, initial, 0.5 * dt, k2)
-    inc, _ = step_finish(inc, initial, context, solver, init)
-    k3 = step_evolve_jax(init, inc, context, solver, vp_weights, mu_weights)
+    inc, _ = step_finish(inc, initial, context, solver, init, t=t + 0.5 * dt)
+    k3 = step_evolve_jax(init, inc, context, solver, vp_weights, mu_weights, t=t + 0.5 * dt)
     state_out = _state_add(state_out, dt / 3.0, k3)
 
     inc = _state_lin_comb(1.0, initial, dt, k3)
-    inc, _ = step_finish(inc, initial, context, solver, init)
-    k4 = step_evolve_jax(init, inc, context, solver, vp_weights, mu_weights)
+    inc, _ = step_finish(inc, initial, context, solver, init, t=t + dt)
+    k4 = step_evolve_jax(init, inc, context, solver, vp_weights, mu_weights, t=t + dt)
     state_out = _state_add(state_out, dt / 6.0, k4)
 
-    state_out, field_time = step_finish(state_out, initial, context, solver, init)
+    state_out, field_time = step_finish(state_out, initial, context, solver, init, t=t + dt)
     return state_out, field_time
 
 
@@ -478,12 +704,17 @@ def run(init: DeviceVlasovInitialization | VlasovInitialization, config: TimeSte
     initial = state
     context = build_runtime_context(init, config.boundary_condition)
     solver = CpuFieldEquationSolver(init, config.field_solve)
-    state, field_time = step_finish(state, initial, context, solver, init)
+    solver.mms = config.mms
+    if config.mms.enabled:
+        vp_weights, mu_weights = _velocity_weights(init)
+        state = circular_exact_state(init, JaxState, config.mms, 0.0, vp_weights, mu_weights)
+        initial = state
+    state, field_time = step_finish(state, initial, context, solver, init, t=0.0)
     diagnostics: list[StepDiagnostics] = [
         _diagnostics(0, 0.0, _timestep_dt(init), state, field_time),
     ]
     for step in range(1, int(config.n_steps) + 1):
-        state, field_time = rk4_step(state, init, context, solver)
+        state, field_time = rk4_step(state, init, context, solver, t=(step - 1) * _timestep_dt(init))
         diagnostics.append(_diagnostics(step, step * _timestep_dt(init), _timestep_dt(init), state, field_time))
     return state, diagnostics
 
@@ -505,6 +736,8 @@ def _diagnostics(step: int, t: float, dt: float, state: JaxState, field_solve_ti
 def _load_timestep_config(raw: dict[str, Any], *, base: Path) -> TimeSteppingConfig:
     section = raw.get("time_stepping", {})
     field_section = section.get("field_solve", {})
+    rhie_chow_section = field_section.get("rhie_chow", {})
+    mms_section = section.get("mms", {})
     boundary_section = section.get("boundary_condition", {})
     output = Path(section.get("output_h5", "vlasov_timestep_state.h5"))
     if not output.is_absolute():
@@ -522,9 +755,40 @@ def _load_timestep_config(raw: dict[str, Any], *, base: Path) -> TimeSteppingCon
             tol=float(field_section.get("tol", 1.0e-10)),
             maxiter=int(field_section.get("maxiter", 200)),
             restart=int(field_section.get("restart", 30)),
+            rhie_chow_enabled=bool(rhie_chow_section.get("enabled", False)),
+            rhie_chow_epsilon=float(rhie_chow_section.get("epsilon", 0.02)),
+            rhie_chow_passes=int(rhie_chow_section.get("passes", 1)),
         ),
         boundary_condition=BoundaryConditionConfig(
             type=str(boundary_section.get("type", section.get("boundary", "genex-dirichlet"))),
+        ),
+        mms=CircularMmsConfig(
+            enabled=bool(mms_section.get("enabled", False)),
+            geometry=str(mms_section.get("geometry", "circular")),
+            r0=float(mms_section.get("r0", 1.0)),
+            rhomin=float(mms_section.get("rhomin", 0.175)),
+            rhomax=float(mms_section.get("rhomax", 0.375)),
+            q=float(mms_section.get("q", 1.0)),
+            nrad=int(mms_section.get("nrad", 1)),
+            npol=int(mms_section.get("npol", 1)),
+            ntor=int(mms_section.get("ntor", 1)),
+            omega=float(mms_section.get("omega", 1.0)),
+            phi_amp=float(mms_section.get("phi_amp", 1.0)),
+            apar_amp=float(mms_section.get("apar_amp", 0.35)),
+            bpar_amp=float(mms_section.get("bpar_amp", 0.1)),
+            apar_phase=float(mms_section.get("apar_phase", 0.35)),
+            phi_phase=float(mms_section.get("phi_phase", 0.0)),
+            bpar_phase=float(mms_section.get("bpar_phase", 0.7)),
+            m_pol=int(mms_section.get("m_pol", 2)),
+            n_tor=int(mms_section.get("n_tor", 1)),
+            ballooning_amp=float(mms_section.get("ballooning_amp", 0.45)),
+            ballooning_theta0=float(mms_section.get("ballooning_theta0", 0.0)),
+            harmonic_amp=float(mms_section.get("harmonic_amp", 0.25)),
+            harmonic_phase=float(mms_section.get("harmonic_phase", 0.6)),
+            flow_amp=float(mms_section.get("flow_amp", 0.01)),
+            temp_amp=float(mms_section.get("temp_amp", 0.05)),
+            force_fields_exact=bool(mms_section.get("force_fields_exact", True)),
+            source_distribution=bool(mms_section.get("source_distribution", True)),
         ),
     )
 
@@ -542,12 +806,12 @@ def main(argv: list[str] | None = None) -> int:
     init_config = load_config(args.config)
     step_config = _load_timestep_config(raw, base=args.config.parent)
     if args.output is not None:
-        output = args.output if args.output.is_absolute() else args.config.parent / args.output
         step_config = TimeSteppingConfig(
             n_steps=step_config.n_steps,
-            output_h5=output,
+            output_h5=args.output,
             field_solve=step_config.field_solve,
             boundary_condition=step_config.boundary_condition,
+            mms=step_config.mms,
         )
     if args.n_steps is not None:
         step_config = TimeSteppingConfig(
@@ -555,6 +819,7 @@ def main(argv: list[str] | None = None) -> int:
             output_h5=step_config.output_h5,
             field_solve=step_config.field_solve,
             boundary_condition=step_config.boundary_condition,
+            mms=step_config.mms,
         )
 
     restart_path = args.restart or init_config.output_h5

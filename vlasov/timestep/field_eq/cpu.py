@@ -149,7 +149,6 @@ class CpuFieldEquationSolver:
         self._ampere_preconditioner = build_amg_preconditioner(self._ampere_A, amg=self._amg)
         self._ohms_co = np.asarray(init.mesh.point_r, dtype=np.float64)
         self._ohms_xi = self._build_ohms_xi(init)
-        self._variable_qn_preconditioner: Any | None = None
         self.last_quasineutrality_iterations: tuple[int, ...] = ()
         self.last_ampere_iterations: tuple[int, ...] = ()
         self.last_ohms_iterations: tuple[int, ...] = ()
@@ -264,12 +263,10 @@ class CpuFieldEquationSolver:
                 bnd_value_per_row=self.boundary_values,
             )
             matrix = system.A.tocsr()
-            if self._variable_qn_preconditioner is None:
-                self._variable_qn_preconditioner = build_amg_preconditioner(matrix, amg=self._amg)
             result = solve_csr_pyamg_fgmres(
                 matrix,
                 np.asarray(system.b, dtype=np.float64),
-                preconditioner=self._variable_qn_preconditioner,
+                preconditioner=None,
                 amg=self._amg,
                 tol=self._tol,
                 maxiter=self._maxiter,
@@ -277,6 +274,68 @@ class CpuFieldEquationSolver:
             )
             if result.info != 0:
                 raise RuntimeError(f"PyAMG FGMRES failed for phi plane {k}: info={result.info}")
+            potentials[k] = result.solution
+            residual_norms.append(result.residual_norm)
+            infos.append(result.info)
+            iterations.append(result.iterations)
+        return FieldSolveResult(
+            potential=potentials,
+            elapsed_s=time.perf_counter() - t0,
+            info=tuple(infos),
+            residual_norm=tuple(residual_norms),
+            iterations=tuple(iterations),
+        )
+
+    def _solve_manufactured_variable_matrix(
+        self,
+        exact_by_phi: np.ndarray,
+        *,
+        source_by_phi: np.ndarray,
+        co_by_phi: np.ndarray,
+        xi: np.ndarray,
+        lambda_: np.ndarray,
+    ) -> FieldSolveResult:
+        """Solve variable-coefficient systems with continuous MMS source terms."""
+
+        t0 = time.perf_counter()
+        exact = np.asarray(exact_by_phi, dtype=np.float64)
+        source = np.asarray(source_by_phi, dtype=np.float64)
+        co = np.asarray(co_by_phi, dtype=np.float64)
+        if co.ndim == 1:
+            co = np.broadcast_to(co[None, :], exact.shape)
+        if co.shape != exact.shape:
+            raise ValueError(f"co_by_phi shape {co.shape} does not match exact field shape {exact.shape}")
+        if source.shape != exact.shape:
+            raise ValueError(f"source_by_phi shape {source.shape} does not match exact field shape {exact.shape}")
+        xi = np.asarray(xi, dtype=np.float64)
+        lambda_ = np.asarray(lambda_, dtype=np.float64)
+        potentials = np.zeros_like(exact, dtype=np.float64)
+        infos: list[int] = []
+        residual_norms: list[float] = []
+        iterations: list[int] = []
+        for k in range(exact.shape[0]):
+            boundary_values = exact[k, self.mesh.boundary_indices - 1]
+            system = build_paccx_system(
+                self.mesh,
+                co=co[k],
+                xi=xi,
+                lambda_=lambda_,
+                source=source[k],
+                bnd_type_per_row=self.boundary_types,
+                bnd_value_per_row=boundary_values,
+            )
+            matrix = system.A.tocsr()
+            result = solve_csr_pyamg_fgmres(
+                matrix,
+                np.asarray(system.b, dtype=np.float64),
+                preconditioner=None,
+                amg=self._amg,
+                tol=self._tol,
+                maxiter=self._maxiter,
+                restart=self._restart,
+            )
+            if result.info != 0:
+                raise RuntimeError(f"PyAMG FGMRES failed for MMS phi plane {k}: info={result.info}")
             potentials[k] = result.solution
             residual_norms.append(result.residual_norm)
             infos.append(result.info)
@@ -319,6 +378,38 @@ class CpuFieldEquationSolver:
             raise ValueError("xi and lambda_ are required when co_by_phi is provided")
         result = self._solve_variable_matrix(
             charge_density_by_phi,
+            co_by_phi=co_by_phi,
+            xi=xi,
+            lambda_=lambda_,
+        )
+        self.last_quasineutrality_iterations = result.iterations
+        return result
+
+    def solve_manufactured_quasineutrality(
+        self,
+        exact_potential_by_phi: np.ndarray,
+        *,
+        source_by_phi: np.ndarray,
+        co_by_phi: np.ndarray,
+        xi: np.ndarray,
+        lambda_: np.ndarray,
+    ) -> FieldSolveResult:
+        """Solve quasineutrality with MMS RHS and exact nonzero boundary values."""
+
+        if not self.enabled:
+            zeros = np.zeros_like(exact_potential_by_phi, dtype=np.float64)
+            result = FieldSolveResult(
+                zeros,
+                0.0,
+                tuple(0 for _ in range(zeros.shape[0])),
+                tuple(0.0 for _ in range(zeros.shape[0])),
+                tuple(0 for _ in range(zeros.shape[0])),
+            )
+            self.last_quasineutrality_iterations = result.iterations
+            return result
+        result = self._solve_manufactured_variable_matrix(
+            exact_potential_by_phi,
+            source_by_phi=source_by_phi,
             co_by_phi=co_by_phi,
             xi=xi,
             lambda_=lambda_,
@@ -375,12 +466,65 @@ class CpuFieldEquationSolver:
         self.last_ampere_iterations = result_out.iterations
         return result_out
 
+    def solve_manufactured_ampere(self, exact_apar_by_phi: np.ndarray, source_by_phi: np.ndarray) -> AmpereSolveResult:
+        """Solve Ampere's law with continuous MMS source and exact boundary values."""
+
+        if not self.enabled:
+            zeros = np.zeros_like(exact_apar_by_phi, dtype=np.float64)
+            result = AmpereSolveResult(
+                zeros,
+                0.0,
+                tuple(0 for _ in range(zeros.shape[0])),
+                tuple(0.0 for _ in range(zeros.shape[0])),
+                tuple(0 for _ in range(zeros.shape[0])),
+            )
+            self.last_ampere_iterations = result.iterations
+            return result
+
+        t0 = time.perf_counter()
+        exact = np.asarray(exact_apar_by_phi, dtype=np.float64)
+        source = np.asarray(source_by_phi, dtype=np.float64)
+        if source.shape != exact.shape:
+            raise ValueError(f"Ampere source shape {source.shape} does not match exact field shape {exact.shape}")
+        potentials = np.zeros_like(exact, dtype=np.float64)
+        infos: list[int] = []
+        residual_norms: list[float] = []
+        iterations: list[int] = []
+        for k in range(exact.shape[0]):
+            rhs = self._ampere_rhs_template.copy()
+            rhs[self._inner0] = source[k, self._inner0]
+            rhs[self.mesh.boundary_indices - 1] = exact[k, self.mesh.boundary_indices - 1]
+            result = solve_csr_pyamg_fgmres(
+                self._ampere_A,
+                rhs,
+                preconditioner=self._ampere_preconditioner,
+                amg=self._amg,
+                tol=self._tol,
+                maxiter=self._maxiter,
+                restart=self._restart,
+            )
+            if result.info != 0:
+                raise RuntimeError(f"PyAMG FGMRES failed for MMS Ampere phi plane {k}: info={result.info}")
+            potentials[k] = result.solution
+            residual_norms.append(result.residual_norm)
+            infos.append(result.info)
+            iterations.append(result.iterations)
+        result_out = AmpereSolveResult(
+            parallel_vector_potential=potentials,
+            elapsed_s=time.perf_counter() - t0,
+            info=tuple(infos),
+            residual_norm=tuple(residual_norms),
+            iterations=tuple(iterations),
+        )
+        self.last_ampere_iterations = result_out.iterations
+        return result_out
+
     def solve_ohms_law(self, lambda_by_phi: np.ndarray, rhs_by_phi: np.ndarray, init: Any) -> OhmsLawSolveResult:
         """Solve GENEX Ohm's-law Helmholtz equation for ``E_parallel``.
 
-        The matrix still uses the plane-local ``lambda_ohms_law``. Only the AMG
-        preconditioner is built once from plane 0 and reused across the toroidal
-        planes.
+        The matrix and AMG preconditioner both use the plane-local
+        ``lambda_ohms_law``. This is more expensive than sharing a
+        preconditioner, but it is the robust path for multi-step runs.
         """
 
         if not self.enabled:
@@ -404,16 +548,6 @@ class CpuFieldEquationSolver:
         infos: list[int] = []
         residual_norms: list[float] = []
         iterations: list[int] = []
-        preconditioner_system = build_paccx_system(
-            self.mesh,
-            co=self._ohms_co,
-            xi=self._ohms_xi,
-            lambda_=self._target_aware_ohms_lambda(init, lambda_input[0]),
-            source=np.zeros(self.mesh.n_points, dtype=np.float64),
-            bnd_type_per_row=self.boundary_types,
-            bnd_value_per_row=self.boundary_values,
-        )
-        preconditioner = build_amg_preconditioner(preconditioner_system.A.tocsr(), amg=self._amg)
         for k in range(rhs_input.shape[0]):
             system = build_paccx_system(
                 self.mesh,
@@ -428,7 +562,7 @@ class CpuFieldEquationSolver:
             result = solve_csr_pyamg_fgmres(
                 matrix,
                 np.asarray(system.b, dtype=np.float64),
-                preconditioner=preconditioner,
+                preconditioner=None,
                 amg=self._amg,
                 tol=self._tol,
                 maxiter=self._maxiter,
@@ -436,6 +570,76 @@ class CpuFieldEquationSolver:
             )
             if result.info != 0:
                 raise RuntimeError(f"PyAMG FGMRES failed for Ohm's-law phi plane {k}: info={result.info}")
+            e_parallel[k] = result.solution
+            residual_norms.append(result.residual_norm)
+            infos.append(result.info)
+            iterations.append(result.iterations)
+        result_out = OhmsLawSolveResult(
+            parallel_electric_field=e_parallel,
+            elapsed_s=time.perf_counter() - t0,
+            info=tuple(infos),
+            residual_norm=tuple(residual_norms),
+            iterations=tuple(iterations),
+        )
+        self.last_ohms_iterations = result_out.iterations
+        return result_out
+
+    def solve_manufactured_ohms_law(
+        self,
+        lambda_by_phi: np.ndarray,
+        exact_epar_by_phi: np.ndarray,
+        source_by_phi: np.ndarray,
+        init: Any,
+    ) -> OhmsLawSolveResult:
+        """Solve Ohm's law with continuous MMS source and exact boundary values."""
+
+        if not self.enabled:
+            zeros = np.zeros_like(exact_epar_by_phi, dtype=np.float64)
+            result = OhmsLawSolveResult(
+                zeros,
+                0.0,
+                tuple(0 for _ in range(zeros.shape[0])),
+                tuple(0.0 for _ in range(zeros.shape[0])),
+                tuple(0 for _ in range(zeros.shape[0])),
+            )
+            self.last_ohms_iterations = result.iterations
+            return result
+
+        t0 = time.perf_counter()
+        lambda_input = np.asarray(lambda_by_phi, dtype=np.float64)
+        exact = np.asarray(exact_epar_by_phi, dtype=np.float64)
+        source = np.asarray(source_by_phi, dtype=np.float64)
+        if lambda_input.shape != exact.shape:
+            raise ValueError(f"Ohm lambda shape {lambda_input.shape} does not match exact field shape {exact.shape}")
+        if source.shape != exact.shape:
+            raise ValueError(f"Ohm source shape {source.shape} does not match exact field shape {exact.shape}")
+        e_parallel = np.zeros_like(exact, dtype=np.float64)
+        infos: list[int] = []
+        residual_norms: list[float] = []
+        iterations: list[int] = []
+        for k in range(exact.shape[0]):
+            boundary_values = exact[k, self.mesh.boundary_indices - 1]
+            system = build_paccx_system(
+                self.mesh,
+                co=self._ohms_co,
+                xi=self._ohms_xi,
+                lambda_=self._target_aware_ohms_lambda(init, lambda_input[k]),
+                source=source[k],
+                bnd_type_per_row=self.boundary_types,
+                bnd_value_per_row=boundary_values,
+            )
+            matrix = system.A.tocsr()
+            result = solve_csr_pyamg_fgmres(
+                matrix,
+                np.asarray(system.b, dtype=np.float64),
+                preconditioner=None,
+                amg=self._amg,
+                tol=self._tol,
+                maxiter=self._maxiter,
+                restart=self._restart,
+            )
+            if result.info != 0:
+                raise RuntimeError(f"PyAMG FGMRES failed for MMS Ohm's-law phi plane {k}: info={result.info}")
             e_parallel[k] = result.solution
             residual_norms.append(result.residual_norm)
             infos.append(result.info)

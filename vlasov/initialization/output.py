@@ -465,6 +465,7 @@ def device_restart_summary(init: DeviceVlasovInitialization) -> dict[str, Any]:
         "has_parallel_electric_field": True,
         "static_rhs": {
             "int_order": init.config.static_rhs.int_order,
+            "advection_scheme": init.config.static_rhs.advection_scheme,
             "hyp_y": init.config.static_rhs.hyp_y,
             "hyp_xz": init.config.static_rhs.hyp_xz,
             "hyp_vp": init.config.static_rhs.hyp_vp,
@@ -531,6 +532,7 @@ def summary(init: VlasovInitialization) -> dict[str, Any]:
         },
         "static_rhs": {
             "int_order": init.config.static_rhs.int_order,
+            "advection_scheme": init.config.static_rhs.advection_scheme,
             "hyp_y": init.config.static_rhs.hyp_y,
             "hyp_xz": init.config.static_rhs.hyp_xz,
             "hyp_vp": init.config.static_rhs.hyp_vp,

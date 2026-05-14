@@ -16,6 +16,7 @@ from .quasineutrality import (
     linear_polarization_coefficient,
     nonlinear_polarization_coefficient,
     quasineutrality_xi_lambda,
+    stabilize_charge_density_rhie_chow,
 )
 
 __all__ = [
@@ -32,4 +33,5 @@ __all__ = [
     "quasineutrality_xi_lambda",
     "solve_b_parallel",
     "solve_csr_pyamg_fgmres",
+    "stabilize_charge_density_rhie_chow",
 ]
