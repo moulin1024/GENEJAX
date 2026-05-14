@@ -1,6 +1,12 @@
 """Time stepping implementations for the Python Vlasov path."""
 
-from .jax_cpu import FieldSolveConfig, JaxState, StepDiagnostics, TimeSteppingConfig, rk4_step, run
+
+def __getattr__(name: str):
+    if name in {"FieldSolveConfig", "JaxState", "StepDiagnostics", "TimeSteppingConfig", "rk4_step", "run"}:
+        from . import jax_cpu
+
+        return getattr(jax_cpu, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 __all__ = [
     "FieldSolveConfig",

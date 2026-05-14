@@ -423,9 +423,11 @@ def _load_timestep_config(raw: dict[str, Any], *, base: Path) -> TimeSteppingCon
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=Path("vlasov/config.example.json"))
-    parser.add_argument("--output", type=Path, default=None)
+    parser.add_argument("--output", type=Path, default=None, help="Diagnostic timestep HDF5 path; implies --write-state.")
     parser.add_argument("--n-steps", type=int, default=None)
-    parser.add_argument("--no-write-initialization", action="store_true")
+    parser.add_argument("--write-initialization", action="store_true", help="Write diagnostic initialization HDF5.")
+    parser.add_argument("--write-state", action="store_true", help="Write diagnostic timestep HDF5.")
+    parser.add_argument("--no-write-initialization", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
 
     raw = json.loads(args.config.read_text(encoding="utf-8"))
@@ -445,11 +447,21 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     init = initialize(init_config)
-    if not args.no_write_initialization:
+    if args.write_initialization and not args.no_write_initialization:
         write_initialization_h5(init_config.output_h5, init)
     state, diagnostics = run(init, step_config)
-    write_state_h5(step_config.output_h5, init, state, diagnostics)
-    print(json.dumps({"output": str(step_config.output_h5), "diagnostics": [d.__dict__ for d in diagnostics]}, indent=2))
+    write_state = args.write_state or args.output is not None
+    if write_state:
+        write_state_h5(step_config.output_h5, init, state, diagnostics)
+    print(
+        json.dumps(
+            {
+                "output": str(step_config.output_h5) if write_state else None,
+                "diagnostics": [d.__dict__ for d in diagnostics],
+            },
+            indent=2,
+        )
+    )
     return 0
 
 

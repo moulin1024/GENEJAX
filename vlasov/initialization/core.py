@@ -56,7 +56,9 @@ def _print_cli_report(init: VlasovInitialization, *, output: Path | None, wrote_
     print(f"  points: {init.mesh.n_points} total, {init.mesh.active_points.size} active")
     print(f"  state shape: {tuple(init.timestep.state.distribution.shape)}")
     if wrote_output and output is not None:
-        print(f"  output: {output}")
+        print(f"  HDF5 diagnostic: {output}")
+    else:
+        print("  HDF5 diagnostic: disabled")
     print(f"  total time: {_format_seconds(total_seconds)}")
 
 
@@ -244,8 +246,9 @@ def initialize(config: VlasovConfig) -> VlasovInitialization:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=Path("vlasov/config.example.json"))
-    parser.add_argument("--output", type=Path, default=None)
-    parser.add_argument("--no-write", action="store_true")
+    parser.add_argument("--output", type=Path, default=None, help="Diagnostic HDF5 path; implies --write.")
+    parser.add_argument("--write", action="store_true", help="Write diagnostic initialization HDF5.")
+    parser.add_argument("--no-write", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--json", action="store_true", help="Print the full machine-readable initialization summary.")
     args = parser.parse_args(argv)
 
@@ -268,7 +271,8 @@ def main(argv: list[str] | None = None) -> int:
     init = initialize(config)
     result = summary(init)
     wrote_output = False
-    if not args.no_write:
+    write_output = (args.write or args.output is not None) and not args.no_write
+    if write_output:
         t0 = time.perf_counter()
         write_initialization_h5(config.output_h5, init)
         wrote_output = True
