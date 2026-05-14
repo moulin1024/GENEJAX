@@ -663,6 +663,18 @@ def build_lagrange_mapping_bcoo_local_fallback_jax(
     return jsparse.BCOO((data, indices), shape=(n, n))
 
 
+def bcoo_mapping_to_csr(mapping: jsparse.BCOO) -> sparse.csr_matrix:
+    data, indices = jax.device_get((mapping.data, mapping.indices))
+    rows = np.asarray(indices[:, 0], dtype=np.int64)
+    cols = np.asarray(indices[:, 1], dtype=np.int64)
+    vals = np.asarray(data, dtype=np.float64)
+    coo = sparse.coo_matrix((vals, (rows, cols)), shape=mapping.shape)
+    coo.eliminate_zeros()
+    csr = coo.tocsr()
+    csr.sum_duplicates()
+    return csr
+
+
 def _build_lagrange_mapping_cpu(domain: DomainGrid, trace: TraceResult | DeviceTraceResult, *, interpolation_order: int) -> sparse.csr_matrix:
     trace = trace_result_to_host(trace)
     if interpolation_order < 1:
@@ -877,9 +889,12 @@ def main() -> int:
     )
     parser.add_argument(
         "--matrix-build",
-        choices=("jax", "cpu"),
+        choices=("jax", "jax-bcoo", "cpu"),
         default="jax",
-        help="Build mapping COO triplets with JAX or with the scalar CPU reference path. Final SciPy CSR output is CPU-side.",
+        help=(
+            "Build mapping with host CSR via JAX/CPU, or build device-native JAX BCOO. "
+            "The jax-bcoo matrix timing excludes optional CSR/HDF5 diagnostic export."
+        ),
     )
     parser.add_argument("--plot", action="store_true")
     parser.add_argument("--plot-output", type=Path, default=Path("fieldline_mapping.png"))
@@ -907,6 +922,7 @@ def main() -> int:
     else:
         interpolation_order = int(args.interpolation_order)
         mapping_order = mapping_order_from_interpolation_order(interpolation_order)
+    use_bcoo_backend = str(args.matrix_build) == "jax-bcoo"
 
     warmup_t0 = time.perf_counter()
     for _ in range(int(args.warmup)):
@@ -918,19 +934,27 @@ def main() -> int:
             field_interpolation_order=int(args.field_interpolation_order),
         )
         warmup_trace.target_r.block_until_ready()
-        warmup_matrix = build_lagrange_mapping(
-            domain,
-            warmup_trace,
-            interpolation_order=interpolation_order,
-            matrix_build_backend=str(args.matrix_build),
-        )
-        _ = warmup_matrix.nnz
+        if use_bcoo_backend:
+            warmup_matrix = build_lagrange_mapping_bcoo_jax(
+                domain,
+                warmup_trace,
+                interpolation_order=interpolation_order,
+            )
+            warmup_matrix.data.block_until_ready()
+        else:
+            warmup_matrix = build_lagrange_mapping(
+                domain,
+                warmup_trace,
+                interpolation_order=interpolation_order,
+                matrix_build_backend=str(args.matrix_build),
+            )
+            _ = warmup_matrix.nnz
     timings["warmup_seconds"] = time.perf_counter() - warmup_t0
 
     trace_times: list[float] = []
     matrix_times: list[float] = []
     trace: TraceResult | DeviceTraceResult | None = None
-    matrix: sparse.csr_matrix | None = None
+    matrix: sparse.csr_matrix | jsparse.BCOO | None = None
     for _ in range(int(args.repeat)):
         t0 = time.perf_counter()
         trace = trace_rk4_device(
@@ -944,12 +968,20 @@ def main() -> int:
         trace_times.append(time.perf_counter() - t0)
 
         t0 = time.perf_counter()
-        matrix = build_lagrange_mapping(
-            domain,
-            trace,
-            interpolation_order=interpolation_order,
-            matrix_build_backend=str(args.matrix_build),
-        )
+        if use_bcoo_backend:
+            matrix = build_lagrange_mapping_bcoo_jax(
+                domain,
+                trace,
+                interpolation_order=interpolation_order,
+            )
+            matrix.data.block_until_ready()
+        else:
+            matrix = build_lagrange_mapping(
+                domain,
+                trace,
+                interpolation_order=interpolation_order,
+                matrix_build_backend=str(args.matrix_build),
+            )
         matrix_times.append(time.perf_counter() - t0)
 
     if trace is None or matrix is None:
@@ -961,8 +993,13 @@ def main() -> int:
     timings["mapping_matrix_seconds"] = float(matrix_times[-1])
     timings["mapping_matrix_mean_seconds"] = float(np.mean(matrix_times))
     timings["mapping_matrix_min_seconds"] = float(np.min(matrix_times))
-    row_sums = np.asarray(matrix.sum(axis=1)).ravel()
-    row_nnz = np.diff(matrix.indptr)
+    matrix_runtime = "jax-bcoo" if isinstance(matrix, jsparse.BCOO) else "scipy-csr"
+    stored_entries = int(matrix.nse) if isinstance(matrix, jsparse.BCOO) else int(matrix.nnz)
+    t0 = time.perf_counter()
+    matrix_csr = bcoo_mapping_to_csr(matrix) if isinstance(matrix, jsparse.BCOO) else matrix
+    timings["matrix_to_csr_seconds"] = time.perf_counter() - t0
+    row_sums = np.asarray(matrix_csr.sum(axis=1)).ravel()
+    row_nnz = np.diff(matrix_csr.indptr)
     metadata = {
         "source_equilibrium": str(args.equilibrium),
         "source_domain": str(args.domain),
@@ -972,14 +1009,16 @@ def main() -> int:
         "jax_backend": jax.default_backend(),
         "jax_devices": [str(device) for device in jax.devices()],
         "matrix_build_backend": str(args.matrix_build),
+        "matrix_runtime": matrix_runtime,
         "field_interpolation": f"jax-lagrange-order-{int(args.field_interpolation_order)}",
         "field_interpolation_order": int(args.field_interpolation_order),
         "mapping_order": mapping_order,
         "interpolation": f"lagrange-order-{interpolation_order}-active-with-nearest-fallback",
         "interpolation_order": interpolation_order,
-        "nrow": int(matrix.shape[0]),
-        "ncol": int(matrix.shape[1]),
-        "nnz": int(matrix.nnz),
+        "nrow": int(matrix_csr.shape[0]),
+        "ncol": int(matrix_csr.shape[1]),
+        "nnz": int(matrix_csr.nnz),
+        "stored_entries": stored_entries,
         "empty_rows": int(np.count_nonzero(row_nnz == 0)),
         "row_sum_min": float(np.min(row_sums)) if row_sums.size else 0.0,
         "row_sum_max": float(np.max(row_sums)) if row_sums.size else 0.0,
@@ -998,7 +1037,7 @@ def main() -> int:
     )
     metadata["timings"] = timings
     t0 = time.perf_counter()
-    write_mapping_h5(args.output, domain, trace_host, matrix, metadata)
+    write_mapping_h5(args.output, domain, trace_host, matrix_csr, metadata)
     timings["write_mapping_h5_seconds"] = time.perf_counter() - t0
     if args.plot:
         t0 = time.perf_counter()
@@ -1017,13 +1056,17 @@ def main() -> int:
         print(f"  equilibrium: {args.equilibrium}")
         print(f"  domain: {args.domain}")
         print(f"  output: {args.output}")
-        print(f"  active rows: {matrix.shape[0]}")
-        print(f"  nnz: {matrix.nnz}")
+        print(f"  active rows: {matrix_csr.shape[0]}")
+        print(f"  matrix runtime: {matrix_runtime}")
+        print(f"  stored entries: {stored_entries}")
+        print(f"  csr nnz: {matrix_csr.nnz}")
         if int(args.warmup):
             print(f"  warmup: {int(args.warmup)} run(s), {timings['warmup_seconds']:.3f} s")
         print(f"  repeats: {int(args.repeat)}")
         print(f"  trace time: {timings['fieldline_trace_rk4_mean_seconds']:.3f} s mean, {timings['fieldline_trace_rk4_min_seconds']:.3f} s min")
         print(f"  matrix time: {timings['mapping_matrix_mean_seconds']:.3f} s mean, {timings['mapping_matrix_min_seconds']:.3f} s min")
+        if use_bcoo_backend:
+            print(f"  csr export time: {timings['matrix_to_csr_seconds']:.3f} s")
         print(f"  total time: {timings['total_seconds']:.3f} s")
 
 
