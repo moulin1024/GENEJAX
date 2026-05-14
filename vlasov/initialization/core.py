@@ -38,7 +38,7 @@ from .config import load_config
 from .fieldline import FieldlineMapping, load_fieldline_mapping, validate_fieldline_mapping
 from .grids import build_phi_grid, build_velocity_grid
 from .jax_backend import (
-    build_state_vector_device_jax,
+    build_state_vector_device_jit_jax,
     build_state_vector_jax,
     canonical_rho_all_species_jax,
 )
@@ -388,7 +388,7 @@ def initialize_runtime_jax(config: VlasovConfig) -> DeviceVlasovInitialization:
     timings["build_operators_seconds"] = _elapsed_since(t0)
 
     t0 = time.perf_counter()
-    state = build_state_vector_device_jax(
+    state = build_state_vector_device_jit_jax(
         mesh,
         phi_grid,
         velocity_grid,

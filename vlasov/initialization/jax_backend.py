@@ -104,12 +104,12 @@ def _canonical_rho_all_species_device(
     canonical_meta = mesh.metadata.get("canonical_rho", {})
     if not bool(canonical_meta.get("available", False)):
         raise ValueError("canonical_rho requested, but equilibrium_domain.h5 does not contain canonical metadata")
+    if any(float(sp.charge) == 0.0 for sp in species):
+        raise ValueError("canonical_rho requires non-zero species charge")
 
     charges = jnp.asarray([float(sp.charge) for sp in species], dtype=jnp.float64)
     masses = jnp.asarray([float(sp.mass) for sp in species], dtype=jnp.float64)
     temp_scalings = jnp.asarray([float(sp.temp_scaling) for sp in species], dtype=jnp.float64)
-    if np.any(np.asarray(charges) == 0.0):
-        raise ValueError("canonical_rho requires non-zero species charge")
 
     vp = jnp.asarray(velocity_grid.vp, dtype=jnp.float64)
     mu = jnp.asarray(velocity_grid.mu, dtype=jnp.float64)
@@ -248,6 +248,50 @@ def build_state_vector_device_jax(
         temperature=temperature,
         electrostatic_potential=jnp.zeros((n_phi, n_points), dtype=jnp.float64),
         parallel_vector_potential=jnp.zeros((n_phi, n_points), dtype=jnp.float64),
+    )
+
+
+def build_state_vector_device_jit_jax(
+    mesh: EquilibriumMesh,
+    phi_grid: PhiGrid,
+    velocity_grid: VelocityGrid,
+    species: tuple[SpeciesConfig, ...],
+    profiles: tuple[Profile, ...],
+    initial_condition: InitialConditionConfig,
+    normalization: NormalizationConfig,
+) -> DeviceStateVector:
+    """Build the device state as one compiled JAX program.
+
+    The non-jitted builder is useful for simple debugging, but it dispatches a
+    sequence of array programs. For the runtime path we want XLA to see the
+    whole state construction so it can fuse elementwise work and reuse buffers.
+    """
+
+    def _kernel():
+        state = build_state_vector_device_jax(
+            mesh,
+            phi_grid,
+            velocity_grid,
+            species,
+            profiles,
+            initial_condition,
+            normalization,
+        )
+        return (
+            state.distribution,
+            state.density,
+            state.temperature,
+            state.electrostatic_potential,
+            state.parallel_vector_potential,
+        )
+
+    distribution, density, temperature, electrostatic_potential, parallel_vector_potential = jax.jit(_kernel)()
+    return DeviceStateVector(
+        distribution=distribution,
+        density=density,
+        temperature=temperature,
+        electrostatic_potential=electrostatic_potential,
+        parallel_vector_potential=parallel_vector_potential,
     )
 
 
