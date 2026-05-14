@@ -37,6 +37,12 @@ def _parse_args() -> argparse.Namespace:
         action="store_true",
         help="Keep JAX CUDA preallocation enabled. Default disables it for workload peak measurement.",
     )
+    parser.add_argument(
+        "--allocator",
+        choices=("default", "platform", "cuda_malloc_async"),
+        default="default",
+        help="Set the JAX/XLA GPU allocator for the child process.",
+    )
     parser.add_argument("--json", action="store_true", help="Pass --json to the initialization CLI.")
     parser.add_argument("--write", action="store_true", help="Pass --write to the host initialization path.")
     parser.add_argument(
@@ -157,6 +163,11 @@ def main() -> int:
         env["JAX_PLATFORMS"] = args.platform
     if args.platform == "cuda" and not args.preallocate:
         env["XLA_PYTHON_CLIENT_PREALLOCATE"] = "false"
+    if args.platform == "cuda" and args.allocator != "default":
+        if args.allocator == "platform":
+            env["XLA_PYTHON_CLIENT_ALLOCATOR"] = "platform"
+        elif args.allocator == "cuda_malloc_async":
+            env["TF_GPU_ALLOCATOR"] = "cuda_malloc_async"
 
     print("Initialization memory measurement")
     print(f"  command: {' '.join(command)}")
@@ -164,6 +175,8 @@ def main() -> int:
     if args.platform == "cuda":
         preallocate = env.get("XLA_PYTHON_CLIENT_PREALLOCATE", "<jax default>")
         print(f"  XLA_PYTHON_CLIENT_PREALLOCATE: {preallocate}")
+        print(f"  XLA_PYTHON_CLIENT_ALLOCATOR: {env.get('XLA_PYTHON_CLIENT_ALLOCATOR', '<jax default>')}")
+        print(f"  TF_GPU_ALLOCATOR: {env.get('TF_GPU_ALLOCATOR', '<jax default>')}")
     print()
     sys.stdout.flush()
 
