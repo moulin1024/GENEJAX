@@ -1,6 +1,6 @@
 """Command line entry point for ``python -m vlasov.timestep``."""
 
-from .jax_cpu import main
+from .timestep import main
 
 
 if __name__ == "__main__":

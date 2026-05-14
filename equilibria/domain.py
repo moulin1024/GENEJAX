@@ -259,14 +259,14 @@ def _canonical_equilibrium_fields(eq: EquilibriumData, r_grid: np.ndarray, z_gri
     b_tor = eq.axis_btor * eq.magnetic_axis_r / safe_r
     abs_b = np.sqrt(b_r * b_r + b_z * b_z + b_tor * b_tor)
     normb_tor_times_r = b_tor / np.maximum(abs_b, 1.0e-300) * safe_r
-    curl_normb_y = _curl_normb_y(eq, psi_r, psi_z, rr, zz)
+    metric_fields = _genex_metric_fields(eq, rr, zz)
 
     psi_norm_fac = 2.0 * np.pi * eq.magnetic_axis_r * eq.magnetic_axis_r * eq.axis_btor
     return {
         "psi_norm": psi / psi_norm_fac,
         "absB": abs_b,
         "normb_tor_times_r": normb_tor_times_r,
-        "curl_normb_y": curl_normb_y,
+        **metric_fields,
         "absB_max": float(np.nanmax(abs_b)),
         "psi_norm_fac": float(psi_norm_fac),
         "psi_lo": float(eq.psi_axis / psi_norm_fac),
@@ -274,14 +274,8 @@ def _canonical_equilibrium_fields(eq: EquilibriumData, r_grid: np.ndarray, z_gri
     }
 
 
-def _curl_normb_y(
-    eq: EquilibriumData,
-    psi_r: np.ndarray,
-    psi_z: np.ndarray,
-    rr: np.ndarray,
-    zz: np.ndarray,
-) -> np.ndarray:
-    """GENEX initialize_dB curl_normb_y for an axisymmetric numerical equilibrium."""
+def _genex_metric_fields(eq: EquilibriumData, rr: np.ndarray, zz: np.ndarray) -> dict[str, np.ndarray]:
+    """GENEX initialize_dB geometry fields for an axisymmetric numerical equilibrium."""
 
     safe_r = np.maximum(rr, 1.0e-12)
     h = 1.0e-5
@@ -334,6 +328,10 @@ def _curl_normb_y(
 
     normb_r, normb_tor, normb_z = norm_cart(safe_r, np.zeros_like(safe_r), zz)
     g = np.abs(normb_tor)
+    inv_g = 1.0 / np.maximum(g, 1.0e-300)
+
+    dabsBdx = (abs_b_at(safe_r + h, zz) - abs_b_at(safe_r - h, zz)) / (2.0 * h)
+    dabsBdz = (abs_b_at(safe_r, zz + h) - abs_b_at(safe_r, zz - h)) / (2.0 * h)
 
     _, _, bzc_plus = norm_cart(safe_r + h, np.zeros_like(safe_r), zz)
     _, _, bzc_minus = norm_cart(safe_r - h, np.zeros_like(safe_r), zz)
@@ -351,6 +349,7 @@ def _curl_normb_y(
     xc_minus = r_minus * np.cos(-delta_phi)
     yc_minus = r_minus * np.sin(-delta_phi)
     denom = np.maximum(ds_plus + ds_minus, 1.0e-300)
+    dabsBdy = (abs_b_at(r_plus, z_plus) - abs_b_at(r_minus, z_minus)) / denom
 
     _, _, bzc_plus_y = norm_cart(xc_plus, yc_plus, z_plus)
     _, _, bzc_minus_y = norm_cart(xc_minus, yc_minus, z_minus)
@@ -360,8 +359,20 @@ def _curl_normb_y(
     bx_minus_y, _, _ = norm_cart(xc_minus, yc_minus, z_minus)
     dgyxdy = (bx_plus_y - bx_minus_y) / denom
 
-    curl = ((dgyzdy * normb_r) - (dgyxdy * normb_z) + (dgyxdz - dgyzdx)) / np.maximum(g, 1.0e-300)
-    return np.asarray(curl, dtype=np.float64)
+    curl = ((dgyzdy * normb_r) - (dgyxdy * normb_z) + (dgyxdz - dgyzdx)) * inv_g
+    return {
+        "curl_normb_y": np.asarray(curl, dtype=np.float64),
+        "normb_R": np.asarray(normb_r, dtype=np.float64),
+        "normb_Z": np.asarray(normb_z, dtype=np.float64),
+        "inv_g": np.asarray(inv_g, dtype=np.float64),
+        "dgyxdy_over_g": np.asarray(dgyxdy * inv_g, dtype=np.float64),
+        "dgyzdy_over_g": np.asarray(dgyzdy * inv_g, dtype=np.float64),
+        "dgyxdz_over_g": np.asarray(dgyxdz * inv_g, dtype=np.float64),
+        "dgyzdx_over_g": np.asarray(dgyzdx * inv_g, dtype=np.float64),
+        "dabsBdx": np.asarray(dabsBdx, dtype=np.float64),
+        "dabsBdy": np.asarray(dabsBdy, dtype=np.float64),
+        "dabsBdz": np.asarray(dabsBdz, dtype=np.float64),
+    }
 
 
 def grid_from_spacing(eq: EquilibriumData, spacing: float, ghost_layers: int) -> tuple[np.ndarray, np.ndarray]:
@@ -446,6 +457,16 @@ def build_equilibrium_domain(
         "absB": canonical["absB"],
         "normb_tor_times_r": canonical["normb_tor_times_r"],
         "curl_normb_y": canonical["curl_normb_y"],
+        "normb_R": canonical["normb_R"],
+        "normb_Z": canonical["normb_Z"],
+        "inv_g": canonical["inv_g"],
+        "dgyxdy_over_g": canonical["dgyxdy_over_g"],
+        "dgyzdy_over_g": canonical["dgyzdy_over_g"],
+        "dgyxdz_over_g": canonical["dgyxdz_over_g"],
+        "dgyzdx_over_g": canonical["dgyzdx_over_g"],
+        "dabsBdx": canonical["dabsBdx"],
+        "dabsBdy": canonical["dabsBdy"],
+        "dabsBdz": canonical["dabsBdz"],
         "district": district,
         "active_mask": active,
         "ghost_mask": ghost,
@@ -463,7 +484,27 @@ def write_domain_h5(path: Path, domain: dict[str, np.ndarray | dict]) -> None:
         h5.attrs["source_equilibrium"] = metadata["source_equilibrium"]
         h5.attrs["spacing"] = metadata["spacing"]
         h5.attrs["ghost_layers"] = metadata["ghost_layers"]
-        for name in ("r", "z", "rr", "zz", "rho", "psi_norm", "absB", "normb_tor_times_r", "curl_normb_y"):
+        for name in (
+            "r",
+            "z",
+            "rr",
+            "zz",
+            "rho",
+            "psi_norm",
+            "absB",
+            "normb_tor_times_r",
+            "curl_normb_y",
+            "normb_R",
+            "normb_Z",
+            "inv_g",
+            "dgyxdy_over_g",
+            "dgyzdy_over_g",
+            "dgyxdz_over_g",
+            "dgyzdx_over_g",
+            "dabsBdx",
+            "dabsBdy",
+            "dabsBdz",
+        ):
             h5.create_dataset(name, data=np.asarray(domain[name]))
         h5.create_dataset("district", data=np.asarray(domain["district"], dtype=np.int16))
         for name in ("active_mask", "ghost_mask", "computational_mask"):

@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import json
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import jax
@@ -42,9 +43,9 @@ from .jax_backend import (
     build_state_vector_jax,
     canonical_rho_all_species_jax,
 )
-from .mesh import load_equilibrium_mesh, mesh_from_domain
+from .mesh import BUF_ZONE_PARCON, NOT_BUF_ZONE, load_equilibrium_mesh, mesh_from_domain
 from .operators import build_operators
-from .output import summary, write_initialization_h5
+from .output import device_restart_summary, load_device_restart_h5, summary, write_device_restart_h5, write_initialization_h5
 from .profiles import build_profile
 from .state import initialize_rk4
 from .types import DeviceVlasovInitialization, VlasovConfig, VlasovInitialization
@@ -75,7 +76,14 @@ def _print_cli_report(init: VlasovInitialization, *, output: Path | None, wrote_
     print(f"  total time: {_format_seconds(total_seconds)}")
 
 
-def _print_runtime_cli_report(init: DeviceVlasovInitialization, *, total_seconds: float) -> None:
+def _print_runtime_cli_report(
+    init: DeviceVlasovInitialization,
+    *,
+    total_seconds: float,
+    output: Path | None = None,
+    wrote_output: bool = False,
+    loaded_restart: Path | None = None,
+) -> None:
     devices = ", ".join(str(device) for device in jax.devices())
     print("Vlasov device-runtime initialization")
     print(f"  JAX backend: {jax.default_backend()}")
@@ -85,7 +93,12 @@ def _print_runtime_cli_report(init: DeviceVlasovInitialization, *, total_seconds
     print(f"  mapping runtime: {'JAX BCOO' if init.mapping_bcoo is not None else 'none'}")
     print(f"  points: {init.mesh.n_points} total, {init.mesh.active_points.size} active")
     print(f"  state shape: {tuple(init.state.distribution.shape)}")
-    print("  HDF5 diagnostic: disabled")
+    if loaded_restart is not None:
+        print(f"  restart input: {loaded_restart}")
+    if wrote_output and output is not None:
+        print(f"  restart output: {output}")
+    else:
+        print("  restart output: disabled")
     print(f"  total time: {_format_seconds(total_seconds)}")
 
 
@@ -108,6 +121,52 @@ def _domain_grid_from_domain(domain: dict) -> DomainGrid:
 
 def _elapsed_since(t0: float) -> float:
     return time.perf_counter() - t0
+
+
+def _domain_with_static_rhs_metadata(domain: dict, config: VlasovConfig) -> dict:
+    metadata = dict(domain.get("metadata", {}))
+    metadata.update(
+        {
+            "buf_zone_size": int(config.static_rhs.buf_zone_size),
+            "buf_zone_size_axis": int(config.static_rhs.buf_zone_size_axis),
+        }
+    )
+    return {**domain, "metadata": metadata}
+
+
+def _trace_complete_rows(domain_grid: DomainGrid, trace, interpolation_order: int) -> np.ndarray:
+    active_i, active_j = np.nonzero(domain_grid.active_mask)
+    active_to_col = np.full(domain_grid.active_mask.shape, -1, dtype=np.int32)
+    active_to_col[active_i, active_j] = np.arange(active_i.size, dtype=np.int32)
+    target_r, target_z = jax.device_get((trace.target_r, trace.target_z))
+    ns = int(interpolation_order) + 1
+    dr = float(domain_grid.r[1] - domain_grid.r[0])
+    dz = float(domain_grid.z[1] - domain_grid.z[0])
+    ri = (np.asarray(target_r, dtype=np.float64) - domain_grid.r[0]) / dr
+    zj = (np.asarray(target_z, dtype=np.float64) - domain_grid.z[0]) / dz
+    isw = np.floor(ri).astype(np.int32) - ns // 2 + 1
+    jsw = np.floor(zj).astype(np.int32) - ns // 2 + 1
+    complete = np.ones(target_r.shape[0], dtype=bool)
+    nr, nz = active_to_col.shape
+    for di in range(ns):
+        for dj in range(ns):
+            ci = isw + di
+            cj = jsw + dj
+            valid = (ci >= 0) & (ci < nr) & (cj >= 0) & (cj < nz)
+            safe_i = np.clip(ci, 0, nr - 1)
+            safe_j = np.clip(cj, 0, nz - 1)
+            complete &= valid & (active_to_col[safe_i, safe_j] >= 0)
+    return complete
+
+
+def _mark_parcon_buffer(mesh, parcon_active_rows: np.ndarray):
+    if mesh.buf_zone is None or not np.any(parcon_active_rows):
+        return mesh
+    buf_zone = np.array(mesh.buf_zone, copy=True)
+    parcon_points = np.asarray(mesh.active_points, dtype=np.int64)[parcon_active_rows]
+    update = (buf_zone[parcon_points] == NOT_BUF_ZONE)
+    buf_zone[parcon_points[update]] = BUF_ZONE_PARCON
+    return replace(mesh, buf_zone=buf_zone)
 
 
 def _build_fieldline_mapping_from_equilibrium(
@@ -209,6 +268,7 @@ def _load_mesh_and_mapping(config: VlasovConfig, timings: dict[str, float]) -> t
         ghost_layers=int(source.ghost_layers),
         require_vessel=bool(source.require_vessel),
     )
+    domain = _domain_with_static_rhs_metadata(domain, config)
     timings["build_equilibrium_domain_seconds"] = _elapsed_since(t0)
     t0 = time.perf_counter()
     mesh = mesh_from_domain(source.path, domain)
@@ -228,7 +288,17 @@ def _load_mesh_and_runtime_mapping(config: VlasovConfig, timings: dict[str, floa
         if mapping_bcoo is not None:
             mapping_bcoo.data.block_until_ready()
         metadata = dict(mapping.metadata) if mapping is not None else {}
-        return mesh, mapping, metadata, mapping_bcoo
+        static_mappings = {
+            "mapping_positive1": mapping_bcoo,
+            "mapping_positive2": None,
+            "mapping_negative1": None,
+            "mapping_negative2": None,
+            "fieldline_length_positive1": None,
+            "fieldline_length_positive2": None,
+            "fieldline_length_negative1": None,
+            "fieldline_length_negative2": None,
+        }
+        return mesh, mapping, metadata, mapping_bcoo, static_mappings
 
     if source.spacing is None:
         raise ValueError("equilibrium_source.spacing is required when equilibrium_source.path is set")
@@ -239,12 +309,13 @@ def _load_mesh_and_runtime_mapping(config: VlasovConfig, timings: dict[str, floa
         ghost_layers=int(source.ghost_layers),
         require_vessel=bool(source.require_vessel),
     )
+    domain = _domain_with_static_rhs_metadata(domain, config)
     timings["build_equilibrium_domain_seconds"] = _elapsed_since(t0)
     t0 = time.perf_counter()
     mesh = mesh_from_domain(source.path, domain)
     timings["build_vlasov_mesh_seconds"] = _elapsed_since(t0)
     if not config.fieldline_mapping.required:
-        return mesh, None, {}, None
+        return mesh, None, {}, None, {}
 
     dphi = config.fieldline_mapping.dphi
     if dphi is None:
@@ -256,27 +327,45 @@ def _load_mesh_and_runtime_mapping(config: VlasovConfig, timings: dict[str, floa
         poloidal_field_factor=config.fieldline_mapping.poloidal_field_factor,
     )
     timings["load_equilibrium_field_seconds"] = _elapsed_since(t0)
-    t0 = time.perf_counter()
-    trace = trace_rk4_device(
-        domain_grid,
-        field,
-        dphi=float(dphi),
-        n_steps=int(config.fieldline_mapping.steps),
-        field_interpolation_order=int(config.fieldline_mapping.field_interpolation_order),
-    )
-    trace.target_r.block_until_ready()
-    timings["fieldline_trace_rk4_seconds"] = _elapsed_since(t0)
     interpolation_order = config.fieldline_mapping.interpolation_order
     if interpolation_order is None:
         interpolation_order = interpolation_order_from_mapping_order(config.fieldline_mapping.mapping_order)
-    t0 = time.perf_counter()
-    mapping_bcoo = build_lagrange_mapping_bcoo_jax(
-        domain_grid,
-        trace,
-        interpolation_order=int(interpolation_order),
-    )
-    mapping_bcoo.data.block_until_ready()
-    timings["fieldline_mapping_bcoo_seconds"] = _elapsed_since(t0)
+
+    static_mappings = {}
+    parcon_active_rows = np.zeros(mesh.active_points.size, dtype=bool)
+    trace_seconds = 0.0
+    mapping_seconds = 0.0
+    for name, multiplier in (
+        ("positive1", 1.0),
+        ("positive2", 2.0),
+        ("negative1", -1.0),
+        ("negative2", -2.0),
+    ):
+        t0 = time.perf_counter()
+        trace = trace_rk4_device(
+            domain_grid,
+            field,
+            dphi=float(multiplier * dphi),
+            n_steps=int(config.fieldline_mapping.steps),
+            field_interpolation_order=int(config.fieldline_mapping.field_interpolation_order),
+        )
+        trace.target_r.block_until_ready()
+        trace_seconds += _elapsed_since(t0)
+        t0 = time.perf_counter()
+        mapping = build_lagrange_mapping_bcoo_jax(
+            domain_grid,
+            trace,
+            interpolation_order=int(interpolation_order),
+        )
+        mapping.data.block_until_ready()
+        mapping_seconds += _elapsed_since(t0)
+        static_mappings[f"mapping_{name}"] = mapping
+        static_mappings[f"fieldline_length_{name}"] = trace.arclength
+        parcon_active_rows |= ~_trace_complete_rows(domain_grid, trace, int(interpolation_order))
+    mesh = _mark_parcon_buffer(mesh, parcon_active_rows)
+    timings["fieldline_trace_rk4_seconds"] = trace_seconds
+    timings["fieldline_mapping_bcoo_seconds"] = mapping_seconds
+    mapping_bcoo = static_mappings["mapping_positive1"]
     metadata = {
         "source_equilibrium": str(source.path),
         "source_domain": "in-memory",
@@ -290,13 +379,17 @@ def _load_mesh_and_runtime_mapping(config: VlasovConfig, timings: dict[str, floa
         "nrow": int(mapping_bcoo.shape[0]),
         "ncol": int(mapping_bcoo.shape[1]),
         "nse": int(mapping_bcoo.nse),
+        "static_rhs_mappings": {
+            name: int(static_mappings[f"mapping_{name}"].nse)
+            for name in ("positive1", "positive2", "negative1", "negative2")
+        },
     }
     timings["build_fieldline_mapping_total_seconds"] = (
         timings.get("load_equilibrium_field_seconds", 0.0)
         + timings.get("fieldline_trace_rk4_seconds", 0.0)
         + timings.get("fieldline_mapping_bcoo_seconds", 0.0)
     )
-    return mesh, None, metadata, mapping_bcoo
+    return mesh, None, metadata, mapping_bcoo, static_mappings
 
 
 def initialize(config: VlasovConfig) -> VlasovInitialization:
@@ -367,7 +460,7 @@ def initialize_runtime_jax(config: VlasovConfig) -> DeviceVlasovInitialization:
     """
     timings: dict[str, float] = {}
     total_t0 = time.perf_counter()
-    mesh, fieldline_mapping, fieldline_mapping_metadata, mapping_bcoo = _load_mesh_and_runtime_mapping(config, timings)
+    mesh, fieldline_mapping, fieldline_mapping_metadata, mapping_bcoo, static_mappings = _load_mesh_and_runtime_mapping(config, timings)
     if mapping_bcoo is not None and mapping_bcoo.shape != (mesh.active_points.size, mesh.active_points.size):
         raise ValueError(
             "runtime field-line mapping shape does not match active mesh points: "
@@ -435,6 +528,14 @@ def initialize_runtime_jax(config: VlasovConfig) -> DeviceVlasovInitialization:
         mu=mu,
         mu_weights=mu_weights,
         phi=phi,
+        mapping_positive1=static_mappings.get("mapping_positive1", mapping_bcoo),
+        mapping_positive2=static_mappings.get("mapping_positive2"),
+        mapping_negative1=static_mappings.get("mapping_negative1"),
+        mapping_negative2=static_mappings.get("mapping_negative2"),
+        fieldline_length_positive1=static_mappings.get("fieldline_length_positive1"),
+        fieldline_length_positive2=static_mappings.get("fieldline_length_positive2"),
+        fieldline_length_negative1=static_mappings.get("fieldline_length_negative1"),
+        fieldline_length_negative2=static_mappings.get("fieldline_length_negative2"),
         timings=timings,
     )
 
@@ -442,11 +543,12 @@ def initialize_runtime_jax(config: VlasovConfig) -> DeviceVlasovInitialization:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=Path("vlasov/config.example.json"))
-    parser.add_argument("--output", type=Path, default=None, help="Diagnostic HDF5 path; implies --write.")
-    parser.add_argument("--write", action="store_true", help="Write diagnostic initialization HDF5.")
+    parser.add_argument("--output", type=Path, default=None, help="HDF5 output path; implies --write.")
+    parser.add_argument("--write", action="store_true", help="Write HDF5 output: host diagnostic or device-runtime restart.")
     parser.add_argument("--no-write", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--json", action="store_true", help="Print the full machine-readable initialization summary.")
     parser.add_argument("--device-runtime", action="store_true", help="Build device-resident JAX runtime initialization.")
+    parser.add_argument("--restart", type=Path, default=None, help="Load a device-runtime restart HDF5 instead of running initialization.")
     args = parser.parse_args(argv)
 
     config = load_config(args.config)
@@ -461,36 +563,41 @@ def main(argv: list[str] | None = None) -> int:
             initial_condition=config.initial_condition,
             normalization=config.normalization,
             timestep=config.timestep,
+            static_rhs=config.static_rhs,
             species=config.species,
         )
 
     cli_t0 = time.perf_counter()
     if args.device_runtime:
-        runtime = initialize_runtime_jax(config)
+        runtime = load_device_restart_h5(args.restart, config) if args.restart is not None else initialize_runtime_jax(config)
+        result = device_restart_summary(runtime)
+        result["fieldline_mapping"] = runtime.fieldline_mapping_metadata
+        result["restart_input"] = str(args.restart) if args.restart is not None else None
+        result.setdefault("timings", {}).update(runtime.timings)
+        wrote_output = False
+        write_output = (args.write or args.output is not None) and not args.no_write
+        if write_output:
+            t0 = time.perf_counter()
+            write_device_restart_h5(config.output_h5, runtime)
+            wrote_output = True
+            result.setdefault("timings", {})["write_device_restart_h5_seconds"] = _elapsed_since(t0)
+            result["restart_output"] = str(config.output_h5)
         total_seconds = _elapsed_since(cli_t0)
-        result = {
-            "equilibrium_domain": str(runtime.mesh.path),
-            "fieldline_mapping": (
-                str(runtime.fieldline_mapping.path)
-                if runtime.fieldline_mapping is not None
-                else runtime.fieldline_mapping_metadata
-            ),
-            "initialization_backend": "jax-device-runtime",
-            "jax_default_backend": jax.default_backend(),
-            "jax_devices": [str(device) for device in jax.devices()],
-            "mapping_runtime": "jax-bcoo" if runtime.mapping_bcoo is not None else None,
-            "n_points": runtime.mesh.n_points,
-            "n_active": int(runtime.mesh.active_points.size),
-            "state_shape": list(runtime.state.distribution.shape),
-            "timings": {**runtime.timings, "cli_total_seconds": total_seconds},
-        }
-        if args.write or args.output is not None:
-            raise ValueError("--device-runtime keeps state on device; use the host path for HDF5 diagnostics")
+        result.setdefault("timings", {})["cli_total_seconds"] = total_seconds
         if args.json:
             print(json.dumps(result, indent=2, sort_keys=True))
         else:
-            _print_runtime_cli_report(runtime, total_seconds=total_seconds)
+            _print_runtime_cli_report(
+                runtime,
+                total_seconds=total_seconds,
+                output=config.output_h5,
+                wrote_output=wrote_output,
+                loaded_restart=args.restart,
+            )
         return 0
+
+    if args.restart is not None:
+        raise ValueError("--restart is only supported with --device-runtime")
 
     init = initialize(config)
     result = summary(init)

@@ -12,6 +12,26 @@ import numpy as np
 from .types import EquilibriumMesh
 
 
+STATIC_GEOMETRY_FIELD_NAMES = (
+    "dabsBdx",
+    "dabsBdy",
+    "dabsBdz",
+    "normb_R",
+    "normb_Z",
+    "inv_g",
+    "dgyxdy_over_g",
+    "dgyzdy_over_g",
+    "dgyxdz_over_g",
+    "dgyzdx_over_g",
+)
+
+NOT_BUF_ZONE = 0
+BUF_ZONE_BOUNDARY_IN = 1
+BUF_ZONE_BOUNDARY_OUT = 2
+BUF_ZONE_AXIS = 3
+BUF_ZONE_PARCON = 4
+
+
 def read_metadata(h5: h5py.File) -> dict[str, Any]:
     metadata: dict[str, Any] = {}
     if "metadata_json" in h5:
@@ -46,6 +66,98 @@ def active_boundary_mask(active: np.ndarray) -> np.ndarray:
     return active & ~direct_neighbors_active
 
 
+def build_neighbor_indices(included_mask: np.ndarray, point_i: np.ndarray, point_j: np.ndarray) -> np.ndarray:
+    """Return GENEX-style neighbor_indices(-2:2,-2:2,i) with self fallback.
+
+    Indices are 0-based point indices in the compressed Vlasov mesh.
+    """
+    point_lookup = np.full(included_mask.shape, -1, dtype=np.int32)
+    point_lookup[point_i, point_j] = np.arange(point_i.size, dtype=np.int32)
+    neighbors = np.empty((5, 5, point_i.size), dtype=np.int32)
+    nr, nz = included_mask.shape
+    for p, (i, j) in enumerate(zip(point_i, point_j, strict=True)):
+        for oi, di in enumerate(range(-2, 3)):
+            ii = int(i) + di
+            for oj, dj in enumerate(range(-2, 3)):
+                jj = int(j) + dj
+                if 0 <= ii < nr and 0 <= jj < nz:
+                    candidate = int(point_lookup[ii, jj])
+                    neighbors[oi, oj, p] = candidate if candidate >= 0 else p
+                else:
+                    neighbors[oi, oj, p] = p
+    return neighbors
+
+
+def build_buffer_zone(
+    *,
+    active_mask: np.ndarray,
+    included_mask: np.ndarray,
+    point_i: np.ndarray,
+    point_j: np.ndarray,
+    point_r: np.ndarray,
+    point_z: np.ndarray,
+    point_rho: np.ndarray,
+    point_district: np.ndarray,
+    metadata: dict[str, Any],
+    neighbor_indices: np.ndarray,
+) -> np.ndarray:
+    """Build the single-plane GENEX buffer-zone classification.
+
+    This mirrors the non-MPI pieces of ``mesh_5d_s.initialize_buf_zone``:
+    boundary buffer points are grown using the 5x5 RZ stencil, then classified
+    as inner/outer by core district and rho center. Axis and parcon categories
+    are represented by the GENEX integer codes; parcon is left for the mapping
+    target-connectivity pass.
+    """
+    n_points = point_i.size
+    active_points = np.nonzero(active_mask[point_i, point_j])[0]
+    active_point_mask = np.zeros(n_points, dtype=bool)
+    active_point_mask[active_points] = True
+    compute_mask = active_point_mask
+    size_neighbor = 2
+    size_bndry = int(metadata.get("buf_zone_size", size_neighbor))
+    n_iter = max(1, int(np.ceil(size_bndry / size_neighbor)))
+    buf_zone_bndry = np.zeros(n_points, dtype=np.int16)
+    for i_iter in range(1, n_iter + 1):
+        radius = min(size_neighbor, size_bndry - (i_iter - 1) * size_neighbor)
+        if radius <= 0:
+            continue
+        stencil = neighbor_indices[2 - radius : 2 + radius + 1, 2 - radius : 2 + radius + 1, :]
+        for p in active_points:
+            neighbor_idxs = stencil[:, :, p].ravel()
+            if i_iter == 1:
+                if np.any(~compute_mask[neighbor_idxs]):
+                    buf_zone_bndry[p] = i_iter
+            elif buf_zone_bndry[p] == 0 and np.any(buf_zone_bndry[neighbor_idxs] == i_iter - 1):
+                buf_zone_bndry[p] = i_iter
+
+    district_codes = metadata.get("district_codes", {})
+    core_codes = {
+        int(district_codes.get("core", 813)),
+        int(district_codes.get("closed", 814)),
+    }
+    rho_min = float(metadata.get("rho_min", 0.0))
+    rho_max = float(metadata.get("rho_max", 1.0))
+    rho_center = 0.5 * (rho_min + rho_max)
+    axis_r = float(metadata.get("magnetic_axis_r", np.nan))
+    axis_z = float(metadata.get("magnetic_axis_z", 0.0))
+    axis_threshold = float(metadata.get("buf_zone_size_axis", 0.0)) * max(
+        float(metadata.get("dr", 0.0)),
+        float(metadata.get("dz", 0.0)),
+    )
+
+    buf_zone = np.full(n_points, NOT_BUF_ZONE, dtype=np.int16)
+    for p in active_points:
+        if buf_zone_bndry[p] > 0:
+            is_core = int(point_district[p]) in core_codes
+            buf_zone[p] = BUF_ZONE_BOUNDARY_IN if is_core and point_rho[p] <= rho_center else BUF_ZONE_BOUNDARY_OUT
+        elif np.isfinite(axis_r) and axis_threshold > 0.0:
+            dist_to_axis = np.hypot(point_r[p] - axis_r, point_z[p] - axis_z)
+            if dist_to_axis < axis_threshold:
+                buf_zone[p] = BUF_ZONE_AXIS
+    return buf_zone
+
+
 def build_equilibrium_mesh(
     *,
     path: Path,
@@ -62,6 +174,16 @@ def build_equilibrium_mesh(
     active_mask: np.ndarray,
     ghost_mask: np.ndarray,
     metadata: dict[str, Any],
+    dabsBdx: np.ndarray | None = None,
+    dabsBdy: np.ndarray | None = None,
+    dabsBdz: np.ndarray | None = None,
+    normb_R: np.ndarray | None = None,
+    normb_Z: np.ndarray | None = None,
+    inv_g: np.ndarray | None = None,
+    dgyxdy_over_g: np.ndarray | None = None,
+    dgyzdy_over_g: np.ndarray | None = None,
+    dgyxdz_over_g: np.ndarray | None = None,
+    dgyzdx_over_g: np.ndarray | None = None,
 ) -> EquilibriumMesh:
     path = Path(path)
     r = np.asarray(r, dtype=np.float64)
@@ -94,6 +216,21 @@ def build_equilibrium_mesh(
     for name, array in required_fields.items():
         if array is not None and array.shape != active_mask.shape:
             raise ValueError(f"{name} shape must match active_mask")
+    optional_static_fields = {
+        "dabsBdx": dabsBdx,
+        "dabsBdy": dabsBdy,
+        "dabsBdz": dabsBdz,
+        "normb_R": normb_R,
+        "normb_Z": normb_Z,
+        "inv_g": inv_g,
+        "dgyxdy_over_g": dgyxdy_over_g,
+        "dgyzdy_over_g": dgyzdy_over_g,
+        "dgyxdz_over_g": dgyxdz_over_g,
+        "dgyzdx_over_g": dgyzdx_over_g,
+    }
+    for name, array in optional_static_fields.items():
+        if array is not None and np.asarray(array).shape != active_mask.shape:
+            raise ValueError(f"{name} shape must match active_mask")
     if np.any(active_mask & ghost_mask):
         raise ValueError("active and ghost masks overlap")
 
@@ -125,6 +262,34 @@ def build_equilibrium_mesh(
     point_absB = np.asarray(absB[included_mask], dtype=np.float64)
     point_normb_tor_times_r = np.asarray(normb_tor_times_r[included_mask], dtype=np.float64)
     point_curl_normb_y = np.asarray(curl_normb_y[included_mask], dtype=np.float64)
+    point_static_fields = {
+        f"point_{name}": None if values is None else np.asarray(values[included_mask], dtype=np.float64)
+        for name, values in optional_static_fields.items()
+    }
+    neighbor_indices = build_neighbor_indices(included_mask, point_i, point_j)
+    buf_zone = build_buffer_zone(
+        active_mask=active_mask,
+        included_mask=included_mask,
+        point_i=point_i,
+        point_j=point_j,
+        point_r=rr[included_mask].astype(np.float64),
+        point_z=zz[included_mask].astype(np.float64),
+        point_rho=rho[included_mask].astype(np.float64),
+        point_district=point_district,
+        metadata=metadata,
+        neighbor_indices=neighbor_indices,
+    )
+    metadata = {
+        **metadata,
+        "buf_zone_codes": {
+            "not": NOT_BUF_ZONE,
+            "boundary_in": BUF_ZONE_BOUNDARY_IN,
+            "boundary_out": BUF_ZONE_BOUNDARY_OUT,
+            "axis": BUF_ZONE_AXIS,
+            "parcon": BUF_ZONE_PARCON,
+        },
+        "neighbor_stencil": {"radius": 2, "axis_order": "dR,dZ,point", "index_base": 0},
+    }
 
     return EquilibriumMesh(
         path=path,
@@ -154,10 +319,17 @@ def build_equilibrium_mesh(
         spacing_r=uniform_spacing(r, "r"),
         spacing_z=uniform_spacing(z, "z"),
         metadata=metadata,
+        neighbor_indices=neighbor_indices,
+        buf_zone=buf_zone,
+        **point_static_fields,
     )
 
 
 def mesh_from_domain(path: Path, domain: dict[str, Any]) -> EquilibriumMesh:
+    static_kwargs = {
+        name: np.asarray(domain[name], dtype=np.float64) if name in domain else None
+        for name in STATIC_GEOMETRY_FIELD_NAMES
+    }
     return build_equilibrium_mesh(
         path=path,
         r=np.asarray(domain["r"], dtype=np.float64),
@@ -177,12 +349,17 @@ def mesh_from_domain(path: Path, domain: dict[str, Any]) -> EquilibriumMesh:
         active_mask=np.asarray(domain["active_mask"], dtype=bool),
         ghost_mask=np.asarray(domain["ghost_mask"], dtype=bool),
         metadata=dict(domain.get("metadata", {})),
+        **static_kwargs,
     )
 
 
 def load_equilibrium_mesh(path: Path) -> EquilibriumMesh:
     path = Path(path)
     with h5py.File(path, "r") as h5:
+        static_kwargs = {
+            name: np.asarray(h5[name], dtype=np.float64) if name in h5 else None
+            for name in STATIC_GEOMETRY_FIELD_NAMES
+        }
         return build_equilibrium_mesh(
             path=path,
             r=np.asarray(h5["r"], dtype=np.float64),
@@ -202,4 +379,5 @@ def load_equilibrium_mesh(path: Path) -> EquilibriumMesh:
             active_mask=np.asarray(h5["active_mask"], dtype=bool),
             ghost_mask=np.asarray(h5["ghost_mask"], dtype=bool),
             metadata=read_metadata(h5),
+            **static_kwargs,
         )

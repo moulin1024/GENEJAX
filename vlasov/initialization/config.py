@@ -15,6 +15,7 @@ from .types import (
     ProfileConfig,
     SineProfileConfig,
     SpeciesConfig,
+    StaticRhsConfig,
     TimestepConfig,
     VelocityGridConfig,
     VlasovConfig,
@@ -56,6 +57,21 @@ def load_config(path: Path) -> VlasovConfig:
     initial_condition = InitialConditionConfig(**raw.get("initial_condition", {}))
     normalization = NormalizationConfig(**raw.get("normalization", {}))
     timestep = TimestepConfig(**raw.get("timestep", {}))
+    static_rhs_raw = raw.get("static_rhs", raw.get("params_numerical_scheme", {}))
+    static_rhs_values = {
+        key: value
+        for key, value in static_rhs_raw.items()
+        if key in StaticRhsConfig.__dataclass_fields__
+    }
+    gyrokinetic_raw = raw.get("gyrokinetic_system", raw.get("params_gyrokinetic_system", {}))
+    static_rhs_values.update(
+        {
+            key: value
+            for key, value in gyrokinetic_raw.items()
+            if key in StaticRhsConfig.__dataclass_fields__
+        }
+    )
+    static_rhs = StaticRhsConfig(**static_rhs_values)
     fieldline_raw = raw.get("fieldline_mapping", {})
     fieldline_path = Path(fieldline_raw.get("path", "fieldline_mapping.h5"))
     fieldline_allowed = FieldlineMappingConfig.__dataclass_fields__
@@ -113,5 +129,6 @@ def load_config(path: Path) -> VlasovConfig:
         initial_condition=initial_condition,
         normalization=normalization,
         timestep=timestep,
+        static_rhs=static_rhs,
         species=species,
     )

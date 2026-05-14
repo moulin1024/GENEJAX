@@ -94,6 +94,23 @@ class TimestepConfig:
 
 
 @dataclass(frozen=True)
+class StaticRhsConfig:
+    int_order: int = 3
+    hyp_y: float = 0.0
+    hyp_xz: float = 0.0
+    hyp_vp: float = 0.0
+    buf_zone_size: int = 2
+    buf_zone_strength: float = 1.0
+    buf_zone_size_axis: int = 0
+    buf_zone_strength_axis: float = 1.0
+    with_rhs: bool = True
+    with_em_flutter: bool = True
+    with_nlin_polarization: bool = True
+    with_bpar: bool = False
+    flr_model: str = "lwa"
+
+
+@dataclass(frozen=True)
 class EquilibriumSourceConfig:
     path: Path | None = None
     spacing: float | None = None
@@ -112,6 +129,7 @@ class VlasovConfig:
     initial_condition: InitialConditionConfig = field(default_factory=InitialConditionConfig)
     normalization: NormalizationConfig = field(default_factory=NormalizationConfig)
     timestep: TimestepConfig = field(default_factory=TimestepConfig)
+    static_rhs: StaticRhsConfig = field(default_factory=StaticRhsConfig)
     species: tuple[SpeciesConfig, ...] = field(default_factory=lambda: (SpeciesConfig(),))
 
 
@@ -144,6 +162,18 @@ class EquilibriumMesh:
     spacing_r: float
     spacing_z: float
     metadata: dict[str, Any]
+    point_dabsBdx: np.ndarray | None = None
+    point_dabsBdy: np.ndarray | None = None
+    point_dabsBdz: np.ndarray | None = None
+    point_normb_R: np.ndarray | None = None
+    point_normb_Z: np.ndarray | None = None
+    point_inv_g: np.ndarray | None = None
+    point_dgyxdy_over_g: np.ndarray | None = None
+    point_dgyzdy_over_g: np.ndarray | None = None
+    point_dgyxdz_over_g: np.ndarray | None = None
+    point_dgyzdx_over_g: np.ndarray | None = None
+    neighbor_indices: np.ndarray | None = None
+    buf_zone: np.ndarray | None = None
 
     @property
     def n_points(self) -> int:
@@ -246,4 +276,12 @@ class DeviceVlasovInitialization:
     mu: Any = None
     mu_weights: Any = None
     phi: Any = None
+    mapping_positive1: Any = None
+    mapping_positive2: Any = None
+    mapping_negative1: Any = None
+    mapping_negative2: Any = None
+    fieldline_length_positive1: Any = None
+    fieldline_length_positive2: Any = None
+    fieldline_length_negative1: Any = None
+    fieldline_length_negative2: Any = None
     timings: dict[str, float] = field(default_factory=dict)

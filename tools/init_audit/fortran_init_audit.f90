@@ -4,9 +4,10 @@ program fortran_init_audit
 
     integer, parameter :: dp = selected_real_kind(15, 307)
     real(dp), parameter :: pi = acos(-1.0_dp)
-    integer :: n_points, n_phi, n_vp, n_mu, n_species
+    integer :: n_points, n_r, n_z, n_phi, n_vp, n_mu, n_species
     integer :: use_canonical_maxw
     integer :: n_eq_r, n_eq_z
+    integer :: buf_zone_size, buf_zone_size_axis
     integer :: use_deterministic_noise, noise_seed
     real(dp) :: psi_lo, psi_up, absB_max
     real(dp) :: rho_ref, l_ref
@@ -16,7 +17,8 @@ program fortran_init_audit
     real(dp), allocatable :: mass(:), charge(:), temp_scaling(:)
     real(dp), allocatable :: dens_rho_min(:), dens_rho_max(:), dens_amp_min(:), dens_amp_max(:)
     real(dp), allocatable :: temp_rho_min(:), temp_rho_max(:), temp_amp_min(:), temp_amp_max(:)
-    real(dp), allocatable :: point_profile_rho(:), point_is_perturbed(:), point_r(:), point_z(:)
+    real(dp), allocatable :: point_profile_rho(:), point_rho(:), point_district_real(:), point_i_real(:), point_j_real(:)
+    real(dp), allocatable :: point_active(:), point_is_perturbed(:), point_r(:), point_z(:), point_lookup_flat(:)
     real(dp), allocatable :: point_absB(:), point_psi_norm(:), point_normb_tor_times_r(:)
     real(dp), allocatable :: point_curl_normb_y(:)
     real(dp), allocatable :: eq_r(:), eq_z(:), eq_psi(:), eq_psi_r(:), eq_psi_z(:)
@@ -24,17 +26,23 @@ program fortran_init_audit
     real(dp), allocatable :: vp_generated(:), vpw_generated(:), mu_generated(:), muw_generated(:)
     real(dp), allocatable :: psi_norm_generated(:), absB_generated(:), normb_tor_times_r_generated(:)
     real(dp), allocatable :: curl_normb_y_generated(:)
+    real(dp), allocatable :: dabsBdx_generated(:), dabsBdy_generated(:), dabsBdz_generated(:)
+    real(dp), allocatable :: normb_R_generated(:), normb_Z_generated(:), inv_g_generated(:)
+    real(dp), allocatable :: dgyxdy_over_g_generated(:), dgyzdy_over_g_generated(:)
+    real(dp), allocatable :: dgyxdz_over_g_generated(:), dgyzdx_over_g_generated(:)
+    real(dp), allocatable :: neighbor_indices_generated(:,:), buf_zone_generated(:)
     real(dp), allocatable :: density_profile(:,:), temperature_profile(:,:)
     real(dp), allocatable :: canonical_rho(:,:,:,:)
     real(dp), allocatable :: f_before(:,:,:,:,:), f_after(:,:,:,:,:), f_after_perturbation(:,:,:,:,:)
     real(dp), allocatable :: charge_density_before(:,:,:), density_after(:,:,:), density_after_perturbation(:,:,:)
     character(len=512) :: input_dir, output_dir, params_path
     integer :: argc
-    namelist /sizes/ n_points, n_phi, n_vp, n_mu, n_species
+    namelist /sizes/ n_points, n_r, n_z, n_phi, n_vp, n_mu, n_species
     namelist /canonical/ use_canonical_maxw, psi_lo, psi_up, absB_max
     namelist /normalization/ rho_ref, l_ref
     namelist /grid_params/ length_vp, length_mu
     namelist /geometry_params/ n_eq_r, n_eq_z, magnetic_axis_r, axis_btor, poloidal_field_factor
+    namelist /static_rhs/ buf_zone_size, buf_zone_size_axis
     namelist /perturbation/ use_deterministic_noise, noise_level, noise_seed
 
     argc = command_argument_count()
@@ -51,13 +59,15 @@ program fortran_init_audit
     read(10, nml=normalization)
     read(10, nml=grid_params)
     read(10, nml=geometry_params)
+    read(10, nml=static_rhs)
     read(10, nml=perturbation)
     close(10)
 
     allocate(mass(n_species), charge(n_species), temp_scaling(n_species))
     allocate(dens_rho_min(n_species), dens_rho_max(n_species), dens_amp_min(n_species), dens_amp_max(n_species))
     allocate(temp_rho_min(n_species), temp_rho_max(n_species), temp_amp_min(n_species), temp_amp_max(n_species))
-    allocate(point_profile_rho(n_points), point_is_perturbed(n_points), point_r(n_points), point_z(n_points))
+    allocate(point_profile_rho(n_points), point_rho(n_points), point_district_real(n_points), point_i_real(n_points), point_j_real(n_points))
+    allocate(point_active(n_points), point_is_perturbed(n_points), point_r(n_points), point_z(n_points), point_lookup_flat(n_r * n_z))
     allocate(point_absB(n_points), point_psi_norm(n_points), point_normb_tor_times_r(n_points))
     allocate(point_curl_normb_y(n_points))
     allocate(eq_r(n_eq_r), eq_z(n_eq_z), eq_psi(n_eq_r * n_eq_z), eq_psi_r(n_eq_r * n_eq_z), eq_psi_z(n_eq_r * n_eq_z))
@@ -65,6 +75,11 @@ program fortran_init_audit
     allocate(vp_generated(n_vp), vpw_generated(n_vp), mu_generated(n_mu), muw_generated(n_mu))
     allocate(psi_norm_generated(n_points), absB_generated(n_points), normb_tor_times_r_generated(n_points))
     allocate(curl_normb_y_generated(n_points))
+    allocate(dabsBdx_generated(n_points), dabsBdy_generated(n_points), dabsBdz_generated(n_points))
+    allocate(normb_R_generated(n_points), normb_Z_generated(n_points), inv_g_generated(n_points))
+    allocate(dgyxdy_over_g_generated(n_points), dgyzdy_over_g_generated(n_points))
+    allocate(dgyxdz_over_g_generated(n_points), dgyzdx_over_g_generated(n_points))
+    allocate(neighbor_indices_generated(25, n_points), buf_zone_generated(n_points))
     allocate(density_profile(n_species, n_points), temperature_profile(n_species, n_points))
     allocate(canonical_rho(n_species, n_points, n_vp, n_mu))
     allocate(f_before(n_species, n_phi, n_points, n_vp, n_mu))
@@ -86,6 +101,12 @@ program fortran_init_audit
     call read_vector(trim(input_dir)//"/temp_amp_min.bin", temp_amp_min)
     call read_vector(trim(input_dir)//"/temp_amp_max.bin", temp_amp_max)
     call read_vector(trim(input_dir)//"/point_profile_rho.bin", point_profile_rho)
+    call read_vector(trim(input_dir)//"/point_rho.bin", point_rho)
+    call read_vector(trim(input_dir)//"/point_district.bin", point_district_real)
+    call read_vector(trim(input_dir)//"/point_i.bin", point_i_real)
+    call read_vector(trim(input_dir)//"/point_j.bin", point_j_real)
+    call read_vector(trim(input_dir)//"/point_active.bin", point_active)
+    call read_vector(trim(input_dir)//"/point_lookup_flat.bin", point_lookup_flat)
     call read_vector(trim(input_dir)//"/point_is_perturbed.bin", point_is_perturbed)
     call read_vector(trim(input_dir)//"/point_r.bin", point_r)
     call read_vector(trim(input_dir)//"/point_z.bin", point_z)
@@ -103,6 +124,8 @@ program fortran_init_audit
 
     call compute_velocity_grids()
     call compute_geometry()
+    call compute_neighbor_indices()
+    call compute_buffer_zone()
     call compute_profiles()
     call compute_canonical_rho()
     call compute_distribution_before_qn()
@@ -119,6 +142,18 @@ program fortran_init_audit
     call write_vector(trim(output_dir)//"/absB_generated.bin", absB_generated)
     call write_vector(trim(output_dir)//"/normb_tor_times_r_generated.bin", normb_tor_times_r_generated)
     call write_vector(trim(output_dir)//"/curl_normb_y_generated.bin", curl_normb_y_generated)
+    call write_vector(trim(output_dir)//"/dabsBdx_generated.bin", dabsBdx_generated)
+    call write_vector(trim(output_dir)//"/dabsBdy_generated.bin", dabsBdy_generated)
+    call write_vector(trim(output_dir)//"/dabsBdz_generated.bin", dabsBdz_generated)
+    call write_vector(trim(output_dir)//"/normb_R_generated.bin", normb_R_generated)
+    call write_vector(trim(output_dir)//"/normb_Z_generated.bin", normb_Z_generated)
+    call write_vector(trim(output_dir)//"/inv_g_generated.bin", inv_g_generated)
+    call write_vector(trim(output_dir)//"/dgyxdy_over_g_generated.bin", dgyxdy_over_g_generated)
+    call write_vector(trim(output_dir)//"/dgyzdy_over_g_generated.bin", dgyzdy_over_g_generated)
+    call write_vector(trim(output_dir)//"/dgyxdz_over_g_generated.bin", dgyxdz_over_g_generated)
+    call write_vector(trim(output_dir)//"/dgyzdx_over_g_generated.bin", dgyzdx_over_g_generated)
+    call write_array_2(trim(output_dir)//"/neighbor_indices_generated.bin", neighbor_indices_generated)
+    call write_vector(trim(output_dir)//"/buf_zone_generated.bin", buf_zone_generated)
     call write_array_2(trim(output_dir)//"/density_profile.bin", density_profile)
     call write_array_2(trim(output_dir)//"/temperature_profile.bin", temperature_profile)
     call write_array_4(trim(output_dir)//"/canonical_rho.bin", canonical_rho)
@@ -245,7 +280,7 @@ contains
 
     subroutine compute_geometry()
         integer :: p
-        real(dp) :: psi_norm_fac, br, bz, btor, abs_b, curl
+        real(dp) :: psi_norm_fac, br, bz, btor, abs_b
         call compute_psi_derivatives()
         psi_norm_fac = 2.0_dp * pi * magnetic_axis_r * magnetic_axis_r * axis_btor
         do p = 1, n_points
@@ -253,9 +288,76 @@ contains
             call cyl_field(point_r(p), point_z(p), br, bz, btor, abs_b)
             absB_generated(p) = abs_b
             normb_tor_times_r_generated(p) = btor / max(abs_b, 1.0e-300_dp) * max(point_r(p), 1.0e-12_dp)
-            call curl_normb_y_at(point_r(p), point_z(p), curl)
-            curl_normb_y_generated(p) = curl
+            call metric_fields_at(point_r(p), point_z(p), curl_normb_y_generated(p), dabsBdx_generated(p), &
+                                  dabsBdy_generated(p), dabsBdz_generated(p), normb_R_generated(p), &
+                                  normb_Z_generated(p), inv_g_generated(p), dgyxdy_over_g_generated(p), &
+                                  dgyzdy_over_g_generated(p), dgyxdz_over_g_generated(p), dgyzdx_over_g_generated(p))
         end do
+    end subroutine
+
+    subroutine compute_neighbor_indices()
+        integer :: p, oi, oj, di, dj, ii, jj, idx, pos
+        do p = 1, n_points
+            pos = 0
+            do oi = 1, 5
+                di = oi - 3
+                ii = nint(point_i_real(p)) + di
+                do oj = 1, 5
+                    dj = oj - 3
+                    jj = nint(point_j_real(p)) + dj
+                    pos = pos + 1
+                    if (ii >= 0 .and. ii < n_r .and. jj >= 0 .and. jj < n_z) then
+                        idx = int(point_lookup_flat(ii * n_z + jj + 1))
+                        if (idx >= 0) then
+                            neighbor_indices_generated(pos,p) = real(idx, dp)
+                        else
+                            neighbor_indices_generated(pos,p) = real(p - 1, dp)
+                        end if
+                    else
+                        neighbor_indices_generated(pos,p) = real(p - 1, dp)
+                    end if
+                end do
+            end do
+        end do
+    end subroutine
+
+    subroutine compute_buffer_zone()
+        integer, parameter :: not_buf_zone = 0, buf_zone_boundary_in = 1, buf_zone_boundary_out = 2
+        integer :: p, q, pos, i_iter, n_iter
+        logical :: has_non_compute
+        real(dp), allocatable :: boundary_iter(:)
+        buf_zone_generated = real(not_buf_zone, dp)
+        if (buf_zone_size <= 0) return
+        allocate(boundary_iter(n_points))
+        boundary_iter = 0.0_dp
+        n_iter = ceiling(real(buf_zone_size, dp) / 2.0_dp)
+        do i_iter = 1, n_iter
+            do p = 1, n_points
+                if (point_active(p) == 0.0_dp) cycle
+                if (i_iter > 1 .and. boundary_iter(p) /= 0.0_dp) cycle
+                has_non_compute = .false.
+                do pos = 1, 25
+                    q = nint(neighbor_indices_generated(pos,p)) + 1
+                    if (q >= 1 .and. q <= n_points) then
+                        if (i_iter == 1) then
+                            if (point_active(q) == 0.0_dp) has_non_compute = .true.
+                        else
+                            if (boundary_iter(q) == real(i_iter - 1, dp)) has_non_compute = .true.
+                        end if
+                    end if
+                end do
+                if (has_non_compute) boundary_iter(p) = real(i_iter, dp)
+            end do
+        end do
+        do p = 1, n_points
+            if (boundary_iter(p) == 0.0_dp) cycle
+            if ((nint(point_district_real(p)) == 813 .or. nint(point_district_real(p)) == 814) .and. point_rho(p) <= 0.5_dp) then
+                buf_zone_generated(p) = real(buf_zone_boundary_in, dp)
+            else
+                buf_zone_generated(p) = real(buf_zone_boundary_out, dp)
+            end if
+        end do
+        deallocate(boundary_iter)
     end subroutine
 
     subroutine compute_psi_derivatives()
@@ -363,19 +465,30 @@ contains
         ds_dphi = r * abs_b / abs(safe_btor)
     end subroutine
 
-    subroutine curl_normb_y_at(r, z, curl)
+    subroutine metric_fields_at(r, z, curl, dabsBdx, dabsBdy, dabsBdz, normb_R, normb_Z, inv_g, &
+                                dgyxdy_over_g, dgyzdy_over_g, dgyxdz_over_g, dgyzdx_over_g)
         real(dp), intent(in) :: r, z
-        real(dp), intent(out) :: curl
+        real(dp), intent(out) :: curl, dabsBdx, dabsBdy, dabsBdz, normb_R, normb_Z, inv_g
+        real(dp), intent(out) :: dgyxdy_over_g, dgyzdy_over_g, dgyxdz_over_g, dgyzdx_over_g
         real(dp), parameter :: h = 1.0e-5_dp
         real(dp), parameter :: delta_phi = 2.0_dp * pi * 1.0e-6_dp
-        real(dp) :: bx, by, bz_cart, g, normb_r, normb_z
+        real(dp) :: bx, by, bz_cart, g, nrb, nzb, br_tmp, bz_tmp, btor_tmp, abs_b_p, abs_b_m
         real(dp) :: bxp, byp, bzp, bxm, bym, bzm
         real(dp) :: dgyzdx, dgyxdz, dgyzdy, dgyxdy
         real(dp) :: rp, zp, dsp, rm, zm, dsm, xcp, ycp, xcm, ycm, denom
         call norm_cart(r, 0.0_dp, z, bx, by, bz_cart)
-        normb_r = bx
-        normb_z = bz_cart
+        nrb = bx
+        nzb = bz_cart
         g = abs(by)
+        inv_g = 1.0_dp / max(g, 1.0e-300_dp)
+        normb_R = nrb
+        normb_Z = nzb
+        call cyl_field(r + h, z, br_tmp, bz_tmp, btor_tmp, abs_b_p)
+        call cyl_field(r - h, z, br_tmp, bz_tmp, btor_tmp, abs_b_m)
+        dabsBdx = (abs_b_p - abs_b_m) / (2.0_dp * h)
+        call cyl_field(r, z + h, br_tmp, bz_tmp, btor_tmp, abs_b_p)
+        call cyl_field(r, z - h, br_tmp, bz_tmp, btor_tmp, abs_b_m)
+        dabsBdz = (abs_b_p - abs_b_m) / (2.0_dp * h)
         call norm_cart(r + h, 0.0_dp, z, bxp, byp, bzp)
         call norm_cart(r - h, 0.0_dp, z, bxm, bym, bzm)
         dgyzdx = (bzp - bzm) / (2.0_dp * h)
@@ -389,11 +502,18 @@ contains
         xcm = rm * cos(-delta_phi)
         ycm = rm * sin(-delta_phi)
         denom = max(dsp + dsm, 1.0e-300_dp)
+        call cyl_field(rp, zp, br_tmp, bz_tmp, btor_tmp, abs_b_p)
+        call cyl_field(rm, zm, br_tmp, bz_tmp, btor_tmp, abs_b_m)
+        dabsBdy = (abs_b_p - abs_b_m) / denom
         call norm_cart(xcp, ycp, zp, bxp, byp, bzp)
         call norm_cart(xcm, ycm, zm, bxm, bym, bzm)
         dgyzdy = (bzp - bzm) / denom
         dgyxdy = (bxp - bxm) / denom
-        curl = (dgyzdy * normb_r - dgyxdy * normb_z + dgyxdz - dgyzdx) / max(g, 1.0e-300_dp)
+        dgyxdy_over_g = dgyxdy * inv_g
+        dgyzdy_over_g = dgyzdy * inv_g
+        dgyxdz_over_g = dgyxdz * inv_g
+        dgyzdx_over_g = dgyzdx * inv_g
+        curl = (dgyzdy * nrb - dgyxdy * nzb + dgyxdz - dgyzdx) * inv_g
     end subroutine
 
     pure real(dp) function sine_value(rho, rho_min, rho_max, amp_min, amp_max)

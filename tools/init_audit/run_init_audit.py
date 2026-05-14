@@ -60,6 +60,14 @@ def export_inputs(config_path: Path, input_dir: Path) -> dict[str, Any]:
             ghost_layers=int(config.equilibrium_source.ghost_layers),
             require_vessel=bool(config.equilibrium_source.require_vessel),
         )
+        domain = {
+            **domain,
+            "metadata": {
+                **dict(domain.get("metadata", {})),
+                "buf_zone_size": int(config.static_rhs.buf_zone_size),
+                "buf_zone_size_axis": int(config.static_rhs.buf_zone_size_axis),
+            },
+        }
         mesh = mesh_from_domain(config.equilibrium_source.path, domain)
     else:
         mesh = load_equilibrium_mesh(config.equilibrium_domain)
@@ -80,6 +88,8 @@ def export_inputs(config_path: Path, input_dir: Path) -> dict[str, Any]:
             [
                 "&sizes",
                 f"  n_points = {mesh.n_points},",
+                f"  n_r = {mesh.r.size},",
+                f"  n_z = {mesh.z.size},",
                 f"  n_phi = {phi.phi.size},",
                 f"  n_vp = {velocity.vp.size},",
                 f"  n_mu = {velocity.mu.size},",
@@ -105,6 +115,10 @@ def export_inputs(config_path: Path, input_dir: Path) -> dict[str, Any]:
                 f"  magnetic_axis_r = {equilibrium.magnetic_axis_r:.17e},",
                 f"  axis_btor = {equilibrium.axis_btor:.17e},",
                 f"  poloidal_field_factor = {equilibrium.poloidal_field_factor:.17e}",
+                "/",
+                "&static_rhs",
+                f"  buf_zone_size = {int(config.static_rhs.buf_zone_size)},",
+                f"  buf_zone_size_axis = {int(config.static_rhs.buf_zone_size_axis)}",
                 "/",
                 "&perturbation",
                 f"  use_deterministic_noise = {1 if config.initial_condition.initial_perturbation == 'deterministic_noise' else 0},",
@@ -133,6 +147,11 @@ def export_inputs(config_path: Path, input_dir: Path) -> dict[str, Any]:
         "temp_amp_min": temp_amp_min,
         "temp_amp_max": temp_amp_max,
         "point_profile_rho": mesh.point_profile_rho,
+        "point_rho": mesh.point_rho,
+        "point_district": mesh.point_district.astype(np.float64),
+        "point_i": mesh.point_i.astype(np.float64),
+        "point_j": mesh.point_j.astype(np.float64),
+        "point_active": np.isin(np.arange(mesh.n_points, dtype=np.int64), mesh.active_points).astype(np.float64),
         "point_is_perturbed": np.isin(np.arange(mesh.n_points, dtype=np.int64), mesh.inner_points).astype(np.float64),
         "point_r": mesh.point_r,
         "point_z": mesh.point_z,
@@ -148,6 +167,9 @@ def export_inputs(config_path: Path, input_dir: Path) -> dict[str, Any]:
         "mu": velocity.mu,
         "mu_weights": velocity.mu_weights,
     }
+    lookup = np.full(mesh.included_mask.shape, -1.0, dtype=np.float64)
+    lookup[mesh.point_i, mesh.point_j] = np.arange(mesh.n_points, dtype=np.float64)
+    arrays["point_lookup_flat"] = lookup.ravel(order="C")
     for name, values in arrays.items():
         write_vec(input_dir / f"{name}.bin", values)
 
@@ -225,6 +247,18 @@ def python_checkpoints(context: dict[str, Any]) -> dict[str, np.ndarray]:
         "absB_generated": mesh.point_absB,
         "normb_tor_times_r_generated": mesh.point_normb_tor_times_r,
         "curl_normb_y_generated": mesh.point_curl_normb_y,
+        "dabsBdx_generated": mesh.point_dabsBdx,
+        "dabsBdy_generated": mesh.point_dabsBdy,
+        "dabsBdz_generated": mesh.point_dabsBdz,
+        "normb_R_generated": mesh.point_normb_R,
+        "normb_Z_generated": mesh.point_normb_Z,
+        "inv_g_generated": mesh.point_inv_g,
+        "dgyxdy_over_g_generated": mesh.point_dgyxdy_over_g,
+        "dgyzdy_over_g_generated": mesh.point_dgyzdy_over_g,
+        "dgyxdz_over_g_generated": mesh.point_dgyxdz_over_g,
+        "dgyzdx_over_g_generated": mesh.point_dgyzdx_over_g,
+        "neighbor_indices_generated": mesh.neighbor_indices.reshape(25, mesh.n_points, order="C").astype(np.float64),
+        "buf_zone_generated": mesh.buf_zone.astype(np.float64),
         "density_profile": density_profile,
         "temperature_profile": temperature_profile,
         "canonical_rho": canonical_rho,
