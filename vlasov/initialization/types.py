@@ -213,3 +213,36 @@ class VlasovInitialization:
     timestep: RK4Timestep
     canonical_rho: np.ndarray | None = None
     timings: dict[str, float] = field(default_factory=dict)
+
+
+@dataclass
+class DeviceStateVector:
+    distribution: Any
+    density: Any
+    temperature: Any
+    electrostatic_potential: Any
+    parallel_vector_potential: Any
+
+
+@dataclass(frozen=True)
+class DeviceVlasovInitialization:
+    config: VlasovConfig
+    mesh: EquilibriumMesh
+    fieldline_mapping: FieldlineMapping | None
+    mapping_bcoo: Any
+    velocity_grid: VelocityGrid
+    phi_grid: PhiGrid
+    profiles: tuple[Profile, ...]
+    operators: OperatorBundle
+    state: DeviceStateVector
+    canonical_rho: Any = None
+    active_points: Any = None
+    boundary_points: Any = None
+    ghost_points: Any = None
+    inner_points: Any = None
+    vp: Any = None
+    vp_weights: Any = None
+    mu: Any = None
+    mu_weights: Any = None
+    phi: Any = None
+    timings: dict[str, float] = field(default_factory=dict)

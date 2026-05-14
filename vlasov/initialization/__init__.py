@@ -4,6 +4,8 @@ from .config import load_config
 from .mesh import load_equilibrium_mesh
 from .output import summary, write_initialization_h5
 from .types import (
+    DeviceStateVector,
+    DeviceVlasovInitialization,
     EquilibriumMesh,
     OperatorBundle,
     PhiGrid,
@@ -28,15 +30,17 @@ from .fieldline import (
 
 
 def __getattr__(name: str):
-    if name in {"initialize", "main"}:
-        from .core import initialize, main
+    if name in {"initialize", "initialize_runtime_jax", "main"}:
+        from .core import initialize, initialize_runtime_jax, main
 
-        return {"initialize": initialize, "main": main}[name]
+        return {"initialize": initialize, "initialize_runtime_jax": initialize_runtime_jax, "main": main}[name]
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 __all__ = [
     "EquilibriumMesh",
+    "DeviceStateVector",
+    "DeviceVlasovInitialization",
     "FieldlineMapping",
     "FieldlineMappingConfig",
     "OperatorBundle",
@@ -53,6 +57,7 @@ __all__ = [
     "VlasovConfig",
     "VlasovInitialization",
     "initialize",
+    "initialize_runtime_jax",
     "load_config",
     "load_equilibrium_mesh",
     "load_fieldline_mapping",

@@ -19,7 +19,9 @@ import time
 from pathlib import Path
 
 import jax
+import jax.numpy as jnp
 import numpy as np
+from jax.experimental import sparse as jsparse
 
 from equilibria.domain import build_equilibrium_domain
 from equilibria.fieldline_mapping import (
@@ -33,13 +35,18 @@ from equilibria.fieldline_mapping import (
 from .config import load_config
 from .fieldline import FieldlineMapping, load_fieldline_mapping, validate_fieldline_mapping
 from .grids import build_phi_grid, build_velocity_grid
-from .jax_backend import build_state_vector_jax, canonical_rho_all_species_jax
+from .jax_backend import (
+    build_state_vector_device_jax,
+    build_state_vector_jax,
+    canonical_rho_all_species_device_jax,
+    canonical_rho_all_species_jax,
+)
 from .mesh import load_equilibrium_mesh, mesh_from_domain
 from .operators import build_operators
 from .output import summary, write_initialization_h5
 from .profiles import build_profile
 from .state import initialize_rk4
-from .types import VlasovConfig, VlasovInitialization
+from .types import DeviceVlasovInitialization, VlasovConfig, VlasovInitialization
 
 
 def _format_seconds(value: float) -> str:
@@ -60,6 +67,26 @@ def _print_cli_report(init: VlasovInitialization, *, output: Path | None, wrote_
     else:
         print("  HDF5 diagnostic: disabled")
     print(f"  total time: {_format_seconds(total_seconds)}")
+
+
+def _print_runtime_cli_report(init: DeviceVlasovInitialization, *, total_seconds: float) -> None:
+    devices = ", ".join(str(device) for device in jax.devices())
+    print("Vlasov device-runtime initialization")
+    print(f"  JAX backend: {jax.default_backend()}")
+    print(f"  JAX devices: {devices}")
+    print(f"  equilibrium: {init.mesh.path}")
+    print(f"  mapping: {init.fieldline_mapping.path if init.fieldline_mapping is not None else 'none'}")
+    print(f"  mapping runtime: {'JAX BCOO' if init.mapping_bcoo is not None else 'none'}")
+    print(f"  points: {init.mesh.n_points} total, {init.mesh.active_points.size} active")
+    print(f"  state shape: {tuple(init.state.distribution.shape)}")
+    print("  HDF5 diagnostic: disabled")
+    print(f"  total time: {_format_seconds(total_seconds)}")
+
+
+def _scipy_to_bcoo(matrix) -> jsparse.BCOO:
+    coo = matrix.tocoo()
+    indices = jnp.column_stack((jnp.asarray(coo.row, dtype=jnp.int32), jnp.asarray(coo.col, dtype=jnp.int32)))
+    return jsparse.BCOO((jnp.asarray(coo.data, dtype=jnp.float64), indices), shape=matrix.shape)
 
 
 def _domain_grid_from_domain(domain: dict) -> DomainGrid:
@@ -243,6 +270,103 @@ def initialize(config: VlasovConfig) -> VlasovInitialization:
     )
 
 
+def initialize_runtime_jax(config: VlasovConfig) -> DeviceVlasovInitialization:
+    """Initialize Vlasov data for direct JAX runtime consumption.
+
+    This path intentionally keeps the expensive state arrays on the active JAX
+    device. It is not the audit/export path; HDF5 and NumPy materialization
+    should remain explicit diagnostics.
+    """
+    timings: dict[str, float] = {}
+    total_t0 = time.perf_counter()
+    mesh, fieldline_mapping = _load_mesh_and_mapping(config, timings)
+    if fieldline_mapping is not None:
+        t0 = time.perf_counter()
+        validate_fieldline_mapping(fieldline_mapping, n_active=mesh.active_points.size)
+        timings["validate_fieldline_mapping_seconds"] = _elapsed_since(t0)
+
+    t0 = time.perf_counter()
+    velocity_grid = build_velocity_grid(config.velocity)
+    timings["build_velocity_grid_seconds"] = _elapsed_since(t0)
+    t0 = time.perf_counter()
+    phi_grid = build_phi_grid(config.phi)
+    timings["build_phi_grid_seconds"] = _elapsed_since(t0)
+    t0 = time.perf_counter()
+    profiles = tuple(build_profile(mesh, sp.profile) for sp in config.species)
+    timings["build_profiles_seconds"] = _elapsed_since(t0)
+    t0 = time.perf_counter()
+    operators = build_operators(fieldline_mapping)
+    timings["build_operators_seconds"] = _elapsed_since(t0)
+
+    t0 = time.perf_counter()
+    canonical_rho = canonical_rho_all_species_device_jax(
+        mesh,
+        velocity_grid,
+        config.species,
+        config.normalization,
+        config.initial_condition.use_canonical_maxw,
+    )
+    if canonical_rho is not None:
+        canonical_rho.block_until_ready()
+    timings["canonical_rho_seconds"] = _elapsed_since(t0)
+
+    t0 = time.perf_counter()
+    state = build_state_vector_device_jax(
+        mesh,
+        phi_grid,
+        velocity_grid,
+        config.species,
+        profiles,
+        config.initial_condition,
+        config.normalization,
+    )
+    state.distribution.block_until_ready()
+    timings["build_state_vector_seconds"] = _elapsed_since(t0)
+
+    t0 = time.perf_counter()
+    mapping_bcoo = _scipy_to_bcoo(fieldline_mapping.matrix.tocsr()) if fieldline_mapping is not None else None
+    if mapping_bcoo is not None:
+        mapping_bcoo.data.block_until_ready()
+    timings["mapping_to_bcoo_seconds"] = _elapsed_since(t0)
+
+    t0 = time.perf_counter()
+    active_points = jnp.asarray(mesh.active_points, dtype=jnp.int32)
+    boundary_points = jnp.asarray(mesh.boundary_points, dtype=jnp.int32)
+    ghost_points = jnp.asarray(mesh.ghost_points, dtype=jnp.int32)
+    inner_points = jnp.asarray(mesh.inner_points, dtype=jnp.int32)
+    vp = jnp.asarray(velocity_grid.vp, dtype=jnp.float64)
+    vp_weights = jnp.asarray(velocity_grid.vp_weights, dtype=jnp.float64)
+    mu = jnp.asarray(velocity_grid.mu, dtype=jnp.float64)
+    mu_weights = jnp.asarray(velocity_grid.mu_weights, dtype=jnp.float64)
+    phi = jnp.asarray(phi_grid.phi, dtype=jnp.float64)
+    jax.block_until_ready((active_points, boundary_points, ghost_points, inner_points, vp, vp_weights, mu, mu_weights, phi))
+    timings["runtime_arrays_to_device_seconds"] = _elapsed_since(t0)
+    timings["initialize_runtime_total_seconds"] = _elapsed_since(total_t0)
+
+    return DeviceVlasovInitialization(
+        config=config,
+        mesh=mesh,
+        fieldline_mapping=fieldline_mapping,
+        mapping_bcoo=mapping_bcoo,
+        velocity_grid=velocity_grid,
+        phi_grid=phi_grid,
+        profiles=profiles,
+        operators=operators,
+        state=state,
+        canonical_rho=canonical_rho,
+        active_points=active_points,
+        boundary_points=boundary_points,
+        ghost_points=ghost_points,
+        inner_points=inner_points,
+        vp=vp,
+        vp_weights=vp_weights,
+        mu=mu,
+        mu_weights=mu_weights,
+        phi=phi,
+        timings=timings,
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=Path("vlasov/config.example.json"))
@@ -250,6 +374,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--write", action="store_true", help="Write diagnostic initialization HDF5.")
     parser.add_argument("--no-write", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--json", action="store_true", help="Print the full machine-readable initialization summary.")
+    parser.add_argument("--device-runtime", action="store_true", help="Build device-resident JAX runtime initialization.")
     args = parser.parse_args(argv)
 
     config = load_config(args.config)
@@ -268,6 +393,29 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     cli_t0 = time.perf_counter()
+    if args.device_runtime:
+        runtime = initialize_runtime_jax(config)
+        total_seconds = _elapsed_since(cli_t0)
+        result = {
+            "equilibrium_domain": str(runtime.mesh.path),
+            "fieldline_mapping": str(runtime.fieldline_mapping.path) if runtime.fieldline_mapping is not None else None,
+            "initialization_backend": "jax-device-runtime",
+            "jax_default_backend": jax.default_backend(),
+            "jax_devices": [str(device) for device in jax.devices()],
+            "mapping_runtime": "jax-bcoo" if runtime.mapping_bcoo is not None else None,
+            "n_points": runtime.mesh.n_points,
+            "n_active": int(runtime.mesh.active_points.size),
+            "state_shape": list(runtime.state.distribution.shape),
+            "timings": {**runtime.timings, "cli_total_seconds": total_seconds},
+        }
+        if args.write or args.output is not None:
+            raise ValueError("--device-runtime keeps state on device; use the host path for HDF5 diagnostics")
+        if args.json:
+            print(json.dumps(result, indent=2, sort_keys=True))
+        else:
+            _print_runtime_cli_report(runtime, total_seconds=total_seconds)
+        return 0
+
     init = initialize(config)
     result = summary(init)
     wrote_output = False

@@ -2,6 +2,8 @@
 
 from .initialization import (
     EquilibriumMesh,
+    DeviceStateVector,
+    DeviceVlasovInitialization,
     FieldlineMapping,
     FieldlineMappingConfig,
     OperatorBundle,
@@ -26,15 +28,17 @@ from .initialization import (
 
 
 def __getattr__(name: str):
-    if name == "initialize":
-        from .initialization import initialize
+    if name in {"initialize", "initialize_runtime_jax"}:
+        from .initialization import initialize, initialize_runtime_jax
 
-        return initialize
+        return {"initialize": initialize, "initialize_runtime_jax": initialize_runtime_jax}[name]
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 __all__ = [
     "EquilibriumMesh",
+    "DeviceStateVector",
+    "DeviceVlasovInitialization",
     "FieldlineMapping",
     "FieldlineMappingConfig",
     "OperatorBundle",
@@ -50,6 +54,7 @@ __all__ = [
     "VlasovConfig",
     "VlasovInitialization",
     "initialize",
+    "initialize_runtime_jax",
     "load_config",
     "load_equilibrium_mesh",
     "load_fieldline_mapping",

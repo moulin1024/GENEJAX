@@ -8,6 +8,7 @@ import numpy as np
 
 from .types import (
     EquilibriumMesh,
+    DeviceStateVector,
     InitialConditionConfig,
     NormalizationConfig,
     PhiGrid,
@@ -80,6 +81,18 @@ def canonical_rho_all_species_jax(
         _canonical_rho_all_species_device(mesh, velocity_grid, species, normalization),
         dtype=np.float64,
     )
+
+
+def canonical_rho_all_species_device_jax(
+    mesh: EquilibriumMesh,
+    velocity_grid: VelocityGrid,
+    species: tuple[SpeciesConfig, ...],
+    normalization: NormalizationConfig,
+    use_canonical_maxw: bool,
+) -> jax.Array | None:
+    if not use_canonical_maxw:
+        return None
+    return _canonical_rho_all_species_device(mesh, velocity_grid, species, normalization)
 
 
 def _canonical_rho_all_species_device(
@@ -164,7 +177,7 @@ def _deterministic_noise_factors_device(shape: tuple[int, int, int, int, int], i
     return jnp.where(mask[None, None, :, None, None], 1.0 + float(noise_level) * random_unit, 1.0)
 
 
-def build_state_vector_jax(
+def build_state_vector_device_jax(
     mesh: EquilibriumMesh,
     phi_grid: PhiGrid,
     velocity_grid: VelocityGrid,
@@ -222,11 +235,46 @@ def build_state_vector_jax(
     density = jnp.sum(distribution * area[:, None, :, :, :], axis=(3, 4))
     temperature = jnp.broadcast_to(base_temperature[:, None, :], (n_species, n_phi, n_points))
 
-    distribution_np, density_np, temperature_np = jax.device_get((distribution, density, temperature))
+    return DeviceStateVector(
+        distribution=distribution,
+        density=density,
+        temperature=temperature,
+        electrostatic_potential=jnp.zeros((n_phi, n_points), dtype=jnp.float64),
+        parallel_vector_potential=jnp.zeros((n_phi, n_points), dtype=jnp.float64),
+    )
+
+
+def build_state_vector_jax(
+    mesh: EquilibriumMesh,
+    phi_grid: PhiGrid,
+    velocity_grid: VelocityGrid,
+    species: tuple[SpeciesConfig, ...],
+    profiles: tuple[Profile, ...],
+    initial_condition: InitialConditionConfig,
+    normalization: NormalizationConfig,
+) -> StateVector:
+    state_device = build_state_vector_device_jax(
+        mesh,
+        phi_grid,
+        velocity_grid,
+        species,
+        profiles,
+        initial_condition,
+        normalization,
+    )
+    distribution_np, density_np, temperature_np, electrostatic_np, parallel_np = jax.device_get(
+        (
+            state_device.distribution,
+            state_device.density,
+            state_device.temperature,
+            state_device.electrostatic_potential,
+            state_device.parallel_vector_potential,
+        )
+    )
     return StateVector(
         distribution=np.asarray(distribution_np, dtype=np.float64),
         density=np.asarray(density_np, dtype=np.float64),
         temperature=np.asarray(temperature_np, dtype=np.float64),
-        electrostatic_potential=np.zeros((n_phi, n_points), dtype=np.float64),
-        parallel_vector_potential=np.zeros((n_phi, n_points), dtype=np.float64),
+        electrostatic_potential=np.asarray(electrostatic_np, dtype=np.float64),
+        parallel_vector_potential=np.asarray(parallel_np, dtype=np.float64),
     )
