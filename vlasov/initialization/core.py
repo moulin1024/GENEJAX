@@ -29,7 +29,8 @@ from equilibria.fieldline_mapping import (
     build_lagrange_mapping,
     interpolation_order_from_mapping_order,
     load_equilibrium_field,
-    trace_rk4,
+    trace_rk4_device,
+    trace_result_to_host,
 )
 
 from .config import load_config
@@ -128,13 +129,14 @@ def _build_fieldline_mapping_from_equilibrium(
     )
     timings["load_equilibrium_field_seconds"] = _elapsed_since(t0)
     t0 = time.perf_counter()
-    trace = trace_rk4(
+    trace = trace_rk4_device(
         domain_grid,
         field,
         dphi=float(dphi),
         n_steps=int(config.fieldline_mapping.steps),
         field_interpolation_order=int(config.fieldline_mapping.field_interpolation_order),
     )
+    trace.target_r.block_until_ready()
     timings["fieldline_trace_rk4_seconds"] = _elapsed_since(t0)
     interpolation_order = config.fieldline_mapping.interpolation_order
     if interpolation_order is None:
@@ -146,6 +148,7 @@ def _build_fieldline_mapping_from_equilibrium(
         interpolation_order=int(interpolation_order),
         matrix_build_backend=config.fieldline_mapping.matrix_build_backend,
     )
+    trace_host = trace_result_to_host(trace)
     timings["fieldline_mapping_matrix_seconds"] = _elapsed_since(t0)
     metadata = {
         "source_equilibrium": str(source.path),
@@ -165,18 +168,18 @@ def _build_fieldline_mapping_from_equilibrium(
         "empty_rows": int(np.count_nonzero(np.diff(matrix.indptr) == 0)),
         "row_sum_min": float(np.asarray(matrix.sum(axis=1)).min()),
         "row_sum_max": float(np.asarray(matrix.sum(axis=1)).max()),
-        "arclength_min": float(np.min(trace.arclength)),
-        "arclength_max": float(np.max(trace.arclength)),
-        "displacement_min": float(np.min(np.hypot(trace.target_r - trace.source_r, trace.target_z - trace.source_z))),
-        "displacement_max": float(np.max(np.hypot(trace.target_r - trace.source_r, trace.target_z - trace.source_z))),
+        "arclength_min": float(np.min(trace_host.arclength)),
+        "arclength_max": float(np.max(trace_host.arclength)),
+        "displacement_min": float(np.min(np.hypot(trace_host.target_r - trace_host.source_r, trace_host.target_z - trace_host.source_z))),
+        "displacement_max": float(np.max(np.hypot(trace_host.target_r - trace_host.source_r, trace_host.target_z - trace_host.source_z))),
     }
     return FieldlineMapping(
         path=Path("<in-memory-fieldline-mapping>"),
         matrix=matrix,
-        source_i=trace.source_i,
-        source_j=trace.source_j,
-        target_r=trace.target_r,
-        target_z=trace.target_z,
+        source_i=trace_host.source_i,
+        source_j=trace_host.source_j,
+        target_r=trace_host.target_r,
+        target_z=trace_host.target_z,
         metadata=metadata,
     )
 

@@ -61,6 +61,17 @@ class TraceResult:
     arclength: np.ndarray
 
 
+@dataclass(frozen=True)
+class DeviceTraceResult:
+    source_i: np.ndarray
+    source_j: np.ndarray
+    source_r: np.ndarray
+    source_z: np.ndarray
+    target_r: jax.Array
+    target_z: jax.Array
+    arclength: jax.Array
+
+
 def _read_metadata(h5: h5py.File) -> dict[str, Any]:
     metadata: dict[str, Any] = {}
     if "metadata_json" in h5:
@@ -333,7 +344,7 @@ def _trace_rk4_jax(
     return r_final, z_final, jnp.abs(arclength_final)
 
 
-def trace_rk4(
+def trace_rk4_device(
     domain: DomainGrid,
     field: EquilibriumField,
     *,
@@ -363,14 +374,48 @@ def trace_rk4(
         field_interpolation_order=int(field_interpolation_order),
     )
 
-    return TraceResult(
+    return DeviceTraceResult(
         source_i=source_i.astype(np.int32),
         source_j=source_j.astype(np.int32),
         source_r=source_r,
         source_z=source_z,
-        target_r=np.asarray(r, dtype=np.float64),
-        target_z=np.asarray(z, dtype=np.float64),
+        target_r=r,
+        target_z=z,
+        arclength=arclength,
+    )
+
+
+def trace_result_to_host(trace: TraceResult | DeviceTraceResult) -> TraceResult:
+    if isinstance(trace, TraceResult):
+        return trace
+    target_r, target_z, arclength = jax.device_get((trace.target_r, trace.target_z, trace.arclength))
+    return TraceResult(
+        source_i=trace.source_i,
+        source_j=trace.source_j,
+        source_r=trace.source_r,
+        source_z=trace.source_z,
+        target_r=np.asarray(target_r, dtype=np.float64),
+        target_z=np.asarray(target_z, dtype=np.float64),
         arclength=np.asarray(arclength, dtype=np.float64),
+    )
+
+
+def trace_rk4(
+    domain: DomainGrid,
+    field: EquilibriumField,
+    *,
+    dphi: float,
+    n_steps: int,
+    field_interpolation_order: int = 3,
+) -> TraceResult:
+    return trace_result_to_host(
+        trace_rk4_device(
+            domain,
+            field,
+            dphi=dphi,
+            n_steps=n_steps,
+            field_interpolation_order=field_interpolation_order,
+        )
     )
 
 
@@ -422,7 +467,7 @@ def _lagrange_entries_jax(
     return cols.astype(jnp.int64), vals, complete
 
 
-def _build_lagrange_mapping_jax(domain: DomainGrid, trace: TraceResult, *, interpolation_order: int) -> sparse.csr_matrix:
+def _build_lagrange_mapping_jax(domain: DomainGrid, trace: TraceResult | DeviceTraceResult, *, interpolation_order: int) -> sparse.csr_matrix:
     active_i, active_j = np.nonzero(domain.active_mask)
     n = int(active_i.size)
     active_to_col = np.full(domain.active_mask.shape, -1, dtype=np.int64)
@@ -453,7 +498,13 @@ def _build_lagrange_mapping_jax(domain: DomainGrid, trace: TraceResult, *, inter
     if incomplete_rows.size:
         active_points = np.column_stack((domain.r[active_i], domain.z[active_j]))
         active_tree = cKDTree(active_points)
-        endpoints = np.column_stack((trace.target_r[incomplete_rows], trace.target_z[incomplete_rows]))
+        target_r_incomplete, target_z_incomplete = jax.device_get(
+            (
+                jnp.asarray(trace.target_r, dtype=jnp.float64)[incomplete_rows],
+                jnp.asarray(trace.target_z, dtype=jnp.float64)[incomplete_rows],
+            )
+        )
+        endpoints = np.column_stack((target_r_incomplete, target_z_incomplete))
         _, fallback_cols = active_tree.query(endpoints, k=1)
         rows_parts.append(incomplete_rows.astype(np.int64))
         cols_parts.append(np.asarray(fallback_cols, dtype=np.int64))
@@ -465,7 +516,8 @@ def _build_lagrange_mapping_jax(domain: DomainGrid, trace: TraceResult, *, inter
     return sparse.coo_matrix((vals, (rows, cols)), shape=(n, n)).tocsr()
 
 
-def _build_lagrange_mapping_cpu(domain: DomainGrid, trace: TraceResult, *, interpolation_order: int) -> sparse.csr_matrix:
+def _build_lagrange_mapping_cpu(domain: DomainGrid, trace: TraceResult | DeviceTraceResult, *, interpolation_order: int) -> sparse.csr_matrix:
+    trace = trace_result_to_host(trace)
     if interpolation_order < 1:
         raise ValueError("interpolation_order must be >= 1")
     active_i, active_j = np.nonzero(domain.active_mask)
@@ -519,7 +571,7 @@ def _build_lagrange_mapping_cpu(domain: DomainGrid, trace: TraceResult, *, inter
 
 def build_lagrange_mapping(
     domain: DomainGrid,
-    trace: TraceResult,
+    trace: TraceResult | DeviceTraceResult,
     *,
     interpolation_order: int = 3,
     matrix_build_backend: str = "jax",
@@ -697,13 +749,15 @@ def main() -> int:
     field = load_equilibrium_field(args.equilibrium, poloidal_field_factor=args.poloidal_field_factor)
     timings["load_equilibrium_field_seconds"] = time.perf_counter() - t0
     t0 = time.perf_counter()
-    trace = trace_rk4(
+    trace: TraceResult | DeviceTraceResult
+    trace = trace_rk4_device(
         domain,
         field,
         dphi=float(args.dphi),
         n_steps=int(args.steps),
         field_interpolation_order=int(args.field_interpolation_order),
     )
+    trace.target_r.block_until_ready()
     timings["fieldline_trace_rk4_seconds"] = time.perf_counter() - t0
     if args.interpolation_order is None:
         mapping_order = int(args.mapping_order)
@@ -741,18 +795,22 @@ def main() -> int:
         "empty_rows": int(np.count_nonzero(row_nnz == 0)),
         "row_sum_min": float(np.min(row_sums)) if row_sums.size else 0.0,
         "row_sum_max": float(np.max(row_sums)) if row_sums.size else 0.0,
-        "arclength_min": float(np.min(trace.arclength)) if trace.arclength.size else 0.0,
-        "arclength_max": float(np.max(trace.arclength)) if trace.arclength.size else 0.0,
-        "displacement_min": float(np.min(np.hypot(trace.target_r - trace.source_r, trace.target_z - trace.source_z)))
-        if trace.source_r.size
-        else 0.0,
-        "displacement_max": float(np.max(np.hypot(trace.target_r - trace.source_r, trace.target_z - trace.source_z)))
-        if trace.source_r.size
-        else 0.0,
     }
+    t0 = time.perf_counter()
+    trace_host = trace_result_to_host(trace)
+    timings["trace_to_host_seconds"] = time.perf_counter() - t0
+    displacement = np.hypot(trace_host.target_r - trace_host.source_r, trace_host.target_z - trace_host.source_z)
+    metadata.update(
+        {
+            "arclength_min": float(np.min(trace_host.arclength)) if trace_host.arclength.size else 0.0,
+            "arclength_max": float(np.max(trace_host.arclength)) if trace_host.arclength.size else 0.0,
+            "displacement_min": float(np.min(displacement)) if displacement.size else 0.0,
+            "displacement_max": float(np.max(displacement)) if displacement.size else 0.0,
+        }
+    )
     metadata["timings"] = timings
     t0 = time.perf_counter()
-    write_mapping_h5(args.output, domain, trace, matrix, metadata)
+    write_mapping_h5(args.output, domain, trace_host, matrix, metadata)
     timings["write_mapping_h5_seconds"] = time.perf_counter() - t0
     if args.plot:
         t0 = time.perf_counter()
