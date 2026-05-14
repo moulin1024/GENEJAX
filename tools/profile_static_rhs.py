@@ -68,7 +68,11 @@ def _print_estimates(estimates: list[Any]) -> None:
 
 def _print_phase(result: dict[str, Any]) -> None:
     print(f"Static RHS phase: {result['phase']}")
+    print(f"  warmup: {result['warmup']}")
     print(f"  repeat: {result['repeat']}")
+    if result.get("warmup_times_seconds"):
+        formatted = ", ".join(f"{value:.6f}" for value in result["warmup_times_seconds"])
+        print(f"  warmup times: [{formatted}]")
     print(f"  mean: {result['mean_seconds']:.6f} s")
     print(f"  min:  {result['min_seconds']:.6f} s")
     print(f"  max:  {result['max_seconds']:.6f} s")
@@ -96,6 +100,7 @@ def main() -> None:
         help="Which static-RHS pieces to run. Default only estimates tensor sizes.",
     )
     parser.add_argument("--repeat", type=int, default=1, help="Repeat count for timed phases.")
+    parser.add_argument("--warmup", type=int, default=0, help="Warmup runs excluded from timed statistics.")
     parser.add_argument("--json", type=Path, default=None, help="Optional JSON report path.")
     args = parser.parse_args()
 
@@ -161,7 +166,14 @@ def main() -> None:
 
     phase_reports = []
     for phase in timed_requested:
-        result = profile_static_rhs_phase(init, state, context, phase, repeat=max(1, int(args.repeat)))
+        result = profile_static_rhs_phase(
+            init,
+            state,
+            context,
+            phase,
+            repeat=max(1, int(args.repeat)),
+            warmup=max(0, int(args.warmup)),
+        )
         _print_phase(result)
         phase_reports.append(result)
     report["phases"] = phase_reports

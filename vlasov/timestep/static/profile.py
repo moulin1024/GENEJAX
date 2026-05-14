@@ -143,18 +143,24 @@ def _block_until_ready(value: Any) -> None:
     jax.block_until_ready(value)
 
 
-def _time_call(callback: Callable[[], Any], *, repeat: int) -> tuple[list[float], Any]:
-    timings: list[float] = []
+def _time_call(callback: Callable[[], Any], *, repeat: int, warmup: int = 0) -> tuple[list[float], list[float], Any]:
+    warmup_timings: list[float] = []
     result = None
+    for _ in range(warmup):
+        t0 = time.perf_counter()
+        result = callback()
+        _block_until_ready(result)
+        warmup_timings.append(time.perf_counter() - t0)
+    timings: list[float] = []
     for _ in range(repeat):
         t0 = time.perf_counter()
         result = callback()
         _block_until_ready(result)
         timings.append(time.perf_counter() - t0)
-    return timings, result
+    return warmup_timings, timings, result
 
 
-def profile_static_rhs_phase(init: Any, state: Any, context: Any, phase: str, *, repeat: int = 1) -> dict[str, Any]:
+def profile_static_rhs_phase(init: Any, state: Any, context: Any, phase: str, *, repeat: int = 1, warmup: int = 0) -> dict[str, Any]:
     """Run one static-RHS phase and return wall-clock timings.
 
     This intentionally does not call the full RHS. It isolates stages that are
@@ -163,16 +169,18 @@ def profile_static_rhs_phase(init: Any, state: Any, context: Any, phase: str, *,
 
     inputs = active_runtime_arrays(state, context)
     static_config = init.config.static_rhs
-    timings: dict[str, Any] = {"phase": phase, "repeat": int(repeat)}
+    timings: dict[str, Any] = {"phase": phase, "repeat": int(repeat), "warmup": int(warmup)}
 
     if phase == "weights":
-        elapsed, result = _time_call(
+        warmup_elapsed, elapsed, result = _time_call(
             lambda: compute_fieldline_derivative_weights(context, hyp_y=static_config.hyp_y),
             repeat=repeat,
+            warmup=warmup,
         )
         timings["shape"] = [tuple(int(v) for v in result[0].shape), tuple(int(v) for v in result[1].shape)]
     elif phase == "scalar-mapping":
         outputs: dict[str, tuple[int, ...]] = {}
+        warmup_elapsed = []
         elapsed = []
         for name, values in (("phi", inputs.active_phi), ("apar", inputs.active_apar), ("bpar", inputs.active_bpar)):
             for label, shift, mapping_name in (
@@ -181,17 +189,20 @@ def profile_static_rhs_phase(init: Any, state: Any, context: Any, phase: str, *,
                 ("p", -1, "mapping_positive1"),
                 ("pp", -2, "mapping_positive2"),
             ):
-                sub_elapsed, result = _time_call(
+                sub_warmup_elapsed, sub_elapsed, result = _time_call(
                     lambda values=values, shift=shift, mapping_name=mapping_name: compute_fieldline_scalar_plane(
                         values, context, shift=shift, mapping_name=mapping_name
                     ),
                     repeat=repeat,
+                    warmup=warmup,
                 )
+                warmup_elapsed.extend(sub_warmup_elapsed)
                 elapsed.extend(sub_elapsed)
                 outputs[f"{name}_{label}"] = tuple(int(v) for v in result.shape)
         timings["outputs"] = outputs
     elif phase == "distribution-mapping":
         outputs = {}
+        warmup_elapsed = []
         elapsed = []
         for label, shift, mapping_name in (
             ("mm", 2, "mapping_negative2"),
@@ -199,47 +210,54 @@ def profile_static_rhs_phase(init: Any, state: Any, context: Any, phase: str, *,
             ("p", -1, "mapping_positive1"),
             ("pp", -2, "mapping_positive2"),
         ):
-            sub_elapsed, result = _time_call(
+            sub_warmup_elapsed, sub_elapsed, result = _time_call(
                 lambda shift=shift, mapping_name=mapping_name: compute_fieldline_distribution_plane(
                     inputs, context, shift=shift, mapping_name=mapping_name
                 ),
                 repeat=repeat,
+                warmup=warmup,
             )
+            warmup_elapsed.extend(sub_warmup_elapsed)
             elapsed.extend(sub_elapsed)
             outputs[label] = tuple(int(v) for v in result.shape)
         timings["outputs"] = outputs
     elif phase == "rz-derivatives":
         outputs = {}
+        warmup_elapsed = []
         elapsed = []
         for direction in ("r", "z"):
-            sub_elapsed, result = _time_call(
+            sub_warmup_elapsed, sub_elapsed, result = _time_call(
                 lambda direction=direction: compute_rz_distribution_derivative(
                     inputs, init.mesh, context, direction=direction
                 ),
                 repeat=repeat,
+                warmup=warmup,
             )
+            warmup_elapsed.extend(sub_warmup_elapsed)
             elapsed.extend(sub_elapsed)
             outputs[direction] = tuple(int(v) for v in result.shape)
         timings["outputs"] = outputs
     elif phase == "vp-derivatives":
-        elapsed, result = _time_call(lambda: compute_vp_distribution_derivative(inputs, context), repeat=repeat)
+        warmup_elapsed, elapsed, result = _time_call(lambda: compute_vp_distribution_derivative(inputs, context), repeat=repeat, warmup=warmup)
         timings["shape"] = tuple(int(v) for v in result.shape)
     elif phase == "arakawa-bracket":
-        elapsed, result = _time_call(
+        warmup_elapsed, elapsed, result = _time_call(
             lambda: compute_arakawa_bracket_probe(inputs, init.mesh, context),
             repeat=repeat,
+            warmup=warmup,
         )
         timings["shape"] = tuple(int(v) for v in result.shape)
     elif phase == "arakawa-streaming":
-        elapsed, result = _time_call(
+        warmup_elapsed, elapsed, result = _time_call(
             lambda: compute_arakawa_streaming_probe(inputs, init.mesh, context),
             repeat=repeat,
+            warmup=warmup,
         )
         timings["shape"] = tuple(int(v) for v in result.shape)
     elif phase == "full-rhs":
         vp_weights = init.vp_weights if getattr(init, "vp_weights", None) is not None else jnp.asarray(init.velocity_grid.vp_weights)
         mu_weights = init.mu_weights if getattr(init, "mu_weights", None) is not None else jnp.asarray(init.velocity_grid.mu_weights)
-        elapsed, result = _time_call(
+        warmup_elapsed, elapsed, result = _time_call(
             lambda: compute_full_genex_static_rhs(
                 init=init,
                 state=state,
@@ -249,6 +267,7 @@ def profile_static_rhs_phase(init: Any, state: Any, context: Any, phase: str, *,
                 mu_weights=mu_weights,
             ),
             repeat=repeat,
+            warmup=warmup,
         )
         timings["shape"] = tuple(int(v) for v in result.distribution.shape)
     else:
@@ -257,6 +276,7 @@ def profile_static_rhs_phase(init: Any, state: Any, context: Any, phase: str, *,
             "vp-derivatives, arakawa-bracket, arakawa-streaming, full-rhs"
         )
 
+    timings["warmup_times_seconds"] = warmup_elapsed
     timings["times_seconds"] = elapsed
     timings["mean_seconds"] = float(np.mean(elapsed))
     timings["min_seconds"] = float(np.min(elapsed))
