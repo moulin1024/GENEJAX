@@ -72,6 +72,8 @@ def load_config(path: Path) -> VlasovConfig:
         }
     )
     static_rhs = StaticRhsConfig(**static_rhs_values)
+    if str(static_rhs.advection_scheme).lower() != "centered":
+        raise ValueError("only GENEX centered static_rhs.advection_scheme is supported")
     fieldline_raw = raw.get("fieldline_mapping", {})
     fieldline_path = Path(fieldline_raw.get("path", "fieldline_mapping.h5"))
     fieldline_allowed = FieldlineMappingConfig.__dataclass_fields__

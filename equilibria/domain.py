@@ -434,8 +434,6 @@ def build_equilibrium_domain(
     in_vessel = polygon_mask(points, eq.divertor_polygon, invert=eq.divertor_invert).reshape(rr.shape)
     target_mask = (~in_vessel) & np.isin(district_without_vessel_clip, [DISTRICT_SOL, DISTRICT_PRIVFLUX])
     canonical = _canonical_equilibrium_fields(eq, r, z)
-    smooth_divertor_boundary = _chaikin_closed_curve(eq.divertor_polygon, iterations=2)
-    smooth_exclusion_boundary = _chaikin_closed_curve(eq.exclusion_polygon, iterations=2)
     active = np.isin(district, [DISTRICT_CLOSED, DISTRICT_SOL, DISTRICT_PRIVFLUX])
     ghost = ghost_node_mask(active, ghost_layers)
     computational = active | ghost
@@ -458,13 +456,6 @@ def build_equilibrium_domain(
         "computational_nodes": int(np.count_nonzero(computational)),
         "target_nodes": int(np.count_nonzero(target_mask)),
         "target_mask_policy": "GENEX axisymmetric: outside vessel and district in {SOL, PRIVFLUX}",
-        "smooth_boundary": {
-            "available": bool(smooth_divertor_boundary is not None or smooth_exclusion_boundary is not None),
-            "source": "equilibrium polygon",
-            "fit": "closed Chaikin piecewise-smooth curve",
-            "chaikin_iterations": 2,
-            "alpha_policy": "ray intersection from Cartesian boundary point along discrete outward normal",
-        },
         "rho_min": eq.rho_min,
         "rho_max": eq.rho_max,
         "psi_axis": eq.psi_axis,
@@ -517,8 +508,6 @@ def build_equilibrium_domain(
         "metadata": metadata,
         "divertor_polygon": eq.divertor_polygon,
         "exclusion_polygon": eq.exclusion_polygon,
-        "smooth_divertor_boundary": smooth_divertor_boundary,
-        "smooth_exclusion_boundary": smooth_exclusion_boundary,
     }
 
 
@@ -558,10 +547,6 @@ def write_domain_h5(path: Path, domain: dict[str, np.ndarray | dict]) -> None:
             h5.create_dataset("divertor_polygon", data=np.asarray(domain["divertor_polygon"]))
         if domain["exclusion_polygon"] is not None:
             h5.create_dataset("exclusion_polygon", data=np.asarray(domain["exclusion_polygon"]))
-        if domain["smooth_divertor_boundary"] is not None:
-            h5.create_dataset("smooth_divertor_boundary", data=np.asarray(domain["smooth_divertor_boundary"]))
-        if domain["smooth_exclusion_boundary"] is not None:
-            h5.create_dataset("smooth_exclusion_boundary", data=np.asarray(domain["smooth_exclusion_boundary"]))
         h5.create_dataset("metadata_json", data=json.dumps(metadata, indent=2), dtype=h5py.string_dtype("utf-8"))
 
 

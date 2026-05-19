@@ -134,10 +134,6 @@ class CpuFieldEquationSolver:
         self.mesh.metadata["immersed_dirichlet_alpha"] = float(
             getattr(config, "immersed_dirichlet_alpha", 0.5)
         )
-        if hasattr(self.mesh, "immersed_dirichlet_alpha_by_boundary"):
-            alpha = np.asarray(self.mesh.immersed_dirichlet_alpha_by_boundary, dtype=np.float64)
-            fallback_alpha = float(getattr(config, "immersed_dirichlet_alpha", 0.5))
-            self.mesh.immersed_dirichlet_alpha_by_boundary = np.where(np.isfinite(alpha), alpha, fallback_alpha)
         self.boundary_values = np.zeros(self.mesh.n_points_boundary, dtype=np.float64)
         if config.boundary == "neumann":
             bnd_type = BND_TYPE_NEUMANN

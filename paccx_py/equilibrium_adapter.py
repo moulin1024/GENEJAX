@@ -215,18 +215,4 @@ def equilibrium_mesh_as_paccx_mesh(
         size_neighbor=size_neighbor,
         spacing_rtol=spacing_rtol,
     )
-    point_alpha = getattr(mesh, "point_immersed_alpha", None)
-    if point_alpha is not None:
-        point_alpha = np.asarray(point_alpha, dtype=np.float64)
-        if point_alpha.shape[0] == out.n_points:
-            out.immersed_dirichlet_alpha_by_boundary = point_alpha[
-                np.asarray(out.boundary_indices, dtype=np.int64) - 1
-            ]
-    point_distance = getattr(mesh, "point_immersed_boundary_distance", None)
-    if point_distance is not None:
-        point_distance = np.asarray(point_distance, dtype=np.float64)
-        if point_distance.shape[0] == out.n_points:
-            out.immersed_boundary_distance_by_boundary = point_distance[
-                np.asarray(out.boundary_indices, dtype=np.int64) - 1
-            ]
     return out

@@ -25,7 +25,6 @@ from vlasov.timestep.field_eq import (
     CpuFieldEquationSolver,
     build_quasineutrality_system,
     solve_b_parallel,
-    stabilize_charge_density_rhie_chow,
 )
 from vlasov.timestep.moments import compute_ampere_rhs, compute_b_parallel_rhs, compute_density_and_charge
 from vlasov.timestep.static_rhs import compute_full_genex_static_rhs, recompute_moments
@@ -118,18 +117,6 @@ def _profile_solve_fields(
             mu_weights=mu_weights,
         ),
     )
-    if solver.config.rhie_chow_enabled:
-        charge_density = _time_block(
-            f"{label}.field.rhie_chow_source_filter",
-            timings,
-            lambda: stabilize_charge_density_rhie_chow(
-                charge_density,
-                mesh=init.mesh,
-                compute_points=context.compute_points,
-                epsilon=solver.config.rhie_chow_epsilon,
-                passes=solver.config.rhie_chow_passes,
-            ),
-        )
     qn = _time_block(
         f"{label}.field.qn_system",
         timings,

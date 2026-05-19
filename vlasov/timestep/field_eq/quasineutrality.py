@@ -102,55 +102,6 @@ def quasineutrality_xi_lambda(mesh: Any, paccx_mesh: Any) -> tuple[np.ndarray, n
     return xi, lambda_
 
 
-@jax.jit
-def _rhie_chow_source_filter_kernel(
-    charge_density: jax.Array,
-    neighbor_indices: jax.Array,
-    compute_points: jax.Array,
-    epsilon: jax.Array,
-) -> jax.Array:
-    q0 = charge_density
-    q_c = jnp.take(charge_density, compute_points, axis=1)
-    q_l = jnp.take(charge_density, neighbor_indices[1, 2, compute_points], axis=1)
-    q_r = jnp.take(charge_density, neighbor_indices[3, 2, compute_points], axis=1)
-    q_d = jnp.take(charge_density, neighbor_indices[2, 1, compute_points], axis=1)
-    q_u = jnp.take(charge_density, neighbor_indices[2, 3, compute_points], axis=1)
-    q_avg = 0.25 * (q_l + q_r + q_d + q_u)
-    q_filtered = (1.0 - epsilon) * q_c + epsilon * q_avg
-    mean_before = jnp.mean(q_c, axis=1, keepdims=True)
-    mean_after = jnp.mean(q_filtered, axis=1, keepdims=True)
-    q_filtered = q_filtered + (mean_before - mean_after)
-    return q0.at[:, compute_points].set(q_filtered)
-
-
-def stabilize_charge_density_rhie_chow(
-    charge_density: jax.Array,
-    *,
-    mesh: Any,
-    compute_points: jax.Array,
-    epsilon: float,
-    passes: int,
-) -> jax.Array:
-    """Damp collocated-grid checkerboard content in the quasineutrality source.
-
-    This is a Rhie-Chow-style stabilization for the moment-to-field coupling:
-    only the charge-density source entering the electrostatic solve is filtered,
-    and the per-plane compute-point mean is restored after each pass.
-    """
-
-    if epsilon <= 0.0 or passes <= 0:
-        return charge_density
-    if getattr(mesh, "neighbor_indices", None) is None:
-        raise ValueError("Rhie-Chow source stabilization requires mesh.neighbor_indices")
-    filtered = charge_density
-    neighbor_indices = jnp.asarray(mesh.neighbor_indices, dtype=jnp.int32)
-    points = jnp.asarray(compute_points, dtype=jnp.int32)
-    eps = jnp.asarray(float(epsilon), dtype=jnp.float64)
-    for _ in range(int(passes)):
-        filtered = _rhie_chow_source_filter_kernel(filtered, neighbor_indices, points, eps)
-    return filtered
-
-
 def build_quasineutrality_system(
     *,
     distribution: jax.Array,

@@ -27,7 +27,6 @@ from vlasov.timestep.field_eq import (
     CpuFieldEquationSolver,
     build_quasineutrality_system,
     solve_b_parallel,
-    stabilize_charge_density_rhie_chow,
 )
 from vlasov.timestep.moments import compute_ampere_rhs, compute_b_parallel_rhs, compute_density_and_charge
 from vlasov.timestep.mms import (
@@ -53,9 +52,6 @@ class FieldSolveConfig:
     tol: float = 1.0e-10
     maxiter: int = 200
     restart: int = 30
-    rhie_chow_enabled: bool = False
-    rhie_chow_epsilon: float = 0.02
-    rhie_chow_passes: int = 1
 
 
 @dataclass(frozen=True)
@@ -466,14 +462,6 @@ def solve_fields(
         vp_weights=vp_weights,
         mu_weights=mu_weights,
     )
-    if solver.config.rhie_chow_enabled:
-        charge_density = stabilize_charge_density_rhie_chow(
-            charge_density,
-            mesh=init.mesh,
-            compute_points=context.compute_points,
-            epsilon=solver.config.rhie_chow_epsilon,
-            passes=solver.config.rhie_chow_passes,
-        )
     qn = build_quasineutrality_system(
         distribution=state.distribution,
         charge_density=charge_density,
@@ -738,7 +726,6 @@ def _diagnostics(step: int, t: float, dt: float, state: JaxState, field_solve_ti
 def _load_timestep_config(raw: dict[str, Any], *, base: Path) -> TimeSteppingConfig:
     section = raw.get("time_stepping", {})
     field_section = section.get("field_solve", {})
-    rhie_chow_section = field_section.get("rhie_chow", {})
     mms_section = section.get("mms", {})
     boundary_section = section.get("boundary_condition", {})
     output = Path(section.get("output_h5", "vlasov_timestep_state.h5"))
@@ -758,9 +745,6 @@ def _load_timestep_config(raw: dict[str, Any], *, base: Path) -> TimeSteppingCon
             tol=float(field_section.get("tol", 1.0e-10)),
             maxiter=int(field_section.get("maxiter", 200)),
             restart=int(field_section.get("restart", 30)),
-            rhie_chow_enabled=bool(rhie_chow_section.get("enabled", False)),
-            rhie_chow_epsilon=float(rhie_chow_section.get("epsilon", 0.02)),
-            rhie_chow_passes=int(rhie_chow_section.get("passes", 1)),
         ),
         boundary_condition=BoundaryConditionConfig(
             type=str(boundary_section.get("type", section.get("boundary", "genex-dirichlet"))),

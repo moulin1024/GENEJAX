@@ -221,100 +221,6 @@ def _first_rz_distribution_at_points(
     )
 
 
-def _weno3_left_interface(f_im1: jax.Array, f_i: jax.Array, f_ip1: jax.Array) -> jax.Array:
-    eps = 1.0e-12
-    p0 = -0.5 * f_im1 + 1.5 * f_i
-    p1 = 0.5 * f_i + 0.5 * f_ip1
-    beta0 = (f_i - f_im1) ** 2
-    beta1 = (f_ip1 - f_i) ** 2
-    alpha0 = (1.0 / 3.0) / (eps + beta0) ** 2
-    alpha1 = (2.0 / 3.0) / (eps + beta1) ** 2
-    return (alpha0 * p0 + alpha1 * p1) / (alpha0 + alpha1)
-
-
-def _weno3_right_interface(f_i: jax.Array, f_ip1: jax.Array, f_ip2: jax.Array) -> jax.Array:
-    eps = 1.0e-12
-    p0 = 0.5 * f_i + 0.5 * f_ip1
-    p1 = 1.5 * f_ip1 - 0.5 * f_ip2
-    beta0 = (f_ip1 - f_i) ** 2
-    beta1 = (f_ip2 - f_ip1) ** 2
-    alpha0 = (2.0 / 3.0) / (eps + beta0) ** 2
-    alpha1 = (1.0 / 3.0) / (eps + beta1) ** 2
-    return (alpha0 * p0 + alpha1 * p1) / (alpha0 + alpha1)
-
-
-def _weno3_vp_derivative(f: jax.Array, speed: jax.Array, dv: jax.Array) -> jax.Array:
-    """Return an upwind WENO3 approximation to df/dvp.
-
-    This is intentionally used as an experimental replacement for the
-    nonconservative ``speed * df/dvp`` term, not as a conservative flux
-    divergence. GENEX's centered path remains the default.
-    """
-
-    fp = jnp.pad(f, ((0, 0), (0, 0), (0, 0), (2, 2), (0, 0)), mode="edge")
-    f_im1 = fp[:, :, :, 1:-3, :]
-    f_i = fp[:, :, :, 2:-2, :]
-    f_ip1 = fp[:, :, :, 3:-1, :]
-    f_ip2 = fp[:, :, :, 4:, :]
-
-    fhat_plus_r = _weno3_left_interface(f_im1, f_i, f_ip1)
-    fhat_minus_r = _weno3_right_interface(f_i, f_ip1, f_ip2)
-
-    fp_left = jnp.pad(fhat_plus_r, ((0, 0), (0, 0), (0, 0), (1, 0), (0, 0)), mode="edge")[:, :, :, :-1, :]
-    fm_left = jnp.pad(fhat_minus_r, ((0, 0), (0, 0), (0, 0), (1, 0), (0, 0)), mode="edge")[:, :, :, :-1, :]
-    df_plus = (fhat_plus_r - fp_left) / dv
-    df_minus = (fhat_minus_r - fm_left) / dv
-    return jnp.where(speed >= 0.0, df_plus, df_minus)
-
-
-def _weno3_five_point_derivative(
-    f_mm: jax.Array,
-    f_m: jax.Array,
-    f_0: jax.Array,
-    f_p: jax.Array,
-    f_pp: jax.Array,
-    speed: jax.Array,
-    spacing: jax.Array | float,
-) -> jax.Array:
-    fhat_plus_r = _weno3_left_interface(f_m, f_0, f_p)
-    fhat_plus_l = _weno3_left_interface(f_mm, f_m, f_0)
-    fhat_minus_r = _weno3_right_interface(f_0, f_p, f_pp)
-    fhat_minus_l = _weno3_right_interface(f_m, f_0, f_p)
-    df_plus = (fhat_plus_r - fhat_plus_l) / spacing
-    df_minus = (fhat_minus_r - fhat_minus_l) / spacing
-    return jnp.where(speed >= 0.0, df_plus, df_minus)
-
-
-def _weno3_rz_distribution_at_points(
-    distribution: jax.Array,
-    mesh: Any,
-    points: jax.Array,
-    di: int,
-    dj: int,
-    speed: jax.Array,
-    spacing: float,
-) -> jax.Array:
-    if di:
-        mm = _neighbor_at(mesh, points, -2 * di, 0)
-        m = _neighbor_at(mesh, points, -di, 0)
-        p = _neighbor_at(mesh, points, di, 0)
-        pp = _neighbor_at(mesh, points, 2 * di, 0)
-    else:
-        mm = _neighbor_at(mesh, points, 0, -2 * dj)
-        m = _neighbor_at(mesh, points, 0, -dj)
-        p = _neighbor_at(mesh, points, 0, dj)
-        pp = _neighbor_at(mesh, points, 0, 2 * dj)
-    return _weno3_five_point_derivative(
-        jnp.take(distribution, mm, axis=2),
-        jnp.take(distribution, m, axis=2),
-        jnp.take(distribution, points, axis=2),
-        jnp.take(distribution, p, axis=2),
-        jnp.take(distribution, pp, axis=2),
-        speed,
-        float(spacing),
-    )
-
-
 def _arakawa(zeta: jax.Array, psi: jax.Array) -> jax.Array:
     z = zeta
     p = psi
@@ -439,7 +345,6 @@ def _compute_full_genex_static_rhs_arrays(
     w1 = w_cd_y[compute_rows]
     f0a = active_distribution[:, :, compute_rows, :, :]
     dfdy = w1[None, None, :, 2, None, None] * f0a
-    y_planes: dict[int, jax.Array] = {2: f0a}
     if use_hyp_y:
         wh = w_hyp_y[compute_rows]
         hyp_y = wh[None, None, :, 2, None, None] * f0a
@@ -451,7 +356,6 @@ def _compute_full_genex_static_rhs_arrays(
     ):
         mapped = apply_mapping_to_planes(jnp.roll(active_distribution, shift=shift, axis=1), mapping)
         mapped = _select_compute_rows(mapped, compute_rows, n_compute, axis=2)
-        y_planes[weight_index] = mapped
         dfdy = dfdy + w1[None, None, :, weight_index, None, None] * mapped
         if use_hyp_y:
             hyp_y = hyp_y + wh[None, None, :, weight_index, None, None] * mapped
@@ -619,15 +523,6 @@ def _compute_full_genex_static_rhs_arrays(
         vp,
         mu,
         bool(static.with_bpar),
-        str(static.advection_scheme).lower() in ("weno3", "weno3-vp", "weno3_vp", "weno3-full", "weno3_full"),
-        str(static.advection_scheme).lower() in ("weno3-full", "weno3_full"),
-        1.0 / prefac_cd_vp,
-        1.0 / prefac_cd_xz,
-        y_planes[0],
-        y_planes[1],
-        y_planes[3],
-        y_planes[4],
-        lengths[compute_rows],
     )
 
 
@@ -685,15 +580,6 @@ def _full_rhs_finalize(
     vp: jax.Array,
     mu: jax.Array,
     include_bpar: bool,
-    use_weno3_vp: bool,
-    use_weno3_spatial: bool,
-    dvp: float,
-    dr: float,
-    f_y_mm: jax.Array,
-    f_y_m: jax.Array,
-    f_y_p: jax.Array,
-    f_y_pp: jax.Array,
-    fieldline_lengths: jax.Array,
 ) -> jax.Array:
     s = (slice(None), None, None, None, None)
     kcp = (None, slice(None), slice(None), None, None)
@@ -776,27 +662,14 @@ def _full_rhs_finalize(
     bs_speed_y = temp_b * bs_speed_y
     bs_speed_z = 2.0 * temp_b * vp_b * prefac_orth_b * vp_b * geom(dgyxdy_g)
 
-    if use_weno3_spatial:
-        dzeta_dx = 0.5 / float(dr) * (z21 - z01)
-        dzeta_dz = 0.5 / float(dr) * (z12 - z10)
-        speed_x = prefac_orth_b * geom(inv_g) * (pb_coef_x - dzeta_dz) + bs_speed_x
-        speed_z = prefac_orth_b * geom(inv_g) * (pb_coef_z + dzeta_dx) + bs_speed_z
-        speed_y = prefac_orth_b * geom(inv_g) * pb_coef_y + bs_speed_y
-        dfdx_adv = _weno3_rz_distribution_at_points(distribution, mesh, compute_points, 1, 0, speed_x, dr)
-        dfdz_adv = _weno3_rz_distribution_at_points(distribution, mesh, compute_points, 0, 1, speed_z, dr)
-        dy = 0.5 * (fieldline_lengths[:, 3] - fieldline_lengths[:, 1])
-        dy = jnp.maximum(jnp.abs(dy), 1.0e-300)[None, None, :, None, None]
-        dfdy_adv = _weno3_five_point_derivative(f_y_mm, f_y_m, f, f_y_p, f_y_pp, speed_y, dy)
-        spatial_adv = speed_x * dfdx_adv + speed_y * dfdy_adv + speed_z * dfdz_adv
-    else:
-        pb = float(prefac_arakawa) * _arakawa_from_points(
-            z00, z01, z02, z10, z11, z12, z20, z21, z22,
-            p00, p01, p02, p10, p11, p12, p20, p21, p22,
-        )
-        pb = pb + pb_coef_x * dfdx + pb_coef_y * dfdy + pb_coef_z * dfdz
-        bx_adv = pb * geom(inv_g) * prefac_orth_b
-        bs_adv = bs_speed_x * dfdx + bs_speed_y * dfdy + bs_speed_z * dfdz
-        spatial_adv = bx_adv + bs_adv
+    pb = float(prefac_arakawa) * _arakawa_from_points(
+        z00, z01, z02, z10, z11, z12, z20, z21, z22,
+        p00, p01, p02, p10, p11, p12, p20, p21, p22,
+    )
+    pb = pb + pb_coef_x * dfdx + pb_coef_y * dfdy + pb_coef_z * dfdz
+    bx_adv = pb * geom(inv_g) * prefac_orth_b
+    bs_adv = bs_speed_x * dfdx + bs_speed_y * dfdy + bs_speed_z * dfdz
+    spatial_adv = bx_adv + bs_adv
 
     vp_speed = prefac_par_b * geom(absB) * grad_hy()
     vp_speed = vp_speed - prefac_orth_b * vp_b * (
@@ -809,13 +682,7 @@ def _full_rhs_finalize(
         + grad_hz() * (geom(gyx) * scalar(dady) - scalar(dadx))
         + grad_hy() * (geom(gyz) * scalar(dadx) - geom(gyx) * scalar(dadz))
     )
-    dfdvp_adv = jax.lax.cond(
-        use_weno3_vp,
-        lambda _: _weno3_vp_derivative(f, vp_speed, dvp),
-        lambda _: dfdvp,
-        operand=None,
-    )
-    vp_adv = vp_speed * dfdvp_adv
+    vp_adv = vp_speed * dfdvp
 
     bps = geom(absB) + prefac_bps_b * vp_b * geom(curl)
     rhs_compute = (spatial_adv + vp_adv) / jnp.maximum(bps, 1.0e-300) + hyp_xz + hyp_y + hyp_vp + dif_xz

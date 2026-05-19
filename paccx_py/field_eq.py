@@ -175,30 +175,9 @@ def compute_bnd_matrix_rows(
     vals_neumann = np.zeros((n_bnd, max_bnd_row_nnz), dtype=np.float64)
     vals_dirichlet = np.zeros((n_bnd, max_bnd_row_nnz), dtype=np.float64)
     vals_immersed = np.zeros((n_bnd, max_bnd_row_nnz), dtype=np.float64)
-    alpha_by_boundary = getattr(mesh, "immersed_dirichlet_alpha_by_boundary", None)
-    if alpha_by_boundary is None:
-        alpha_by_boundary = np.full(
-            n_bnd,
-            float(getattr(mesh, "metadata", {}).get("immersed_dirichlet_alpha", 0.5)),
-            dtype=np.float64,
-        )
-    else:
-        alpha_by_boundary = np.asarray(alpha_by_boundary, dtype=np.float64)
-        if alpha_by_boundary.shape != (n_bnd,):
-            raise ValueError(
-                "immersed_dirichlet_alpha_by_boundary must have shape "
-                f"({n_bnd},), got {alpha_by_boundary.shape}"
-            )
-    if np.any(alpha_by_boundary < 0.0):
-        raise ValueError("immersed Dirichlet alpha values must be non-negative")
-    distance_by_boundary = getattr(mesh, "immersed_boundary_distance_by_boundary", None)
-    if distance_by_boundary is not None:
-        distance_by_boundary = np.asarray(distance_by_boundary, dtype=np.float64)
-        if distance_by_boundary.shape != (n_bnd,):
-            raise ValueError(
-                "immersed_boundary_distance_by_boundary must have shape "
-                f"({n_bnd},), got {distance_by_boundary.shape}"
-            )
+    alpha = float(getattr(mesh, "metadata", {}).get("immersed_dirichlet_alpha", 0.5))
+    if alpha < 0.0:
+        raise ValueError("immersed Dirichlet alpha must be non-negative")
 
     for kb in range(n_bnd):
         ind = int(bnd_indices[kb])
@@ -239,10 +218,6 @@ def compute_bnd_matrix_rows(
 
         for ii in range(max_bnd_row_nnz):
             vals_dirichlet[kb, ii] = 1.0 if bnd_cols[kb, ii] == ind else 0.0
-        if distance_by_boundary is not None and np.isfinite(distance_by_boundary[kb]):
-            alpha = float(distance_by_boundary[kb]) / d_phys
-        else:
-            alpha = float(alpha_by_boundary[kb])
         vals_immersed[kb, 0] = 1.0 + alpha
         if ind_b2 == 0:
             vals_immersed[kb, 1] = -alpha
