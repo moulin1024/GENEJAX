@@ -23,9 +23,11 @@ from vlasov.timestep.boundary import apply_boundary_conditions
 from vlasov.timestep.dynamic import compute_dynamic_rhs, compute_ohms_law_moments
 from vlasov.timestep.field_eq import (
     CpuFieldEquationSolver,
+    GpuFieldEquationSolver,
     build_quasineutrality_system,
     solve_b_parallel,
 )
+from paccx_py.amgx_backend import shutdown_amgx
 from vlasov.timestep.moments import compute_ampere_rhs, compute_b_parallel_rhs, compute_density_and_charge
 from vlasov.timestep.static_rhs import compute_full_genex_static_rhs, recompute_moments
 from vlasov.timestep.timestep import (
@@ -79,7 +81,7 @@ def _profile_step_finish(
     state: JaxState,
     initial: JaxState,
     context: Any,
-    solver: CpuFieldEquationSolver,
+    solver: Any,
     init: Any,
     timings: list[tuple[str, float]],
     iteration_rows: list[tuple[str, int, float, int]],
@@ -100,7 +102,7 @@ def _profile_solve_fields(
     init: Any,
     state: JaxState,
     context: Any,
-    solver: CpuFieldEquationSolver,
+    solver: Any,
     timings: list[tuple[str, float]],
     iteration_rows: list[tuple[str, int, float, int]],
 ) -> tuple[JaxState, float]:
@@ -202,7 +204,7 @@ def _profile_step_evolve(
     init: Any,
     state: JaxState,
     context: Any,
-    solver: CpuFieldEquationSolver,
+    solver: Any,
     vp_weights: jax.Array,
     mu_weights: jax.Array,
     timings: list[tuple[str, float]],
@@ -289,40 +291,53 @@ def run(args: argparse.Namespace) -> int:
     state = _time_block("to_jax_state", timings, lambda: _to_jax_state(init))
     initial = state
     context = _time_block("build_runtime_context", timings, lambda: build_runtime_context(init, step_config.boundary_condition))
-    solver = _time_block("build_cpu_field_solver", timings, lambda: CpuFieldEquationSolver(init, step_config.field_solve))
-    vp_weights, mu_weights = _velocity_weights(init)
-    dt = _timestep_dt(init)
+    backend = str(getattr(step_config.field_solve, "backend", "cpu-pyamg"))
+    if backend == "cpu-pyamg":
+        solver = _time_block("build_cpu_field_solver", timings, lambda: CpuFieldEquationSolver(init, step_config.field_solve))
+    elif backend == "gpu-amgx":
+        solver = _time_block("build_gpu_field_solver", timings, lambda: GpuFieldEquationSolver(init, step_config.field_solve))
+    else:
+        raise ValueError("field_solve.backend must be 'cpu-pyamg' or 'gpu-amgx'")
+    try:
+        vp_weights, mu_weights = _velocity_weights(init)
+        dt = _timestep_dt(init)
 
-    state = _profile_step_finish("initial_finish", state, initial, context, solver, init, timings, iteration_rows)
-    for warmup in range(int(args.warmup_steps)):
-        t0 = time.perf_counter()
-        state, _ = rk4_step(state, init, context, solver)
-        _block(state)
-        timings.append((f"warmup_step_{warmup + 1}", time.perf_counter() - t0))
-    initial = state
+        state = _profile_step_finish("initial_finish", state, initial, context, solver, init, timings, iteration_rows)
+        for warmup in range(int(args.warmup_steps)):
+            t0 = time.perf_counter()
+            state, _ = rk4_step(state, init, context, solver)
+            _block(state)
+            timings.append((f"warmup_step_{warmup + 1}", time.perf_counter() - t0))
+        initial = state
 
-    solver.clear_timestep_preconditioners()
-    k1 = _profile_step_evolve("rk1", init, initial, context, solver, vp_weights, mu_weights, timings, iteration_rows)
-    state_out = _time_block("rk1.accumulate", timings, lambda: _state_add(initial, dt / 6.0, k1))
+        solver.clear_timestep_preconditioners()
+        k1 = _profile_step_evolve("rk1", init, initial, context, solver, vp_weights, mu_weights, timings, iteration_rows)
+        state_out = _time_block("rk1.accumulate", timings, lambda: _state_add(initial, dt / 6.0, k1))
 
-    inc = _time_block("rk2.build_inc", timings, lambda: _state_lin_comb(1.0, initial, 0.5 * dt, k1))
-    inc = _profile_step_finish("rk2.finish", inc, initial, context, solver, init, timings, iteration_rows)
-    k2 = _profile_step_evolve("rk2", init, inc, context, solver, vp_weights, mu_weights, timings, iteration_rows)
-    state_out = _time_block("rk2.accumulate", timings, lambda: _state_add(state_out, dt / 3.0, k2))
+        inc = _time_block("rk2.build_inc", timings, lambda: _state_lin_comb(1.0, initial, 0.5 * dt, k1))
+        inc = _profile_step_finish("rk2.finish", inc, initial, context, solver, init, timings, iteration_rows)
+        k2 = _profile_step_evolve("rk2", init, inc, context, solver, vp_weights, mu_weights, timings, iteration_rows)
+        state_out = _time_block("rk2.accumulate", timings, lambda: _state_add(state_out, dt / 3.0, k2))
 
-    inc = _time_block("rk3.build_inc", timings, lambda: _state_lin_comb(1.0, initial, 0.5 * dt, k2))
-    inc = _profile_step_finish("rk3.finish", inc, initial, context, solver, init, timings, iteration_rows)
-    k3 = _profile_step_evolve("rk3", init, inc, context, solver, vp_weights, mu_weights, timings, iteration_rows)
-    state_out = _time_block("rk3.accumulate", timings, lambda: _state_add(state_out, dt / 3.0, k3))
+        inc = _time_block("rk3.build_inc", timings, lambda: _state_lin_comb(1.0, initial, 0.5 * dt, k2))
+        inc = _profile_step_finish("rk3.finish", inc, initial, context, solver, init, timings, iteration_rows)
+        k3 = _profile_step_evolve("rk3", init, inc, context, solver, vp_weights, mu_weights, timings, iteration_rows)
+        state_out = _time_block("rk3.accumulate", timings, lambda: _state_add(state_out, dt / 3.0, k3))
 
-    inc = _time_block("rk4.build_inc", timings, lambda: _state_lin_comb(1.0, initial, dt, k3))
-    inc = _profile_step_finish("rk4.finish", inc, initial, context, solver, init, timings, iteration_rows)
-    k4 = _profile_step_evolve("rk4", init, inc, context, solver, vp_weights, mu_weights, timings, iteration_rows)
-    state_out = _time_block("rk4.accumulate", timings, lambda: _state_add(state_out, dt / 6.0, k4))
+        inc = _time_block("rk4.build_inc", timings, lambda: _state_lin_comb(1.0, initial, dt, k3))
+        inc = _profile_step_finish("rk4.finish", inc, initial, context, solver, init, timings, iteration_rows)
+        k4 = _profile_step_evolve("rk4", init, inc, context, solver, vp_weights, mu_weights, timings, iteration_rows)
+        state_out = _time_block("rk4.accumulate", timings, lambda: _state_add(state_out, dt / 6.0, k4))
 
-    state_out = _profile_step_finish("final_finish", state_out, initial, context, solver, init, timings, iteration_rows)
-    _block(state_out)
-    total = time.perf_counter() - t_total
+        state_out = _profile_step_finish("final_finish", state_out, initial, context, solver, init, timings, iteration_rows)
+        _block(state_out)
+        total = time.perf_counter() - t_total
+    finally:
+        close = getattr(solver, "close", None)
+        if callable(close):
+            close()
+        if backend == "gpu-amgx":
+            shutdown_amgx()
 
     print("One-step Vlasov RK4 profile")
     print(f"  backend: {jax.default_backend()}")
