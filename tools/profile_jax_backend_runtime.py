@@ -317,9 +317,9 @@ def _print_report(report: dict[str, Any]) -> None:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--params", type=Path, default=Path("run_genex/params_in.txt"))
-    parser.add_argument("--mesh", type=Path, default=Path("run_genex/mesh.nc"))
-    parser.add_argument("--equilibrium", type=Path, default=Path("run_genex/TCV-X21.nc"))
+    parser.add_argument("--params", type=Path, default=Path("refactor/audit_ref/default/params_in.txt"))
+    parser.add_argument("--mesh", type=Path, default=Path("refactor/audit_ref/default/mesh.nc"))
+    parser.add_argument("--equilibrium", type=Path, default=Path("refactor/audit_ref/default/TCV-X21.nc"))
     parser.add_argument("--warmup-steps", type=int, default=1)
     parser.add_argument("--steps", type=int, default=3)
     parser.add_argument(

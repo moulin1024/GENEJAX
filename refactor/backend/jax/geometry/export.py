@@ -31,7 +31,7 @@ def generate_mesh_nc_jax(
     spline_degree: int = 3,
     rk4_substeps: int = 1,
     audit_maps: bool = True,
-    zero_unmapped_fll: bool = True,
+    zero_unmapped_fll: bool = False,
 ) -> dict[str, object]:
     """Generate a mesh file with JAX-accelerated equilibrium products.
 

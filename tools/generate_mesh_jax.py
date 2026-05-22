@@ -36,7 +36,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--spline-degree", type=int, default=3)
     parser.add_argument("--rk4-substeps", type=int, default=1)
     parser.add_argument("--audit-maps", action=argparse.BooleanOptionalAction, default=True)
-    parser.add_argument("--zero-unmapped-fll", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--zero-unmapped-fll", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--audit", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--atol", type=float, default=1.0e-9)
     parser.add_argument("--trace-atol", type=float, default=1.0e-9)

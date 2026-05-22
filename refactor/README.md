@@ -270,6 +270,10 @@ python tools/generate_mesh_jax.py \
 This path keeps equilibrium sampling and field-line RK4 tracing in JAX arrays.
 It still uses a template mesh for topology/netCDF schema and writes sparse map
 rows on the host boundary.
+For production runtime input, leave `--zero-unmapped-fll` at its default
+`False`; zero-filled unmapped field-line lengths are useful for forensic
+checks, but they make the y-direction finite-difference stencil singular at
+compute points that have no complete map.
 
 These commands should remain green while modules are moved.  When a move is
 purely architectural, numerical comparison results should not change.
