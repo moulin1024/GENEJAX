@@ -18,7 +18,17 @@ if str(ROOT) not in sys.path:
 from refactor.runtime.context import build_static_context_from_ref
 from refactor.runtime.adapters.jax_backend import build_jax_static_context, initialize_jax_state
 from refactor.backend.jax.integrator import make_solver_state, rk4_step_jax
-from refactor.backend.jax.operators import static_rhs_jax
+from refactor.backend.jax.field_assembly import solve_assembled_jax_direct_arrays
+from refactor.backend.jax.operators import (
+    collision_moments_jax,
+    collision_rhs_jax,
+    coulomb_logarithm_jax,
+    dynamic_rhs_jax,
+    field_inputs_jax,
+    ohms_inputs_jax,
+    static_rhs_jax,
+)
+from refactor.backend.jax.stage import field_systems_for_stage_jax, ohm_system_for_stage_jax
 from refactor.backend.jax.static_operator import (
     _jax_arakawa,
     _jax_prepare_field_terms,
@@ -267,11 +277,249 @@ def _profile_static_subsystem(state, static, host_context, *, sample_planes: int
     return report
 
 
+def _profile_full_step(state, static, *, warmup: int) -> tuple[Any, dict[str, Any]]:
+    """Profile one complete RK4 step with nested synchronous timings."""
+
+    profiled_state = state
+    for _ in range(int(warmup)):
+        profiled_state, _ = _profile_full_step_once(profiled_state, static, collect=False)
+    return _profile_full_step_once(profiled_state, static, collect=True)
+
+
+def _profile_full_step_once(state, static, *, collect: bool) -> tuple[Any, dict[str, Any]]:
+    import jax.numpy as jnp
+
+    report: dict[str, Any] = {
+        "schema": "genejax.profile.full_step_nested.v1",
+        "note": (
+            "Synchronous diagnostic profile of one RK4 step. Timings are measured by "
+            "blocking after each section, so they expose runtime hotspots but are not "
+            "identical to fully fused/asynchronous production timing."
+        ),
+        "warm": bool(collect),
+    }
+    total_t0 = time.perf_counter()
+    dt = static.config.dt
+    nodes = (0.0, 0.5, 0.5, 1.0)
+    weights = (1.0 / 6.0, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 6.0)
+    initial = state
+    accumulated = state
+    previous_df = None
+    collog = None
+
+    setup_report: dict[str, Any] = {}
+    if static.config.coll_type_id == 1:
+        moments = _profile_timed("collision_moments_for_collog_s", lambda: collision_moments_jax(initial.f, static), setup_report)
+        collog = _profile_timed("coulomb_logarithm_s", lambda: coulomb_logarithm_jax(moments, static), setup_report)
+    report["pre_step"] = setup_report
+
+    stages = []
+    for stage_index, (node, weight) in enumerate(zip(nodes, weights, strict=True), start=1):
+        stage_t0 = time.perf_counter()
+        stage_report: dict[str, Any] = {
+            "stage": stage_index,
+            "rk_node": float(node),
+            "rk_weight": float(weight),
+        }
+        if stage_index == 1:
+            stage_state = initial
+            stage_report["state_build_s"] = 0.0
+        else:
+            if previous_df is None:
+                raise RuntimeError("RK4 previous stage derivative is missing")
+            stage_state = _profile_timed(
+                "state_build_s",
+                lambda node=node: _jax_state_plus_df(
+                    initial,
+                    previous_df,
+                    scale=jnp.asarray(node, dtype=jnp.float64) * dt,
+                    time=initial.time + jnp.asarray(node, dtype=jnp.float64) * dt,
+                    step_index=initial.step_index,
+                ),
+                stage_report,
+            )
+
+        field_inputs = _profile_timed("field_inputs_s", lambda: field_inputs_jax(stage_state.f, static), stage_report)
+        phi, apar, bpar, field_report = _profile_field_solve(stage_state, static, field_inputs)
+        stage_report["field_solve"] = field_report
+        if stage_index != 1:
+            stage_state = _profile_timed(
+                "replace_stage_fields_s",
+                lambda: stage_state._replace(phi=phi, apar=apar, bpar=bpar),
+                stage_report,
+            )
+
+        static_df = _profile_timed(
+            "static_rhs_s",
+            lambda: static_rhs_jax(stage_state.f, stage_state.phi, stage_state.apar, stage_state.bpar, static),
+            stage_report,
+        )
+        collision_df = _profile_timed(
+            "collision_rhs_s",
+            lambda: collision_rhs_jax(stage_state.f, collog, static),
+            stage_report,
+        )
+        pre_dynamic_df = _profile_timed("pre_dynamic_add_s", lambda: static_df + collision_df, stage_report)
+        lambda_ohm, b_ohm = _profile_timed(
+            "ohms_inputs_s",
+            lambda: ohms_inputs_jax(stage_state.f, pre_dynamic_df, static),
+            stage_report,
+        )
+        e_parallel, ohm_report = _profile_ohm_solve(static, lambda_ohm, b_ohm)
+        stage_report["ohms_solve"] = ohm_report
+        dynamic_df = _profile_timed(
+            "dynamic_rhs_s",
+            lambda: dynamic_rhs_jax(stage_state.f, e_parallel, static),
+            stage_report,
+        )
+        rhs = _profile_timed("rhs_add_s", lambda: pre_dynamic_df + dynamic_df, stage_report)
+        accumulated = _profile_timed(
+            "rk_accumulate_s",
+            lambda weight=weight: _jax_state_plus_df(
+                accumulated,
+                rhs,
+                scale=jnp.asarray(weight, dtype=jnp.float64) * dt,
+                time=initial.time,
+                step_index=initial.step_index,
+            ),
+            stage_report,
+        )
+        previous_df = rhs
+        stage_report["stage_total_s"] = time.perf_counter() - stage_t0
+        stages.append(stage_report)
+
+    report["stages"] = stages
+    finished_input = _profile_timed(
+        "finish_state_metadata_s",
+        lambda: accumulated._replace(time=initial.time + dt, step_index=initial.step_index + 1),
+        report,
+    )
+    final_inputs = _profile_timed("final_field_inputs_s", lambda: field_inputs_jax(finished_input.f, static), report)
+    final_phi, final_apar, final_bpar, final_report = _profile_field_solve(finished_input, static, final_inputs)
+    report["final_field_solve"] = final_report
+    finished = _profile_timed(
+        "final_replace_fields_s",
+        lambda: finished_input._replace(phi=final_phi, apar=final_apar, bpar=final_bpar),
+        report,
+    )
+    report["total_s"] = time.perf_counter() - total_t0
+    report["stage_total_sum_s"] = float(sum(stage["stage_total_s"] for stage in stages))
+    report["field_solve_total_s"] = float(
+        sum(stage["field_solve"]["total_s"] for stage in stages) + final_report["total_s"]
+    )
+    report["ohms_solve_total_s"] = float(sum(stage["ohms_solve"]["total_s"] for stage in stages))
+    report["rhs_total_s"] = float(
+        sum(
+            stage["static_rhs_s"]
+            + stage["collision_rhs_s"]
+            + stage["pre_dynamic_add_s"]
+            + stage["ohms_inputs_s"]
+            + stage["dynamic_rhs_s"]
+            + stage["rhs_add_s"]
+            for stage in stages
+        )
+    )
+    return finished, report
+
+
+def _profile_field_solve(state, static, field_inputs) -> tuple[Any, Any, Any, dict[str, Any]]:
+    import jax
+    import jax.numpy as jnp
+
+    n_phi = int(state.f.shape[0])
+    report: dict[str, Any] = {"n_phi": n_phi}
+    total_t0 = time.perf_counter()
+
+    def assemble_plane(phi_index):
+        qn_data, qn_rhs, amp_data, amp_rhs = field_systems_for_stage_jax(field_inputs, static, phi_index)
+        if static.config.with_bpar:
+            bpar = field_inputs.b_bpar[phi_index]
+        else:
+            bpar = jnp.zeros_like(field_inputs.b_bpar[phi_index])
+        return qn_data, qn_rhs, amp_data, amp_rhs, bpar
+
+    assembled = _profile_timed(
+        "assembly_s",
+        lambda: jax.vmap(assemble_plane)(jnp.arange(n_phi, dtype=jnp.int32)),
+        report,
+    )
+    qn_data, qn_rhs, amp_data, amp_rhs, bpar_planes = assembled
+    phi_planes, qn_diag = _profile_timed(
+        "quasineutrality_solve_s",
+        lambda: _profile_map_direct_solves(qn_data, qn_rhs, static),
+        report,
+    )
+    apar_planes, amp_diag = _profile_timed(
+        "ampere_solve_s",
+        lambda: _profile_map_direct_solves(amp_data, amp_rhs, static),
+        report,
+    )
+    report["total_s"] = time.perf_counter() - total_t0
+    report["quasineutrality_residual_norm"] = qn_diag.max_residual_norm
+    report["ampere_residual_norm"] = amp_diag.max_residual_norm
+    return phi_planes, apar_planes, bpar_planes, report
+
+
+def _profile_ohm_solve(static, lambda_ohm, b_ohm) -> tuple[Any, dict[str, Any]]:
+    import jax
+    import jax.numpy as jnp
+
+    n_phi = int(lambda_ohm.shape[0])
+    report: dict[str, Any] = {"n_phi": n_phi}
+    total_t0 = time.perf_counter()
+    data, rhs = _profile_timed(
+        "assembly_s",
+        lambda: jax.vmap(lambda phi_index: ohm_system_for_stage_jax(lambda_ohm, b_ohm, static, phi_index))(
+            jnp.arange(n_phi, dtype=jnp.int32)
+        ),
+        report,
+    )
+    epar, diag = _profile_timed(
+        "solve_s",
+        lambda: _profile_map_direct_solves(data, rhs, static),
+        report,
+    )
+    report["total_s"] = time.perf_counter() - total_t0
+    report["residual_norm"] = diag.max_residual_norm
+    return epar, report
+
+
+def _profile_map_direct_solves(data, rhs, static):
+    import jax
+
+    def solve_one(items):
+        plane_data, plane_rhs = items
+        return solve_assembled_jax_direct_arrays(plane_data, plane_rhs, static)
+
+    return jax.lax.map(solve_one, (data, rhs))
+
+
+def _profile_timed(label: str, fn, report: dict[str, Any]):
+    t0 = time.perf_counter()
+    value = fn()
+    _block(value)
+    report[label] = time.perf_counter() - t0
+    return value
+
+
+def _jax_state_plus_df(state, df, *, scale, time, step_index):
+    return state._replace(
+        time=time,
+        step_index=step_index,
+        f=state.f + scale * df,
+    )
+
+
 def _json_value(value: Any) -> Any:
     if isinstance(value, np.generic):
         return value.item()
     if isinstance(value, Path):
         return str(value)
+    if hasattr(value, "shape"):
+        arr = np.asarray(value)
+        if arr.shape == ():
+            return arr.item()
+        return arr.tolist()
     if isinstance(value, dict):
         return {str(k): _json_value(v) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
@@ -313,6 +561,54 @@ def _print_report(report: dict[str, Any]) -> None:
             f"{key:34s} sample_mean={item['mean_s']:.6f}s "
             f"full_phi_est={item['extrapolated_full_phi_mean_s']:.6f}s"
         )
+    if "full_step_profile" in report:
+        _print_full_step_profile(report["full_step_profile"])
+
+
+def _print_full_step_profile(profile: dict[str, Any]) -> None:
+    print("\nFull RK4 Step Profile")
+    print(profile["note"])
+    print(
+        f"total={profile['total_s']:.6f}s "
+        f"field_total={profile['field_solve_total_s']:.6f}s "
+        f"ohms_total={profile['ohms_solve_total_s']:.6f}s "
+        f"rhs_total={profile['rhs_total_s']:.6f}s"
+    )
+    pre = profile.get("pre_step", {})
+    if pre:
+        print("pre-step:")
+        for key, value in pre.items():
+            print(f"  {key}: {value:.6f}s")
+    for stage in profile["stages"]:
+        print(f"stage {stage['stage']} node={stage['rk_node']} weight={stage['rk_weight']}: total={stage['stage_total_s']:.6f}s")
+        print(
+            "  field: "
+            f"total={stage['field_solve']['total_s']:.6f}s "
+            f"assembly={stage['field_solve']['assembly_s']:.6f}s "
+            f"qn_solve={stage['field_solve']['quasineutrality_solve_s']:.6f}s "
+            f"amp_solve={stage['field_solve']['ampere_solve_s']:.6f}s"
+        )
+        print(
+            "  rhs: "
+            f"static={stage['static_rhs_s']:.6f}s "
+            f"collision={stage['collision_rhs_s']:.6f}s "
+            f"ohms_inputs={stage['ohms_inputs_s']:.6f}s "
+            f"dynamic={stage['dynamic_rhs_s']:.6f}s"
+        )
+        print(
+            "  ohms: "
+            f"total={stage['ohms_solve']['total_s']:.6f}s "
+            f"assembly={stage['ohms_solve']['assembly_s']:.6f}s "
+            f"solve={stage['ohms_solve']['solve_s']:.6f}s"
+        )
+    final = profile["final_field_solve"]
+    print(
+        "final field: "
+        f"total={final['total_s']:.6f}s "
+        f"assembly={final['assembly_s']:.6f}s "
+        f"qn_solve={final['quasineutrality_solve_s']:.6f}s "
+        f"amp_solve={final['ampere_solve_s']:.6f}s"
+    )
 
 
 def parse_args() -> argparse.Namespace:
@@ -336,6 +632,8 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--static-repeats", type=int, default=3)
     parser.add_argument("--static-sample-planes", type=int, default=2)
+    parser.add_argument("--full-profile", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--full-profile-warmup", type=int, default=1)
     parser.add_argument("--output", type=Path, default=None)
     return parser.parse_args()
 
@@ -373,6 +671,14 @@ def main() -> int:
         _block(state)
         step_times.append(time.perf_counter() - t0)
 
+    full_step_profile = None
+    if args.full_profile:
+        state, full_step_profile = _profile_full_step(
+            state,
+            static,
+            warmup=int(args.full_profile_warmup),
+        )
+
     report = {
         "schema": "genejax.profile.jax_backend_runtime.v1",
         "params": args.params,
@@ -397,6 +703,8 @@ def main() -> int:
             repeats=args.static_repeats,
         ),
     }
+    if full_step_profile is not None:
+        report["full_step_profile"] = full_step_profile
     _print_report(report)
     if args.output is not None:
         args.output.parent.mkdir(parents=True, exist_ok=True)
