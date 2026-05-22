@@ -17,5 +17,5 @@ def maxwell_sources(state: PlasmaState, system: SystemLike) -> MaxwellSources:
     """Return quasineutrality, Ampere, and B_parallel source moments."""
 
     return maxwell_sources_from_backend(
-        field_inputs_jax(state.distribution, backend_static(system))
+        field_inputs_jax(state.distribution.values, backend_static(system))
     )

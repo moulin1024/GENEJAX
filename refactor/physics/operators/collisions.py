@@ -21,7 +21,7 @@ def collision_rhs(
     """Return the BGK collision RHS for the current kinetic state."""
 
     return collision_rhs_jax(
-        state.distribution,
+        state.distribution.values,
         collision_context,
         backend_static(system),
     )
@@ -36,6 +36,6 @@ def collision_parameters(state: PlasmaState, system: SystemLike):
     if static.config["coll_type"] != "bgk":
         return None
     return coulomb_logarithm_jax(
-        collision_moments_jax(state.distribution, static),
+        collision_moments_jax(state.distribution.values, static),
         static,
     )

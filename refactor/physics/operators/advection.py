@@ -23,7 +23,7 @@ def static_phase_space_advection(
 
     static = backend_static(system)
     return static_rhs_jax(
-        state.distribution,
+        state.distribution.values,
         state.electrostatic_potential,
         state.parallel_vector_potential,
         state.parallel_magnetic_perturbation,

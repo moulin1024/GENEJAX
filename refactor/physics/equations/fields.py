@@ -27,7 +27,7 @@ def solve_field_equations(
     apar_planes = []
     bpar_planes = []
     infos = []
-    for phi_index in range(int(state.distribution.shape[0])):
+    for phi_index in range(int(state.distribution.values.shape[0])):
         systems = field_equation_systems(
             field_sources,
             system,
@@ -69,7 +69,7 @@ def solve_parallel_electric_field(
 
     epar_planes = []
     infos = []
-    for phi_index in range(int(state.distribution.shape[0])):
+    for phi_index in range(int(state.distribution.values.shape[0])):
         system_for_plane = ohms_law_system(lambda_ohm, b_ohm, system, phi_index)
         epar, solver_info = solve_ohms_law(system_for_plane, system)
         epar_planes.append(epar)

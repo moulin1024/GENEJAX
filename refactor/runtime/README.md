@@ -63,9 +63,11 @@ Current scope:
 - `fields/`: host audit helpers for comparing assembled field equations
   against GENEX references. These are not runtime execution paths.
 - `../physics/state.py`: math-first `PlasmaState` and `ElectromagneticFields`
-  pytrees. These expose `distribution`, `electrostatic_potential`,
-  `parallel_vector_potential`, and `parallel_magnetic_perturbation` instead of
-  backend implementation names.
+  pytrees. `PlasmaState` is composed of `KineticDistribution` and
+  `PlasmaFields`, exposing `distribution.values`,
+  `fields.electrostatic_potential`, `fields.parallel_vector_potential`, and
+  `fields.parallel_magnetic_perturbation` instead of backend implementation
+  names.
 - `../physics/diagnostics.py`: typed equation/RHS/RK4 diagnostics. The physics
   layer returns these dataclasses; runtime and audit adapters convert them to
   dictionaries only at the reporting boundary.

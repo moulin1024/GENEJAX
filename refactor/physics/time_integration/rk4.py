@@ -8,7 +8,7 @@ from ..diagnostics import RhsDiagnostics, Rk4StageDiagnostics, StepDiagnostics
 from ..equations.fields import maxwell_sources, solve_field_equations
 from ..equations.gyrokinetic import gyrokinetic_rhs
 from ..operators import collision_parameters
-from ..state import PlasmaState, with_fields
+from ..state import KineticDistribution, PlasmaState, with_fields
 from ..system import GyrokineticSystem
 from .base import ButcherTableau, ExplicitRungeKutta, StepResult, explicit_runge_kutta_step
 
@@ -151,5 +151,5 @@ def _state_plus_distribution_rhs(
     return state._replace(
         time=time,
         step_index=step_index,
-        distribution=state.distribution + scale * rhs,
+        distribution=KineticDistribution(values=state.distribution.values + scale * rhs),
     )

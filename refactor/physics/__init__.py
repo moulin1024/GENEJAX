@@ -15,6 +15,8 @@ from .solvers import solve_ampere, solve_linear_field_system, solve_ohms_law, so
 from .diagnostics import EquationDiagnostics, RhsDiagnostics, Rk4StageDiagnostics, StepDiagnostics
 from .state import (
     ElectromagneticFields,
+    KineticDistribution,
+    PlasmaFields,
     PlasmaState,
     fields_from_plasma,
     plasma_from_jax_state,
@@ -56,9 +58,11 @@ __all__ = [
     "FieldGeometry",
     "Geometry",
     "GyrokineticSystem",
+    "KineticDistribution",
     "MaxwellSources",
     "Numerics",
     "PlasmaState",
+    "PlasmaFields",
     "RhsDiagnostics",
     "Rk4StageDiagnostics",
     "Rk4Tableau",

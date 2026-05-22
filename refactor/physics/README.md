@@ -1,0 +1,271 @@
+# Physics Facade
+
+`refactor.physics` is the math-first public layer for the JAX gyrokinetic
+runtime.  Its job is to present the solver in terms of plasma states, systems,
+operators, equations, solvers, and time integration while keeping executable
+JAX backend details behind narrow adapter boundaries.
+
+The current facade is intentionally complete enough to read and audit, but not
+abstracted for its own sake.  Further decomposition should be driven by solver,
+GPU, or physics needs rather than naming aesthetics.
+
+## Layering
+
+The intended flow is:
+
+```text
+JaxStaticContext
+        |
+        v
+GyrokineticSystem
+        |
+        v
+PlasmaState
+        |
+        v
+operators -> equations -> solvers
+        |
+        v
+time_integrator.step(term, state, system)
+```
+
+Runtime code still owns file I/O, GENEX/PARALLAX audit data, host
+`SimulationState` conversion, and construction of the executable
+`JaxStaticContext`.  The physics layer starts once those data have been wrapped
+as a `GyrokineticSystem` and a `PlasmaState`.
+
+## State
+
+`state.py` defines the dynamic plasma state:
+
+```python
+PlasmaState(
+    time,
+    step_index,
+    distribution=KineticDistribution(values),
+    fields=PlasmaFields(phi, apar, bpar),
+)
+```
+
+The state is a PyTree-friendly `NamedTuple` composition:
+
+- `KineticDistribution.values` has shape
+  `(n_phi, n_species, n_mesh, n_v_parallel, n_mu)`.
+- `PlasmaFields.electrostatic_potential` is phi.
+- `PlasmaFields.parallel_vector_potential` is A_parallel.
+- `PlasmaFields.parallel_magnetic_perturbation` is B_parallel.
+
+Convenience properties on `PlasmaState` expose the field variables directly,
+but new physics code should prefer `state.fields.*` and
+`state.distribution.values`.
+
+The adapters:
+
+- `plasma_from_jax_state(...)`
+- `plasma_to_jax_state(...)`
+- `with_fields(...)`
+- `with_distribution(...)`
+
+are the only places that should translate between backend state names and
+physics names.
+
+## System
+
+`system.py` defines `GyrokineticSystem`, the immutable static physics
+description.  It groups:
+
+- `Geometry`
+  - `fields.jacobian`
+  - `fields.magnetic_field_strength`
+  - `fields.curl_unit_b_y`
+  - `fields.compute_mask`
+  - backend geometry dictionaries retained as `metrics`, `field_solver`, and
+    `ohms_law`
+- `VelocitySpace`
+  - `parallel_velocity`
+  - `magnetic_moment`
+  - `parallel_velocity_weights`
+  - `magnetic_moment_weights`
+  - `moment_weights`
+- `SpeciesSet`
+  - species names
+  - stacked species parameters
+- `Numerics`
+  - `timestep`
+  - `with_b_parallel`
+  - `collision_model`
+  - `use_canonical_maxwellian`
+  - `equilibrium_type`
+
+`backend_static(system)` is the escape hatch to the executable JAX backend
+representation.  Highest-level equation and time-integration APIs should accept
+`GyrokineticSystem`, not backend static contexts.
+
+## Field Sources
+
+`fields.py` defines `MaxwellSources`, the physics names for field-equation
+source moments:
+
+- `quasineutrality_coefficient`
+- `quasineutrality_rhs`
+- `ampere_rhs`
+- `parallel_magnetic_perturbation_rhs`
+
+The backend names (`co_qn`, `b_qn`, `b_amps_law`, `b_bpar`) are translated only
+at this boundary.
+
+## Operators
+
+`operators/` contains named physical operators.  Operators are allowed to touch
+backend kernels because they are the adapter boundary between mathematical
+names and executable array kernels.
+
+- `moments.py`
+  - `maxwell_sources(state, system)`
+- `field_systems.py`
+  - `field_equation_systems(...)`
+  - `quasineutrality_system(...)`
+  - `ampere_system(...)`
+  - `parallel_magnetic_perturbation(...)`
+  - `ohms_law_system(...)`
+- `advection.py`
+  - `static_phase_space_advection(...)`
+- `collisions.py`
+  - `collision_parameters(...)`
+  - `collision_rhs(...)`
+- `gyrokinetic.py`
+  - `pre_inductive_gyrokinetic_rhs(...)`
+- `ohms_law.py`
+  - `ohms_law_sources(...)`
+- `induction.py`
+  - `inductive_parallel_acceleration(...)`
+
+This split is deliberate: equations should read as compositions of operators,
+while operators may still call backend JAX kernels.
+
+## Equations
+
+`equations/` expresses coupled physical equations.
+
+`equations/fields.py` solves:
+
+- quasineutrality for phi
+- parallel Ampere for A_parallel
+- configured B_parallel response
+- Ohm-law for E_parallel
+
+It does not directly call backend sparse solvers.  It asks `operators` for
+assembled systems and asks `solvers` to solve them.
+
+`equations/gyrokinetic.py` composes one RHS evaluation:
+
+```text
+Maxwell sources
+    -> field solve
+    -> static advection + collisions
+    -> Ohm-law sources
+    -> E_parallel solve
+    -> inductive acceleration
+    -> df/dt
+```
+
+The equation API accepts `PlasmaState` and `GyrokineticSystem` only.
+
+## Solvers
+
+`solvers/linear_fields.py` is the numerical linear-algebra boundary:
+
+- `solve_quasineutrality(...)`
+- `solve_ampere(...)`
+- `solve_ohms_law(...)`
+- `solve_linear_field_system(...)`
+
+The current implementation routes all three to the JAX sparse direct surrogate.
+Future iterative or GPU-native field solvers should be swapped in here without
+changing `equations/`.
+
+## Time Integration
+
+`time_integration/base.py` defines a Diffrax-like fixed-step interface:
+
+```python
+stepper.step(
+    term,
+    y0,
+    t0=t0,
+    dt=dt,
+    args=args,
+    state_update=state_update,
+)
+```
+
+`term` has the shape:
+
+```python
+term(t, y, args, stage_index=i) -> (dy, diagnostics)
+```
+
+`time_integration/rk4.py` provides:
+
+- `CLASSICAL_RK4`
+- `CLASSICAL_RK4_STEPPER`
+- `rk4_step(state, system)`
+- `genex_gyrokinetic_stage_term(...)`
+
+GENEX-specific stage behavior, such as field solves, Ohm-law solves, fixed
+collision context, and final field projection, remains in the gyrokinetic term
+wrapper and `rk4_step`.  The generic integrator does not know those details.
+
+## Diagnostics
+
+`diagnostics.py` defines typed diagnostics:
+
+- `EquationDiagnostics`
+- `RhsDiagnostics`
+- `Rk4StageDiagnostics`
+- `StepDiagnostics`
+
+Physics functions return these typed objects.  Runtime and audit boundaries
+convert them to dictionaries or JSON.  This keeps the physics layer structured
+without forcing report formatting into equation code.
+
+## Audit
+
+The facade is audited against the executable JAX backend:
+
+```bash
+python tools/physics_facade_audit.py
+```
+
+Expected result:
+
+```text
+passed=True
+initial_phi: max_abs=0
+initial_apar: max_abs=0
+initial_bpar: max_abs=0
+next_distribution: max_abs=0
+next_phi: max_abs=0
+next_apar: max_abs=0
+next_bpar: max_abs=0
+```
+
+The broader runtime and GENEX stage audits should also remain green:
+
+```bash
+python -m refactor.runtime
+python tools/runtime_stage_audit.py
+```
+
+## Design Boundary
+
+This facade should stay stable unless one of the following forces a change:
+
+- a physics concept is currently misrepresented,
+- a solver replacement needs a clearer boundary,
+- GPU/JIT constraints require a different data shape,
+- an audit exposes a semantic mismatch with GENEX/PARALLAX.
+
+Avoid adding wrappers only to make the code appear more abstract.  The current
+goal is readable mathematical structure with a short path back to the JAX
+kernel that actually runs.
