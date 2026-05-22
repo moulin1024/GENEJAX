@@ -17,7 +17,7 @@ if str(ROOT) not in sys.path:
 
 from refactor.runtime.context import build_static_context_from_ref
 from refactor.runtime.adapters.jax_backend import build_jax_static_context, initialize_jax_state
-from refactor.backend.jax.integrator import make_solver_state, rk4_step_jax
+from refactor.backend.jax.integrator import make_solver_state, rk4_step_jax, run_production_jax
 from refactor.backend.jax.field_assembly import solve_assembled_jax_direct_arrays
 from refactor.backend.jax.operators import (
     collision_moments_jax,
@@ -65,6 +65,78 @@ def _time_call(fn, *, repeats: int) -> dict[str, Any]:
         "min_s": float(np.min(times)),
         "max_s": float(np.max(times)),
     }
+
+
+def _configure_jax_runtime(args: argparse.Namespace) -> dict[str, Any]:
+    import jax
+
+    jax.config.update("jax_enable_x64", True)
+    cache_report: dict[str, Any] = {
+        "jax_version": jax.__version__,
+        "devices": [str(device) for device in jax.devices()],
+        "persistent_cache_enabled": bool(args.compile_cache),
+        "cache_dir": None,
+    }
+    if args.compile_cache:
+        cache_dir = Path(args.compile_cache_dir)
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        jax.config.update("jax_enable_compilation_cache", True)
+        jax.config.update("jax_compilation_cache_dir", str(cache_dir))
+        jax.config.update(
+            "jax_persistent_cache_min_compile_time_secs",
+            float(args.persistent_cache_min_compile_time_s),
+        )
+        jax.config.update(
+            "jax_persistent_cache_min_entry_size_bytes",
+            int(args.persistent_cache_min_entry_size_bytes),
+        )
+        cache_report["cache_dir"] = str(cache_dir)
+        cache_report["persistent_cache_min_compile_time_s"] = float(args.persistent_cache_min_compile_time_s)
+        cache_report["persistent_cache_min_entry_size_bytes"] = int(args.persistent_cache_min_entry_size_bytes)
+    return cache_report
+
+
+def _precompile_production_step(state, static, *, n_steps: int, run_once: bool) -> tuple[Any, dict[str, Any]]:
+    import jax
+
+    report: dict[str, Any] = {
+        "schema": "genejax.profile.jax_backend_precompile.v1",
+        "n_steps": int(n_steps),
+        "run_once": bool(run_once),
+        "note": (
+            "Compilation is specialized to current device/backend, input shapes, dtypes, "
+            "and static context values. Persistent cache reuse requires compatible JAX/"
+            "jaxlib/device versions and the same compilation cache directory."
+        ),
+    }
+
+    def run(state_arg):
+        return run_production_jax(state_arg, static, n_steps=int(n_steps))
+
+    print(f"[precompile] building jitted production runner for n_steps={int(n_steps)}", flush=True)
+    jitted = jax.jit(run, donate_argnums=(0,))
+    print("[precompile] lowering...", flush=True)
+    lower_t0 = time.perf_counter()
+    lowered = jitted.lower(state)
+    report["lower_s"] = time.perf_counter() - lower_t0
+    print(f"[precompile] lower done in {report['lower_s']:.6f}s", flush=True)
+
+    print("[precompile] compiling executable...", flush=True)
+    compile_t0 = time.perf_counter()
+    compiled = lowered.compile()
+    report["compile_s"] = time.perf_counter() - compile_t0
+    print(f"[precompile] compile done in {report['compile_s']:.6f}s", flush=True)
+
+    if run_once:
+        print("[precompile] running compiled executable once...", flush=True)
+        run_t0 = time.perf_counter()
+        state, diagnostics = compiled(state)
+        _block((state, diagnostics))
+        report["run_once_s"] = time.perf_counter() - run_t0
+        print(f"[precompile] run_once done in {report['run_once_s']:.6f}s", flush=True)
+    else:
+        report["run_once_s"] = None
+    return state, report
 
 
 def _profile_static_subsystem(state, static, host_context, *, sample_planes: int, repeats: int) -> dict[str, Any]:
@@ -634,12 +706,25 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--static-sample-planes", type=int, default=2)
     parser.add_argument("--full-profile", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--full-profile-warmup", type=int, default=1)
+    parser.add_argument("--compile-cache", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--compile-cache-dir", type=Path, default=Path("refactor/.jax_compile_cache"))
+    parser.add_argument("--persistent-cache-min-compile-time-s", type=float, default=0.0)
+    parser.add_argument("--persistent-cache-min-entry-size-bytes", type=int, default=0)
+    parser.add_argument("--precompile-only", action="store_true")
+    parser.add_argument("--precompile-steps", type=int, default=1)
+    parser.add_argument("--precompile-run-once", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--output", type=Path, default=None)
     return parser.parse_args()
 
 
 def main() -> int:
     args = parse_args()
+    print("[setup] configuring JAX...", flush=True)
+    jax_report = _configure_jax_runtime(args)
+    print(f"[setup] devices: {', '.join(jax_report['devices'])}", flush=True)
+    if jax_report["cache_dir"] is not None:
+        print(f"[setup] compilation cache: {jax_report['cache_dir']}", flush=True)
+    print("[setup] building host and JAX static context...", flush=True)
     t0 = time.perf_counter()
     context = build_static_context_from_ref(
         params_path=args.params,
@@ -656,28 +741,66 @@ def main() -> int:
     )
     _block(state)
     setup_s = time.perf_counter() - t0
+    print(f"[setup] done in {setup_s:.6f}s", flush=True)
+
+    if args.precompile_only:
+        state, precompile_report = _precompile_production_step(
+            state,
+            static,
+            n_steps=int(args.precompile_steps),
+            run_once=bool(args.precompile_run_once),
+        )
+        report = {
+            "schema": "genejax.profile.jax_backend_runtime.precompile_only.v1",
+            "params": args.params,
+            "mesh": args.mesh,
+            "equilibrium": args.equilibrium,
+            "jax": jax_report,
+            "shape": tuple(int(x) for x in state.f.shape),
+            "setup_s": setup_s,
+            "precompile": precompile_report,
+        }
+        print("JAX backend precompile")
+        print(f"shape: {tuple(report['shape'])}")
+        print(f"cache_dir: {jax_report['cache_dir']}")
+        print(f"setup: {setup_s:.6f}s")
+        print(f"lower: {precompile_report['lower_s']:.6f}s")
+        print(f"compile: {precompile_report['compile_s']:.6f}s")
+        if precompile_report["run_once_s"] is not None:
+            print(f"run_once: {precompile_report['run_once_s']:.6f}s")
+        if args.output is not None:
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            args.output.write_text(json.dumps(_json_value(report), indent=2) + "\n", encoding="utf-8")
+            print(f"\nwrote {args.output}")
+        return 0
 
     warmup_times = []
     for _ in range(int(args.warmup_steps)):
+        print(f"[warmup] step {len(warmup_times) + 1}/{int(args.warmup_steps)}...", flush=True)
         t0 = time.perf_counter()
         state, solver, _ = rk4_step_jax(state, static, solver)
         _block(state)
         warmup_times.append(time.perf_counter() - t0)
+        print(f"[warmup] step {len(warmup_times)} done in {warmup_times[-1]:.6f}s", flush=True)
 
     step_times = []
     for _ in range(int(args.steps)):
+        print(f"[measure] step {len(step_times) + 1}/{int(args.steps)}...", flush=True)
         t0 = time.perf_counter()
         state, solver, _ = rk4_step_jax(state, static, solver)
         _block(state)
         step_times.append(time.perf_counter() - t0)
+        print(f"[measure] step {len(step_times)} done in {step_times[-1]:.6f}s", flush=True)
 
     full_step_profile = None
     if args.full_profile:
+        print("[full-profile] running synchronous nested one-step profile...", flush=True)
         state, full_step_profile = _profile_full_step(
             state,
             static,
             warmup=int(args.full_profile_warmup),
         )
+        print(f"[full-profile] done in {full_step_profile['total_s']:.6f}s", flush=True)
 
     report = {
         "schema": "genejax.profile.jax_backend_runtime.v1",
@@ -688,6 +811,7 @@ def main() -> int:
             "field_solver": args.field_solver,
             "ohms_law_backend": ohms_law_backend,
         },
+        "jax": jax_report,
         "shape": tuple(int(x) for x in state.f.shape),
         "setup_s": setup_s,
         "warmup_times_s": warmup_times,
