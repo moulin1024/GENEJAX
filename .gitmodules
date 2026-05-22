@@ -1,0 +1,3 @@
+[submodule "genex"]
+	path = genex
+	url = git@gitlab.mpcdf.mpg.de:limo/genex.git

@@ -1,0 +1,103 @@
+"""JAX-native initialization for the runtime distribution."""
+
+from __future__ import annotations
+
+from .types import JaxStaticContext
+
+
+def build_initial_distribution_jax(static: JaxStaticContext):
+    """Build profile Maxwellian distributions directly as a JAX array."""
+
+    import jax
+    import jax.numpy as jnp
+
+    arrays = static.field_input_arrays
+    init = static.initialization_arrays
+    mass = arrays["mass"]
+    charge = arrays["charge"]
+    temp_scaling = arrays["temp_scaling"]
+    abs_b = arrays["abs_b"]
+    vp = arrays["vp"]
+    mu = arrays["mu"]
+    params = init["profile_params"]
+
+    def species_body(index):
+        rho = _profile_rho_for_species(index, static)
+        density = _profile_values(params[index, 0:6], rho)
+        temperature = _profile_values(params[index, 6:12], rho)
+        temp = jnp.maximum(temperature / temp_scaling[index], 1.0e-300)
+        kernel = vp[None, :, None] * vp[None, :, None] + abs_b[:, None, None] * mu[None, None, :]
+        return density * (jnp.pi * temp) ** -1.5 * jnp.exp(-kernel / temp)
+
+    n_sp = int(static.static_species_params.shape[0])
+    f = jax.vmap(species_body)(jnp.arange(n_sp))
+    f = _quasineutrality_correction_jax(f, static)
+    return jnp.broadcast_to(f[None, ...], (static.n_phi,) + f.shape)
+
+
+def _profile_rho_for_species(index, static: JaxStaticContext):
+    import jax.numpy as jnp
+
+    arrays = static.field_input_arrays
+    init = static.initialization_arrays
+    if not static.config["use_canonical_maxw"]:
+        return init["profile_rho"][:, None, None]
+    vp = arrays["vp"]
+    mu = arrays["mu"]
+    charge = arrays["charge"][index]
+    mass = arrays["mass"][index]
+    temp_scaling = arrays["temp_scaling"][index]
+    abs_b = arrays["abs_b"]
+    energy_diff = vp[None, :, None] ** 2 + mu[None, None, :] * (
+        abs_b[:, None, None] - init["abs_b_max"]
+    )
+    vp_bar = jnp.sign(vp)[None, :, None] * jnp.sqrt(jnp.maximum(energy_diff, 0.0))
+    prefac = init["rho_over_l"] / charge * jnp.sqrt(2.0 * mass * temp_scaling)
+    psi_corr = prefac * (
+        init["normb_tor_times_r"][:, None, None] * vp[None, :, None]
+        - vp_bar
+    )
+    psi_c = init["psi"][:, None, None] + psi_corr
+    rho2 = (psi_c - init["psi_lo"]) / (init["psi_up"] - init["psi_lo"])
+    rho = jnp.sqrt(jnp.maximum(rho2, 0.0))
+    return jnp.where(init["is_core"][:, None, None] == 0.0, 1.0, rho)
+
+
+def _profile_values(params, rho):
+    import jax.numpy as jnp
+
+    profile_type, uniform, rho_min, rho_max, amp_min, amp_max = params
+    midpoint = 0.5 * (amp_max + amp_min)
+    amplitude = amp_max - midpoint
+    phase_scale = jnp.pi / (rho_max - rho_min)
+    phase_shift = 0.5 * jnp.pi - phase_scale * rho_min
+    transition = amplitude * jnp.sin(phase_scale * rho + phase_shift) + midpoint
+    sine_values = jnp.where(rho >= rho_max, amp_min, jnp.where(rho <= rho_min, amp_max, transition))
+    uniform_values = jnp.full_like(rho, uniform)
+    return jnp.where(profile_type == 0.0, uniform_values, sine_values)
+
+
+def _quasineutrality_correction_jax(f, static: JaxStaticContext):
+    import jax.numpy as jnp
+
+    arrays = static.field_input_arrays
+    charge = static.field_input_arrays["charge"]
+    abs_b = arrays["abs_b"]
+    curl_normb_y = arrays["curl_normb_y"]
+    prefac_bps = arrays["prefac_bps"]
+    weights = arrays["field_velocity_weights"]
+    moment_0 = jnp.einsum("smvl,vl->sm", f, weights[0], optimize=True)
+    moment_vp = jnp.einsum("smvl,vl->sm", f, weights[1], optimize=True)
+    charge_moment = (
+        abs_b[None, :] * moment_0
+        + prefac_bps[:, None] * curl_normb_y[None, :] * moment_vp
+    ) * jnp.abs(charge[:, None])
+    electron_mask = charge == -1.0
+    ion_charge_density = jnp.sum(jnp.where(electron_mask[:, None], 0.0, charge_moment), axis=0)
+    electron_charge_density = jnp.sum(jnp.where(electron_mask[:, None], charge_moment, 0.0), axis=0)
+    ratio = jnp.where(
+        electron_charge_density > jnp.finfo(jnp.float64).eps,
+        ion_charge_density / electron_charge_density,
+        1.0,
+    )
+    return jnp.where(electron_mask[:, None, None, None], f * ratio[None, :, None, None], f)

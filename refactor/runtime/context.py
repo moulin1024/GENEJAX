@@ -1,0 +1,177 @@
+"""Build functional static context and initial state objects."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from pathlib import Path
+
+import numpy as np
+from netCDF4 import Dataset
+
+from refactor.equilibria import (
+    build_equilibrium_mesh_products,
+    read_equilibrium_reference_for_mesh,
+)
+
+from .config import read_run_config
+from .types import FieldState, SimulationState, SpeciesState, StaticContext
+from .grids.velocity import build_velocity_grid
+
+
+def build_static_context_from_ref(
+    *,
+    params_path: Path = Path("refactor/audit_ref/default/params_in.txt"),
+    mesh_path: Path = Path("refactor/audit_ref/default/mesh.nc"),
+    equilibrium_path: Path = Path("refactor/audit_ref/default/TCV-X21.nc"),
+    phi_index: int = 0,
+    spline_backend: str = "parallax-jax",
+    rk4_substeps: int = 1,
+) -> StaticContext:
+    """Build the first functional static context from the audit reference data."""
+
+    run = read_run_config(params_path)
+    reference = read_equilibrium_reference_for_mesh(
+        equilibrium_path,
+        l_ref=run.normalization.l_ref,
+        b_ref=run.normalization.b_ref,
+        flip_z=run.numerical_equilibrium.flip_z,
+        spline_backend=spline_backend,
+    )
+    with Dataset(mesh_path) as mesh:
+        equilibrium = build_equilibrium_mesh_products(
+            mesh=mesh,
+            reference=reference,
+            phi_index=phi_index,
+            intorder=run.mesh.int_order,
+            rk4_substeps=rk4_substeps,
+            audit_maps=True,
+            zero_unmapped_fll=False,
+        )
+        if "map_matrices" in mesh.groups:
+            equilibrium = replace(
+                equilibrium,
+                map_matrices={
+                    name: {
+                        "i": np.asarray(group["i"][:], dtype=np.int64),
+                        "j": np.asarray(group["j"][:], dtype=np.int64),
+                        "val": np.asarray(group["val"][:], dtype=np.float64),
+                    }
+                    for name, group in mesh["map_matrices"].groups.items()
+                },
+                metadata={
+                    **equilibrium.metadata,
+                    "map_matrices_source": "mesh.nc",
+                },
+            )
+        if "parcon" in mesh.groups:
+            fll_names = (
+                "fll_positive1",
+                "fll_positive2",
+                "fll_negative1",
+                "fll_negative2",
+            )
+            if all(name in mesh["parcon"].variables for name in fll_names):
+                equilibrium = replace(
+                    equilibrium,
+                    fieldline_lengths={
+                        name: np.asarray(mesh["parcon"][name][phi_index, :], dtype=np.float64)
+                        for name in fll_names
+                    },
+                    metadata={
+                        **equilibrium.metadata,
+                        "map_matrices_source": equilibrium.metadata.get("map_matrices_source", "generated"),
+                        "fieldline_lengths_source": "mesh.nc",
+                    },
+                )
+        district = np.asarray(
+            mesh["multigrid"]["multigrid_plane001"]["mesh_lvl_001"]["district"][:],
+            dtype=np.int64,
+        )
+        mesh_level = mesh["multigrid"]["multigrid_plane001"]["mesh_lvl_001"]
+        field_mesh_data = {
+            "cart_i": np.asarray(mesh_level["cart_i"][:], dtype=np.int32),
+            "cart_j": np.asarray(mesh_level["cart_j"][:], dtype=np.int32),
+            "pinfo": np.asarray(mesh_level["pinfo"][:], dtype=np.int32),
+            "district": district.astype(np.int32, copy=False),
+            "inner_indices": np.asarray(mesh_level["inner_indices"][:], dtype=np.int32),
+            "boundary_indices": np.asarray(mesh_level["boundary_indices"][:], dtype=np.int32),
+            "ghost_indices": np.asarray(mesh_level["ghost_indices"][:], dtype=np.int32),
+            "index_neighbor": np.asarray(mesh_level["index_neighbor"][:], dtype=np.int32),
+        }
+        not_ghost = np.asarray(mesh["RZ_grid"]["not_ghost"][phi_index, :], dtype=np.float64)
+        not_filler = np.asarray(mesh["RZ_grid"]["not_filler"][phi_index, :], dtype=np.float64)
+        buf_zone = np.asarray(mesh["RZ_grid"]["buf_zone"][phi_index, :], dtype=np.int32)
+        not_in_target = np.asarray(mesh["parcon"]["not_in_target"][phi_index, :], dtype=np.float64)
+        not_ghost_all = np.asarray(mesh["RZ_grid"]["not_ghost"][:], dtype=np.float64)
+        not_filler_all = np.asarray(mesh["RZ_grid"]["not_filler"][:], dtype=np.float64)
+        buf_zone_all = np.asarray(mesh["RZ_grid"]["buf_zone"][:], dtype=np.int32)
+        not_in_target_all = np.asarray(mesh["parcon"]["not_in_target"][:], dtype=np.float64)
+    velocity = build_velocity_grid(run.mesh)
+
+    outside_closed = np.isin(district, [815, 816, 817, 818, 819])
+    is_core = np.where((not_filler == 1.0) & ~outside_closed, 1.0, 0.0)
+    is_compute = not_in_target * not_ghost * not_filler
+
+    return StaticContext(
+        run=run,
+        equilibrium=equilibrium,
+        velocity=velocity,
+        metadata={
+            "schema": "genejax.refactor.runtime.static_context.v1",
+            "params_path": str(Path(params_path)),
+            "mesh_path": str(Path(mesh_path)),
+            "equilibrium_path": str(Path(equilibrium_path)),
+            "phi_index": int(phi_index),
+            "spline_backend": spline_backend,
+            "rk4_substeps": int(rk4_substeps),
+            "mesh_masks": {
+                "district": district,
+                "not_ghost": not_ghost,
+                "not_filler": not_filler,
+                "not_in_target": not_in_target,
+                "buf_zone": buf_zone,
+                "is_core": is_core,
+                "is_compute": is_compute,
+            },
+            "mesh_masks_all_phi": {
+                "district": np.broadcast_to(district, not_ghost_all.shape),
+                "not_ghost": not_ghost_all,
+                "not_filler": not_filler_all,
+                "not_in_target": not_in_target_all,
+                "buf_zone": buf_zone_all,
+                "is_core": np.broadcast_to(is_core, not_ghost_all.shape),
+                "is_compute": not_in_target_all * not_ghost_all * not_filler_all,
+            },
+            "field_mesh": field_mesh_data,
+        },
+    )
+
+
+def initialize_empty_state(context: StaticContext) -> SimulationState:
+    """Create a shape-correct zero state for the functional pipeline skeleton."""
+
+    n_mesh = int(context.equilibrium.mesh_plane.r.size)
+    fields = FieldState(
+        phi=np.zeros(n_mesh, dtype=np.float64),
+        apar=np.zeros(n_mesh, dtype=np.float64),
+        bpar=np.zeros(n_mesh, dtype=np.float64),
+    )
+    n_vp = int(context.run.mesh.n_points_vp)
+    n_mu = int(context.run.mesh.n_points_mu)
+    species = tuple(
+        SpeciesState(
+            name=species_config.name,
+            distribution=np.zeros((n_mesh, n_vp, n_mu), dtype=np.float64),
+        )
+        for species_config in context.run.species
+    )
+    return SimulationState(
+        time=0.0,
+        step_index=0,
+        fields=fields,
+        species=species,
+        metadata={
+            "schema": "genejax.refactor.runtime.simulation_state.v1",
+            "state_kind": "zero_skeleton",
+        },
+    )

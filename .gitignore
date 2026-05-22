@@ -10,3 +10,7 @@ paccx_py/doc
 paccx_py/iter
 case
 tracx
+build-*
+run_genex
+legacy
+refactor/audit_ref
