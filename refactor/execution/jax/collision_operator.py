@@ -6,6 +6,8 @@ from typing import Any
 
 import numpy as np
 
+from .array_ops import collision_velocity_moment_weights_jax, integrate_plane_velocity_moments_jax
+
 def _jax_collision_cache(context: StaticContext, jnp: Any) -> dict[str, object]:
     import jax
 
@@ -178,19 +180,10 @@ def _jax_collision_moments(f_stack, arrays, params):
     curl_normb_y = arrays["curl_normb_y"]
     vp = arrays["vp"]
     mu = arrays["mu"]
-    velocity_area = jnp.pi * arrays["vp_weights"][:, None] * arrays["mu_weights"][None, :]
-    weights = jnp.stack(
-        (
-            velocity_area,
-            velocity_area * vp[:, None],
-            velocity_area * vp[:, None] * vp[:, None],
-            velocity_area * vp[:, None] * vp[:, None] * vp[:, None],
-            velocity_area * mu[None, :],
-            velocity_area * vp[:, None] * mu[None, :],
-        ),
-        axis=0,
+    moments = integrate_plane_velocity_moments_jax(
+        f_stack,
+        collision_velocity_moment_weights_jax(vp, mu, arrays["vp_weights"], arrays["mu_weights"]),
     )
-    moments = jnp.einsum("smvl,kvl->smk", f_stack, weights, optimize=True)
     moment_0 = moments[..., 0]
     moment_vp = moments[..., 1]
     moment_vp2 = moments[..., 2]

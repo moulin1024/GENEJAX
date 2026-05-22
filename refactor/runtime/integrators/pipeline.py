@@ -7,7 +7,7 @@ from dataclasses import replace
 import numpy as np
 
 from ..context import build_static_context_from_ref, initialize_empty_state
-from ..adapters.jax_backend import build_jax_static_context, from_jax_state, to_jax_state
+from ..adapters.jax_execution import build_jax_static_context, from_jax_state, to_jax_state
 from ..state.distribution import with_initial_distribution
 from ..types import FieldState, SimulationState, SpeciesState, StateDerivative, StaticContext
 
@@ -108,7 +108,7 @@ def rk4_step(
 def _jax_static_context_for_state(state: SimulationState, context: StaticContext):
     first_distribution = np.asarray(state.species[0].distribution)
     n_phi = int(first_distribution.shape[0]) if first_distribution.ndim == 4 else 1
-    cache = context.metadata.setdefault("_jax_backend_cache", {})
+    cache = context.metadata.setdefault("_jax_execution_cache", {})
     static = cache.get("static_context")
     if static is None or int(static.n_phi) != n_phi:
         static = build_jax_static_context(context, n_phi=n_phi)

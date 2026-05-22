@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from .array_ops import integrate_stacked_velocity_moments_jax, velocity_quadrature_weights_jax
 from .types import JaxMomentProducts, JaxStaticContext
 
 
@@ -11,22 +12,25 @@ def moments_jax(f, static: JaxStaticContext) -> JaxMomentProducts:
     import jax.numpy as jnp
 
     arrays = static.field_input_arrays
-    weights = arrays["vp_weights"][None, None, None, :, None] * arrays["mu_weights"][
-        None, None, None, None, :
-    ]
     vp = arrays["vp"]
     mu = arrays["mu"]
     abs_b = arrays["abs_b"]
     charge = arrays["charge"]
 
-    weighted = f * weights
-    density = jnp.sum(weighted, axis=(3, 4))
-    parallel_flow = jnp.sum(weighted * vp[None, None, None, :, None], axis=(3, 4))
-    energy_kernel = (
-        vp[None, None, None, :, None] * vp[None, None, None, :, None]
-        + abs_b[None, None, :, None, None] * mu[None, None, None, None, :]
+    area = velocity_quadrature_weights_jax(arrays["vp_weights"], arrays["mu_weights"])
+    weights = jnp.stack(
+        (
+            area,
+            area * vp[:, None],
+            area * vp[:, None] * vp[:, None],
+            area * mu[None, :],
+        ),
+        axis=0,
     )
-    energy = jnp.sum(weighted * energy_kernel, axis=(3, 4))
+    moments = integrate_stacked_velocity_moments_jax(f, weights)
+    density = moments[..., 0]
+    parallel_flow = moments[..., 1]
+    energy = moments[..., 2] + abs_b[None, None, :] * moments[..., 3]
     charge_density = jnp.sum(charge[None, :, None] * density, axis=1)
     return JaxMomentProducts(
         density=density,

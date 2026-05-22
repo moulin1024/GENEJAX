@@ -189,7 +189,49 @@ def build_initial_species_states(context: StaticContext) -> tuple[SpeciesState, 
                 ),
             )
         )
-    return apply_quasineutrality_correction(tuple(states), context)
+    states_out = apply_quasineutrality_correction(tuple(states), context)
+    if context.run.initial_condition.initial_perturbation == "deterministic_noise":
+        states_out = apply_deterministic_noise_perturbation(states_out, context)
+    return states_out
+
+
+def apply_deterministic_noise_perturbation(
+    states: tuple[SpeciesState, ...],
+    context: StaticContext,
+) -> tuple[SpeciesState, ...]:
+    """Apply the GENEX deterministic initialization-noise convention."""
+
+    noise_level = float(context.run.initial_condition.noise_level)
+    if noise_level == 0.0:
+        return states
+
+    n_phi = 1
+    n_mesh = int(context.equilibrium.mesh_plane.r.size)
+    n_vp = int(context.velocity.vp.size)
+    n_mu = int(context.velocity.mu.size)
+    seed = int(context.run.initial_condition.noise_seed)
+    mesh_masks = context.metadata.get("mesh_masks", {})
+    is_compute = np.asarray(mesh_masks.get("is_compute", np.ones(n_mesh)), dtype=np.float64)
+    species_axis = np.arange(1, len(states) + 1, dtype=np.int64)[:, None, None, None]
+    point_axis = np.arange(1, n_mesh + 1, dtype=np.int64)[None, :, None, None]
+    vp_axis = np.arange(1, n_vp + 1, dtype=np.int64)[None, None, :, None]
+    mu_axis = np.arange(1, n_mu + 1, dtype=np.int64)[None, None, None, :]
+    phi_index = 1
+    key = (
+        np.int64(seed)
+        + species_axis * np.int64(1000003)
+        + np.int64(phi_index) * np.int64(10007)
+        + point_axis * np.int64(101)
+        + vp_axis * np.int64(17)
+        + mu_axis
+    )
+    random_int = np.mod(key * np.int64(1103515245) + np.int64(12345), np.int64(2147483648))
+    noise = random_int.astype(np.float64) / 2147483648.0
+    factors = 1.0 + noise_level * noise * is_compute[None, :, None, None]
+    return tuple(
+        SpeciesState(name=state.name, distribution=state.distribution * factors[index])
+        for index, state in enumerate(states)
+    )
 
 
 def apply_quasineutrality_correction(

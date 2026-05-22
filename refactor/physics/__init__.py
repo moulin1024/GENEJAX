@@ -2,6 +2,13 @@
 
 from .equations.fields import maxwell_sources, solve_field_equations, solve_parallel_electric_field
 from .equations.gyrokinetic import gyrokinetic_rhs
+from .field_equations import (
+    CsrFieldSystem,
+    FieldEquationRequest,
+    FieldSolverPolicy,
+    MatrixFreeFieldSystem,
+    MaxwellFieldEquationRequests,
+)
 from .fields import MaxwellSources
 from .operators import (
     collision_parameters,
@@ -31,7 +38,7 @@ from .system import (
     Numerics,
     SpeciesSet,
     VelocitySpace,
-    backend_static,
+    execution_static,
     system_from_static,
 )
 from .time_integration import (
@@ -52,13 +59,18 @@ __all__ = [
     "ButcherTableau",
     "CLASSICAL_RK4",
     "CLASSICAL_RK4_STEPPER",
+    "CsrFieldSystem",
     "ElectromagneticFields",
     "EquationDiagnostics",
     "ExplicitRungeKutta",
+    "FieldEquationRequest",
     "FieldGeometry",
+    "FieldSolverPolicy",
     "Geometry",
     "GyrokineticSystem",
     "KineticDistribution",
+    "MatrixFreeFieldSystem",
+    "MaxwellFieldEquationRequests",
     "MaxwellSources",
     "Numerics",
     "PlasmaState",
@@ -69,7 +81,7 @@ __all__ = [
     "SpeciesSet",
     "StepDiagnostics",
     "VelocitySpace",
-    "backend_static",
+    "execution_static",
     "collision_rhs",
     "explicit_runge_kutta_step",
     "collision_parameters",

@@ -2,6 +2,18 @@
 
 from __future__ import annotations
 
+from .array_ops import (
+    CENTERED_4TH_OFFSETS,
+    centered_derivative_4th_jax,
+    collision_velocity_moment_weights_jax,
+    hyperdiffusion_4th_jax,
+    integrate_plane_velocity_moments_jax,
+    integrate_stacked_velocity_moments_jax,
+    reduce_species_velocity_jax,
+    shifted_derivative_reduction_jax,
+    velocity_area_weights_jax,
+    vp_shift_slices,
+)
 from .types import JaxFieldInputs, JaxStaticContext
 
 
@@ -16,19 +28,10 @@ def _jax_collision_moments(f_stack, arrays, params):
     curl_normb_y = arrays["curl_normb_y"]
     vp = arrays["vp"]
     mu = arrays["mu"]
-    velocity_area = jnp.pi * arrays["vp_weights"][:, None] * arrays["mu_weights"][None, :]
-    weights = jnp.stack(
-        (
-            velocity_area,
-            velocity_area * vp[:, None],
-            velocity_area * vp[:, None] * vp[:, None],
-            velocity_area * vp[:, None] * vp[:, None] * vp[:, None],
-            velocity_area * mu[None, :],
-            velocity_area * vp[:, None] * mu[None, :],
-        ),
-        axis=0,
+    moments = integrate_plane_velocity_moments_jax(
+        f_stack,
+        collision_velocity_moment_weights_jax(vp, mu, arrays["vp_weights"], arrays["mu_weights"]),
     )
-    moments = jnp.einsum("smvl,kvl->smk", f_stack, weights, optimize=True)
     moment_0 = moments[..., 0]
     moment_vp = moments[..., 1]
     moment_vp2 = moments[..., 2]
@@ -188,10 +191,9 @@ def _field_inputs_kernel(f, arrays):
     prefac_b_amp = arrays["prefac_b_amp"]
     prefac_b_bpar = arrays["prefac_b_bpar"]
     prefac_bps = arrays["prefac_bps"]
-    weights = arrays["field_velocity_weights"]
     jac_over_b2 = jacobian / (abs_b * abs_b)
 
-    moments = jnp.einsum("psmvl,kvl->psmk", f, weights, optimize=True)
+    moments = integrate_stacked_velocity_moments_jax(f, arrays["field_velocity_weights"])
     moment_0 = moments[..., 0]
     moment_vp = moments[..., 1]
     moment_vp2 = moments[..., 2]
@@ -253,47 +255,39 @@ def _ohms_inputs_from_f_reduced_kernel(f, df_pre_dynamic, arrays):
     vp_weights = arrays["vp_weights"]
     mu_weights = arrays["mu_weights"]
 
-    velocity_area_vp = jnp.pi * vp_weights[:, None] * mu_weights[None, :] * vp[:, None]
+    velocity_area_vp = velocity_area_weights_jax(vp_weights, mu_weights) * vp[:, None]
     velocity_area_vp2 = velocity_area_vp * vp[:, None]
-    inv_dv = 1.0 / (vp[1] - vp[0])
 
-    lambda_base = jnp.zeros(f.shape[0:1] + f.shape[2:3], dtype=f.dtype)
-    lambda_curl = jnp.zeros_like(lambda_base)
-    for offset, coefficient in ((2, -1.0 / 12.0), (1, 2.0 / 3.0), (-1, -2.0 / 3.0), (-2, 1.0 / 12.0)):
-        target_v, source_v = _vp_shift_slices(offset)
-        f_source = f[:, :, :, source_v, :]
-        velocity_area_vp_target = velocity_area_vp[target_v, :]
-        velocity_area_vp2_target = velocity_area_vp2[target_v, :]
-        lambda_base = lambda_base + coefficient * inv_dv * jnp.einsum(
-            "s,vl,psmvl->pm",
+    lambda_base = shifted_derivative_reduction_jax(
+        f,
+        vp,
+        lambda target_v, source: reduce_species_velocity_jax(
+            source,
             lambda_prefactors,
-            velocity_area_vp_target,
-            f_source,
-            optimize=True,
+            velocity_area_vp[target_v, :],
         )
-        lambda_curl = lambda_curl + coefficient * inv_dv * jnp.einsum(
-            "s,s,vl,psmvl->pm",
+    )
+    lambda_curl = shifted_derivative_reduction_jax(
+        f,
+        vp,
+        lambda target_v, source: reduce_species_velocity_jax(
+            source,
             lambda_prefactors,
-            prefac_bps,
-            velocity_area_vp2_target,
-            f_source,
-            optimize=True,
-        )
+            velocity_area_vp2[target_v, :],
+            species_factor=prefac_bps,
+        ),
+    )
 
-    b_base = jnp.einsum(
-        "s,vl,psmvl->pm",
+    b_base = reduce_species_velocity_jax(
+        df_pre_dynamic,
         b_prefactors,
         velocity_area_vp,
-        df_pre_dynamic,
-        optimize=True,
     )
-    b_curl = jnp.einsum(
-        "s,s,vl,psmvl->pm",
-        b_prefactors,
-        prefac_bps,
-        velocity_area_vp2,
+    b_curl = reduce_species_velocity_jax(
         df_pre_dynamic,
-        optimize=True,
+        b_prefactors,
+        velocity_area_vp2,
+        species_factor=prefac_bps,
     )
 
     return _finish_ohms_inputs(
@@ -329,38 +323,30 @@ def _ohms_inputs_kernel(df_pre_dynamic, dfdvp, arrays):
     vp_weights = arrays["vp_weights"]
     mu_weights = arrays["mu_weights"]
 
-    velocity_area_vp = jnp.pi * vp_weights[:, None] * mu_weights[None, :] * vp[:, None]
+    velocity_area_vp = velocity_area_weights_jax(vp_weights, mu_weights) * vp[:, None]
     velocity_area_vp2 = velocity_area_vp * vp[:, None]
 
-    lambda_base = jnp.einsum(
-        "s,vl,psmvl->pm",
+    lambda_base = reduce_species_velocity_jax(
+        dfdvp,
         lambda_prefactors,
         velocity_area_vp,
-        dfdvp,
-        optimize=True,
     )
-    lambda_curl = jnp.einsum(
-        "s,s,vl,psmvl->pm",
+    lambda_curl = reduce_species_velocity_jax(
+        dfdvp,
         lambda_prefactors,
-        prefac_bps,
         velocity_area_vp2,
-        dfdvp,
-        optimize=True,
+        species_factor=prefac_bps,
     )
-    b_base = jnp.einsum(
-        "s,vl,psmvl->pm",
+    b_base = reduce_species_velocity_jax(
+        df_pre_dynamic,
         b_prefactors,
         velocity_area_vp,
-        df_pre_dynamic,
-        optimize=True,
     )
-    b_curl = jnp.einsum(
-        "s,s,vl,psmvl->pm",
-        b_prefactors,
-        prefac_bps,
-        velocity_area_vp2,
+    b_curl = reduce_species_velocity_jax(
         df_pre_dynamic,
-        optimize=True,
+        b_prefactors,
+        velocity_area_vp2,
+        species_factor=prefac_bps,
     )
 
     return _finish_ohms_inputs(
@@ -397,18 +383,6 @@ def _finish_ohms_inputs(
         lambda_full,
     )
     return lambda_full, b_full
-
-
-def _vp_shift_slices(offset: int) -> tuple[slice, slice]:
-    if offset == 2:
-        return slice(None, -2), slice(2, None)
-    if offset == 1:
-        return slice(None, -1), slice(1, None)
-    if offset == -1:
-        return slice(1, None), slice(None, -1)
-    if offset == -2:
-        return slice(2, None), slice(None, -2)
-    raise ValueError(f"unsupported vp offset {offset}")
 
 
 def dynamic_rhs_jax(f, e_parallel, static: JaxStaticContext, *, dfdvp=None):
@@ -455,10 +429,10 @@ def _dynamic_rhs_from_f_kernel(f, e_parallel, arrays):
         * e_parallel[:, None, :, None, None]
         * is_compute[None, None, :, None, None]
     )
-    inv_dv = 1.0 / (arrays["vp"][1] - arrays["vp"][0])
     out = jnp.zeros_like(f)
-    for offset, coefficient in ((2, -1.0 / 12.0), (1, 2.0 / 3.0), (-1, -2.0 / 3.0), (-2, 1.0 / 12.0)):
-        target_v, source_v = _vp_shift_slices(offset)
+    inv_dv = 1.0 / (arrays["vp"][1] - arrays["vp"][0])
+    for offset, coefficient in CENTERED_4TH_OFFSETS:
+        target_v, source_v = vp_shift_slices(offset)
         out = out.at[:, :, :, target_v, :].add(
             coefficient * inv_dv * prefactor * f[:, :, :, source_v, :]
         )
@@ -482,11 +456,7 @@ def _get_centered_vp_derivative_kernel():
 
 
 def _centered_vp_derivative_kernel(f, vp):
-    import jax.numpy as jnp
-
-    dv = vp[1] - vp[0]
-    left2, left1, right1, right2 = _vp_neighbor_arrays(f, jnp)
-    return (-right2 / 12.0 + 2.0 * right1 / 3.0 - 2.0 * left1 / 3.0 + left2 / 12.0) / dv
+    return centered_derivative_4th_jax(f, vp)
 
 
 def centered_vp_terms_jax(f, static: JaxStaticContext):
@@ -506,20 +476,4 @@ def _get_centered_vp_terms_kernel():
 
 
 def _centered_vp_terms_kernel(f, vp, prefac_hyp_vp):
-    import jax.numpy as jnp
-
-    dv = vp[1] - vp[0]
-    left2, left1, right1, right2 = _vp_neighbor_arrays(f, jnp)
-    dfdvp = (-right2 / 12.0 + 2.0 * right1 / 3.0 - 2.0 * left1 / 3.0 + left2 / 12.0) / dv
-    hyp_vp = -prefac_hyp_vp * (left2 - 4.0 * left1 + 6.0 * f - 4.0 * right1 + right2)
-    return dfdvp, hyp_vp
-
-
-def _vp_neighbor_arrays(f, jnp):
-    zero1 = jnp.zeros_like(f[:, :, :, :1, :])
-    zero2 = jnp.zeros_like(f[:, :, :, :2, :])
-    right1 = jnp.concatenate((f[:, :, :, 1:, :], zero1), axis=3)
-    right2 = jnp.concatenate((f[:, :, :, 2:, :], zero2), axis=3)
-    left1 = jnp.concatenate((zero1, f[:, :, :, :-1, :]), axis=3)
-    left2 = jnp.concatenate((zero2, f[:, :, :, :-2, :]), axis=3)
-    return left2, left1, right1, right2
+    return centered_derivative_4th_jax(f, vp), hyperdiffusion_4th_jax(f, prefac_hyp_vp)

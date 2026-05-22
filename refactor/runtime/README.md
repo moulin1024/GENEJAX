@@ -66,19 +66,19 @@ Current scope:
   pytrees. `PlasmaState` is composed of `KineticDistribution` and
   `PlasmaFields`, exposing `distribution.values`,
   `fields.electrostatic_potential`, `fields.parallel_vector_potential`, and
-  `fields.parallel_magnetic_perturbation` instead of backend implementation
+  `fields.parallel_magnetic_perturbation` instead of execution implementation
   names.
 - `../physics/diagnostics.py`: typed equation/RHS/RK4 diagnostics. The physics
   layer returns these dataclasses; runtime and audit adapters convert them to
   dictionaries only at the reporting boundary.
 - `../physics/fields.py`: physics-layer `MaxwellSources` names for
-  quasineutrality, Ampere, and B_parallel source moments. Backend source buffer
+  quasineutrality, Ampere, and B_parallel source moments. Execution source buffer
   names are translated at this boundary.
 - `../physics/system.py`: reader-facing `GyrokineticSystem` wrapper around the
   executable `JaxStaticContext`, grouped as geometry, velocity space, species,
   and numerics. `VelocitySpace` and `Numerics` expose named fields such as
   `parallel_velocity`, `magnetic_moment`, `timestep`, and `collision_model`
-  instead of backend dictionaries. `Geometry.fields` exposes stable field
+  instead of execution dictionaries. `Geometry.fields` exposes stable field
   factors such as `jacobian`, `magnetic_field_strength`, `curl_unit_b_y`, and
   `compute_mask`.
 - `../physics/equations/fields.py`: quasineutrality, Ampere, B_parallel, and
@@ -101,7 +101,7 @@ Current scope:
 - `audit/operators/`: host audit reproductions of GENEX collision moments,
   static Vlasov RHS, and dynamic Vlasov RHS. These are not runtime execution
   paths.
-- `../backend/jax/`: JAX-first executable layer. It stacks planes and species into
+- `../execution/jax/`: JAX-first executable layer. It stacks planes and species into
   hot-path arrays and exposes array-in/array-out kernels for static RHS,
   collisions, Maxwell input
   moments, Ohm-law input moments, canonical kinetic moments, dynamic RHS,
@@ -110,9 +110,9 @@ Current scope:
   `jax.experimental.sparse.linalg.spsolve` as a sparse direct surrogate for
   field and Ohm-law solves, keeping assembly, solve, and RHS evaluation on the
   JAX side while a production JAX-native iterative solver is still pending.
-- `adapters/jax_backend.py`: host/JAX bridge. It builds `JaxStaticContext`
+- `adapters/jax_execution.py`: host/JAX bridge. It builds `JaxStaticContext`
   from `StaticContext`, converts `SimulationState` to/from `JaxState`, and
-  keeps these runtime concerns out of `backend/jax`.
+  keeps these runtime concerns out of `execution/jax`.
 - `../physics/solvers/`: numerical linear-algebra boundary for field
   equations. The current facade routes quasineutrality, Ampere, and Ohm-law
   systems to the JAX direct sparse surrogate, so future solver replacement does
@@ -149,7 +149,7 @@ python tools/physics_facade_audit.py
 ```
 
 This compares the math-first `refactor.physics` facade against the executable
-JAX backend for initial fields and one complete RK4 step.
+JAX execution path for initial fields and one complete RK4 step.
 
 ## GENEX audit pitfalls
 

@@ -61,6 +61,9 @@ class JaxRuntimeConfig(NamedTuple):
     with_bpar: bool
     coll_type: str
     coll_type_id: int
+    initial_perturbation: str
+    noise_level: float
+    noise_seed: int
     use_canonical_maxw: bool
     equilibrium_type: int
 
@@ -103,3 +106,6 @@ class JaxSolverState(NamedTuple):
 
     field_solver: str
     ohms_law_backend: str
+    iterative_tol: float
+    iterative_atol: float
+    iterative_maxiter: int

@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 from .types import JaxSolveDiagnostics, JaxStaticContext
+from refactor.numerics.gmg_linear_solves import (
+    build_field_operator_hierarchy_jax,
+    solve_field_operator_jax_gmg as _solve_field_operator_jax_gmg_numerics,
+)
 
 
 def assemble_field_system_jax(co, xi, lambda_, source, static: JaxStaticContext):
@@ -46,6 +50,52 @@ def assemble_field_system_jax(co, xi, lambda_, source, static: JaxStaticContext)
     rhs = rhs.at[arrays["inner0"]].set(source[arrays["inner0"]])
     rhs = rhs.at[arrays["boundary0"]].set(arrays["boundary_rhs"])
     return data, rhs
+
+
+def assemble_field_operator_jax(co, xi, lambda_, source, static: JaxStaticContext):
+    """Assemble matrix-free operator coefficients, RHS, and Jacobi diagonal.
+
+    The returned ``coeffs`` are aligned with ``field_solver_arrays["fes"]``:
+    left, right, down, up, center.  Boundary and ghost rows are identity rows.
+    """
+
+    import jax.numpy as jnp
+
+    arrays = static.field_solver_arrays
+    fes = arrays["fes"]
+    co_center = co[fes[:, 4] - 1]
+    c0 = co[fes[:, 0] - 1] + co_center
+    c1 = co[fes[:, 1] - 1] + co_center
+    c2 = co[fes[:, 2] - 1] + co_center
+    c3 = co[fes[:, 3] - 1] + co_center
+    c4 = -(c0 + c1 + c2 + c3)
+    two_h2_inv = 1.0 / (2.0 * arrays["spacing_f"] * arrays["spacing_f"])
+    xiv = xi * two_h2_inv
+    coeffs = jnp.stack(
+        [
+            -xiv * c0,
+            -xiv * c1,
+            -xiv * c2,
+            -xiv * c3,
+            -xiv * c4 + lambda_,
+        ],
+        axis=1,
+    )
+
+    rhs = jnp.zeros((arrays["n_points"],), dtype=jnp.float64)
+    rhs = rhs.at[arrays["inner0"]].set(source[arrays["inner0"]])
+    rhs = rhs.at[arrays["boundary0"]].set(arrays["boundary_rhs"])
+
+    diag = jnp.ones((arrays["n_points"],), dtype=jnp.float64)
+    diag = diag.at[arrays["inner0"]].set(coeffs[:, 4])
+    return coeffs, rhs, diag
+
+
+def assemble_field_operator_hierarchy_jax(co, xi, lambda_, source, static: JaxStaticContext):
+    """Assemble finest operator plus rediscretized matrix-free GMG levels."""
+
+    coeffs, rhs, diag = assemble_field_operator_jax(co, xi, lambda_, source, static)
+    return coeffs, rhs, diag, build_field_operator_hierarchy_jax(co, xi, lambda_, static)
 
 
 def field_matvec_jax(data, x, static: JaxStaticContext):
@@ -97,4 +147,33 @@ def solve_assembled_jax_direct_arrays(data, rhs, static: JaxStaticContext):
     return solution, JaxSolveDiagnostics(
         max_residual_norm=residual_norm,
         max_relative_residual=residual_norm / jnp.maximum(rhs_norm, jnp.asarray(1.0e-300, dtype=jnp.float64)),
+    )
+
+
+def _solve_field_operator_jax_gmg(
+    coeffs,
+    rhs,
+    diag,
+    static: JaxStaticContext,
+    *,
+    level_operators=None,
+    tol: float = 1.0e-10,
+    atol: float = 1.0e-12,
+    maxiter: int = 200,
+):
+    """Solve a matrix-free field system with BiCGSTAB and GMG preconditioning."""
+
+    solution, diagnostics = _solve_field_operator_jax_gmg_numerics(
+        coeffs,
+        rhs,
+        diag,
+        static,
+        level_operators=level_operators,
+        tol=tol,
+        atol=atol,
+        maxiter=maxiter,
+    )
+    return solution, JaxSolveDiagnostics(
+        max_residual_norm=diagnostics["max_residual_norm"],
+        max_relative_residual=diagnostics["max_relative_residual"],
     )

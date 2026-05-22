@@ -385,7 +385,15 @@ def audit_static_context_against_ref(
         atol=1.0e-9,
         rtol=0.0,
     )
-    quasineutrality_ok = bool(quasineutrality_stats["allclose"])
+    initial_perturbation = str(context.run.initial_condition.initial_perturbation).strip()
+    expect_quasineutral_initial_state = initial_perturbation == "none"
+    quasineutrality_stats["expected_zero_after_initialization"] = expect_quasineutral_initial_state
+    quasineutrality_stats["initial_perturbation"] = initial_perturbation
+    quasineutrality_ok = (
+        bool(quasineutrality_stats["allclose"])
+        if expect_quasineutral_initial_state
+        else True
+    )
     field_inputs = compute_field_equation_inputs(state, context)
     is_compute = np.asarray(
         context.metadata.get("mesh_masks", {}).get("is_compute", np.ones(n_mesh)),
@@ -426,7 +434,11 @@ def audit_static_context_against_ref(
         and field_input_report["b_amps_law"]["finite"]
         and field_input_report["b_amps_law"]["zero_noncompute"]
         and field_input_report["b_bpar"]["finite"]
-        and field_input_report["b_qn"]["max_abs_compute"] < 1.0e-9
+        and (
+            field_input_report["b_qn"]["max_abs_compute"] < 1.0e-9
+            if expect_quasineutral_initial_state
+            else True
+        )
     )
     solved_fields, field_solve_info = solve_fields_direct(state, context, field_inputs)
     field_solve_report = {

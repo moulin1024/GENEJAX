@@ -4,11 +4,11 @@ from __future__ import annotations
 
 from typing import Any
 
-from refactor.backend.jax.stage import finish_rhs_with_epar_jax
-from refactor.backend.jax.types import JaxStaticContext
+from refactor.execution.jax.stage import finish_rhs_with_epar_jax
+from refactor.execution.jax.types import JaxStaticContext
 
 from ..state import PlasmaState, plasma_to_jax_state
-from ..system import GyrokineticSystem, backend_static
+from ..system import GyrokineticSystem, execution_static
 
 
 SystemLike = GyrokineticSystem | JaxStaticContext
@@ -29,7 +29,7 @@ def inductive_parallel_acceleration(
         plasma_to_jax_state(state),
         pre_inductive_rhs,
         parallel_electric_field,
-        backend_static(system),
+        execution_static(system),
         dfdvp=dfdvp,
         collect_metrics=collect_metrics,
     )

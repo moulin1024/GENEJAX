@@ -16,10 +16,13 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from refactor.runtime.context import build_static_context_from_ref
-from refactor.runtime.adapters.jax_backend import build_jax_static_context, initialize_jax_state
-from refactor.backend.jax.integrator import make_solver_state, rk4_step_jax, run_production_jax
-from refactor.backend.jax.field_assembly import solve_assembled_jax_direct_arrays
-from refactor.backend.jax.operators import (
+from refactor.runtime.adapters.jax_execution import build_jax_static_context, initialize_jax_state
+from refactor.execution.jax.integrator import make_solver_state, rk4_step_jax, run_production_jax
+from refactor.execution.jax.field_assembly import (
+    _solve_field_operator_jax_gmg,
+    solve_assembled_jax_direct_arrays,
+)
+from refactor.execution.jax.operators import (
     collision_moments_jax,
     collision_rhs_jax,
     coulomb_logarithm_jax,
@@ -28,8 +31,13 @@ from refactor.backend.jax.operators import (
     ohms_inputs_jax,
     static_rhs_jax,
 )
-from refactor.backend.jax.stage import field_systems_for_stage_jax, ohm_system_for_stage_jax
-from refactor.backend.jax.static_operator import (
+from refactor.execution.jax.stage import (
+    field_operator_hierarchies_for_stage_jax,
+    field_systems_for_stage_jax,
+    ohm_operator_hierarchy_for_stage_jax,
+    ohm_system_for_stage_jax,
+)
+from refactor.execution.jax.static_operator import (
     _jax_arakawa,
     _jax_prepare_field_terms,
     _jax_vp_terms_all,
@@ -96,11 +104,11 @@ def _configure_jax_runtime(args: argparse.Namespace) -> dict[str, Any]:
     return cache_report
 
 
-def _precompile_production_step(state, static, *, n_steps: int, run_once: bool) -> tuple[Any, dict[str, Any]]:
+def _precompile_production_step(state, static, solver_state, *, n_steps: int, run_once: bool) -> tuple[Any, dict[str, Any]]:
     import jax
 
     report: dict[str, Any] = {
-        "schema": "genejax.profile.jax_backend_precompile.v1",
+        "schema": "genejax.profile.jax_execution_precompile.v1",
         "n_steps": int(n_steps),
         "run_once": bool(run_once),
         "note": (
@@ -111,7 +119,7 @@ def _precompile_production_step(state, static, *, n_steps: int, run_once: bool) 
     }
 
     def run(state_arg):
-        return run_production_jax(state_arg, static, n_steps=int(n_steps))
+        return run_production_jax(state_arg, static, solver_state=solver_state, n_steps=int(n_steps))
 
     print(f"[precompile] building jitted production runner for n_steps={int(n_steps)}", flush=True)
     jitted = jax.jit(run, donate_argnums=(0,))
@@ -349,16 +357,16 @@ def _profile_static_subsystem(state, static, host_context, *, sample_planes: int
     return report
 
 
-def _profile_full_step(state, static, *, warmup: int) -> tuple[Any, dict[str, Any]]:
+def _profile_full_step(state, static, solver_state, *, warmup: int) -> tuple[Any, dict[str, Any]]:
     """Profile one complete RK4 step with nested synchronous timings."""
 
     profiled_state = state
     for _ in range(int(warmup)):
-        profiled_state, _ = _profile_full_step_once(profiled_state, static, collect=False)
-    return _profile_full_step_once(profiled_state, static, collect=True)
+        profiled_state, _ = _profile_full_step_once(profiled_state, static, solver_state, collect=False)
+    return _profile_full_step_once(profiled_state, static, solver_state, collect=True)
 
 
-def _profile_full_step_once(state, static, *, collect: bool) -> tuple[Any, dict[str, Any]]:
+def _profile_full_step_once(state, static, solver_state, *, collect: bool) -> tuple[Any, dict[str, Any]]:
     import jax.numpy as jnp
 
     report: dict[str, Any] = {
@@ -412,7 +420,7 @@ def _profile_full_step_once(state, static, *, collect: bool) -> tuple[Any, dict[
             )
 
         field_inputs = _profile_timed("field_inputs_s", lambda: field_inputs_jax(stage_state.f, static), stage_report)
-        phi, apar, bpar, field_report = _profile_field_solve(stage_state, static, field_inputs)
+        phi, apar, bpar, field_report = _profile_field_solve(stage_state, static, field_inputs, solver_state)
         stage_report["field_solve"] = field_report
         if stage_index != 1:
             stage_state = _profile_timed(
@@ -437,7 +445,7 @@ def _profile_full_step_once(state, static, *, collect: bool) -> tuple[Any, dict[
             lambda: ohms_inputs_jax(stage_state.f, pre_dynamic_df, static),
             stage_report,
         )
-        e_parallel, ohm_report = _profile_ohm_solve(static, lambda_ohm, b_ohm)
+        e_parallel, ohm_report = _profile_ohm_solve(static, lambda_ohm, b_ohm, solver_state)
         stage_report["ohms_solve"] = ohm_report
         dynamic_df = _profile_timed(
             "dynamic_rhs_s",
@@ -467,7 +475,12 @@ def _profile_full_step_once(state, static, *, collect: bool) -> tuple[Any, dict[
         report,
     )
     final_inputs = _profile_timed("final_field_inputs_s", lambda: field_inputs_jax(finished_input.f, static), report)
-    final_phi, final_apar, final_bpar, final_report = _profile_field_solve(finished_input, static, final_inputs)
+    final_phi, final_apar, final_bpar, final_report = _profile_field_solve(
+        finished_input,
+        static,
+        final_inputs,
+        solver_state,
+    )
     report["final_field_solve"] = final_report
     finished = _profile_timed(
         "final_replace_fields_s",
@@ -494,13 +507,60 @@ def _profile_full_step_once(state, static, *, collect: bool) -> tuple[Any, dict[
     return finished, report
 
 
-def _profile_field_solve(state, static, field_inputs) -> tuple[Any, Any, Any, dict[str, Any]]:
+def _profile_field_solve(state, static, field_inputs, solver_state) -> tuple[Any, Any, Any, dict[str, Any]]:
     import jax
     import jax.numpy as jnp
 
     n_phi = int(state.f.shape[0])
-    report: dict[str, Any] = {"n_phi": n_phi}
+    report: dict[str, Any] = {"n_phi": n_phi, "solver": solver_state.field_solver}
     total_t0 = time.perf_counter()
+    if _profile_uses_matrix_free_solver(solver_state.field_solver, static):
+        def assemble_plane_iterative(phi_index):
+            qn_coeffs, qn_rhs, qn_diag, qn_levels, amp_coeffs, amp_rhs, amp_diag, amp_levels = (
+                field_operator_hierarchies_for_stage_jax(field_inputs, static, phi_index)
+            )
+            if static.config.with_bpar:
+                bpar = field_inputs.b_bpar[phi_index]
+            else:
+                bpar = jnp.zeros_like(field_inputs.b_bpar[phi_index])
+            return qn_coeffs, qn_rhs, qn_diag, qn_levels, amp_coeffs, amp_rhs, amp_diag, amp_levels, bpar
+
+        assembled = _profile_timed(
+            "assembly_s",
+            lambda: jax.vmap(assemble_plane_iterative)(jnp.arange(n_phi, dtype=jnp.int32)),
+            report,
+        )
+        qn_coeffs, qn_rhs, qn_diag, qn_levels, amp_coeffs, amp_rhs, amp_diag, amp_levels, bpar_planes = assembled
+        phi_planes, qn_diag_report = _profile_timed(
+            "quasineutrality_solve_s",
+            lambda: _profile_map_matrix_free_solves(
+                qn_coeffs,
+                qn_rhs,
+                qn_diag,
+                static,
+                solver_state,
+                backend=solver_state.field_solver,
+                level_operators=qn_levels,
+            ),
+            report,
+        )
+        apar_planes, amp_diag_report = _profile_timed(
+            "ampere_solve_s",
+            lambda: _profile_map_matrix_free_solves(
+                amp_coeffs,
+                amp_rhs,
+                amp_diag,
+                static,
+                solver_state,
+                backend=solver_state.field_solver,
+                level_operators=amp_levels,
+            ),
+            report,
+        )
+        report["total_s"] = time.perf_counter() - total_t0
+        report["quasineutrality_residual_norm"] = qn_diag_report.max_residual_norm
+        report["ampere_residual_norm"] = amp_diag_report.max_residual_norm
+        return phi_planes, apar_planes, bpar_planes, report
 
     def assemble_plane(phi_index):
         qn_data, qn_rhs, amp_data, amp_rhs = field_systems_for_stage_jax(field_inputs, static, phi_index)
@@ -532,13 +592,38 @@ def _profile_field_solve(state, static, field_inputs) -> tuple[Any, Any, Any, di
     return phi_planes, apar_planes, bpar_planes, report
 
 
-def _profile_ohm_solve(static, lambda_ohm, b_ohm) -> tuple[Any, dict[str, Any]]:
+def _profile_ohm_solve(static, lambda_ohm, b_ohm, solver_state) -> tuple[Any, dict[str, Any]]:
     import jax
     import jax.numpy as jnp
 
     n_phi = int(lambda_ohm.shape[0])
-    report: dict[str, Any] = {"n_phi": n_phi}
+    report: dict[str, Any] = {"n_phi": n_phi, "solver": solver_state.ohms_law_backend}
     total_t0 = time.perf_counter()
+    if _profile_uses_matrix_free_solver(solver_state.ohms_law_backend, static):
+        coeffs, rhs, diag, levels = _profile_timed(
+            "assembly_s",
+            lambda: jax.vmap(
+                lambda phi_index: ohm_operator_hierarchy_for_stage_jax(lambda_ohm, b_ohm, static, phi_index)
+            )(jnp.arange(n_phi, dtype=jnp.int32)),
+            report,
+        )
+        epar, diag_report = _profile_timed(
+            "solve_s",
+            lambda: _profile_map_matrix_free_solves(
+                coeffs,
+                rhs,
+                diag,
+                static,
+                solver_state,
+                backend=solver_state.ohms_law_backend,
+                level_operators=levels,
+            ),
+            report,
+        )
+        report["total_s"] = time.perf_counter() - total_t0
+        report["residual_norm"] = diag_report.max_residual_norm
+        return epar, report
+
     data, rhs = _profile_timed(
         "assembly_s",
         lambda: jax.vmap(lambda phi_index: ohm_system_for_stage_jax(lambda_ohm, b_ohm, static, phi_index))(
@@ -564,6 +649,40 @@ def _profile_map_direct_solves(data, rhs, static):
         return solve_assembled_jax_direct_arrays(plane_data, plane_rhs, static)
 
     return jax.lax.map(solve_one, (data, rhs))
+
+
+def _profile_map_matrix_free_solves(coeffs, rhs, diag, static, solver_state, *, backend: str, level_operators=None):
+    import jax
+
+    def solve_one(items):
+        if level_operators is None:
+            plane_coeffs, plane_rhs, plane_diag = items
+            plane_levels = None
+        else:
+            plane_coeffs, plane_rhs, plane_diag, plane_levels = items
+        return _solve_field_operator_jax_gmg(
+            plane_coeffs,
+            plane_rhs,
+            plane_diag,
+            static,
+            level_operators=plane_levels,
+            tol=solver_state.iterative_tol,
+            atol=solver_state.iterative_atol,
+            maxiter=solver_state.iterative_maxiter,
+        )
+
+    if level_operators is None:
+        return jax.lax.map(solve_one, (coeffs, rhs, diag))
+    return jax.lax.map(solve_one, (coeffs, rhs, diag, level_operators))
+
+
+def _profile_uses_matrix_free_solver(backend: str, static) -> bool:
+    if backend == "jax_gmg":
+        n_levels = int(static.field_solver_arrays.get("gmg_n_levels", 1))
+        if n_levels == 1:
+            return False
+        return True
+    return False
 
 
 def _profile_timed(label: str, fn, report: dict[str, Any]):
@@ -599,14 +718,26 @@ def _json_value(value: Any) -> Any:
     return value
 
 
+def _effective_solver_label(requested: str, static) -> str:
+    if requested == "jax_gmg" and int(static.field_solver_arrays.get("gmg_n_levels", 1)) == 1:
+        return "jax_direct_coarsest"
+    return requested
+
+
 def _print_report(report: dict[str, Any]) -> None:
-    print("JAX backend profile")
+    print("JAX execution profile")
     print(f"shape: {tuple(report['shape'])}")
     print(
         "solvers: "
         f"field={report['solvers']['field_solver']} "
         f"ohms={report['solvers']['ohms_law_backend']}"
     )
+    if "effective_solvers" in report:
+        print(
+            "effective: "
+            f"field={report['effective_solvers']['field_solver']} "
+            f"ohms={report['effective_solvers']['ohms_law_backend']}"
+        )
     print(f"setup: {report['setup_s']:.6f}s")
     print(f"warmup: {', '.join(f'{x:.6f}' for x in report['warmup_times_s'])}")
     print(
@@ -692,16 +823,19 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--steps", type=int, default=3)
     parser.add_argument(
         "--field-solver",
-        choices=("jax_direct",),
+        choices=("jax_direct", "jax_gmg"),
         default="jax_direct",
         help="Field solver backend used by the JAX runtime profile.",
     )
     parser.add_argument(
         "--ohms-law-backend",
-        choices=("jax_direct",),
+        choices=("jax_direct", "jax_gmg"),
         default=None,
         help="Ohm-law solver backend. Defaults to --field-solver.",
     )
+    parser.add_argument("--iterative-tol", type=float, default=1.0e-10)
+    parser.add_argument("--iterative-atol", type=float, default=1.0e-12)
+    parser.add_argument("--iterative-maxiter", type=int, default=15)
     parser.add_argument("--static-repeats", type=int, default=3)
     parser.add_argument("--static-sample-planes", type=int, default=2)
     parser.add_argument("--full-profile", action=argparse.BooleanOptionalAction, default=True)
@@ -738,6 +872,9 @@ def main() -> int:
         context,
         field_solver=args.field_solver,
         ohms_law_backend=ohms_law_backend,
+        iterative_tol=args.iterative_tol,
+        iterative_atol=args.iterative_atol,
+        iterative_maxiter=args.iterative_maxiter,
     )
     _block(state)
     setup_s = time.perf_counter() - t0
@@ -747,11 +884,12 @@ def main() -> int:
         state, precompile_report = _precompile_production_step(
             state,
             static,
+            solver,
             n_steps=int(args.precompile_steps),
             run_once=bool(args.precompile_run_once),
         )
         report = {
-            "schema": "genejax.profile.jax_backend_runtime.precompile_only.v1",
+            "schema": "genejax.profile.jax_execution_runtime.precompile_only.v1",
             "params": args.params,
             "mesh": args.mesh,
             "equilibrium": args.equilibrium,
@@ -760,7 +898,7 @@ def main() -> int:
             "setup_s": setup_s,
             "precompile": precompile_report,
         }
-        print("JAX backend precompile")
+        print("JAX execution precompile")
         print(f"shape: {tuple(report['shape'])}")
         print(f"cache_dir: {jax_report['cache_dir']}")
         print(f"setup: {setup_s:.6f}s")
@@ -798,18 +936,23 @@ def main() -> int:
         state, full_step_profile = _profile_full_step(
             state,
             static,
+            solver,
             warmup=int(args.full_profile_warmup),
         )
         print(f"[full-profile] done in {full_step_profile['total_s']:.6f}s", flush=True)
 
     report = {
-        "schema": "genejax.profile.jax_backend_runtime.v1",
+        "schema": "genejax.profile.jax_execution_runtime.v1",
         "params": args.params,
         "mesh": args.mesh,
         "equilibrium": args.equilibrium,
         "solvers": {
             "field_solver": args.field_solver,
             "ohms_law_backend": ohms_law_backend,
+        },
+        "effective_solvers": {
+            "field_solver": _effective_solver_label(args.field_solver, static),
+            "ohms_law_backend": _effective_solver_label(ohms_law_backend, static),
         },
         "jax": jax_report,
         "shape": tuple(int(x) for x in state.f.shape),

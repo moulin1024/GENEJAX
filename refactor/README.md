@@ -3,15 +3,15 @@
 `refactor/` is the staged JAX-first rewrite of the GENEX/PARALLAX solver
 stack.  The current target architecture separates mathematical meaning from
 equilibrium-derived geometry, numerical discretization and solver structures,
-runtime loading/execution, backend kernels, and audit references.
+runtime loading/adapters, JAX execution kernels, and audit references.
 
 The guiding dependency rule is:
 
 ```text
 runtime  -> physics
 runtime  -> geometry and numerics for initialization/adapters
-physics  -> backend only through narrow operator/solver facades
-backend  -> no physics or runtime imports
+physics  -> execution only through narrow operator/solver facades
+execution -> no physics or runtime imports
 audit    -> may compare any layer, but should not define production behavior
 ```
 
@@ -27,7 +27,7 @@ refactor/
   geometry/         equilibrium-derived geometry and mesh products
   numerics/         discretization, field linear solves, solver structures
   runtime/          config, context, host adapters, audit entrypoints
-  backend/          JAX/sparse/device implementation details
+  execution/        JAX device execution and hot-path implementation
   audit_ref/        frozen compact GENEX/PARALLAX references
 ```
 
@@ -47,7 +47,7 @@ can read:
 
 Production-facing equation code should start here.  The highest-level physics
 APIs should accept `PlasmaState` and `GyrokineticSystem`, not runtime
-`SimulationState` or backend static contexts.
+`SimulationState` or execution static contexts.
 
 More detail is in:
 
@@ -86,32 +86,32 @@ concepts:
    express the physical field equations and the linear solve boundary.
 
 2. Assembly/solver implementation:
-   `numerics/field_linear_solves/` and parts of `backend/jax/` contain
+   `numerics/field_linear_solves/` and parts of `execution/jax/` contain
    executable sparse assembly and solver experiments.
 
 Long term, field-equation assembly and sparse solve kernels should be treated
-as backend/domain implementation details, not runtime semantics.
+as execution/domain implementation details, not runtime semantics.
 
 The intended split is:
 
 ```text
 physics/solvers/linear_fields.py      physical solve boundary
 numerics/field_linear_solves/         field system topology/assembly/solvers
-backend/jax/sparse/                   executable JAX sparse assembly/solves
+execution/jax/sparse/                   executable JAX sparse assembly/solves
 ```
 
 For now, keep the facade stable and avoid duplicating field-equation meaning in
 runtime modules.
 
-## Backend
+## Execution
 
-The executable JAX backend currently lives in:
+The executable JAX hot path currently lives in:
 
 ```text
-backend/jax/
+execution/jax/
 ```
 
-Its actual role is backend execution, not runtime orchestration.  It owns:
+Its role is device execution, not runtime orchestration.  It owns:
 
 - array-in/array-out JAX kernels
 - static RHS kernels
@@ -121,10 +121,12 @@ Its actual role is backend execution, not runtime orchestration.  It owns:
 - JAX direct sparse surrogate solves
 - JAX-native initialization helpers
 
-Backend code should not import `physics` or `runtime` application adapters.
-Physics may call backend through narrow operator and solver facades only.
+Execution code should not import `physics` or `runtime` application adapters.
+Physics may call execution kernels through narrow operator and solver facades
+only.
 
-The old `runtime/jax_backend/` package name has been removed.
+The old `runtime/jax_backend/` and `backend/jax/` package names have been
+removed.
 
 ## Runtime
 
@@ -183,26 +185,26 @@ Preferred imports:
 runtime -> physics
 runtime -> geometry
 runtime -> numerics
-runtime -> backend adapters
+runtime -> execution adapters
 
 physics.equations -> physics.operators
 physics.equations -> physics.solvers
 physics.time_integration -> physics.equations
 
-physics.operators -> backend kernels through narrow facades
-physics.solvers -> backend sparse solve
+physics.operators -> execution kernels through narrow facades
+physics.solvers -> execution sparse solve
 
 geometry -> numerical equilibrium readers and mesh products
 numerics -> mesh discretization, field linear systems, solver structures
 
-audit -> runtime / physics / geometry / numerics / backend as needed
+audit -> runtime / physics / geometry / numerics / execution as needed
 ```
 
 Avoid:
 
 ```text
-backend -> physics
-backend -> runtime
+execution -> physics
+execution -> runtime
 physics high-level APIs -> runtime
 runtime -> duplicate physics operators
 audit scripts -> production-only implementations
@@ -222,19 +224,19 @@ The safest cleanup order is:
 3. Keep old host reproductions under audit.
    Host-side reproductions of GENEX field solves, Vlasov RHS, and collision
    moments live under `runtime/audit`; normal execution goes through
-   `physics/` and `backend/jax`.
+   `physics/` and `execution/jax`.
 
 4. Keep geometry narrow.
    `geometry/` feeds runtime context and physics system geometry; avoid mixing
    it with kinetic state or field solves.
 
-5. Keep backend imports one-way.
-   `backend/jax` should remain executable kernels and data containers; route
+5. Keep execution imports one-way.
+   `execution/jax` should remain executable kernels and data containers; route
    physics meaning through `physics/` facades.
 
 ## Current Verification Commands
 
-Physics facade against executable JAX backend:
+Physics facade against executable JAX path:
 
 ```bash
 python tools/physics_facade_audit.py

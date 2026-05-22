@@ -95,7 +95,7 @@ def generate_mesh_nc_jax(
         _write_magnetic_attributes(mesh, reference, float(resolved_l_ref), float(resolved_b_ref))
 
     return {
-        "schema": "genejax.refactor.backend.jax.geometry.export.v1",
+        "schema": "genejax.refactor.execution.jax.geometry.export.v1",
         "template_mesh": str(template_mesh_path),
         "output_mesh": str(output_mesh_path),
         "equilibrium": str(equilibrium_path),

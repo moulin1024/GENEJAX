@@ -6,7 +6,7 @@ from typing import Any
 
 from ..diagnostics import EquationDiagnostics
 from ..fields import MaxwellSources
-from ..operators.field_systems import field_equation_systems, ohms_law_system, parallel_magnetic_perturbation
+from ..operators.field_systems import field_equation_requests, ohms_law_request, parallel_magnetic_perturbation
 from ..operators.moments import maxwell_sources
 from ..solvers.linear_fields import solve_ampere, solve_ohms_law, solve_quasineutrality
 from ..state import ElectromagneticFields, PlasmaState
@@ -28,13 +28,13 @@ def solve_field_equations(
     bpar_planes = []
     infos = []
     for phi_index in range(int(state.distribution.values.shape[0])):
-        systems = field_equation_systems(
+        requests = field_equation_requests(
             field_sources,
             system,
             phi_index,
         )
-        phi, qn_info = solve_quasineutrality(systems.quasineutrality, system)
-        apar, amp_info = solve_ampere(systems.ampere, system)
+        phi, qn_info = solve_quasineutrality(requests.quasineutrality, system)
+        apar, amp_info = solve_ampere(requests.ampere, system)
         bpar, bpar_info = parallel_magnetic_perturbation(field_sources, system, phi_index)
         phi_planes.append(phi)
         apar_planes.append(apar)
@@ -70,8 +70,8 @@ def solve_parallel_electric_field(
     epar_planes = []
     infos = []
     for phi_index in range(int(state.distribution.values.shape[0])):
-        system_for_plane = ohms_law_system(lambda_ohm, b_ohm, system, phi_index)
-        epar, solver_info = solve_ohms_law(system_for_plane, system)
+        request = ohms_law_request(lambda_ohm, b_ohm, system, phi_index)
+        epar, solver_info = solve_ohms_law(request, system)
         epar_planes.append(epar)
         infos.append(
             {

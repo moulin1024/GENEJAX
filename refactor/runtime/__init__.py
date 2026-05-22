@@ -50,7 +50,7 @@ from .types import (
     TimeLoopConfig,
     VelocityGrid,
 )
-from refactor.backend.jax import (
+from refactor.execution.jax import (
     JaxFieldInputs,
     JaxRuntimeConfig,
     JaxSolveDiagnostics,
@@ -74,7 +74,7 @@ from refactor.backend.jax import (
     solve_fields_for_state_jax,
     static_rhs_jax,
 )
-from .adapters.jax_backend import (
+from .adapters.jax_execution import (
     build_jax_static_context,
     from_jax_state,
     initialize_jax_state,

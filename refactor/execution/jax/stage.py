@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
-from .field_assembly import assemble_field_system_jax
+from .field_assembly import (
+    assemble_field_operator_hierarchy_jax,
+    assemble_field_operator_jax,
+    assemble_field_system_jax,
+)
 from .operators import (
     collision_rhs_jax,
     dynamic_rhs_jax,
@@ -100,10 +104,78 @@ def field_systems_for_stage_jax(field_inputs, static: JaxStaticContext, phi_inde
     return qn_data, qn_rhs, amp_data, amp_rhs
 
 
+def field_operators_for_stage_jax(field_inputs, static: JaxStaticContext, phi_index: int):
+    """Assemble matrix-free quasineutrality and Ampere operators for one plane."""
+
+    qn_xi, qn_lambda = field_xi_lambda_jax(static, equation="quasineutrality")
+    amp_xi, amp_lambda = field_xi_lambda_jax(static, equation="ampere")
+    qn_coeffs, qn_rhs, qn_diag = assemble_field_operator_jax(
+        field_inputs.co_qn[phi_index],
+        qn_xi,
+        qn_lambda,
+        field_inputs.b_qn[phi_index],
+        static,
+    )
+    amp_coeffs, amp_rhs, amp_diag = assemble_field_operator_jax(
+        static.field_input_arrays["jacobian"],
+        amp_xi,
+        amp_lambda,
+        field_inputs.b_amps_law[phi_index],
+        static,
+    )
+    return qn_coeffs, qn_rhs, qn_diag, amp_coeffs, amp_rhs, amp_diag
+
+
+def field_operator_hierarchies_for_stage_jax(field_inputs, static: JaxStaticContext, phi_index: int):
+    """Assemble matrix-free field operators and rediscretized GMG hierarchy levels."""
+
+    qn_xi, qn_lambda = field_xi_lambda_jax(static, equation="quasineutrality")
+    amp_xi, amp_lambda = field_xi_lambda_jax(static, equation="ampere")
+    qn_coeffs, qn_rhs, qn_diag, qn_levels = assemble_field_operator_hierarchy_jax(
+        field_inputs.co_qn[phi_index],
+        qn_xi,
+        qn_lambda,
+        field_inputs.b_qn[phi_index],
+        static,
+    )
+    amp_coeffs, amp_rhs, amp_diag, amp_levels = assemble_field_operator_hierarchy_jax(
+        static.field_input_arrays["jacobian"],
+        amp_xi,
+        amp_lambda,
+        field_inputs.b_amps_law[phi_index],
+        static,
+    )
+    return qn_coeffs, qn_rhs, qn_diag, qn_levels, amp_coeffs, amp_rhs, amp_diag, amp_levels
+
+
 def ohm_system_for_stage_jax(lambda_ohm, b_ohm, static: JaxStaticContext, phi_index: int):
     """Assemble one Ohm-law system for one plane."""
 
     return assemble_field_system_jax(
+        static.field_input_arrays["jacobian"],
+        ohms_xi_jax(static),
+        lambda_ohm[phi_index][static.field_solver_arrays["inner0"]],
+        b_ohm[phi_index],
+        static,
+    )
+
+
+def ohm_operator_for_stage_jax(lambda_ohm, b_ohm, static: JaxStaticContext, phi_index: int):
+    """Assemble one matrix-free Ohm-law operator for one plane."""
+
+    return assemble_field_operator_jax(
+        static.field_input_arrays["jacobian"],
+        ohms_xi_jax(static),
+        lambda_ohm[phi_index][static.field_solver_arrays["inner0"]],
+        b_ohm[phi_index],
+        static,
+    )
+
+
+def ohm_operator_hierarchy_for_stage_jax(lambda_ohm, b_ohm, static: JaxStaticContext, phi_index: int):
+    """Assemble one Ohm-law matrix-free operator with rediscretized GMG hierarchy."""
+
+    return assemble_field_operator_hierarchy_jax(
         static.field_input_arrays["jacobian"],
         ohms_xi_jax(static),
         lambda_ohm[phi_index][static.field_solver_arrays["inner0"]],

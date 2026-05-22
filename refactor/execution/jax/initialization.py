@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from .array_ops import integrate_plane_velocity_moments_jax
 from .types import JaxStaticContext
 
 
@@ -32,7 +33,10 @@ def build_initial_distribution_jax(static: JaxStaticContext):
     n_sp = int(static.static_species_params.shape[0])
     f = jax.vmap(species_body)(jnp.arange(n_sp))
     f = _quasineutrality_correction_jax(f, static)
-    return jnp.broadcast_to(f[None, ...], (static.n_phi,) + f.shape)
+    f = jnp.broadcast_to(f[None, ...], (static.n_phi,) + f.shape)
+    if static.config.initial_perturbation == "deterministic_noise":
+        f = _deterministic_noise_perturbation_jax(f, static)
+    return f
 
 
 def _profile_rho_for_species(index, static: JaxStaticContext):
@@ -85,9 +89,9 @@ def _quasineutrality_correction_jax(f, static: JaxStaticContext):
     abs_b = arrays["abs_b"]
     curl_normb_y = arrays["curl_normb_y"]
     prefac_bps = arrays["prefac_bps"]
-    weights = arrays["field_velocity_weights"]
-    moment_0 = jnp.einsum("smvl,vl->sm", f, weights[0], optimize=True)
-    moment_vp = jnp.einsum("smvl,vl->sm", f, weights[1], optimize=True)
+    moments = integrate_plane_velocity_moments_jax(f, arrays["field_velocity_weights"][:2])
+    moment_0 = moments[..., 0]
+    moment_vp = moments[..., 1]
     charge_moment = (
         abs_b[None, :] * moment_0
         + prefac_bps[:, None] * curl_normb_y[None, :] * moment_vp
@@ -101,3 +105,34 @@ def _quasineutrality_correction_jax(f, static: JaxStaticContext):
         1.0,
     )
     return jnp.where(electron_mask[:, None, None, None], f * ratio[None, :, None, None], f)
+
+
+def _deterministic_noise_perturbation_jax(f, static: JaxStaticContext):
+    """Apply the GENEX/audit deterministic perturbation convention.
+
+    The integer hash intentionally mirrors ``tools/init_audit/fortran_init_audit.f90``:
+    ``random_int = modulo(key * 1103515245 + 12345, 2**31)`` and the multiplier
+    is ``1 + noise_level * random_int / 2**31``.  All indices are 1-based to
+    match the Fortran loops.
+    """
+
+    import jax.numpy as jnp
+
+    noise_level = float(static.config.noise_level)
+    if noise_level == 0.0:
+        return f
+
+    n_phi, n_sp, n_mesh, n_vp, n_mu = f.shape
+    seed = jnp.asarray(int(static.config.noise_seed), dtype=jnp.int64)
+    species = jnp.arange(1, n_sp + 1, dtype=jnp.int64)[None, :, None, None, None]
+    phi = jnp.arange(1, n_phi + 1, dtype=jnp.int64)[:, None, None, None, None]
+    point = jnp.arange(1, n_mesh + 1, dtype=jnp.int64)[None, None, :, None, None]
+    vp = jnp.arange(1, n_vp + 1, dtype=jnp.int64)[None, None, None, :, None]
+    mu = jnp.arange(1, n_mu + 1, dtype=jnp.int64)[None, None, None, None, :]
+    key = seed + species * 1000003 + phi * 10007 + point * 101 + vp * 17 + mu
+    random_int = jnp.mod(key * 1103515245 + 12345, 2147483648)
+    noise = random_int.astype(jnp.float64) / jnp.asarray(2147483648.0, dtype=jnp.float64)
+
+    mask = static.field_input_arrays["is_compute"][None, None, :, None, None]
+    factor = 1.0 + jnp.asarray(noise_level, dtype=jnp.float64) * noise * mask
+    return f * factor

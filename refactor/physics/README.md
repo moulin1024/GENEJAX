@@ -3,7 +3,7 @@
 `refactor.physics` is the math-first public layer for the JAX gyrokinetic
 runtime.  Its job is to present the solver in terms of plasma states, systems,
 operators, equations, solvers, and time integration while keeping executable
-JAX backend details behind narrow adapter boundaries.
+JAX execution details behind narrow adapter boundaries.
 
 The current facade is intentionally complete enough to read and audit, but not
 abstracted for its own sake.  Further decomposition should be driven by solver,
@@ -66,7 +66,7 @@ The adapters:
 - `with_fields(...)`
 - `with_distribution(...)`
 
-are the only places that should translate between backend state names and
+are the only places that should translate between execution state names and
 physics names.
 
 ## System
@@ -79,7 +79,7 @@ description.  It groups:
   - `fields.magnetic_field_strength`
   - `fields.curl_unit_b_y`
   - `fields.compute_mask`
-  - backend geometry dictionaries retained as `metrics`, `field_solver`, and
+  - execution geometry dictionaries retained as `metrics`, `field_solver`, and
     `ohms_law`
 - `VelocitySpace`
   - `parallel_velocity`
@@ -97,9 +97,9 @@ description.  It groups:
   - `use_canonical_maxwellian`
   - `equilibrium_type`
 
-`backend_static(system)` is the escape hatch to the executable JAX backend
+`execution_static(system)` is the escape hatch to the executable JAX static
 representation.  Highest-level equation and time-integration APIs should accept
-`GyrokineticSystem`, not backend static contexts.
+`GyrokineticSystem`, not execution static contexts.
 
 ## Field Sources
 
@@ -111,22 +111,39 @@ source moments:
 - `ampere_rhs`
 - `parallel_magnetic_perturbation_rhs`
 
-The backend names (`co_qn`, `b_qn`, `b_amps_law`, `b_bpar`) are translated only
-at this boundary.
+The low-level source-buffer names (`co_qn`, `b_qn`, `b_amps_law`, `b_bpar`)
+are translated only at this boundary.
+
+`field_equations.py` defines solver-independent field-equation requests:
+
+- `FieldEquationRequest`
+- `MaxwellFieldEquationRequests`
+- `FieldSolverPolicy`
+- `CsrFieldSystem`
+- `MatrixFreeFieldSystem`
+
+The key abstraction is that physics declares the equation
+`A(coefficient, xi, lambda) x = source`; solver backends decide whether that
+request is lowered to CSR data, a cached AMG object, or matrix-free GMG
+operator coefficients.
 
 ## Operators
 
 `operators/` contains named physical operators.  Operators are allowed to touch
-backend kernels because they are the adapter boundary between mathematical
+execution kernels because they are the adapter boundary between mathematical
 names and executable array kernels.
 
 - `moments.py`
   - `maxwell_sources(state, system)`
 - `field_systems.py`
+  - `field_equation_requests(...)`
   - `field_equation_systems(...)`
+  - `quasineutrality_request(...)`
   - `quasineutrality_system(...)`
+  - `ampere_request(...)`
   - `ampere_system(...)`
   - `parallel_magnetic_perturbation(...)`
+  - `ohms_law_request(...)`
   - `ohms_law_system(...)`
 - `advection.py`
   - `static_phase_space_advection(...)`
@@ -141,7 +158,7 @@ names and executable array kernels.
   - `inductive_parallel_acceleration(...)`
 
 This split is deliberate: equations should read as compositions of operators,
-while operators may still call backend JAX kernels.
+while operators may still call execution JAX kernels.
 
 ## Equations
 
@@ -154,8 +171,8 @@ while operators may still call backend JAX kernels.
 - configured B_parallel response
 - Ohm-law for E_parallel
 
-It does not directly call backend sparse solvers.  It asks `operators` for
-assembled systems and asks `solvers` to solve them.
+It does not directly call execution sparse solvers.  It asks `operators` for
+field-equation requests and asks `solvers` to solve them.
 
 `equations/gyrokinetic.py` composes one RHS evaluation:
 
@@ -179,10 +196,21 @@ The equation API accepts `PlasmaState` and `GyrokineticSystem` only.
 - `solve_ampere(...)`
 - `solve_ohms_law(...)`
 - `solve_linear_field_system(...)`
+- `assemble_csr_field_system(...)`
+- `assemble_matrix_free_field_system(...)`
 
-The current implementation routes all three to the JAX sparse direct surrogate.
-Future iterative or GPU-native field solvers should be swapped in here without
-changing `equations/`.
+This layer accepts `FieldEquationRequest` and lowers it according to
+`FieldSolverPolicy`:
+
+- `jax_direct` / `csr_direct`: lower to `CsrFieldSystem` and use JAX sparse
+  direct solve.
+- `jax_gmg` / `matrix_free_gmg`: lower to `MatrixFreeFieldSystem` and use
+  matrix-free GMG-preconditioned BiCGSTAB.
+- `csr_amg`: reserved as a CSR AMG policy boundary; it is not wired into the
+  physics facade yet.
+
+The unifying object is the field-equation request, not an assembled matrix.
+This keeps equations independent of each solver backend's preferred input.
 
 ## Time Integration
 
@@ -231,7 +259,7 @@ without forcing report formatting into equation code.
 
 ## Audit
 
-The facade is audited against the executable JAX backend:
+The facade is audited against the executable JAX path:
 
 ```bash
 python tools/physics_facade_audit.py

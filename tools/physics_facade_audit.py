@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Audit the math-first physics facade against the executable JAX backend."""
+"""Audit the math-first physics facade against the executable JAX path."""
 
 from __future__ import annotations
 
@@ -22,12 +22,12 @@ from refactor.physics import (  # noqa: E402
     system_from_static,
     with_fields,
 )
-from refactor.backend.jax import (  # noqa: E402
+from refactor.execution.jax import (  # noqa: E402
     make_solver_state,
     rk4_step_jax,
     solve_fields_for_state_jax,
 )
-from refactor.runtime.adapters.jax_backend import (  # noqa: E402
+from refactor.runtime.adapters.jax_execution import (  # noqa: E402
     build_jax_static_context,
     initialize_jax_state,
 )
@@ -62,7 +62,7 @@ def main() -> int:
     solver_state = make_solver_state(host_context)
 
     zero_field_state = initialize_jax_state(host_context, static)
-    backend_initial, backend_initial_info = solve_fields_for_state_jax(zero_field_state, static, solver_state)
+    execution_initial, execution_initial_info = solve_fields_for_state_jax(zero_field_state, static, solver_state)
 
     physics_initial = plasma_from_jax_state(zero_field_state)
     initial_fields, physics_initial_info = solve_field_equations(physics_initial, system)
@@ -70,17 +70,17 @@ def main() -> int:
     physics_initial_jax = plasma_to_jax_state(physics_initial)
 
     physics_next, physics_info = rk4_step(physics_initial, system)
-    backend_next, _, backend_info = rk4_step_jax(backend_initial, static, solver_state)
+    execution_next, _, execution_info = rk4_step_jax(execution_initial, static, solver_state)
     physics_next_jax = plasma_to_jax_state(physics_next)
 
     comparisons = {
-        "initial_phi": _compare(physics_initial_jax.phi, backend_initial.phi, args.atol),
-        "initial_apar": _compare(physics_initial_jax.apar, backend_initial.apar, args.atol),
-        "initial_bpar": _compare(physics_initial_jax.bpar, backend_initial.bpar, args.atol),
-        "next_distribution": _compare(physics_next_jax.f, backend_next.f, args.atol),
-        "next_phi": _compare(physics_next_jax.phi, backend_next.phi, args.atol),
-        "next_apar": _compare(physics_next_jax.apar, backend_next.apar, args.atol),
-        "next_bpar": _compare(physics_next_jax.bpar, backend_next.bpar, args.atol),
+        "initial_phi": _compare(physics_initial_jax.phi, execution_initial.phi, args.atol),
+        "initial_apar": _compare(physics_initial_jax.apar, execution_initial.apar, args.atol),
+        "initial_bpar": _compare(physics_initial_jax.bpar, execution_initial.bpar, args.atol),
+        "next_distribution": _compare(physics_next_jax.f, execution_next.f, args.atol),
+        "next_phi": _compare(physics_next_jax.phi, execution_next.phi, args.atol),
+        "next_apar": _compare(physics_next_jax.apar, execution_next.apar, args.atol),
+        "next_bpar": _compare(physics_next_jax.bpar, execution_next.bpar, args.atol),
     }
     passed = all(item["passed"] for item in comparisons.values())
     report = {
@@ -88,15 +88,15 @@ def main() -> int:
         "passed": passed,
         "atol": args.atol,
         "shape": {
-            "distribution": tuple(int(item) for item in backend_next.f.shape),
-            "fields": tuple(int(item) for item in backend_next.phi.shape),
+            "distribution": tuple(int(item) for item in execution_next.f.shape),
+            "fields": tuple(int(item) for item in execution_next.phi.shape),
         },
         "comparisons": comparisons,
         "diagnostics": {
             "physics_initial_fields": physics_initial_info,
-            "backend_initial_fields": backend_initial_info,
+            "execution_initial_fields": execution_initial_info,
             "physics_step": physics_info,
-            "backend_step": backend_info,
+            "execution_step": execution_info,
         },
     }
     args.output.parent.mkdir(parents=True, exist_ok=True)

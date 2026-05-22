@@ -1,4 +1,4 @@
-"""JAX executable backend."""
+"""JAX execution hot path."""
 
 from importlib import import_module
 
@@ -14,6 +14,8 @@ _EXPORTS = {
     "JaxStaticContext": ".types",
     "build_initial_distribution_jax": ".initialization",
     "assemble_field_system_jax": ".field_assembly",
+    "assemble_field_operator_hierarchy_jax": ".field_assembly",
+    "assemble_field_operator_jax": ".field_assembly",
     "charge_density_jax": ".moments",
     "collision_moments_jax": ".operators",
     "collision_rhs_jax": ".operators",

@@ -1,6 +1,6 @@
-"""Runtime adapters between host objects and executable backends."""
+"""Runtime adapters between host objects and executable JAX objects."""
 
-from .jax_backend import (
+from .jax_execution import (
     build_jax_static_context,
     configure_jax,
     from_jax_state,

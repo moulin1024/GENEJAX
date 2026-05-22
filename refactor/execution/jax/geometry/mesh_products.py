@@ -109,7 +109,7 @@ def build_equilibrium_mesh_products_jax(
         maps_on_mesh=maps_on_mesh,
         parcon=parcon,
         metadata={
-            "schema": "genejax.refactor.backend.jax.geometry.mesh_products.v1",
+            "schema": "genejax.refactor.execution.jax.geometry.mesh_products.v1",
             "phi_index": int(phi_index),
             "intorder": int(intorder),
             "rk4_substeps": int(rk4_substeps),

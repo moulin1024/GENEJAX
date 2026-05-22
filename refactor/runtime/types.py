@@ -128,6 +128,14 @@ class CollisionConfig:
 class InitialConditionConfig:
     initial_perturbation: str
     use_canonical_maxw: bool
+    noise_level: float
+    noise_seed: int
+
+
+@dataclass(frozen=True)
+class FieldSolveConfig:
+    smoother: str
+    maxiter: int
 
 
 @dataclass(frozen=True)
@@ -151,6 +159,7 @@ class RunConfig:
     numerical_scheme: NumericalSchemeConfig
     collisions: CollisionConfig
     initial_condition: InitialConditionConfig
+    field_solve: FieldSolveConfig
     metadata: dict[str, Any]
 
 

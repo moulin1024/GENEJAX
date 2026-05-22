@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, NamedTuple
 
-from refactor.backend.jax.types import JaxStaticContext
+from refactor.execution.jax.types import JaxStaticContext
 
 
 class FieldGeometry(NamedTuple):
@@ -53,9 +53,9 @@ class Numerics(NamedTuple):
 
 
 class GyrokineticSystem(NamedTuple):
-    """Immutable mathematical system paired with its JAX backend data.
+    """Immutable mathematical system paired with its JAX execution data.
 
-    The named fields are the reader-facing decomposition; ``backend_static`` is
+    The named fields are the reader-facing decomposition; ``execution_static`` is
     the compact executable representation consumed by the JAX kernels.
     """
 
@@ -63,7 +63,7 @@ class GyrokineticSystem(NamedTuple):
     velocity_space: VelocitySpace
     species: SpeciesSet
     numerics: Numerics
-    backend_static: JaxStaticContext
+    execution_static: JaxStaticContext
 
 
 def system_from_static(static: JaxStaticContext) -> GyrokineticSystem:
@@ -99,13 +99,13 @@ def system_from_static(static: JaxStaticContext) -> GyrokineticSystem:
             use_canonical_maxwellian=bool(static.config.use_canonical_maxw),
             equilibrium_type=int(static.config.equilibrium_type),
         ),
-        backend_static=static,
+        execution_static=static,
     )
 
 
-def backend_static(system: GyrokineticSystem | JaxStaticContext) -> JaxStaticContext:
+def execution_static(system: GyrokineticSystem | JaxStaticContext) -> JaxStaticContext:
     """Return the executable JAX static context for a system-like object."""
 
     if isinstance(system, GyrokineticSystem):
-        return system.backend_static
+        return system.execution_static
     return system

@@ -6,12 +6,13 @@ from dataclasses import replace
 
 import numpy as np
 
-from refactor.backend.jax.initialization import build_initial_distribution_jax
-from refactor.backend.jax.integrator import make_solver_state, rk4_step_jax
-from refactor.backend.jax.operators import _field_inputs_kernel, _ohms_inputs_kernel
-from refactor.backend.jax.collision_operator import _jax_collision_cache
-from refactor.backend.jax.static_operator import _jax_static_operator_cache
-from refactor.backend.jax.types import JaxRuntimeConfig, JaxState, JaxStaticContext
+from refactor.execution.jax.initialization import build_initial_distribution_jax
+from refactor.execution.jax.integrator import make_solver_state, rk4_step_jax
+from refactor.execution.jax.operators import _field_inputs_kernel, _ohms_inputs_kernel
+from refactor.execution.jax.collision_operator import _jax_collision_cache
+from refactor.execution.jax.static_operator import _jax_static_operator_cache
+from refactor.execution.jax.types import JaxRuntimeConfig, JaxState, JaxStaticContext
+from refactor.numerics.field_linear_solves.csr_assembly import BND_TYPE_DIRICHLET_ZERO, BND_TYPE_NEUMANN
 from refactor.numerics.field_linear_solves.template import assembly_template
 from refactor.runtime.types import FieldState, SimulationState, SpeciesState, StaticContext
 
@@ -132,6 +133,9 @@ def build_jax_static_context(host_context: StaticContext, *, n_phi: int | None =
         with_bpar=bool(host_context.run.gyrokinetic_system.with_bpar),
         coll_type=coll_type,
         coll_type_id=1 if coll_type == "bgk" else 0,
+        initial_perturbation=str(host_context.run.initial_condition.initial_perturbation),
+        noise_level=float(host_context.run.initial_condition.noise_level),
+        noise_seed=int(host_context.run.initial_condition.noise_seed),
         use_canonical_maxw=bool(host_context.run.initial_condition.use_canonical_maxw),
         equilibrium_type=int(host_context.run.mesh.equilibrium_type),
     )
@@ -196,6 +200,7 @@ def _build_jax_field_solver_arrays(host_context: StaticContext, jnp) -> dict[str
         "n_points": int(mesh.n_points),
         "nnz": int(indptr[-1]),
         "spacing_f": jnp.asarray(float(mesh.spacing_f), dtype=jnp.float64),
+        "gmg_hierarchy": _build_gmg_hierarchy(host_context, mesh, template["boundary_types"], jnp),
         "indptr": jnp.asarray(indptr, dtype=jnp.int32),
         "indices": jnp.asarray(indices, dtype=jnp.int32),
         "row_ids": jnp.asarray(row_ids, dtype=jnp.int32),
@@ -208,7 +213,229 @@ def _build_jax_field_solver_arrays(host_context: StaticContext, jnp) -> dict[str
         "boundary_values": jnp.asarray(boundary_values_valid, dtype=jnp.float64),
         "boundary_rhs": jnp.asarray(template["boundary_values"], dtype=jnp.float64),
         "ghost_positions": jnp.asarray(ghost_positions, dtype=jnp.int32),
+        "gmg_n_levels": int(host_context.run.mesh.n_levels),
+        "gmg_presweeps": 5,
+        "gmg_postsweeps": 5,
+        "gmg_coarsest_sweeps": 20,
     }
+
+
+def _build_gmg_hierarchy(
+    host_context: StaticContext,
+    mesh,
+    finest_boundary_types: np.ndarray,
+    jnp,
+) -> tuple[dict[str, object], ...]:
+    n_levels = int(host_context.run.mesh.n_levels)
+    if n_levels < 1:
+        raise ValueError(f"n_levels must be >= 1, got {n_levels}")
+
+    levels: list[dict[str, object]] = []
+    cart_i = np.asarray(mesh.cart_i, dtype=np.int32)
+    cart_j = np.asarray(mesh.cart_j, dtype=np.int32)
+    pinfo = np.asarray(mesh.pinfo, dtype=np.int32)
+    boundary_types_by_point = np.zeros((cart_i.size,), dtype=np.int32)
+    boundary_types_by_point[np.asarray(mesh.boundary_indices, dtype=np.int32) - 1] = np.asarray(
+        finest_boundary_types,
+        dtype=np.int32,
+    )
+    spacing = float(mesh.spacing_f)
+    for level_index in range(n_levels):
+        inner0 = np.flatnonzero(pinfo == 1).astype(np.int32)
+        boundary0 = np.flatnonzero(pinfo == 2).astype(np.int32)
+        ghost0 = np.flatnonzero(pinfo == 3).astype(np.int32)
+        projection = _boundary_projection_data(cart_i, cart_j, pinfo, boundary_types_by_point)
+        fes = _field_equation_stencil_from_cells(cart_i, cart_j, pinfo)
+        level = {
+            "level": level_index + 1,
+            "n_points": int(cart_i.size),
+            "n_boundary": int(boundary0.size),
+            "spacing": jnp.asarray(spacing, dtype=jnp.float64),
+            "cart_i": jnp.asarray(cart_i, dtype=jnp.int32),
+            "cart_j": jnp.asarray(cart_j, dtype=jnp.int32),
+            "pinfo": jnp.asarray(pinfo, dtype=jnp.int32),
+            "inner0": jnp.asarray(inner0, dtype=jnp.int32),
+            "fes": jnp.asarray(fes, dtype=jnp.int32),
+            "boundary0": jnp.asarray(boundary0, dtype=jnp.int32),
+            "ghost0": jnp.asarray(ghost0, dtype=jnp.int32),
+            "boundary_types": jnp.asarray(projection["boundary_types"], dtype=jnp.int32),
+            "boundary_upstream0": jnp.asarray(projection["upstream0"], dtype=jnp.int32),
+            "boundary_upstream1": jnp.asarray(projection["upstream1"], dtype=jnp.int32),
+            "boundary_has_upstream1": jnp.asarray(projection["has_upstream1"], dtype=bool),
+        }
+        levels.append(level)
+        if level_index == n_levels - 1:
+            break
+
+        transfer = _coarsen_geometry_level(cart_i, cart_j, pinfo, boundary_types_by_point)
+        level["fine_to_coarse"] = jnp.asarray(transfer["fine_to_coarse"], dtype=jnp.int32)
+        level["restriction_weights"] = jnp.asarray(transfer["restriction_weights"], dtype=jnp.float64)
+        level["inner_restriction_fine0"] = jnp.asarray(transfer["inner_restriction_fine0"], dtype=jnp.int32)
+        level["inner_restriction_coarse0"] = jnp.asarray(transfer["inner_restriction_coarse0"], dtype=jnp.int32)
+        level["inner_restriction_weights"] = jnp.asarray(transfer["inner_restriction_weights"], dtype=jnp.float64)
+        level["coarse_n_points"] = int(transfer["coarse_cart_i"].size)
+        cart_i = transfer["coarse_cart_i"]
+        cart_j = transfer["coarse_cart_j"]
+        pinfo = transfer["coarse_pinfo"]
+        boundary_types_by_point = transfer["coarse_boundary_types_by_point"]
+        spacing *= 2.0
+    return tuple(levels)
+
+
+def _coarsen_geometry_level(
+    cart_i: np.ndarray,
+    cart_j: np.ndarray,
+    pinfo: np.ndarray,
+    boundary_types_by_point: np.ndarray,
+) -> dict[str, np.ndarray]:
+    coarse_i = np.floor_divide(cart_i - int(cart_i.min()), 2).astype(np.int32)
+    coarse_j = np.floor_divide(cart_j - int(cart_j.min()), 2).astype(np.int32)
+    cells = np.stack([coarse_i, coarse_j], axis=1)
+    unique_cells, fine_to_coarse = np.unique(cells, axis=0, return_inverse=True)
+    n_coarse = int(unique_cells.shape[0])
+
+    counts = np.bincount(fine_to_coarse, minlength=n_coarse).astype(np.float64)
+    has_inner = np.bincount(fine_to_coarse, weights=(pinfo == 1), minlength=n_coarse) > 0
+    has_boundary = np.bincount(fine_to_coarse, weights=(pinfo == 2), minlength=n_coarse) > 0
+    has_ghost = np.bincount(fine_to_coarse, weights=(pinfo == 3), minlength=n_coarse) > 0
+    coarse_pinfo = np.where(
+        has_boundary,
+        2,
+        np.where(has_inner, 1, np.where(has_ghost, 3, 3)),
+    ).astype(np.int32)
+    coarse_boundary_types = np.zeros((n_coarse,), dtype=np.int32)
+    for coarse_index in range(n_coarse):
+        fine_boundary_types = boundary_types_by_point[
+            (fine_to_coarse == coarse_index) & (pinfo == 2)
+        ]
+        if fine_boundary_types.size == 0:
+            continue
+        if np.any(fine_boundary_types == BND_TYPE_NEUMANN):
+            coarse_boundary_types[coarse_index] = BND_TYPE_NEUMANN
+        else:
+            coarse_boundary_types[coarse_index] = int(fine_boundary_types[0])
+    coarse_boundary_types[(coarse_pinfo == 2) & (coarse_boundary_types == 0)] = BND_TYPE_DIRICHLET_ZERO
+    fine_inner0 = np.flatnonzero(pinfo == 1).astype(np.int32)
+    coarse_inner0 = np.flatnonzero(coarse_pinfo == 1).astype(np.int32)
+    coarse_inner_rank = np.full((n_coarse,), -1, dtype=np.int32)
+    coarse_inner_rank[coarse_inner0] = np.arange(coarse_inner0.size, dtype=np.int32)
+    mapped_coarse = fine_to_coarse[fine_inner0]
+    keep_inner = coarse_inner_rank[mapped_coarse] >= 0
+    inner_counts = np.bincount(
+        mapped_coarse[keep_inner],
+        minlength=n_coarse,
+    ).astype(np.float64)
+    inner_weights = np.zeros((keep_inner.size,), dtype=np.float64)
+    inner_weights[keep_inner] = 1.0 / inner_counts[mapped_coarse[keep_inner]]
+
+    return {
+        "fine_to_coarse": fine_to_coarse.astype(np.int32),
+        "restriction_weights": (1.0 / counts[fine_to_coarse]).astype(np.float64),
+        "inner_restriction_fine0": np.flatnonzero(keep_inner).astype(np.int32),
+        "inner_restriction_coarse0": coarse_inner_rank[mapped_coarse[keep_inner]].astype(np.int32),
+        "inner_restriction_weights": inner_weights[keep_inner].astype(np.float64),
+        "coarse_cart_i": (unique_cells[:, 0] + 1).astype(np.int32),
+        "coarse_cart_j": (unique_cells[:, 1] + 1).astype(np.int32),
+        "coarse_pinfo": coarse_pinfo,
+        "coarse_boundary_types_by_point": coarse_boundary_types,
+    }
+
+
+def _field_equation_stencil_from_cells(
+    cart_i: np.ndarray,
+    cart_j: np.ndarray,
+    pinfo: np.ndarray,
+) -> np.ndarray:
+    inner0 = np.flatnonzero(pinfo == 1).astype(np.int32)
+    index_by_cell = {
+        (int(i), int(j)): index + 1
+        for index, (i, j) in enumerate(zip(cart_i, cart_j, strict=True))
+    }
+    fes = np.zeros((inner0.size, 5), dtype=np.int32)
+    for row_index, point0 in enumerate(inner0):
+        i = int(cart_i[point0])
+        j = int(cart_j[point0])
+        stencil = (
+            index_by_cell.get((i - 1, j), 0),
+            index_by_cell.get((i + 1, j), 0),
+            index_by_cell.get((i, j - 1), 0),
+            index_by_cell.get((i, j + 1), 0),
+            int(point0) + 1,
+        )
+        if any(value == 0 for value in stencil):
+            raise RuntimeError(f"incomplete coarse field stencil at point {int(point0) + 1}: {stencil}")
+        fes[row_index] = np.asarray(stencil, dtype=np.int32)
+    return fes
+
+
+def _boundary_projection_data(
+    cart_i: np.ndarray,
+    cart_j: np.ndarray,
+    pinfo: np.ndarray,
+    boundary_types_by_point: np.ndarray,
+) -> dict[str, np.ndarray]:
+    boundary0 = np.flatnonzero(pinfo == 2).astype(np.int32)
+    boundary_types = boundary_types_by_point[boundary0].astype(np.int32)
+    upstream0 = np.zeros((boundary0.size,), dtype=np.int32)
+    upstream1 = np.zeros((boundary0.size,), dtype=np.int32)
+    has_upstream1 = np.zeros((boundary0.size,), dtype=bool)
+    index_by_cell = {
+        (int(i), int(j)): index + 1
+        for index, (i, j) in enumerate(zip(cart_i, cart_j, strict=True))
+    }
+
+    def neighbor(point_1b: int, ishift: int, jshift: int) -> int:
+        idx = point_1b - 1
+        return index_by_cell.get(
+            (int(cart_i[idx]) + int(ishift), int(cart_j[idx]) + int(jshift)),
+            0,
+        )
+
+    def disc_value(point_1b: int) -> int:
+        if point_1b == 0:
+            return 0
+        point_type = int(pinfo[point_1b - 1])
+        if point_type == 1:
+            return 2
+        if point_type == 2:
+            return 1
+        return 0
+
+    for kb, point0 in enumerate(boundary0):
+        point_1b = int(point0) + 1
+        nbx = disc_value(neighbor(point_1b, 1, 0)) - disc_value(neighbor(point_1b, -1, 0))
+        nby = disc_value(neighbor(point_1b, 0, 1)) - disc_value(neighbor(point_1b, 0, -1))
+        b1, b2 = _upstream_boundary_points(neighbor, point_1b, nbx, nby)
+        if b1 == 0 and int(boundary_types[kb]) == BND_TYPE_NEUMANN:
+            raise RuntimeError(
+                f"upstream boundary projection point not found for point {point_1b}: nbx={nbx}, nby={nby}"
+            )
+        upstream0[kb] = max(b1 - 1, 0)
+        upstream1[kb] = max(b2 - 1, 0)
+        has_upstream1[kb] = b2 != 0
+    return {
+        "boundary_types": boundary_types,
+        "upstream0": upstream0,
+        "upstream1": upstream1,
+        "has_upstream1": has_upstream1,
+    }
+
+
+def _upstream_boundary_points(neighbor, point_1b: int, nbx: int, nby: int) -> tuple[int, int]:
+    abs_nbx, abs_nby = abs(int(nbx)), abs(int(nby))
+    if abs_nbx == 0 and abs_nby == 2:
+        return neighbor(point_1b, 0, nby // 2), 0
+    if abs_nbx == 1 and abs_nby == 1:
+        return neighbor(point_1b, nbx, nby), 0
+    if abs_nbx == 1 and abs_nby == 2:
+        return neighbor(point_1b, 0, nby // 2), neighbor(point_1b, nbx, nby // 2)
+    if abs_nbx == 2 and abs_nby == 0:
+        return neighbor(point_1b, nbx // 2, 0), 0
+    if abs_nbx == 2 and abs_nby == 1:
+        return neighbor(point_1b, nbx // 2, 0), neighbor(point_1b, nbx // 2, nby)
+    if abs_nbx == 2 and abs_nby == 2:
+        return neighbor(point_1b, nbx // 2, nby // 2), 0
+    return 0, 0
 
 
 def to_jax_state(host_state: SimulationState, host_context: StaticContext) -> JaxState:
@@ -285,8 +512,8 @@ def from_jax_state(jax_state: JaxState, host_context: StaticContext) -> Simulati
         fields=FieldState(phi=phi_out, apar=apar_out, bpar=bpar_out),
         species=tuple(species),
         metadata={
-            "schema": "genejax.refactor.runtime.adapters.jax_backend.state.v1",
-            "state_kind": "jax_backend_roundtrip",
+            "schema": "genejax.refactor.runtime.adapters.jax_execution.state.v1",
+            "state_kind": "jax_execution_roundtrip",
         },
     )
 
