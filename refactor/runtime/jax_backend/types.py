@@ -64,7 +64,7 @@ class JaxStaticContext(NamedTuple):
 
 
 class JaxSolverState(NamedTuple):
-    """Host bridge solver configuration for the first JAX-first runtime stage."""
+    """Solver configuration for the JAX runtime stage."""
 
     host_context: Any
     field_solver: str

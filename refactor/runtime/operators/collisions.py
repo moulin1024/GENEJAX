@@ -175,49 +175,6 @@ def compute_bgk_collision_rhs(
     return tuple(out)
 
 
-def compute_bgk_collision_rhs_jax(
-    state: SimulationState,
-    context: StaticContext,
-    *,
-    collog: np.ndarray | None = None,
-) -> tuple[SpeciesState, ...]:
-    """Compute GENEX BGK collision contribution with a JAX/XLA kernel."""
-
-    if context.run.collisions.coll_type != "bgk":
-        return tuple(
-            SpeciesState(name=item.name, distribution=np.zeros_like(item.distribution))
-            for item in state.species
-        )
-    try:
-        import jax
-        import jax.numpy as jnp
-    except ImportError as exc:  # pragma: no cover - environment dependent
-        raise RuntimeError("JAX is required for compute_bgk_collision_rhs_jax") from exc
-    if not jax.config.x64_enabled:
-        jax.config.update("jax_enable_x64", True)
-
-    cache = _jax_collision_cache(context, jnp)
-    f_stack = jnp.stack(
-        [jnp.asarray(item.distribution, dtype=jnp.float64) for item in state.species],
-        axis=0,
-    )
-    collog_values = (
-        None
-        if collog is None
-        else jnp.asarray(collog, dtype=jnp.float64)
-    )
-    out_stack = cache["kernel"](
-        f_stack,
-        collog_values,
-        cache["arrays"],
-        cache["params"],
-    )
-    return tuple(
-        SpeciesState(name=item.name, distribution=np.asarray(out_stack[index]))
-        for index, item in enumerate(state.species)
-    )
-
-
 def _jax_collision_cache(context: StaticContext, jnp: Any) -> dict[str, object]:
     import jax
 

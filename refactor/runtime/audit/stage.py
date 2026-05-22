@@ -99,7 +99,7 @@ def audit_genex_stage_dumps(
         equilibrium_path=equilibrium_path,
         spline_backend=spline_backend,
         rk4_substeps=rk4_substeps,
-        field_solver="direct",
+        field_solver="jax_direct",
     )
     state = to_toroidal_state(initial_plane, context)
     dt = float(context.run.time_loop.dt)

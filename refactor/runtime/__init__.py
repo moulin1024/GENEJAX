@@ -17,13 +17,6 @@ from .state.distribution import (
     velocity_area_weights_for_species,
     with_initial_distribution,
 )
-from .fields.inputs import compute_field_equation_inputs
-from .fields.solve import (
-    solve_fields,
-    solve_fields_direct,
-    with_solved_fields,
-    with_solved_fields_direct,
-)
 from .state.moments import compute_moments, velocity_weight_2d
 from .integrators.pipeline import initialize_simulation, rhs, rk4_step, step
 from .audit.stage import audit_genex_stage_dumps, load_genex_stage_dump
@@ -33,7 +26,6 @@ from .grids.toroidal import (
     rk4_step_toroidal,
     slice_context_phi,
     slice_state_phi,
-    solve_fields_direct_toroidal,
     stack_plane_states,
     to_toroidal_state,
 )
@@ -58,25 +50,23 @@ from .types import (
     TimeLoopConfig,
     VelocityGrid,
 )
-from .operators.vlasov_rhs import (
-    centered_vp_derivative,
-    compute_vlasov_dynamic_rhs,
-    compute_vlasov_rhs,
-    compute_vlasov_static_rhs,
-    compute_vlasov_static_rhs_jax,
-)
-from .operators.collisions import compute_bgk_collision_rhs, compute_bgk_collision_rhs_jax
-from .fields.ohms_law import solve_ohms_law, solve_ohms_law_direct, solve_ohms_law_iterative
 from .jax_backend import (
     JaxFieldInputs,
     JaxSolverState,
     JaxState,
     JaxStaticContext,
     build_jax_static_context,
+    collision_rhs_jax,
+    dynamic_rhs_jax,
+    field_inputs_jax,
     from_jax_state,
     make_solver_state,
+    ohms_inputs_jax,
     rk4_step_jax,
     run_steps_jax,
+    solve_assembled_jax_direct,
+    solve_fields_for_state_jax,
+    static_rhs_jax,
     step_jax_first,
     to_jax_state,
 )
@@ -120,22 +110,14 @@ __all__ = [
     "build_jax_static_context",
     "compute_moments",
     "compute_genex_mom_2d",
-    "compute_field_equation_inputs",
-    "compute_vlasov_dynamic_rhs",
-    "compute_vlasov_rhs",
-    "compute_vlasov_static_rhs",
-    "compute_vlasov_static_rhs_jax",
-    "centered_vp_derivative",
-    "compute_bgk_collision_rhs",
-    "compute_bgk_collision_rhs_jax",
+    "collision_rhs_jax",
+    "dynamic_rhs_jax",
+    "field_inputs_jax",
     "from_jax_state",
-    "solve_ohms_law",
-    "solve_ohms_law_direct",
-    "solve_ohms_law_iterative",
-    "solve_fields",
-    "solve_fields_direct",
-    "with_solved_fields",
-    "with_solved_fields_direct",
+    "ohms_inputs_jax",
+    "solve_assembled_jax_direct",
+    "solve_fields_for_state_jax",
+    "static_rhs_jax",
     "gauss_laguerre_grid",
     "build_static_context_from_ref",
     "build_initial_species_states",
@@ -159,7 +141,6 @@ __all__ = [
     "exchange_toroidal_state",
     "slice_context_phi",
     "slice_state_phi",
-    "solve_fields_direct_toroidal",
     "stack_plane_states",
     "to_toroidal_state",
     "to_jax_state",

@@ -1,4 +1,4 @@
-"""JAX-first RK4 pipeline with host-bridged field solves."""
+"""JAX-first RK4 pipeline."""
 
 from __future__ import annotations
 
@@ -6,10 +6,8 @@ from typing import Any
 
 import numpy as np
 
-from ..fields.solve import reset_field_solver_preconditioners
 from ..types import SimulationState, StaticContext
 from .adapters import from_jax_state, replace_jax_fields, to_jax_state
-from .bridge import compact_solver_info, materialize_assembled_systems, solve_assembled_host
 from .field_assembly import solve_assembled_jax_direct
 from .operators import collision_moments_jax, coulomb_logarithm_jax, field_inputs_jax
 from .stage import (
@@ -25,17 +23,13 @@ from .types import JaxFieldInputs, JaxSolverState, JaxState, JaxStaticContext
 def make_solver_state(
     host_context: StaticContext,
     *,
-    field_solver: str = "iterative",
-    ohms_law_backend: str = "iterative",
+    field_solver: str = "jax_direct",
+    ohms_law_backend: str = "jax_direct",
 ) -> JaxSolverState:
-    """Create solver state for the current JAX-first implementation.
+    """Create solver state for the JAX runtime."""
 
-    ``field_solver`` and ``ohms_law_backend`` accept ``"iterative"``,
-    ``"direct"``, or ``"jax_direct"``.  The first two route through the host
-    bridge; ``"jax_direct"`` keeps assembled systems and solutions on the JAX
-    side through ``jax.experimental.sparse.linalg.spsolve``.
-    """
-
+    _require_jax_direct(field_solver, name="field_solver")
+    _require_jax_direct(ohms_law_backend, name="ohms_law_backend")
     return JaxSolverState(
         host_context=host_context,
         field_solver=field_solver,
@@ -48,15 +42,12 @@ def rk4_step_jax(
     static: JaxStaticContext,
     solver_state: JaxSolverState,
 ) -> tuple[JaxState, JaxSolverState, dict[str, Any]]:
-    """Advance one GENEX-style RK4 step while keeping RHS buffers in JAX arrays."""
+    """Advance one GENEX-style RK4 step with JAX arrays throughout."""
 
     import jax.numpy as jnp
 
-    host_context = solver_state.host_context
-    if solver_state.field_solver == "iterative":
-        reset_field_solver_preconditioners(host_context, equation="quasineutrality")
-    if solver_state.ohms_law_backend == "iterative":
-        reset_field_solver_preconditioners(host_context, equation="ohms_law")
+    _require_jax_direct(solver_state.field_solver, name="field_solver")
+    _require_jax_direct(solver_state.ohms_law_backend, name="ohms_law_backend")
 
     dt = static.config["dt"]
     nodes = (0.0, 0.5, 0.5, 1.0)
@@ -86,7 +77,6 @@ def rk4_step_jax(
         stage_df, metrics = _evolve_stage_jax(
             stage_state,
             static,
-            solver_state,
             solve_fields_before_rhs=stage_index != 1,
             collog=collog,
         )
@@ -105,15 +95,14 @@ def rk4_step_jax(
         step_index=initial.step_index + 1,
     )
     final_inputs = field_inputs_jax(finished_input.f, static)
-    phi, apar, bpar, final_info = _solve_fields_bridge(
+    phi, apar, bpar, final_info = _solve_fields_jax_direct(
         finished_input,
         static,
-        solver_state,
         final_inputs,
     )
     finished = replace_jax_fields(finished_input, phi=phi, apar=apar, bpar=bpar)
     diagnostics = {
-        "schema": "genejax.refactor.runtime.jax_backend.rk4_step.v1",
+        "schema": "genejax.refactor.runtime.jax_backend.rk4_step.v2",
         "dt": dt,
         "stages": stage_metrics,
         "final_field_solve": final_info,
@@ -129,7 +118,7 @@ def run_steps_jax(
     *,
     n_steps: int,
 ) -> tuple[JaxState, JaxSolverState, list[dict[str, Any]]]:
-    """Run multiple steps through the host-bridged JAX backend."""
+    """Run multiple RK4 steps through the JAX backend."""
 
     diagnostics = []
     current = state
@@ -145,10 +134,10 @@ def step_jax_first(
     host_context: StaticContext,
     static: JaxStaticContext,
     *,
-    field_solver: str = "iterative",
-    ohms_law_backend: str = "iterative",
+    field_solver: str = "jax_direct",
+    ohms_law_backend: str = "jax_direct",
 ) -> tuple[SimulationState, dict[str, Any]]:
-    """Compatibility wrapper: host state in, host state out, JAX-first hot path inside."""
+    """Compatibility boundary: host state in/out, JAX runtime inside."""
 
     jax_state = to_jax_state(state, host_context)
     solver_state = make_solver_state(
@@ -160,16 +149,28 @@ def step_jax_first(
     return from_jax_state(out, host_context), diagnostics
 
 
+def solve_fields_for_state_jax(
+    state: JaxState,
+    static: JaxStaticContext,
+    solver_state: JaxSolverState,
+) -> tuple[JaxState, dict[str, Any]]:
+    """Return ``state`` with Maxwell fields solved through JAX sparse solve."""
+
+    _require_jax_direct(solver_state.field_solver, name="field_solver")
+    field_inputs = field_inputs_jax(state.f, static)
+    phi, apar, bpar, info = _solve_fields_jax_direct(state, static, field_inputs)
+    return replace_jax_fields(state, phi=phi, apar=apar, bpar=bpar), info
+
+
 def _evolve_stage_jax(
     stage_state: JaxState,
     static: JaxStaticContext,
-    solver_state: JaxSolverState,
     *,
     solve_fields_before_rhs: bool,
     collog,
 ):
     field_inputs = field_inputs_jax(stage_state.f, static)
-    phi, apar, bpar, field_info = _solve_fields_bridge(stage_state, static, solver_state, field_inputs)
+    phi, apar, bpar, field_info = _solve_fields_jax_direct(stage_state, static, field_inputs)
     if solve_fields_before_rhs:
         stage_state = replace_jax_fields(stage_state, phi=phi, apar=apar, bpar=bpar)
 
@@ -184,10 +185,9 @@ def _evolve_stage_jax(
         pre_dynamic_df,
         static,
     )
-    e_parallel, ohms_info = _solve_ohms_bridge(
+    e_parallel, ohms_info = _solve_ohms_jax_direct(
         stage_state,
         static,
-        solver_state,
         lambda_ohm,
         b_ohm,
     )
@@ -205,111 +205,6 @@ def _evolve_stage_jax(
         **pre_dynamic_metrics,
         **finish_metrics,
     }
-
-
-def _solve_fields_bridge(
-    state: JaxState,
-    static: JaxStaticContext,
-    solver_state: JaxSolverState,
-    field_inputs: JaxFieldInputs,
-):
-    import jax.numpy as jnp
-
-    if solver_state.field_solver == "jax_direct":
-        return _solve_fields_jax_direct(state, static, field_inputs)
-
-    host_context = solver_state.host_context
-    phi_planes = []
-    apar_planes = []
-    bpar_planes = []
-    infos = []
-    n_phi = int(state.f.shape[0])
-    for phi_index in range(n_phi):
-        qn_data, qn_rhs, amp_data, amp_rhs = field_systems_for_stage_jax(
-            field_inputs,
-            static,
-            phi_index,
-        )
-        (qn_data, qn_rhs), (amp_data, amp_rhs) = materialize_assembled_systems(
-            (qn_data, qn_rhs),
-            (amp_data, amp_rhs),
-        )
-        phi, qn_info = solve_assembled_host(
-            host_context,
-            qn_data,
-            qn_rhs,
-            solver=solver_state.field_solver,
-            equation="quasineutrality",
-        )
-        apar, amp_info = solve_assembled_host(
-            host_context,
-            amp_data,
-            amp_rhs,
-            solver=solver_state.field_solver,
-            equation="ampere",
-        )
-        if static.config["with_bpar"]:
-            bpar = np.asarray(field_inputs.b_bpar[phi_index], dtype=np.float64)
-            bpar_info = {"solver": "copy_b_bpar", "max_abs": float(np.max(np.abs(bpar)))}
-        else:
-            bpar = np.zeros_like(np.asarray(field_inputs.b_bpar[phi_index], dtype=np.float64))
-            bpar_info = {"solver": "disabled_by_with_bpar", "max_abs": 0.0}
-        phi_planes.append(phi)
-        apar_planes.append(apar)
-        bpar_planes.append(bpar)
-        infos.append(
-            {
-                "schema": f"genejax.refactor.runtime.field_solve.{solver_state.field_solver}.jax_assembled.v1",
-                "quasineutrality": qn_info,
-                "ampere": amp_info,
-                "bpar": bpar_info,
-            }
-        )
-    return (
-        jnp.asarray(np.stack(phi_planes, axis=0), dtype=jnp.float64),
-        jnp.asarray(np.stack(apar_planes, axis=0), dtype=jnp.float64),
-        jnp.asarray(np.stack(bpar_planes, axis=0), dtype=jnp.float64),
-        compact_solver_info(infos),
-    )
-
-
-def _solve_ohms_bridge(
-    state: JaxState,
-    static: JaxStaticContext,
-    solver_state: JaxSolverState,
-    lambda_ohm,
-    b_ohm,
-):
-    import jax.numpy as jnp
-
-    if solver_state.ohms_law_backend == "jax_direct":
-        return _solve_ohms_jax_direct(state, static, lambda_ohm, b_ohm)
-
-    host_context = solver_state.host_context
-    epar_planes = []
-    infos = []
-    n_phi = int(state.f.shape[0])
-    for phi_index in range(n_phi):
-        lambda_plane = np.asarray(lambda_ohm[phi_index], dtype=np.float64)
-        b_plane = np.asarray(b_ohm[phi_index], dtype=np.float64)
-        data, rhs = ohm_system_for_stage_jax(lambda_ohm, b_ohm, static, phi_index)
-        (data, rhs) = materialize_assembled_systems((data, rhs))[0]
-        epar, solver_info = solve_assembled_host(
-            host_context,
-            data,
-            rhs,
-            solver=solver_state.ohms_law_backend,
-            equation="ohms_law",
-        )
-        epar_planes.append(epar)
-        infos.append(
-            {
-                "lambda_max_abs": float(np.max(np.abs(lambda_plane))),
-                "b_max_abs": float(np.max(np.abs(b_plane))),
-                "solver": solver_info,
-            }
-        )
-    return jnp.asarray(np.stack(epar_planes, axis=0), dtype=jnp.float64), compact_solver_info(infos)
 
 
 def _solve_fields_jax_direct(
@@ -433,6 +328,7 @@ def _state_plus_df(state: JaxState, df, *, scale, time, step_index) -> JaxState:
         f=state.f + scale * df,
     )
 
+
 def _host_diagnostics(value):
     if isinstance(value, dict):
         return {key: _host_diagnostics(item) for key, item in value.items()}
@@ -446,3 +342,8 @@ def _host_diagnostics(value):
             return arr.item()
         return arr
     return value
+
+
+def _require_jax_direct(value: str, *, name: str) -> None:
+    if value != "jax_direct":
+        raise ValueError(f"{name}={value!r} is no longer supported; use 'jax_direct'.")

@@ -198,7 +198,7 @@ def audit_static_context_against_ref(
         phi_index=phi_index,
         spline_backend=spline_backend,
         rk4_substeps=rk4_substeps,
-        field_solver="direct",
+        field_solver="jax_direct",
     )
     equilibrium_report = parallax_mesh_audit(
         mesh_path=mesh_path,
@@ -514,8 +514,8 @@ def audit_static_context_against_ref(
     rk4_next_state, rk4_diagnostics = rk4_step(
         state,
         context,
-        field_solver="direct",
-        ohms_law_backend="direct",
+        field_solver="jax_direct",
+        ohms_law_backend="jax_direct",
     )
     next_checkpoint_reference = load_genex_checkpoint_distribution(
         next_checkpoint_path,

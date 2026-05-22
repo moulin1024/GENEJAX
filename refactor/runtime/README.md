@@ -28,8 +28,8 @@ The normal one-step entry now defaults to the parallel JAX-first backend:
 next_state, diagnostics = step(state, context)
 ```
 
-The previous host pipeline remains available for audit and debugging with
-`step(..., backend="host")` or `rk4_step(..., backend="host")`.
+There is no NumPy/host runtime backend.  Host-side code is kept only at audit
+and file-I/O boundaries where GENEX references are loaded or compared.
 
 Current scope:
 
@@ -48,16 +48,8 @@ Current scope:
   parallel-flow, energy-like, and charge-density moments.
 - `state/boundary_conditions.py`: GENEX-compatible runtime boundary-condition
   application.
-- `fields/inputs.py`: GENEX-compatible Maxwell-equation input buffers
-  (`co_qn`, `b_qn`, `b_amps_law`, `b_bpar`) computed as a pure function of
-  state and context.
-- `fields/solve.py`: field solver entry points for `phi` and `A_par`. The
-  runtime default is the PyAMG/FGMRES iterative path over the same CSR assembly
-  used by the field-equation refactor. The deterministic SciPy sparse direct
-  solve remains available as `solve_fields_direct()` for audits.
-- `fields/ohms_law.py`: deterministic direct-solver surrogate for
-  `E_parallel`, using GENEX Ohm-law moments from the current state and
-  pre-dynamic RHS.
+- `fields/`: host audit helpers for comparing assembled field equations
+  against GENEX references. These are not runtime execution paths.
 - `operators/collisions.py`: BGK collision moment and RHS layer for the current
   audit case, including fixed first-call Coulomb-log semantics inside RK4.
 - `operators/vlasov_rhs.py`: Vlasov RHS boundary.  It implements the
@@ -72,11 +64,9 @@ Current scope:
   `jax.experimental.sparse.linalg.spsolve` as a sparse direct surrogate for
   field and Ohm-law solves, keeping assembly, solve, and RHS evaluation on the
   JAX side while a production JAX-native iterative solver is still pending.
-- `integrators/pipeline.py`: pure-function initialization, RHS evaluation, and
-  GENEX-style RK4 stage flow with boundary condition, Maxwell solve,
-  collision, Ohm-law, and dynamic induction calls. The default `rk4_step`
-  delegates to `jax_backend`; the host implementation is selected explicitly
-  with `backend="host"`.
+- `integrators/pipeline.py`: JAX-only initialization, RHS evaluation, and
+  GENEX-style RK4 stage flow. It uses `jax_backend` with `jax_direct` sparse
+  solves for field and Ohm-law systems.
 - `audit/static_context.py`: checks the runtime boundary against fixed GENEX
   references: default checkpoint inputs under `refactor/audit_ref/default`.
   Optional field/moment diagnostics can be supplied with the CLI
@@ -92,7 +82,7 @@ python -m refactor.runtime
 
 This verifies that the runtime can build a `StaticContext`, create the GENEX
 initial Maxwellian state to machine precision, fill `SimulationState.fields`
-with audit-mode direct-solved fields, reproduce the equilibrium-derived
+with JAX sparse-solved fields, reproduce the equilibrium-derived
 products and velocity grid nodes in `refactor/audit_ref/default/mesh.nc`, apply
 quasineutrality correction, build finite field-equation input buffers with
 GENEX mask semantics, produce a finite nonzero Vlasov RHS, execute a full RK4
@@ -132,8 +122,7 @@ that are easy to miss when writing cleaner functional code:
   sparse solves as a surrogate. This removes iterative tolerance and reduction
   ordering from the comparison, while preserving the assembled operator and RHS
   semantics being audited.
-- The first production JAX-first backend still uses the host iterative solver
-  for field and Ohm-law sparse solves. Use `field_solver="jax_direct"` and
-  `ohms_law_backend="jax_direct"` when the goal is to isolate field-solver
-  porting and run the complete RK4 sparse-solve path through JAX arrays. A
-  fully JAX-native iterative field solver remains a separate follow-up.
+- Runtime field and Ohm-law solves use `jax_direct`, a sparse direct surrogate
+  built on `jax.experimental.sparse.linalg.spsolve`. This keeps assembly,
+  solve, and RHS evaluation in the JAX runtime while a production JAX-native
+  iterative field solver remains a separate follow-up.

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import time
-from dataclasses import replace
 from typing import Any
 
 import numpy as np
@@ -332,41 +331,3 @@ def solve_fields_direct(
     """Solve ``phi`` and ``A_par`` with a deterministic sparse direct solver."""
 
     return _solve_fields_with_backend(state, context, field_inputs, backend="direct")
-
-
-def with_solved_fields(
-    state: SimulationState,
-    context: StaticContext,
-    field_inputs: FieldEquationInputs | None = None,
-) -> SimulationState:
-    """Return ``state`` with fields filled by the runtime iterative solve."""
-
-    fields, info = solve_fields(state, context, field_inputs)
-    return replace(
-        state,
-        fields=fields,
-        metadata={
-            **state.metadata,
-            "fields_state": "iterative_solve",
-            "field_solve": info,
-        },
-    )
-
-
-def with_solved_fields_direct(
-    state: SimulationState,
-    context: StaticContext,
-    field_inputs: FieldEquationInputs | None = None,
-) -> SimulationState:
-    """Return ``state`` with fields filled by the deterministic direct solve."""
-
-    fields, info = solve_fields_direct(state, context, field_inputs)
-    return replace(
-        state,
-        fields=fields,
-        metadata={
-            **state.metadata,
-            "fields_state": "direct_solve",
-            "field_solve": info,
-        },
-    )

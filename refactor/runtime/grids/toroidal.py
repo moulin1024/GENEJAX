@@ -9,7 +9,6 @@ from typing import Any
 import numpy as np
 from netCDF4 import Dataset
 
-from ..fields.solve import solve_fields_direct
 from ..integrators.pipeline import rk4_step
 from ..types import FieldState, SimulationState, SpeciesState, StaticContext
 
@@ -86,12 +85,10 @@ def rk4_step_toroidal(
     state: SimulationState,
     context: StaticContext,
     *,
-    field_solver: str = "iterative",
-    static_rhs_backend: str = "jax",
-    collision_backend: str = "jax",
-    ohms_law_backend: str = "iterative",
+    field_solver: str = "jax_direct",
+    ohms_law_backend: str = "jax_direct",
 ) -> tuple[SimulationState, dict[str, Any]]:
-    """Advance a toroidal state by applying the RK4 stage flow per phi plane."""
+    """Advance a toroidal state through the JAX-only RK4 stage flow."""
 
     n_phi = int(context.equilibrium.phi.size)
     toroidal = state if _is_toroidal_state(state) else to_toroidal_state(state, context)
@@ -105,8 +102,6 @@ def rk4_step_toroidal(
             plane_state,
             plane_context,
             field_solver=field_solver,
-            static_rhs_backend=static_rhs_backend,
-            collision_backend=collision_backend,
             ohms_law_backend=ohms_law_backend,
         )
         next_plane_states.append(next_plane)
@@ -120,39 +115,9 @@ def rk4_step_toroidal(
     return (
         exchange_toroidal_state(next_state, context),
         {
-            "schema": "genejax.refactor.runtime.rk4_toroidal_step.v1",
+            "schema": "genejax.refactor.runtime.rk4_toroidal_step.jax.v1",
             "n_phi": n_phi,
             "plane_reports": plane_reports,
-        },
-    )
-
-
-def solve_fields_direct_toroidal(
-    state: SimulationState,
-    context: StaticContext,
-) -> tuple[FieldState, dict[str, Any]]:
-    """Solve Maxwell fields independently on every phi plane."""
-
-    toroidal = state if _is_toroidal_state(state) else to_toroidal_state(state, context)
-    fields: list[FieldState] = []
-    reports: list[dict[str, Any]] = []
-    for phi_index in range(int(context.equilibrium.phi.size)):
-        plane_fields, report = solve_fields_direct(
-            slice_state_phi(toroidal, phi_index),
-            slice_context_phi(context, phi_index),
-        )
-        fields.append(plane_fields)
-        reports.append({"phi_index": phi_index, "field_solve": report})
-    return (
-        FieldState(
-            phi=np.stack([item.phi for item in fields], axis=0),
-            apar=np.stack([item.apar for item in fields], axis=0),
-            bpar=np.stack([item.bpar for item in fields], axis=0),
-        ),
-        {
-            "schema": "genejax.refactor.runtime.field_solve.toroidal_direct.v1",
-            "n_phi": int(context.equilibrium.phi.size),
-            "plane_reports": reports,
         },
     )
 

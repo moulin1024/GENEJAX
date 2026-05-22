@@ -278,45 +278,6 @@ def compute_vlasov_static_rhs(
     return tuple(rhs)
 
 
-def compute_vlasov_static_rhs_jax(
-    state: SimulationState,
-    context: StaticContext,
-) -> tuple[SpeciesState, ...]:
-    """Compute the static Vlasov RHS with a JAX/XLA-compiled species kernel."""
-
-    try:
-        import jax
-        import jax.numpy as jnp
-        from jax.experimental import sparse as jsparse
-    except ImportError as exc:  # pragma: no cover - environment dependent
-        raise RuntimeError("JAX is required for compute_vlasov_static_rhs_jax") from exc
-    if not jax.config.x64_enabled:
-        jax.config.update("jax_enable_x64", True)
-
-    n_mesh = int(context.equilibrium.mesh_plane.r.size)
-    cache = _jax_static_operator_cache(context, n_mesh, jnp, jsparse)
-    arrays = cache["arrays"]
-    prefactors = cache["prefactors"]
-
-    phi = jnp.asarray(state.fields.phi, dtype=jnp.float64)
-    apar = jnp.asarray(state.fields.apar, dtype=jnp.float64)
-    bpar = jnp.asarray(state.fields.bpar, dtype=jnp.float64)
-    f_stack = jnp.stack(
-        [jnp.asarray(item.distribution, dtype=jnp.float64) for item in state.species],
-        axis=0,
-    )
-    species_params = jnp.stack(
-        [cache["species_params_by_name"][item.name] for item in state.species],
-        axis=0,
-    )
-    out_stack = cache["stack_kernel"](f_stack, phi, apar, bpar, species_params, arrays, prefactors)
-    out_np = np.asarray(out_stack)
-    return tuple(
-        SpeciesState(name=item.name, distribution=out_np[index])
-        for index, item in enumerate(state.species)
-    )
-
-
 def compute_vlasov_rhs(
     state: SimulationState,
     context: StaticContext,

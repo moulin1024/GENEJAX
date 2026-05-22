@@ -9,7 +9,7 @@ from .adapters import (
     to_jax_state,
 )
 from .initialization import build_initial_distribution_jax
-from .integrator import make_solver_state, rk4_step_jax, run_steps_jax, step_jax_first
+from .integrator import make_solver_state, rk4_step_jax, run_steps_jax, solve_fields_for_state_jax, step_jax_first
 from .field_assembly import assemble_field_system_jax, field_matvec_jax, solve_assembled_jax_direct
 from .moments import charge_density_jax, moments_jax
 from .operators import (
@@ -49,6 +49,7 @@ __all__ = [
     "rk4_step_jax",
     "run_steps_jax",
     "solve_assembled_jax_direct",
+    "solve_fields_for_state_jax",
     "static_rhs_jax",
     "step_jax_first",
     "to_jax_state",

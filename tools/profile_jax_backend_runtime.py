@@ -324,13 +324,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--steps", type=int, default=3)
     parser.add_argument(
         "--field-solver",
-        choices=("iterative", "direct", "jax_direct"),
-        default="iterative",
+        choices=("jax_direct",),
+        default="jax_direct",
         help="Field solver backend used by the JAX runtime profile.",
     )
     parser.add_argument(
         "--ohms-law-backend",
-        choices=("iterative", "direct", "jax_direct"),
+        choices=("jax_direct",),
         default=None,
         help="Ohm-law solver backend. Defaults to --field-solver.",
     )
