@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from .types import JaxStaticContext
+from .types import JaxSolveDiagnostics, JaxStaticContext
 
 
 def assemble_field_system_jax(co, xi, lambda_, source, static: JaxStaticContext):
@@ -61,6 +61,24 @@ def field_matvec_jax(data, x, static: JaxStaticContext):
 def solve_assembled_jax_direct(data, rhs, static: JaxStaticContext, *, equation: str):
     """Solve one assembled CSR field system with JAX's sparse direct surrogate."""
 
+    arrays = static.field_solver_arrays
+    solution, diagnostics = solve_assembled_jax_direct_arrays(data, rhs, static)
+    return solution, {
+        "solver": "jax.experimental.sparse.linalg.spsolve",
+        "tol": 1.0e-12,
+        "reorder": 1,
+        "residual_norm": diagnostics.max_residual_norm,
+        "relative_residual": diagnostics.max_relative_residual,
+        "matrix_n": int(arrays["n_points"]),
+        "matrix_nnz": int(arrays["nnz"]),
+        "equation": equation,
+        "assembly": "jax",
+    }
+
+
+def solve_assembled_jax_direct_arrays(data, rhs, static: JaxStaticContext):
+    """Solve one assembled CSR system and return fixed-shape JAX diagnostics."""
+
     import jax.numpy as jnp
     from jax.experimental.sparse.linalg import spsolve
 
@@ -76,14 +94,7 @@ def solve_assembled_jax_direct(data, rhs, static: JaxStaticContext, *, equation:
     residual = field_matvec_jax(data, solution, static) - rhs
     residual_norm = jnp.linalg.norm(residual)
     rhs_norm = jnp.linalg.norm(rhs)
-    return solution, {
-        "solver": "jax.experimental.sparse.linalg.spsolve",
-        "tol": 1.0e-12,
-        "reorder": 1,
-        "residual_norm": residual_norm,
-        "relative_residual": residual_norm / jnp.maximum(rhs_norm, jnp.asarray(1.0e-300, dtype=jnp.float64)),
-        "matrix_n": int(arrays["n_points"]),
-        "matrix_nnz": int(arrays["nnz"]),
-        "equation": equation,
-        "assembly": "jax",
-    }
+    return solution, JaxSolveDiagnostics(
+        max_residual_norm=residual_norm,
+        max_relative_residual=residual_norm / jnp.maximum(rhs_norm, jnp.asarray(1.0e-300, dtype=jnp.float64)),
+    )

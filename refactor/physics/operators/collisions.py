@@ -33,7 +33,7 @@ def collision_parameters(state: PlasmaState, system: SystemLike):
     if isinstance(system, GyrokineticSystem) and system.numerics.collision_model != "bgk":
         return None
     static = backend_static(system)
-    if static.config["coll_type"] != "bgk":
+    if static.config.coll_type_id != 1:
         return None
     return coulomb_logarithm_jax(
         collision_moments_jax(state.distribution.values, static),

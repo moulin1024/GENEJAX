@@ -633,23 +633,8 @@ def _jax_static_species_kernel(
         prefac_flutter_xyz = jnp.asarray(0.0, dtype=f.dtype)
         prefac_flutter_vp = jnp.asarray(0.0, dtype=f.dtype)
 
-    n_mesh = f.shape[0]
     n_vp = f.shape[1]
     n_mu = f.shape[2]
-    f_flat = jnp.reshape(f, (n_mesh, n_vp * n_mu))
-    dfdy_flat, hyp_y_flat = _jax_y_first_hyper(
-        f_flat,
-        arrays["maps"],
-        arrays["y_prefac"],
-        with_hyp_y=with_hyp_y,
-    )
-    if not use_external_vp_terms:
-        dfdvp_all, hyp_vp_all = _jax_vp_terms_all(
-            f,
-            prefactors["prefac_cd_vp"],
-            prefactors["prefac_hyp_vp"],
-            with_hyp_vp=with_hyp_vp,
-        )
     vp_row = arrays["vp"][None, :]
 
     def mu_body(m_index):
@@ -672,10 +657,13 @@ def _jax_static_species_kernel(
             + mass * field_terms["dh2dz"]
             + prefac_bpar * mu_value * field_terms["dbpdz"]
         )
-        flat_indices = m_index + n_mu * jnp.arange(n_vp)
         f_mu = f[:, :, m_index]
-        dfdy = dfdy_flat[:, flat_indices]
-        hyp_y = hyp_y_flat[:, flat_indices]
+        dfdy, hyp_y = _jax_y_first_hyper(
+            f_mu,
+            arrays["maps"],
+            arrays["y_prefac"],
+            with_hyp_y=with_hyp_y,
+        )
         dfdx, dfdz, hyp_xz, dif_xz = _jax_xz_distribution_stencils(
             f_mu,
             arrays["neighbor"],
@@ -685,8 +673,16 @@ def _jax_static_species_kernel(
             with_hyp_xz=with_hyp_xz,
             with_buffer_diffusion=with_buffer_diffusion,
         )
-        dfdvp = dfdvp_all[:, :, m_index]
-        hyp_vp = hyp_vp_all[:, :, m_index]
+        if use_external_vp_terms:
+            dfdvp = dfdvp_all[:, :, m_index]
+            hyp_vp = hyp_vp_all[:, :, m_index]
+        else:
+            dfdvp, hyp_vp = _jax_vp_terms_mu(
+                f_mu,
+                prefactors["prefac_cd_vp"],
+                prefactors["prefac_hyp_vp"],
+                with_hyp_vp=with_hyp_vp,
+            )
 
         zeta_base = (
             charge * phi[:, None]
@@ -744,7 +740,7 @@ def _jax_static_species_kernel(
             + dif_xz
         ) * arrays["is_compute"][:, None]
 
-    mu_planes = jax.vmap(mu_body)(jnp.arange(n_mu))
+    mu_planes = jax.lax.map(mu_body, jnp.arange(n_mu))
     return jnp.transpose(mu_planes, (1, 2, 0))
 
 
@@ -924,6 +920,34 @@ def _jax_vp_terms_all(distribution, prefac_cd_vp, prefac_hyp_vp, *, with_hyp_vp:
         )
     else:
         hyp_vp = jnp.zeros_like(distribution)
+    return dfdvp, hyp_vp
+
+
+def _jax_vp_terms_mu(distribution_mu, prefac_cd_vp, prefac_hyp_vp, *, with_hyp_vp: bool):
+    import jax.numpy as jnp
+
+    zero1 = jnp.zeros_like(distribution_mu[:, :1])
+    zero2 = jnp.zeros_like(distribution_mu[:, :2])
+    right1 = jnp.concatenate((distribution_mu[:, 1:], zero1), axis=1)
+    right2 = jnp.concatenate((distribution_mu[:, 2:], zero2), axis=1)
+    left1 = jnp.concatenate((zero1, distribution_mu[:, :-1]), axis=1)
+    left2 = jnp.concatenate((zero2, distribution_mu[:, :-2]), axis=1)
+    dfdvp = prefac_cd_vp * (
+        -right2 / 12.0
+        + 2.0 * right1 / 3.0
+        - 2.0 * left1 / 3.0
+        + left2 / 12.0
+    )
+    if with_hyp_vp:
+        hyp_vp = -prefac_hyp_vp * (
+            left2
+            - 4.0 * left1
+            + 6.0 * distribution_mu
+            - 4.0 * right1
+            + right2
+        )
+    else:
+        hyp_vp = jnp.zeros_like(distribution_mu)
     return dfdvp, hyp_vp
 
 

@@ -40,7 +40,7 @@ def _profile_rho_for_species(index, static: JaxStaticContext):
 
     arrays = static.field_input_arrays
     init = static.initialization_arrays
-    if not static.config["use_canonical_maxw"]:
+    if not static.config.use_canonical_maxw:
         return init["profile_rho"][:, None, None]
     vp = arrays["vp"]
     mu = arrays["mu"]

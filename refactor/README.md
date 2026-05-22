@@ -258,5 +258,18 @@ Equilibrium/PARALLAX mesh product audit:
 python tools/genex_parallax_audit.py
 ```
 
+JAX-accelerated initialization can generate a PARALLAX-compatible `mesh.nc`
+from the compact audit reference without rerunning GENEX:
+
+```bash
+python tools/generate_mesh_jax.py \
+  --output-mesh /private/tmp/mesh_jax.nc \
+  --report /private/tmp/mesh_jax_audit.json
+```
+
+This path keeps equilibrium sampling and field-line RK4 tracing in JAX arrays.
+It still uses a template mesh for topology/netCDF schema and writes sparse map
+rows on the host boundary.
+
 These commands should remain green while modules are moved.  When a move is
 purely architectural, numerical comparison results should not change.

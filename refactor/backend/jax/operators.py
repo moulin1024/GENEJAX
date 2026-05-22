@@ -135,7 +135,7 @@ def collision_rhs_jax(f, collog, static: JaxStaticContext):
     import jax
     import jax.numpy as jnp
 
-    if static.config["coll_type"] != "bgk":
+    if static.config.coll_type_id != 1:
         return jnp.zeros_like(f)
 
     def plane_body(f_plane, collog_plane):
@@ -234,8 +234,78 @@ def _get_ohms_inputs_from_f_kernel():
 
 
 def _ohms_inputs_from_f_kernel(f, df_pre_dynamic, arrays):
-    dfdvp = _centered_vp_derivative_kernel(f, arrays["vp"])
-    return _ohms_inputs_kernel(df_pre_dynamic, dfdvp, arrays)
+    return _ohms_inputs_from_f_reduced_kernel(f, df_pre_dynamic, arrays)
+
+
+def _ohms_inputs_from_f_reduced_kernel(f, df_pre_dynamic, arrays):
+    """Compute Ohm-law inputs without materializing the full ``df/dvp`` array."""
+
+    import jax.numpy as jnp
+
+    lambda_prefactors = arrays["lambda_prefactors"]
+    b_prefactors = arrays["b_prefactors"]
+    prefac_bps = arrays["prefac_bps"]
+    abs_b = arrays["abs_b"]
+    curl_normb_y = arrays["curl_normb_y"]
+    is_compute = arrays["is_compute"]
+    not_in_target = arrays["not_in_target"]
+    vp = arrays["vp"]
+    vp_weights = arrays["vp_weights"]
+    mu_weights = arrays["mu_weights"]
+
+    velocity_area_vp = jnp.pi * vp_weights[:, None] * mu_weights[None, :] * vp[:, None]
+    velocity_area_vp2 = velocity_area_vp * vp[:, None]
+    inv_dv = 1.0 / (vp[1] - vp[0])
+
+    lambda_base = jnp.zeros(f.shape[0:1] + f.shape[2:3], dtype=f.dtype)
+    lambda_curl = jnp.zeros_like(lambda_base)
+    for offset, coefficient in ((2, -1.0 / 12.0), (1, 2.0 / 3.0), (-1, -2.0 / 3.0), (-2, 1.0 / 12.0)):
+        target_v, source_v = _vp_shift_slices(offset)
+        f_source = f[:, :, :, source_v, :]
+        velocity_area_vp_target = velocity_area_vp[target_v, :]
+        velocity_area_vp2_target = velocity_area_vp2[target_v, :]
+        lambda_base = lambda_base + coefficient * inv_dv * jnp.einsum(
+            "s,vl,psmvl->pm",
+            lambda_prefactors,
+            velocity_area_vp_target,
+            f_source,
+            optimize=True,
+        )
+        lambda_curl = lambda_curl + coefficient * inv_dv * jnp.einsum(
+            "s,s,vl,psmvl->pm",
+            lambda_prefactors,
+            prefac_bps,
+            velocity_area_vp2_target,
+            f_source,
+            optimize=True,
+        )
+
+    b_base = jnp.einsum(
+        "s,vl,psmvl->pm",
+        b_prefactors,
+        velocity_area_vp,
+        df_pre_dynamic,
+        optimize=True,
+    )
+    b_curl = jnp.einsum(
+        "s,s,vl,psmvl->pm",
+        b_prefactors,
+        prefac_bps,
+        velocity_area_vp2,
+        df_pre_dynamic,
+        optimize=True,
+    )
+
+    return _finish_ohms_inputs(
+        lambda_base,
+        lambda_curl,
+        b_base,
+        b_curl,
+        abs_b,
+        curl_normb_y,
+        is_compute,
+        not_in_target,
+    )
 
 
 def _ohms_inputs_kernel(df_pre_dynamic, dfdvp, arrays):
@@ -293,6 +363,30 @@ def _ohms_inputs_kernel(df_pre_dynamic, dfdvp, arrays):
         optimize=True,
     )
 
+    return _finish_ohms_inputs(
+        lambda_base,
+        lambda_curl,
+        b_base,
+        b_curl,
+        abs_b,
+        curl_normb_y,
+        is_compute,
+        not_in_target,
+    )
+
+
+def _finish_ohms_inputs(
+    lambda_base,
+    lambda_curl,
+    b_base,
+    b_curl,
+    abs_b,
+    curl_normb_y,
+    is_compute,
+    not_in_target,
+):
+    import jax.numpy as jnp
+
     lambda_full = abs_b[None, :] * lambda_base + curl_normb_y[None, :] * lambda_curl
     b_full = abs_b[None, :] * b_base + curl_normb_y[None, :] * b_curl
     b_full = jnp.where(is_compute[None, :] == 1.0, b_full, 0.0)
@@ -303,6 +397,18 @@ def _ohms_inputs_kernel(df_pre_dynamic, dfdvp, arrays):
         lambda_full,
     )
     return lambda_full, b_full
+
+
+def _vp_shift_slices(offset: int) -> tuple[slice, slice]:
+    if offset == 2:
+        return slice(None, -2), slice(2, None)
+    if offset == 1:
+        return slice(None, -1), slice(1, None)
+    if offset == -1:
+        return slice(1, None), slice(None, -1)
+    if offset == -2:
+        return slice(2, None), slice(None, -2)
+    raise ValueError(f"unsupported vp offset {offset}")
 
 
 def dynamic_rhs_jax(f, e_parallel, static: JaxStaticContext, *, dfdvp=None):
@@ -339,18 +445,24 @@ def _get_dynamic_rhs_from_f_kernel():
 def _dynamic_rhs_from_f_kernel(f, e_parallel, arrays):
     import jax.numpy as jnp
 
-    dfdvp = _centered_vp_derivative_kernel(f, arrays["vp"])
     charge = arrays["charge"]
     mass = arrays["mass"]
     temp_scaling = arrays["temp_scaling"]
     is_compute = arrays["is_compute"]
     prefac_norm = charge / jnp.sqrt(2.0 * mass * temp_scaling)
-    return (
+    prefactor = (
         prefac_norm[None, :, None, None, None]
         * e_parallel[:, None, :, None, None]
-        * dfdvp
         * is_compute[None, None, :, None, None]
     )
+    inv_dv = 1.0 / (arrays["vp"][1] - arrays["vp"][0])
+    out = jnp.zeros_like(f)
+    for offset, coefficient in ((2, -1.0 / 12.0), (1, 2.0 / 3.0), (-1, -2.0 / 3.0), (-2, 1.0 / 12.0)):
+        target_v, source_v = _vp_shift_slices(offset)
+        out = out.at[:, :, :, target_v, :].add(
+            coefficient * inv_dv * prefactor * f[:, :, :, source_v, :]
+        )
+    return out
 
 
 def centered_vp_derivative_jax(f, vp):

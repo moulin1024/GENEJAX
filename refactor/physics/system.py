@@ -93,11 +93,11 @@ def system_from_static(static: JaxStaticContext) -> GyrokineticSystem:
             parameters=static.static_species_params,
         ),
         numerics=Numerics(
-            timestep=static.config["dt"],
-            with_b_parallel=bool(static.config["with_bpar"]),
-            collision_model=str(static.config["coll_type"]),
-            use_canonical_maxwellian=bool(static.config["use_canonical_maxw"]),
-            equilibrium_type=int(static.config["equilibrium_type"]),
+            timestep=static.config.dt,
+            with_b_parallel=bool(static.config.with_bpar),
+            collision_model=str(static.config.coll_type),
+            use_canonical_maxwellian=bool(static.config.use_canonical_maxw),
+            equilibrium_type=int(static.config.equilibrium_type),
         ),
         backend_static=static,
     )

@@ -11,7 +11,7 @@ from refactor.backend.jax.integrator import make_solver_state, rk4_step_jax
 from refactor.backend.jax.operators import _field_inputs_kernel, _ohms_inputs_kernel
 from refactor.backend.jax.collision_operator import _jax_collision_cache
 from refactor.backend.jax.static_operator import _jax_static_operator_cache
-from refactor.backend.jax.types import JaxState, JaxStaticContext
+from refactor.backend.jax.types import JaxRuntimeConfig, JaxState, JaxStaticContext
 from refactor.numerics.field_linear_solves.template import assembly_template
 from refactor.runtime.types import FieldState, SimulationState, SpeciesState, StaticContext
 
@@ -126,13 +126,15 @@ def build_jax_static_context(host_context: StaticContext, *, n_phi: int | None =
         "mu_weights": jnp.asarray(muw, dtype=jnp.float64),
     }
 
-    config = {
-        "dt": jnp.asarray(float(host_context.run.time_loop.dt), dtype=jnp.float64),
-        "with_bpar": bool(host_context.run.gyrokinetic_system.with_bpar),
-        "coll_type": str(host_context.run.collisions.coll_type),
-        "use_canonical_maxw": bool(host_context.run.initial_condition.use_canonical_maxw),
-        "equilibrium_type": int(host_context.run.mesh.equilibrium_type),
-    }
+    coll_type = str(host_context.run.collisions.coll_type)
+    config = JaxRuntimeConfig(
+        dt=jnp.asarray(float(host_context.run.time_loop.dt), dtype=jnp.float64),
+        with_bpar=bool(host_context.run.gyrokinetic_system.with_bpar),
+        coll_type=coll_type,
+        coll_type_id=1 if coll_type == "bgk" else 0,
+        use_canonical_maxw=bool(host_context.run.initial_condition.use_canonical_maxw),
+        equilibrium_type=int(host_context.run.mesh.equilibrium_type),
+    )
     if n_phi is None:
         n_phi = 1
     return JaxStaticContext(

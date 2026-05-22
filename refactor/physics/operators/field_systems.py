@@ -89,7 +89,7 @@ def parallel_magnetic_perturbation(
     import jax.numpy as jnp
 
     static = backend_static(system)
-    if static.config["with_bpar"]:
+    if static.config.with_bpar:
         bpar = sources.parallel_magnetic_perturbation_rhs[phi_index]
         return bpar, {"solver": "copy_b_bpar", "max_abs": jnp.max(jnp.abs(bpar))}
     bpar = jnp.zeros_like(sources.parallel_magnetic_perturbation_rhs[phi_index])

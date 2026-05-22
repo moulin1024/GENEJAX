@@ -30,6 +30,41 @@ class JaxFieldInputs(NamedTuple):
     b_bpar: Any
 
 
+class JaxSolveDiagnostics(NamedTuple):
+    """Fixed-shape solver diagnostics suitable for JAX scans."""
+
+    max_residual_norm: Any
+    max_relative_residual: Any
+
+
+class JaxStageDiagnostics(NamedTuple):
+    """Fixed-shape RK4 stage diagnostics on the JAX hot path."""
+
+    rhs_max_abs: Any
+    field_solve: JaxSolveDiagnostics
+    ohms_law: JaxSolveDiagnostics
+
+
+class JaxStepDiagnostics(NamedTuple):
+    """Fixed-shape one-step diagnostics on the JAX hot path."""
+
+    dt: Any
+    rhs_max_abs: Any
+    stages: JaxStageDiagnostics
+    final_field_solve: JaxSolveDiagnostics
+
+
+class JaxRuntimeConfig(NamedTuple):
+    """Static runtime switches for the JAX hot path."""
+
+    dt: Any
+    with_bpar: bool
+    coll_type: str
+    coll_type_id: int
+    use_canonical_maxw: bool
+    equilibrium_type: int
+
+
 class JaxMomentProducts(NamedTuple):
     """Canonical kinetic moments on the JAX hot path."""
 
@@ -60,7 +95,7 @@ class JaxStaticContext(NamedTuple):
     initialization_arrays: dict[str, Any]
     ohms_arrays: dict[str, Any]
     ohms_kernel: Any
-    config: dict[str, Any]
+    config: JaxRuntimeConfig
 
 
 class JaxSolverState(NamedTuple):
