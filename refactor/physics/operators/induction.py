@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from refactor.runtime.jax_backend.stage import finish_rhs_with_epar_jax
-from refactor.runtime.jax_backend.types import JaxStaticContext
+from refactor.backend.jax.stage import finish_rhs_with_epar_jax
+from refactor.backend.jax.types import JaxStaticContext
 
 from ..state import PlasmaState, plasma_to_jax_state
 from ..system import GyrokineticSystem, backend_static

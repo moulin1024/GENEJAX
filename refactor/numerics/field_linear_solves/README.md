@@ -1,8 +1,9 @@
-# Functional Field-Equation Refactor
+# Field Linear Solves
 
-This directory is an isolated rewrite of the field-equation layer in a more
-JAX-friendly functional style. It does not modify or depend on the mutable
-solver classes under `vlasov/timestep/field_eq`.
+This package owns the numerical field-system discretization and linear-solve
+implementation layer.  It is not the mathematical field-equation facade; that
+belongs in `refactor.physics.equations.fields` and
+`refactor.physics.solvers.linear_fields`.
 
 Current scope:
 
@@ -50,18 +51,20 @@ so later refactors can wire this package into a pure timestep driver.
 From the repository root, run:
 
 ```bash
-python -m refactor.field_equations.solve_from_nc
+python -m refactor.numerics.field_linear_solves.solve_from_nc
 ```
 
 The default input directory is `paccx_py/data`. To use another exported
 PAccX system:
 
 ```bash
-python -m refactor.field_equations.solve_from_nc --data-dir paccx_py/iter
+python -m refactor.numerics.field_linear_solves.solve_from_nc --data-dir paccx_py/iter
 ```
 
 The shorter compatibility module works as well:
 
 ```bash
-python -m refactor.field_equations.solve_nc
+python -m refactor.numerics.field_linear_solves.solve_nc
 ```
+
+The historical `refactor.field_equations` package has been removed.

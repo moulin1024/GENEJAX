@@ -22,14 +22,16 @@ from refactor.physics import (  # noqa: E402
     system_from_static,
     with_fields,
 )
-from refactor.runtime.context import build_static_context_from_ref  # noqa: E402
-from refactor.runtime.jax_backend import (  # noqa: E402
-    build_jax_static_context,
-    initialize_jax_state,
+from refactor.backend.jax import (  # noqa: E402
     make_solver_state,
     rk4_step_jax,
     solve_fields_for_state_jax,
 )
+from refactor.runtime.adapters.jax_backend import (  # noqa: E402
+    build_jax_static_context,
+    initialize_jax_state,
+)
+from refactor.runtime.context import build_static_context_from_ref  # noqa: E402
 
 
 def parse_args() -> argparse.Namespace:

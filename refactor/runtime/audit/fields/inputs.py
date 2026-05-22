@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from ..types import FieldEquationInputs, SimulationState, StaticContext
+from ...types import FieldEquationInputs, SimulationState, StaticContext
 
 
 def compute_field_equation_inputs(

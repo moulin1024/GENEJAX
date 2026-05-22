@@ -50,16 +50,14 @@ from .types import (
     TimeLoopConfig,
     VelocityGrid,
 )
-from .jax_backend import (
+from refactor.backend.jax import (
     JaxFieldInputs,
     JaxSolverState,
     JaxState,
     JaxStaticContext,
-    build_jax_static_context,
     collision_rhs_jax,
     dynamic_rhs_jax,
     field_inputs_jax,
-    from_jax_state,
     make_solver_state,
     ohms_inputs_jax,
     rk4_step_jax,
@@ -67,6 +65,11 @@ from .jax_backend import (
     solve_assembled_jax_direct,
     solve_fields_for_state_jax,
     static_rhs_jax,
+)
+from .adapters.jax_backend import (
+    build_jax_static_context,
+    from_jax_state,
+    initialize_jax_state,
     step_jax_first,
     to_jax_state,
 )
@@ -123,6 +126,7 @@ __all__ = [
     "build_initial_species_states",
     "canonical_rho_for_species",
     "initialize_empty_state",
+    "initialize_jax_state",
     "initialize_simulation",
     "load_genex_checkpoint_distribution",
     "load_genex_checkpoint_distribution_toroidal",

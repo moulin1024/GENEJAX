@@ -2,8 +2,67 @@
 
 from __future__ import annotations
 
-from ..operators.collisions import _jax_collision_moments, _jax_coulomb_logarithm
 from .types import JaxFieldInputs, JaxStaticContext
+
+
+def _jax_collision_moments(f_stack, arrays, params):
+    import jax.numpy as jnp
+
+    mass = arrays["mass"]
+    charge = arrays["charge"]
+    temp_scaling = arrays["temp_scaling"]
+    prefac_bps = jnp.sqrt(2.0 * mass * temp_scaling) * params["rho_over_l"] / charge
+    abs_b = arrays["abs_b"]
+    curl_normb_y = arrays["curl_normb_y"]
+    vp = arrays["vp"]
+    mu = arrays["mu"]
+    velocity_area = jnp.pi * arrays["vp_weights"][:, None] * arrays["mu_weights"][None, :]
+    weights = jnp.stack(
+        (
+            velocity_area,
+            velocity_area * vp[:, None],
+            velocity_area * vp[:, None] * vp[:, None],
+            velocity_area * vp[:, None] * vp[:, None] * vp[:, None],
+            velocity_area * mu[None, :],
+            velocity_area * vp[:, None] * mu[None, :],
+        ),
+        axis=0,
+    )
+    moments = jnp.einsum("smvl,kvl->smk", f_stack, weights, optimize=True)
+    moment_0 = moments[..., 0]
+    moment_vp = moments[..., 1]
+    moment_vp2 = moments[..., 2]
+    moment_vp3 = moments[..., 3]
+    moment_mu = moments[..., 4]
+    moment_vp_mu = moments[..., 5]
+    abs_factor = abs_b[None, :]
+    curl_factor = prefac_bps[:, None] * curl_normb_y[None, :]
+    density = abs_factor * moment_0 + curl_factor * moment_vp
+    flow = abs_factor * moment_vp + curl_factor * moment_vp2
+    energy = (
+        abs_factor * moment_vp2
+        + curl_factor * moment_vp3
+        + abs_factor * (abs_factor * moment_mu + curl_factor * moment_vp_mu)
+    )
+    density = jnp.maximum(density, params["dens_floor"])
+    flow = flow / density
+    temperature = jnp.maximum(
+        (2.0 / 3.0) * (energy / density - flow * flow),
+        params["temp_floor"],
+    )
+    return jnp.stack([density, flow, temperature], axis=1).transpose(2, 1, 0)
+
+
+def _jax_coulomb_logarithm(moments, params):
+    import jax.numpy as jnp
+
+    electron_index = params["electron_index"]
+    dens = moments[:, 0, electron_index]
+    temp = moments[:, 2, electron_index]
+    sqlambda_d = params["prefac_sqlambda_d"] * temp / dens
+    sqlambda_db = params["prefac_sqlambda_db"] / temp
+    sqlambda_l = params["prefac_sqlambda_l"] / (temp * temp)
+    return 0.5 * jnp.log(1.0 + sqlambda_d / (sqlambda_db + sqlambda_l))
 
 
 def static_rhs_jax(f, phi, apar, bpar, static: JaxStaticContext, *, dfdvp=None, hyp_vp=None):

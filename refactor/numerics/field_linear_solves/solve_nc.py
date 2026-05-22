@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compatibility entry point for ``refactor.field_equations.solve_from_nc``."""
+"""Compatibility entry point for ``refactor.numerics.field_linear_solves.solve_from_nc``."""
 
 from .solve_from_nc import main
 

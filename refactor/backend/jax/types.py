@@ -66,6 +66,5 @@ class JaxStaticContext(NamedTuple):
 class JaxSolverState(NamedTuple):
     """Solver configuration for the JAX runtime stage."""
 
-    host_context: Any
     field_solver: str
     ohms_law_backend: str

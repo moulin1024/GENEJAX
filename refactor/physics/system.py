@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, NamedTuple
 
-from refactor.runtime.jax_backend.types import JaxStaticContext
+from refactor.backend.jax.types import JaxStaticContext
 
 
 class FieldGeometry(NamedTuple):

@@ -6,13 +6,14 @@ from dataclasses import replace
 
 import numpy as np
 
-from ..operators.collisions import _jax_collision_cache
-from ..operators.vlasov_rhs import _jax_static_operator_cache
-from ..fields.solve import _assembly_template
-from ..types import FieldState, SimulationState, SpeciesState, StaticContext
-from .initialization import build_initial_distribution_jax
-from .operators import _field_inputs_kernel, _ohms_inputs_kernel
-from .types import JaxState, JaxStaticContext
+from refactor.backend.jax.initialization import build_initial_distribution_jax
+from refactor.backend.jax.integrator import make_solver_state, rk4_step_jax
+from refactor.backend.jax.operators import _field_inputs_kernel, _ohms_inputs_kernel
+from refactor.backend.jax.collision_operator import _jax_collision_cache
+from refactor.backend.jax.static_operator import _jax_static_operator_cache
+from refactor.backend.jax.types import JaxState, JaxStaticContext
+from refactor.numerics.field_linear_solves.template import assembly_template
+from refactor.runtime.types import FieldState, SimulationState, SpeciesState, StaticContext
 
 
 def configure_jax() -> None:
@@ -158,7 +159,7 @@ def build_jax_static_context(host_context: StaticContext, *, n_phi: int | None =
 
 
 def _build_jax_field_solver_arrays(host_context: StaticContext, jnp) -> dict[str, object]:
-    template = _assembly_template(host_context)
+    template = assembly_template(host_context)
     mesh = template["mesh"]
     indptr = np.asarray(template["indptr"], dtype=np.int32)
     indices = np.asarray(template["indices"], dtype=np.int32)
@@ -282,7 +283,7 @@ def from_jax_state(jax_state: JaxState, host_context: StaticContext) -> Simulati
         fields=FieldState(phi=phi_out, apar=apar_out, bpar=bpar_out),
         species=tuple(species),
         metadata={
-            "schema": "genejax.refactor.runtime.jax_backend.state.v1",
+            "schema": "genejax.refactor.runtime.adapters.jax_backend.state.v1",
             "state_kind": "jax_backend_roundtrip",
         },
     )
@@ -292,6 +293,25 @@ def replace_jax_fields(state: JaxState, *, phi, apar, bpar) -> JaxState:
     """Return ``state`` with field arrays replaced."""
 
     return state._replace(phi=phi, apar=apar, bpar=bpar)
+
+
+def step_jax_first(
+    state: SimulationState,
+    host_context: StaticContext,
+    static: JaxStaticContext,
+    *,
+    field_solver: str = "jax_direct",
+    ohms_law_backend: str = "jax_direct",
+) -> tuple[SimulationState, dict[str, object]]:
+    """Compatibility boundary: host state in/out, JAX runtime inside."""
+
+    jax_state = to_jax_state(state, host_context)
+    solver_state = make_solver_state(
+        field_solver=field_solver,
+        ohms_law_backend=ohms_law_backend,
+    )
+    out, _, diagnostics = rk4_step_jax(jax_state, static, solver_state)
+    return from_jax_state(out, host_context), diagnostics
 
 
 def _field_to_planes(value, jnp):

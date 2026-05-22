@@ -60,8 +60,8 @@ Current scope:
   parallel-flow, energy-like, and charge-density moments.
 - `state/boundary_conditions.py`: GENEX-compatible runtime boundary-condition
   application.
-- `fields/`: host audit helpers for comparing assembled field equations
-  against GENEX references. These are not runtime execution paths.
+- `audit/fields/`: host audit helpers for comparing assembled field equations
+  against GENEX references.
 - `../physics/state.py`: math-first `PlasmaState` and `ElectromagneticFields`
   pytrees. `PlasmaState` is composed of `KineticDistribution` and
   `PlasmaFields`, exposing `distribution.values`,
@@ -98,20 +98,21 @@ Current scope:
 - `../physics/time_integration/rk4.py`: classical RK4 coefficients and a
   GENEX gyrokinetic term wrapper separated from the fixed-step integrator,
   which supplies the field/Ohm-law stage ordering for the gyrokinetic equation.
-- `operators/collisions.py`: BGK collision moment and RHS layer for the current
-  audit case, including fixed first-call Coulomb-log semantics inside RK4.
-- `operators/vlasov_rhs.py`: Vlasov RHS boundary.  It implements the
-  structured-grid static operator aligned with `op_rhs_vlasov_eq_static_cpu_s`
-  plus the dynamic induction kernel interface.
-- `jax_backend/`: JAX-first runtime layer. It stacks planes and species into
-  hot-path arrays, builds a `JaxStaticContext` once from the host context, and
-  exposes array-in/array-out kernels for static RHS, collisions, Maxwell input
+- `audit/operators/`: host audit reproductions of GENEX collision moments,
+  static Vlasov RHS, and dynamic Vlasov RHS. These are not runtime execution
+  paths.
+- `../backend/jax/`: JAX-first executable layer. It stacks planes and species into
+  hot-path arrays and exposes array-in/array-out kernels for static RHS,
+  collisions, Maxwell input
   moments, Ohm-law input moments, canonical kinetic moments, dynamic RHS,
   field-equation CSR assembly and matvec, JAX-native Maxwellian initialization,
   and an RK4 pipeline.  The `jax_direct` solver mode uses
   `jax.experimental.sparse.linalg.spsolve` as a sparse direct surrogate for
   field and Ohm-law solves, keeping assembly, solve, and RHS evaluation on the
   JAX side while a production JAX-native iterative solver is still pending.
+- `adapters/jax_backend.py`: host/JAX bridge. It builds `JaxStaticContext`
+  from `StaticContext`, converts `SimulationState` to/from `JaxState`, and
+  keeps these runtime concerns out of `backend/jax`.
 - `../physics/solvers/`: numerical linear-algebra boundary for field
   equations. The current facade routes quasineutrality, Ampere, and Ohm-law
   systems to the JAX direct sparse surrogate, so future solver replacement does

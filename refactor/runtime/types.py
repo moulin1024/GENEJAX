@@ -8,7 +8,7 @@ from typing import Any
 
 import numpy as np
 
-from refactor.equilibria import EquilibriumMeshProducts
+from refactor.geometry import EquilibriumMeshProducts
 
 
 @dataclass(frozen=True)

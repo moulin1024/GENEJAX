@@ -9,56 +9,27 @@ import numpy as np
 from scipy import sparse
 from scipy.sparse.linalg import spsolve
 
-from refactor.field_equations.cpu_executor import build_amg_preconditioner, solve_csr_pyamg_fgmres
-from refactor.field_equations.csr_assembly import (
-    BND_TYPE_DIRICHLET_ZERO,
+from refactor.numerics.field_linear_solves.cpu_executor import (
+    build_amg_preconditioner,
+    solve_csr_pyamg_fgmres,
+)
+from refactor.numerics.field_linear_solves.csr_assembly import (
     _fill_boundary_values,
     _fill_ghost_values,
     _fill_inner_values,
-    allocate_eq_matrix,
-    compute_boundary_row_data,
-    compute_field_equation_stencil,
 )
-from refactor.field_equations.types import FieldEquationMesh
+from refactor.numerics.field_linear_solves.types import FieldEquationMesh
+from refactor.numerics.field_linear_solves.template import (
+    assembly_template,
+    runtime_field_mesh,
+)
 
 from .inputs import compute_field_equation_inputs
-from ..types import FieldEquationInputs, FieldState, SimulationState, StaticContext
+from ...types import FieldEquationInputs, FieldState, SimulationState, StaticContext
 
 
 def _runtime_field_mesh(context: StaticContext) -> FieldEquationMesh:
-    cache = context.metadata.setdefault("_runtime_field_solver_cache", {})
-    if "mesh" in cache:
-        return cache["mesh"]
-    data = context.metadata["field_mesh"]
-    n_points = int(data["cart_i"].size)
-    spacing = float(context.run.mesh.spacing_rz)
-    mesh = FieldEquationMesh(
-        lvl=1,
-        lvst=1,
-        spacing_f=spacing,
-        spacing_c=spacing,
-        size_neighbor=2,
-        size_ghost_layer=0,
-        xmin=float(context.equilibrium.mesh_plane.xmin),
-        ymin=float(context.equilibrium.mesh_plane.ymin),
-        nx_f=int(np.max(data["cart_i"])),
-        ny_f=int(np.max(data["cart_j"])),
-        cart_i=np.asarray(data["cart_i"], dtype=np.int32),
-        cart_j=np.asarray(data["cart_j"], dtype=np.int32),
-        pinfo=np.asarray(data["pinfo"], dtype=np.int32),
-        district=np.asarray(data["district"], dtype=np.int32),
-        inner_indices=np.asarray(data["inner_indices"], dtype=np.int32),
-        boundary_indices=np.asarray(data["boundary_indices"], dtype=np.int32),
-        ghost_indices=np.asarray(data["ghost_indices"], dtype=np.int32),
-        index_neighbor=np.asarray(data["index_neighbor"], dtype=np.int32),
-        n_points=n_points,
-        n_points_inner=int(data["inner_indices"].size),
-        n_points_boundary=int(data["boundary_indices"].size),
-        n_points_ghost=int(data["ghost_indices"].size),
-        metadata=(("source", "runtime.mesh_nc"),),
-    )
-    cache["mesh"] = mesh
-    return mesh
+    return runtime_field_mesh(context)
 
 
 def _xi_lambda_from_not_in_target(context: StaticContext, *, equation: str) -> tuple[np.ndarray, np.ndarray]:
@@ -88,28 +59,7 @@ def _xi_lambda_from_not_in_target(context: StaticContext, *, equation: str) -> t
 
 
 def _assembly_template(context: StaticContext) -> dict[str, Any]:
-    cache = context.metadata.setdefault("_runtime_field_solver_cache", {})
-    if "assembly_template" in cache:
-        return cache["assembly_template"]
-    mesh = _runtime_field_mesh(context)
-    boundary_types = np.full(mesh.n_points_boundary, BND_TYPE_DIRICHLET_ZERO, dtype=np.int32)
-    boundary_values = np.zeros(mesh.n_points_boundary, dtype=np.float64)
-    fes = compute_field_equation_stencil(mesh)
-    boundary_rows = compute_boundary_row_data(mesh)
-    indptr, indices, row_order = allocate_eq_matrix(mesh, fes, boundary_rows)
-    template = {
-        "mesh": mesh,
-        "boundary_types": boundary_types,
-        "boundary_values": boundary_values,
-        "fes": fes,
-        "boundary_rows": boundary_rows,
-        "indptr": indptr,
-        "indices": indices,
-        "row_order": row_order,
-    }
-    cache["assembly_template"] = template
-    cache.setdefault("preconditioners", {})
-    return template
+    return assembly_template(context)
 
 
 def _assemble_cached_system(

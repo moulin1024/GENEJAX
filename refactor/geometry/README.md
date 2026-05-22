@@ -1,4 +1,4 @@
-# Refactor Equilibria
+# Refactor Geometry
 
 This package implements the first numerical-equilibrium initialization layer
 for the current GeneJAX NetCDF schema used by `ITER_q10.nc` and `TCV-X21.nc`.
@@ -23,7 +23,7 @@ Example:
 ```bash
 python - <<'PY'
 from pathlib import Path
-from refactor.equilibria import (
+from refactor.geometry import (
     read_numerical_equilibrium_2d,
     build_domain_grid,
     sample_domain_geometry,
@@ -43,11 +43,11 @@ contract.
 
 ## Precision Audit
 
-Compare the refactor initialization against the current `equilibria/domain.py`
-implementation:
+Compare the refactor initialization against the historical
+`equilibria/domain.py` implementation:
 
 ```bash
-python -m refactor.equilibria \
+python -m refactor.geometry \
   --input data/tcv/TCV-X21.nc \
   --spacing 0.05 \
   --ghost-layers 2 \
@@ -61,7 +61,7 @@ equality. Use `--atol` and `--rtol` to change the default `1e-12` tolerance.
 To also write the refactor arrays for manual inspection:
 
 ```bash
-python -m refactor.equilibria \
+python -m refactor.geometry \
   --input data/iter/ITER_q10.nc \
   --spacing 0.05 \
   --ghost-layers 2 \
@@ -116,7 +116,7 @@ python tools/genex_parallax_audit.py \
   --spline-backend parallax-jax
 ```
 
-The equilibrium package intentionally reads the mesh topology from `mesh.nc` for
+The geometry package intentionally reads the mesh topology from `mesh.nc` for
 this audit.  Its boundary is the deterministic product layer derivable from the
 equilibrium geometry and an R/Z mesh plane; velocity grids, kinetic state, field
 matrix assembly, right-hand sides, and linear solves belong to later layers.
@@ -126,7 +126,7 @@ the lower-level helpers directly:
 
 ```python
 from netCDF4 import Dataset
-from refactor.equilibria import (
+from refactor.geometry import (
     build_equilibrium_mesh_products,
     read_equilibrium_reference_for_mesh,
 )

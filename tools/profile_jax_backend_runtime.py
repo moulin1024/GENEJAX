@@ -16,10 +16,10 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from refactor.runtime.context import build_static_context_from_ref
-from refactor.runtime.jax_backend import build_jax_static_context, initialize_jax_state
-from refactor.runtime.jax_backend.integrator import make_solver_state, rk4_step_jax
-from refactor.runtime.jax_backend.operators import static_rhs_jax
-from refactor.runtime.operators.vlasov_rhs import (
+from refactor.runtime.adapters.jax_backend import build_jax_static_context, initialize_jax_state
+from refactor.backend.jax.integrator import make_solver_state, rk4_step_jax
+from refactor.backend.jax.operators import static_rhs_jax
+from refactor.backend.jax.static_operator import (
     _jax_arakawa,
     _jax_prepare_field_terms,
     _jax_vp_terms_all,

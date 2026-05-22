@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 from netCDF4 import Dataset
 
-from refactor.equilibria import (
+from refactor.geometry import (
     build_equilibrium_mesh_products,
     read_equilibrium_reference_for_mesh,
 )

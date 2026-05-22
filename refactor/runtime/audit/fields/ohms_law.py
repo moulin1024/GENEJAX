@@ -7,7 +7,7 @@ from typing import Any
 import numpy as np
 
 from .solve import _runtime_field_mesh, _solve_direct, _solve_iterative
-from ..types import SimulationState, SpeciesState, StaticContext
+from ...types import SimulationState, SpeciesState, StaticContext
 from ..operators.vlasov_rhs import centered_vp_derivative
 
 

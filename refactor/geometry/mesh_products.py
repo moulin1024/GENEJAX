@@ -148,7 +148,7 @@ def build_equilibrium_mesh_products(
                     fieldline_lengths[fll_name] = np.where(keep, fieldline_lengths[fll_name], 0.0)
 
     metadata = {
-        "schema": "genejax.refactor.equilibria.mesh_products.v1",
+        "schema": "genejax.refactor.geometry.mesh_products.v1",
         "phi_index": int(phi_index),
         "intorder": int(intorder),
         "rk4_substeps": int(rk4_substeps),

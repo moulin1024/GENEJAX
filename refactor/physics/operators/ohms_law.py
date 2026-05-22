@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from refactor.runtime.jax_backend.stage import compute_ohm_buffers_jax
-from refactor.runtime.jax_backend.types import JaxStaticContext
+from refactor.backend.jax.stage import compute_ohm_buffers_jax
+from refactor.backend.jax.types import JaxStaticContext
 
 from ..state import PlasmaState, plasma_to_jax_state
 from ..system import GyrokineticSystem, backend_static

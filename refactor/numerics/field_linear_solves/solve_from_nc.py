@@ -4,8 +4,8 @@
 This is the refactor-package counterpart of ``paccx_py.solve_from_nc``. It
 loads the CSR matrix and metadata emitted by the PAccX/Parallax pipeline,
 applies the same preprocessing used by the prototype script, then delegates
-the actual solve to ``refactor.field_equations.cpu_executor`` or
-``refactor.field_equations.gpu_executor``.
+the actual solve to ``refactor.numerics.field_linear_solves.cpu_executor`` or
+``refactor.numerics.field_linear_solves.gpu_executor``.
 
 Expected files under ``--data-dir``:
 
@@ -28,8 +28,8 @@ from scipy import sparse
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from refactor.field_equations.cpu_executor import solve_csr_pyamg_fgmres
-from refactor.field_equations.gpu_executor import solve_csr_amgx
+from refactor.numerics.field_linear_solves.cpu_executor import solve_csr_pyamg_fgmres
+from refactor.numerics.field_linear_solves.gpu_executor import solve_csr_amgx
 
 
 @dataclass(frozen=True)

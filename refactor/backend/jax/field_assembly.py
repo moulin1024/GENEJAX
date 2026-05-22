@@ -10,7 +10,7 @@ def assemble_field_system_jax(co, xi, lambda_, source, static: JaxStaticContext)
 
     The CSR ``indptr``/``indices`` structure is fixed in
     ``static.field_solver_arrays``.  This function fills only the data buffer
-    and RHS, matching ``runtime.fields.solve._assemble_cached_system``.
+    and RHS, matching the host audit assembly path.
     """
 
     import jax.numpy as jnp

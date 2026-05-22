@@ -415,7 +415,7 @@ def precision_audit_against_legacy(
         if not bool(stats.get("allclose", False))
     }
     return {
-        "schema": "genejax.refactor.equilibria.precision_audit.v1",
+        "schema": "genejax.refactor.geometry.precision_audit.v1",
         "input": str(path),
         "spacing": float(spacing),
         "ghost_layers": int(ghost_layers),
@@ -621,7 +621,7 @@ def parallax_mesh_audit(
     ]
 
     return {
-        "schema": "genejax.refactor.equilibria.parallax_mesh_audit.v1",
+        "schema": "genejax.refactor.geometry.parallax_mesh_audit.v1",
         "passed": not failed,
         "failed_fields": sorted(failed),
         "inputs": {
@@ -683,7 +683,7 @@ def write_audit_output(
     arrays_dir = output_dir / "arrays"
     arrays, scalars = build_audit_payload(equilibrium, domain, geometry)
     manifest: dict[str, Any] = {
-        "schema": "genejax.refactor.equilibria.audit_payload.v1",
+        "schema": "genejax.refactor.geometry.audit_payload.v1",
         "arrays": {},
         "scalars": scalars,
     }

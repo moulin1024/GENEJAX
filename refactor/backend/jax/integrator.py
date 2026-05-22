@@ -6,8 +6,6 @@ from typing import Any
 
 import numpy as np
 
-from ..types import SimulationState, StaticContext
-from .adapters import from_jax_state, replace_jax_fields, to_jax_state
 from .field_assembly import solve_assembled_jax_direct
 from .operators import collision_moments_jax, coulomb_logarithm_jax, field_inputs_jax
 from .stage import (
@@ -21,17 +19,20 @@ from .types import JaxFieldInputs, JaxSolverState, JaxState, JaxStaticContext
 
 
 def make_solver_state(
-    host_context: StaticContext,
+    _deprecated_context=None,
     *,
     field_solver: str = "jax_direct",
     ohms_law_backend: str = "jax_direct",
 ) -> JaxSolverState:
-    """Create solver state for the JAX runtime."""
+    """Create solver state for the JAX runtime.
+
+    The optional first positional argument is ignored and exists only for
+    compatibility with older callers that passed a host runtime context.
+    """
 
     _require_jax_direct(field_solver, name="field_solver")
     _require_jax_direct(ohms_law_backend, name="ohms_law_backend")
     return JaxSolverState(
-        host_context=host_context,
         field_solver=field_solver,
         ohms_law_backend=ohms_law_backend,
     )
@@ -102,7 +103,7 @@ def rk4_step_jax(
     )
     finished = replace_jax_fields(finished_input, phi=phi, apar=apar, bpar=bpar)
     diagnostics = {
-        "schema": "genejax.refactor.runtime.jax_backend.rk4_step.v2",
+        "schema": "genejax.refactor.backend.jax.rk4_step.v2",
         "dt": dt,
         "stages": stage_metrics,
         "final_field_solve": final_info,
@@ -127,26 +128,6 @@ def run_steps_jax(
         current, current_solver, info = rk4_step_jax(current, static, current_solver)
         diagnostics.append(info)
     return current, current_solver, diagnostics
-
-
-def step_jax_first(
-    state: SimulationState,
-    host_context: StaticContext,
-    static: JaxStaticContext,
-    *,
-    field_solver: str = "jax_direct",
-    ohms_law_backend: str = "jax_direct",
-) -> tuple[SimulationState, dict[str, Any]]:
-    """Compatibility boundary: host state in/out, JAX runtime inside."""
-
-    jax_state = to_jax_state(state, host_context)
-    solver_state = make_solver_state(
-        host_context,
-        field_solver=field_solver,
-        ohms_law_backend=ohms_law_backend,
-    )
-    out, _, diagnostics = rk4_step_jax(jax_state, static, solver_state)
-    return from_jax_state(out, host_context), diagnostics
 
 
 def solve_fields_for_state_jax(
@@ -205,6 +186,12 @@ def _evolve_stage_jax(
         **pre_dynamic_metrics,
         **finish_metrics,
     }
+
+
+def replace_jax_fields(state: JaxState, *, phi, apar, bpar) -> JaxState:
+    """Return ``state`` with field arrays replaced."""
+
+    return state._replace(phi=phi, apar=apar, bpar=bpar)
 
 
 def _solve_fields_jax_direct(

@@ -9,11 +9,11 @@ from typing import Any
 import numpy as np
 from netCDF4 import Dataset
 
-from refactor.equilibria import parallax_mesh_audit
+from refactor.geometry import parallax_mesh_audit
 
 from ..state.distribution import velocity_area_weights_for_species
-from ..fields.inputs import compute_field_equation_inputs
-from ..fields.solve import solve_fields_direct
+from .fields.inputs import compute_field_equation_inputs
+from .fields.solve import solve_fields_direct
 from ..state.moments import compute_moments, velocity_weight_2d
 from ..context import initialize_empty_state
 from ..integrators.pipeline import initialize_simulation, rk4_step
@@ -23,7 +23,7 @@ from ..grids.toroidal import (
     to_toroidal_state,
 )
 from ..types import SimulationState, SpeciesState, StaticContext
-from ..operators.vlasov_rhs import compute_vlasov_rhs
+from .operators.vlasov_rhs import compute_vlasov_rhs
 
 
 def _comparison_stats(actual: np.ndarray, expected: np.ndarray, *, atol: float, rtol: float) -> dict[str, Any]:

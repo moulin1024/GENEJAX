@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from refactor.runtime.jax_backend.operators import field_inputs_jax
-from refactor.runtime.jax_backend.types import JaxStaticContext
+from refactor.backend.jax.operators import field_inputs_jax
+from refactor.backend.jax.types import JaxStaticContext
 
 from ..fields import MaxwellSources, maxwell_sources_from_backend
 from ..state import PlasmaState

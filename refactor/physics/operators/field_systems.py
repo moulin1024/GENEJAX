@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from typing import Any, NamedTuple
 
-from refactor.runtime.jax_backend.field_assembly import assemble_field_system_jax
-from refactor.runtime.jax_backend.stage import field_xi_lambda_jax, ohm_system_for_stage_jax
-from refactor.runtime.jax_backend.types import JaxStaticContext
+from refactor.backend.jax.field_assembly import assemble_field_system_jax
+from refactor.backend.jax.stage import field_xi_lambda_jax, ohm_system_for_stage_jax
+from refactor.backend.jax.types import JaxStaticContext
 
 from ..fields import MaxwellSources
 from ..system import GyrokineticSystem, backend_static

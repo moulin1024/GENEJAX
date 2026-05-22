@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from refactor.runtime.jax_backend.operators import collision_moments_jax, collision_rhs_jax, coulomb_logarithm_jax
-from refactor.runtime.jax_backend.types import JaxStaticContext
+from refactor.backend.jax.operators import collision_moments_jax, collision_rhs_jax, coulomb_logarithm_jax
+from refactor.backend.jax.types import JaxStaticContext
 
 from ..state import PlasmaState
 from ..system import GyrokineticSystem, backend_static

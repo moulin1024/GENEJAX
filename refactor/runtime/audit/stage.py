@@ -9,14 +9,14 @@ from typing import Any
 import numpy as np
 
 from ..state.boundary_conditions import apply_boundary_conditions
-from ..operators.collisions import (
+from .operators.collisions import (
     compute_bgk_collision_rhs,
     compute_collision_moments,
     compute_coulomb_logarithm,
 )
-from ..fields.inputs import compute_field_equation_inputs
-from ..fields.solve import solve_fields_direct
-from ..fields.ohms_law import compute_ohms_law_inputs, solve_ohms_law_direct
+from .fields.inputs import compute_field_equation_inputs
+from .fields.solve import solve_fields_direct
+from .fields.ohms_law import compute_ohms_law_inputs, solve_ohms_law_direct
 from ..integrators.pipeline import initialize_simulation
 from ..grids.toroidal import (
     slice_context_phi,
@@ -25,7 +25,7 @@ from ..grids.toroidal import (
     to_toroidal_state,
 )
 from ..types import FieldState, SimulationState, SpeciesState, StateDerivative, StaticContext
-from ..operators.vlasov_rhs import compute_vlasov_dynamic_rhs, compute_vlasov_static_rhs
+from .operators.vlasov_rhs import compute_vlasov_dynamic_rhs, compute_vlasov_static_rhs
 
 
 GENEX_STAGE_AUDIT_MAGIC = 1195661889

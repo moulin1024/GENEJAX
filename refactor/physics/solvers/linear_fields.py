@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from refactor.runtime.jax_backend.field_assembly import solve_assembled_jax_direct
-from refactor.runtime.jax_backend.types import JaxStaticContext
+from refactor.backend.jax.field_assembly import solve_assembled_jax_direct
+from refactor.backend.jax.types import JaxStaticContext
 
 from ..operators.field_systems import LinearFieldSystem
 from ..system import GyrokineticSystem, backend_static

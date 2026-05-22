@@ -7,7 +7,7 @@ from dataclasses import replace
 import numpy as np
 
 from ..context import build_static_context_from_ref, initialize_empty_state
-from ..jax_backend import build_jax_static_context, from_jax_state, to_jax_state
+from ..adapters.jax_backend import build_jax_static_context, from_jax_state, to_jax_state
 from ..state.distribution import with_initial_distribution
 from ..types import FieldState, SimulationState, SpeciesState, StateDerivative, StaticContext
 
