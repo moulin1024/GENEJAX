@@ -1,4 +1,4 @@
-"""JAX-only runtime pipeline."""
+"""Runtime boundary adapter for the math-first JAX physics layer."""
 
 from __future__ import annotations
 
@@ -7,17 +7,7 @@ from dataclasses import replace
 import numpy as np
 
 from ..context import build_static_context_from_ref, initialize_empty_state
-from ..jax_backend import (
-    build_jax_static_context,
-    collision_moments_jax,
-    coulomb_logarithm_jax,
-    from_jax_state,
-    make_solver_state,
-    rk4_step_jax,
-    solve_fields_for_state_jax,
-    to_jax_state,
-)
-from ..jax_backend.integrator import _evolve_stage_jax
+from ..jax_backend import build_jax_static_context, from_jax_state, to_jax_state
 from ..state.distribution import with_initial_distribution
 from ..types import FieldState, SimulationState, SpeciesState, StateDerivative, StaticContext
 
@@ -28,57 +18,48 @@ def initialize_simulation(
     field_solver: str = "jax_direct",
     **kwargs,
 ) -> tuple[StaticContext, SimulationState]:
-    """Build static context and initial state for the JAX runtime."""
+    """Build static context and initial plasma state."""
 
-    _require_jax_solver(field_solver, name="field_solver")
+    _require_jax_direct(field_solver, name="field_solver")
     context = build_static_context_from_ref(**kwargs)
     state = with_initial_distribution(initialize_empty_state(context), context)
     if solve_initial_fields:
-        static = _jax_static_context_for_state(state, context)
-        jax_state = to_jax_state(state, context)
-        solver_state = make_solver_state(
-            context,
-            field_solver=field_solver,
-            ohms_law_backend="jax_direct",
+        from refactor.physics import (
+            plasma_from_jax_state,
+            plasma_to_jax_state,
+            solve_field_equations,
+            system_from_static,
+            with_fields,
         )
-        solved, info = solve_fields_for_state_jax(jax_state, static, solver_state)
-        state = from_jax_state(solved, context)
-        state = replace(state, metadata={**state.metadata, "field_solve": info})
+
+        static = _jax_static_context_for_state(state, context)
+        system = system_from_static(static)
+        plasma = plasma_from_jax_state(to_jax_state(state, context))
+        fields, info = solve_field_equations(plasma, system)
+        plasma = with_fields(plasma, fields)
+        state = from_jax_state(plasma_to_jax_state(plasma), context)
+        state = replace(state, metadata={**state.metadata, "field_equations": info.to_dict()})
     return context, state
 
 
-def rhs(
-    state: SimulationState,
-    context: StaticContext,
-    *,
-    field_solver: str = "jax_direct",
-    ohms_law_backend: str = "jax_direct",
-) -> StateDerivative:
-    """Evaluate the current full Vlasov RHS through the JAX runtime path."""
+def rhs(state: SimulationState, context: StaticContext) -> StateDerivative:
+    """Evaluate df/dt using the math-first gyrokinetic equation facade."""
 
-    _require_jax_solver(field_solver, name="field_solver")
-    _require_jax_solver(ohms_law_backend, name="ohms_law_backend")
+    from refactor.physics import gyrokinetic_rhs, plasma_from_jax_state, system_from_static
+
     static = _jax_static_context_for_state(state, context)
-    jax_state = to_jax_state(state, context)
-    solver_state = make_solver_state(
-        context,
-        field_solver=field_solver,
-        ohms_law_backend=ohms_law_backend,
-    )
-    collog = None
-    if static.config["coll_type"] == "bgk":
-        collog = coulomb_logarithm_jax(collision_moments_jax(jax_state.f, static), static)
-    df, diagnostics = _evolve_stage_jax(
-        jax_state,
-        static,
-        solver_state,
+    system = system_from_static(static)
+    plasma = plasma_from_jax_state(to_jax_state(state, context))
+    df, diagnostics = gyrokinetic_rhs(
+        plasma,
+        system,
         solve_fields_before_rhs=False,
-        collog=collog,
+        collision_context=None,
     )
     return _state_derivative_from_jax_df(
         state,
         df,
-        metadata={"schema": "genejax.refactor.runtime.rhs.jax.v1", **diagnostics},
+        metadata={"schema": "genejax.refactor.runtime.rhs.physics.v1", **diagnostics.to_dict()},
     )
 
 
@@ -89,17 +70,14 @@ def step(
     field_solver: str = "jax_direct",
     ohms_law_backend: str = "jax_direct",
 ) -> tuple[SimulationState, dict]:
-    """Advance one timestep using the JAX runtime."""
+    """Advance one timestep using the math-first JAX physics layer."""
 
+    _require_jax_direct(field_solver, name="field_solver")
+    _require_jax_direct(ohms_law_backend, name="ohms_law_backend")
     scheme = context.run.time_loop.time_stepping_scheme.lower()
     if scheme != "rk4":
         raise ValueError(f"unsupported runtime time_stepping_scheme: {scheme!r}")
-    return rk4_step(
-        state,
-        context,
-        field_solver=field_solver,
-        ohms_law_backend=ohms_law_backend,
-    )
+    return rk4_step(state, context)
 
 
 def rk4_step(
@@ -109,19 +87,22 @@ def rk4_step(
     field_solver: str = "jax_direct",
     ohms_law_backend: str = "jax_direct",
 ) -> tuple[SimulationState, dict]:
-    """Advance one GENEX-style RK4 step through the JAX backend only."""
+    """Advance one GENEX-style RK4 step through mathematical equation facades."""
 
-    _require_jax_solver(field_solver, name="field_solver")
-    _require_jax_solver(ohms_law_backend, name="ohms_law_backend")
-    static = _jax_static_context_for_state(state, context)
-    jax_state = to_jax_state(state, context)
-    solver_state = make_solver_state(
-        context,
-        field_solver=field_solver,
-        ohms_law_backend=ohms_law_backend,
+    from refactor.physics import (
+        plasma_from_jax_state,
+        plasma_to_jax_state,
+        rk4_step as physics_rk4_step,
+        system_from_static,
     )
-    out, _, diagnostics = rk4_step_jax(jax_state, static, solver_state)
-    return from_jax_state(out, context), diagnostics
+
+    _require_jax_direct(field_solver, name="field_solver")
+    _require_jax_direct(ohms_law_backend, name="ohms_law_backend")
+    static = _jax_static_context_for_state(state, context)
+    system = system_from_static(static)
+    plasma = plasma_from_jax_state(to_jax_state(state, context))
+    next_plasma, diagnostics = physics_rk4_step(plasma, system)
+    return from_jax_state(plasma_to_jax_state(next_plasma), context), diagnostics.to_dict()
 
 
 def _jax_static_context_for_state(state: SimulationState, context: StaticContext):
@@ -154,9 +135,6 @@ def _state_derivative_from_jax_df(state: SimulationState, df, *, metadata: dict)
     )
 
 
-def _require_jax_solver(value: str, *, name: str) -> None:
+def _require_jax_direct(value: str, *, name: str) -> None:
     if value != "jax_direct":
-        raise ValueError(
-            f"{name}={value!r} is no longer a runtime path; use 'jax_direct'. "
-            "Host NumPy/SciPy/PyAMG solves are retained only inside audit modules."
-        )
+        raise ValueError(f"{name}={value!r} is no longer supported; use 'jax_direct'.")

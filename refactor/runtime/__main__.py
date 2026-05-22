@@ -21,6 +21,11 @@ def _json_value(value: Any) -> Any:
         return {str(k): _json_value(v) for k, v in sorted(value.items(), key=lambda item: str(item[0]))}
     if isinstance(value, (list, tuple)):
         return [_json_value(v) for v in value]
+    if hasattr(value, "shape"):
+        arr = np.asarray(value)
+        if arr.shape == ():
+            return arr.item()
+        return arr.tolist()
     return value
 
 

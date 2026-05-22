@@ -1,0 +1,95 @@
+"""Math-first public layer for the JAX gyrokinetic runtime."""
+
+from .equations.fields import maxwell_sources, solve_field_equations, solve_parallel_electric_field
+from .equations.gyrokinetic import gyrokinetic_rhs
+from .fields import MaxwellSources
+from .operators import (
+    collision_parameters,
+    collision_rhs,
+    inductive_parallel_acceleration,
+    ohms_law_sources,
+    pre_inductive_gyrokinetic_rhs,
+    static_phase_space_advection,
+)
+from .solvers import solve_ampere, solve_linear_field_system, solve_ohms_law, solve_quasineutrality
+from .diagnostics import EquationDiagnostics, RhsDiagnostics, Rk4StageDiagnostics, StepDiagnostics
+from .state import (
+    ElectromagneticFields,
+    PlasmaState,
+    fields_from_plasma,
+    plasma_from_jax_state,
+    plasma_to_jax_state,
+    with_distribution,
+    with_fields,
+)
+from .system import (
+    FieldGeometry,
+    Geometry,
+    GyrokineticSystem,
+    Numerics,
+    SpeciesSet,
+    VelocitySpace,
+    backend_static,
+    system_from_static,
+)
+from .time_integration import (
+    CLASSICAL_RK4,
+    CLASSICAL_RK4_STEPPER,
+    ButcherTableau,
+    ExplicitRungeKutta,
+    Rk4Tableau,
+    StepResult,
+    explicit_runge_kutta_step,
+    genex_gyrokinetic_stage,
+    genex_gyrokinetic_stage_term,
+    rk4_integrate,
+    rk4_step,
+)
+
+__all__ = [
+    "ButcherTableau",
+    "CLASSICAL_RK4",
+    "CLASSICAL_RK4_STEPPER",
+    "ElectromagneticFields",
+    "EquationDiagnostics",
+    "ExplicitRungeKutta",
+    "FieldGeometry",
+    "Geometry",
+    "GyrokineticSystem",
+    "MaxwellSources",
+    "Numerics",
+    "PlasmaState",
+    "RhsDiagnostics",
+    "Rk4StageDiagnostics",
+    "Rk4Tableau",
+    "SpeciesSet",
+    "StepDiagnostics",
+    "VelocitySpace",
+    "backend_static",
+    "collision_rhs",
+    "explicit_runge_kutta_step",
+    "collision_parameters",
+    "fields_from_plasma",
+    "genex_gyrokinetic_stage",
+    "genex_gyrokinetic_stage_term",
+    "gyrokinetic_rhs",
+    "inductive_parallel_acceleration",
+    "maxwell_sources",
+    "ohms_law_sources",
+    "plasma_from_jax_state",
+    "plasma_to_jax_state",
+    "pre_inductive_gyrokinetic_rhs",
+    "rk4_integrate",
+    "rk4_step",
+    "solve_field_equations",
+    "solve_ampere",
+    "solve_parallel_electric_field",
+    "solve_linear_field_system",
+    "solve_ohms_law",
+    "solve_quasineutrality",
+    "static_phase_space_advection",
+    "StepResult",
+    "system_from_static",
+    "with_distribution",
+    "with_fields",
+]
