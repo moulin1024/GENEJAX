@@ -14,7 +14,6 @@ class EquationDiagnostics:
     n_planes: int
     max_residual_norm: Any
     max_relative_residual: Any
-    raw: Any
 
     def to_dict(self) -> dict[str, Any]:
         return diagnostics_to_dict(self)

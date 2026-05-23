@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from typing import Any
 
-from refactor.execution.jax.types import JaxStaticContext
+import jax.numpy as jnp
+
+from refactor.execution.jax.types import JaxSolveDiagnostics, JaxStaticContext
 
 from ..field_equations import FieldEquationRequest, MaxwellFieldEquationRequests
 from ..fields import MaxwellSources
@@ -98,17 +100,16 @@ def parallel_magnetic_perturbation(
     sources: MaxwellSources,
     system: SystemLike,
     phi_index: int,
-):
+) -> tuple[Any, JaxSolveDiagnostics]:
     """Return B_parallel for one plane under the configured physics model."""
-
-    import jax.numpy as jnp
 
     static = execution_static(system)
     if static.config.with_bpar:
         bpar = sources.parallel_magnetic_perturbation_rhs[phi_index]
-        return bpar, {"solver": "copy_b_bpar", "max_abs": jnp.max(jnp.abs(bpar))}
-    bpar = jnp.zeros_like(sources.parallel_magnetic_perturbation_rhs[phi_index])
-    return bpar, {"solver": "disabled_by_with_bpar", "max_abs": 0.0}
+    else:
+        bpar = jnp.zeros_like(sources.parallel_magnetic_perturbation_rhs[phi_index])
+    zero = jnp.asarray(0.0, dtype=jnp.float64)
+    return bpar, JaxSolveDiagnostics(max_residual_norm=zero, max_relative_residual=zero)
 
 
 def ohms_law_request(
@@ -143,7 +144,6 @@ def ohms_law_system(
 
 
 def _field_xi_lambda(static: JaxStaticContext, *, equation: str):
-    import jax.numpy as jnp
 
     inner0 = static.field_solver_arrays["inner0"]
     jacobian_inner = static.field_input_arrays["jacobian"][inner0]
@@ -161,7 +161,6 @@ def _field_xi_lambda(static: JaxStaticContext, *, equation: str):
 
 
 def _ohms_xi(static: JaxStaticContext):
-    import jax.numpy as jnp
 
     inner0 = static.field_solver_arrays["inner0"]
     jacobian_inner = static.field_input_arrays["jacobian"][inner0]

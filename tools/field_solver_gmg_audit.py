@@ -17,16 +17,16 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from refactor.execution.jax.field_assembly import (  # noqa: E402
-    solve_assembled_jax_direct_arrays,
+    solve_assembled_direct_arrays,
 )
-from refactor.execution.jax.operators import field_inputs_jax  # noqa: E402
+from refactor.execution.jax.operators import field_inputs  # noqa: E402
 from refactor.execution.jax.stage import (  # noqa: E402
-    field_operator_hierarchies_for_stage_jax,
-    field_systems_for_stage_jax,
+    field_operator_hierarchies_for_stage,
+    field_systems_for_stage,
 )
 from refactor.numerics.gmg_linear_solves import (  # noqa: E402
-    field_operator_residual_jax,
-    solve_field_operator_jax_gmg,
+    field_operator_residual,
+    solve_field_operator_gmg,
 )
 from refactor.runtime.adapters.jax_execution import build_jax_static_context, initialize_jax_state  # noqa: E402
 from refactor.runtime.context import build_static_context_from_ref  # noqa: E402
@@ -68,13 +68,13 @@ def main() -> int:
     )
     static = build_jax_static_context(host_context, n_phi=int(host_context.run.mesh.n_points_phi))
     state = initialize_jax_state(host_context, static)
-    inputs = field_inputs_jax(state.f, static)
+    inputs = field_inputs(state.f, static)
 
     phi_index = int(args.phi_index)
     if not (0 <= phi_index < int(static.n_phi)):
         raise ValueError(f"--phi-index must be in [0, {int(static.n_phi)})")
 
-    qn_data, qn_rhs, amp_data, amp_rhs = field_systems_for_stage_jax(inputs, static, phi_index)
+    qn_data, qn_rhs, amp_data, amp_rhs = field_systems_for_stage(inputs, static, phi_index)
     (
         qn_h_coeffs,
         qn_h_rhs,
@@ -84,7 +84,7 @@ def main() -> int:
         amp_h_rhs,
         amp_h_diag,
         amp_levels,
-    ) = field_operator_hierarchies_for_stage_jax(inputs, static, phi_index)
+    ) = field_operator_hierarchies_for_stage(inputs, static, phi_index)
     if args.equation == "quasineutrality":
         data, direct_rhs = qn_data, qn_rhs
         coeffs, rhs, diag = qn_h_coeffs, qn_h_rhs, qn_h_diag
@@ -94,13 +94,13 @@ def main() -> int:
         coeffs, rhs, diag = amp_h_coeffs, amp_h_rhs, amp_h_diag
         levels = amp_levels
 
-    direct_solution, direct_diag = solve_assembled_jax_direct_arrays(data, direct_rhs, static)
+    direct_solution, direct_diag = solve_assembled_direct_arrays(data, direct_rhs, static)
     if int(args.n_levels) == 1:
         gmg_solution = direct_solution
         gmg_diag = direct_diag
         effective_solver = "jax_direct_coarsest"
     else:
-        gmg_solution, gmg_diag = solve_field_operator_jax_gmg(
+        gmg_solution, gmg_diag = solve_field_operator_gmg(
             coeffs,
             rhs,
             diag,
@@ -115,8 +115,8 @@ def main() -> int:
     direct_solution.block_until_ready()
     gmg_solution.block_until_ready()
     diff = gmg_solution - direct_solution
-    gmg_residual = field_operator_residual_jax(coeffs, gmg_solution, rhs, static)
-    direct_mf_residual = field_operator_residual_jax(coeffs, direct_solution, rhs, static)
+    gmg_residual = field_operator_residual(coeffs, gmg_solution, rhs, static)
+    direct_mf_residual = field_operator_residual(coeffs, direct_solution, rhs, static)
     rhs_norm = jnp.linalg.norm(rhs)
     diff_norm = jnp.linalg.norm(diff)
     direct_norm = jnp.linalg.norm(direct_solution)

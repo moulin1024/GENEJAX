@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any, Callable, NamedTuple
 
+import jax.numpy as jnp
+
 
 class ButcherTableau(NamedTuple):
     """Explicit Runge-Kutta nodes and final weights."""
@@ -41,7 +43,6 @@ class ExplicitRungeKutta(NamedTuple):
         args=None,
         state_update: Callable[..., Any],
     ) -> StepResult:
-        import jax.numpy as jnp
 
         accumulated = y0
         previous_derivative = None

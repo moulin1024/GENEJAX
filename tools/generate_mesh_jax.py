@@ -14,7 +14,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from refactor.execution.jax.geometry.export import generate_mesh_nc_jax  # noqa: E402
+from refactor.execution.jax.geometry.export import generate_mesh_nc  # noqa: E402
 from refactor.geometry.audit import parallax_mesh_audit, write_parallax_mesh_audit  # noqa: E402
 
 
@@ -47,7 +47,7 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = parse_args()
-    summary = generate_mesh_nc_jax(
+    summary = generate_mesh_nc(
         template_mesh_path=args.template_mesh,
         output_mesh_path=args.output_mesh,
         equilibrium_path=args.equilibrium,

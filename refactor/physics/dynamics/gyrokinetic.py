@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any, Callable
 
+import jax.numpy as jnp
+
 from refactor.numerics.time_integration import (
     CLASSICAL_RK4,
     CLASSICAL_RK4_STEPPER,
@@ -25,7 +27,6 @@ def rk4_step(
 ) -> tuple[PlasmaState, StepDiagnostics]:
     """Advance one gyrokinetic timestep with the GENEX RK4 stage ordering."""
 
-    import jax.numpy as jnp
 
     dt = system.numerics.timestep
     collision_context = collision_parameters(state, system)

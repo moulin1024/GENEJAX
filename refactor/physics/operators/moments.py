@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from refactor.execution.jax.moments import moments_jax
-from refactor.execution.jax.operators import field_inputs_jax
+from refactor.execution.jax.moments import moments
+from refactor.execution.jax.operators import field_inputs
 from refactor.execution.jax.types import JaxStaticContext
 
 from ..fields import MaxwellSources, maxwell_sources_from_moments
@@ -18,7 +18,7 @@ SystemLike = GyrokineticSystem | JaxStaticContext
 def kinetic_moments(state: PlasmaState, system: SystemLike) -> KineticMoments:
     """Return canonical kinetic moments from the distribution function."""
 
-    backend_moments = moments_jax(state.distribution.values, execution_static(system))
+    backend_moments = moments(state.distribution.values, execution_static(system))
     return KineticMoments(
         density=backend_moments.density,
         parallel_flow=backend_moments.parallel_flow,
@@ -31,7 +31,7 @@ def maxwell_moments(state: PlasmaState, system: SystemLike) -> MaxwellMoments:
     """Return Maxwell source moments from the kinetic distribution."""
 
     return maxwell_moments_from_backend(
-        field_inputs_jax(state.distribution.values, execution_static(system))
+        field_inputs(state.distribution.values, execution_static(system))
     )
 
 

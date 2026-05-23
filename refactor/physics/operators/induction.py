@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from refactor.execution.jax.stage import finish_rhs_with_epar_jax
+from refactor.execution.jax.stage import finish_rhs_with_epar
 from refactor.execution.jax.types import JaxStaticContext
 
 from ..state import PlasmaState, plasma_to_jax_state
@@ -25,7 +25,7 @@ def inductive_parallel_acceleration(
 ) -> tuple[Any, dict[str, Any]]:
     """Add the E_parallel acceleration term to complete df/dt."""
 
-    return finish_rhs_with_epar_jax(
+    return finish_rhs_with_epar(
         plasma_to_jax_state(state),
         pre_inductive_rhs,
         parallel_electric_field,

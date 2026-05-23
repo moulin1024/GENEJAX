@@ -2,23 +2,24 @@
 
 from __future__ import annotations
 
-from typing import Any
+import jax
+import jax.numpy as jnp
 
-import numpy as np
+from refactor.numerics.time_integration import CLASSICAL_RK4_STEPPER
 
 from .field_assembly import (
-    _solve_field_operator_jax_gmg,
-    solve_assembled_jax_direct_arrays,
+    solve_field_operator_gmg,
+    solve_assembled_direct_arrays,
 )
-from .operators import collision_moments_jax, coulomb_logarithm_jax, field_inputs_jax
+from .operators import collision_moments, coulomb_logarithm, field_inputs
 from .stage import (
-    compute_ohm_buffers_jax,
-    compute_pre_dynamic_rhs_jax,
-    field_operator_hierarchies_for_stage_jax,
-    field_systems_for_stage_jax,
-    finish_rhs_with_epar_jax,
-    ohm_operator_hierarchy_for_stage_jax,
-    ohm_system_for_stage_jax,
+    compute_ohm_buffers,
+    compute_pre_dynamic_rhs,
+    field_operator_hierarchies_for_stage,
+    field_systems_for_stage,
+    finish_rhs_with_epar,
+    ohm_operator_hierarchy_for_stage,
+    ohm_system_for_stage,
 )
 from .types import (
     JaxFieldInputs,
@@ -32,7 +33,6 @@ from .types import (
 
 
 def make_solver_state(
-    _deprecated_context=None,
     *,
     field_solver: str = "jax_direct",
     ohms_law_backend: str = "jax_direct",
@@ -40,11 +40,7 @@ def make_solver_state(
     iterative_atol: float = 1.0e-12,
     iterative_maxiter: int = 15,
 ) -> JaxSolverState:
-    """Create solver state for the JAX runtime.
-
-    The optional first positional argument is ignored and exists only for
-    compatibility with older callers that passed a host runtime context.
-    """
+    """Create solver state for the JAX runtime."""
 
     _require_supported_solver(field_solver, name="field_solver")
     _require_supported_solver(ohms_law_backend, name="ohms_law_backend")
@@ -57,78 +53,60 @@ def make_solver_state(
     )
 
 
-def rk4_step_jax(
-    state: JaxState,
-    static: JaxStaticContext,
-    solver_state: JaxSolverState,
-) -> tuple[JaxState, JaxSolverState, dict[str, Any]]:
-    """Advance one GENEX-style RK4 step with JAX arrays throughout."""
-
-    _require_supported_solver(solver_state.field_solver, name="field_solver")
-    _require_supported_solver(solver_state.ohms_law_backend, name="ohms_law_backend")
-    finished, diagnostics = rk4_step_jax_arrays(state, static, solver_state=solver_state)
-    return finished, solver_state, _step_diagnostics_to_host(diagnostics)
-
-
-def rk4_step_jax_arrays(
+def rk4_step(
     state: JaxState,
     static: JaxStaticContext,
     solver_state: JaxSolverState | None = None,
 ) -> tuple[JaxState, JaxStepDiagnostics]:
-    """Advance one RK4 step and return fixed-shape JAX diagnostics."""
+    """Advance one GENEX-style RK4 step and return typed JAX diagnostics."""
 
-    import jax.numpy as jnp
 
     if solver_state is None:
         solver_state = make_solver_state()
+    _require_supported_solver(solver_state.field_solver, name="field_solver")
+    _require_supported_solver(solver_state.ohms_law_backend, name="ohms_law_backend")
+
     dt = static.config.dt
-    nodes = (0.0, 0.5, 0.5, 1.0)
-    weights = (1.0 / 6.0, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 6.0)
     initial = state
-    accumulated = state
-    previous_df = None
-    stage_metrics = []
     collog = None
     if static.config.coll_type_id == 1:
-        collog = coulomb_logarithm_jax(collision_moments_jax(initial.f, static), static)
+        collog = coulomb_logarithm(collision_moments(initial.f, static), static)
 
-    for stage_index, (node, weight) in enumerate(zip(nodes, weights, strict=True), start=1):
-        if stage_index == 1:
-            stage_state = initial
-        else:
-            if previous_df is None:
-                raise RuntimeError("RK4 previous stage derivative is missing")
-            stage_state = _state_plus_df(
-                initial,
-                previous_df,
-                scale=jnp.asarray(node, dtype=jnp.float64) * dt,
-                time=initial.time + jnp.asarray(node, dtype=jnp.float64) * dt,
-                step_index=initial.step_index,
-            )
-
-        stage_df, metrics = _evolve_stage_jax(
+    def stage_term(_time, stage_state, _args, *, stage_index: int):
+        return _evolve_stage(
             stage_state,
             static,
             solve_fields_before_rhs=stage_index != 1,
             collog=collog,
             solver_state=solver_state,
         )
-        accumulated = _state_plus_df(
-            accumulated,
-            stage_df,
-            scale=jnp.asarray(weight, dtype=jnp.float64) * dt,
-            time=initial.time,
+
+    def stage_update(base, df, scale, time):
+        return _state_plus_df(
+            base,
+            df,
+            scale=scale,
+            time=time,
             step_index=initial.step_index,
         )
-        previous_df = stage_df
-        stage_metrics.append(metrics)
+
+    step_result = CLASSICAL_RK4_STEPPER.step(
+        stage_term,
+        initial,
+        t0=initial.time,
+        dt=dt,
+        state_update=stage_update,
+    )
+    accumulated = step_result.state
+    previous_df = step_result.derivative
+    stage_metrics = step_result.stage_diagnostics
 
     finished_input = accumulated._replace(
         time=initial.time + dt,
         step_index=initial.step_index + 1,
     )
-    final_inputs = field_inputs_jax(finished_input.f, static)
-    phi, apar, bpar, final_info = _solve_fields_jax(
+    final_inputs = field_inputs(finished_input.f, static)
+    phi, apar, bpar, final_info = _solve_fields(
         finished_input,
         static,
         final_inputs,
@@ -144,22 +122,7 @@ def rk4_step_jax_arrays(
     return finished, diagnostics
 
 
-def run_steps_jax(
-    state: JaxState,
-    static: JaxStaticContext,
-    solver_state: JaxSolverState,
-    *,
-    n_steps: int,
-) -> tuple[JaxState, JaxSolverState, list[dict[str, Any]]]:
-    """Run multiple RK4 steps through the JAX backend."""
-
-    _require_supported_solver(solver_state.field_solver, name="field_solver")
-    _require_supported_solver(solver_state.ohms_law_backend, name="ohms_law_backend")
-    current, diagnostics = run_steps_jax_arrays(state, static, solver_state=solver_state, n_steps=int(n_steps))
-    return current, solver_state, _scan_diagnostics_to_host_list(diagnostics)
-
-
-def run_steps_jax_arrays(
+def run_steps(
     state: JaxState,
     static: JaxStaticContext,
     *,
@@ -168,20 +131,20 @@ def run_steps_jax_arrays(
 ) -> tuple[JaxState, JaxStepDiagnostics]:
     """Run multiple steps with a JAX scan-compatible state transition."""
 
-    import jax
-    import jax.numpy as jnp
 
     if solver_state is None:
         solver_state = make_solver_state()
+    _require_supported_solver(solver_state.field_solver, name="field_solver")
+    _require_supported_solver(solver_state.ohms_law_backend, name="ohms_law_backend")
 
     def body(current, _):
-        next_state, diagnostics = rk4_step_jax_arrays(current, static, solver_state=solver_state)
+        next_state, diagnostics = rk4_step(current, static, solver_state=solver_state)
         return next_state, diagnostics
 
     return jax.lax.scan(body, state, jnp.arange(int(n_steps), dtype=jnp.int32))
 
 
-def run_production_jax(
+def run_production(
     state: JaxState,
     static: JaxStaticContext,
     *,
@@ -190,23 +153,23 @@ def run_production_jax(
 ) -> tuple[JaxState, JaxStepDiagnostics]:
     """Production JAX runner: JAX state in, JAX state out, no host report."""
 
-    return run_steps_jax_arrays(state, static, solver_state=solver_state, n_steps=int(n_steps))
+    return run_steps(state, static, solver_state=solver_state, n_steps=int(n_steps))
 
 
-def solve_fields_for_state_jax(
+def solve_fields_for_state(
     state: JaxState,
     static: JaxStaticContext,
     solver_state: JaxSolverState,
-) -> tuple[JaxState, dict[str, Any]]:
+) -> tuple[JaxState, JaxSolveDiagnostics]:
     """Return ``state`` with Maxwell fields solved through JAX sparse solve."""
 
     _require_supported_solver(solver_state.field_solver, name="field_solver")
-    field_inputs = field_inputs_jax(state.f, static)
-    phi, apar, bpar, info = _solve_fields_jax(state, static, field_inputs, solver_state)
-    return replace_jax_fields(state, phi=phi, apar=apar, bpar=bpar), _solver_diagnostics_to_host(info)
+    inputs = field_inputs(state.f, static)
+    phi, apar, bpar, info = _solve_fields(state, static, inputs, solver_state)
+    return replace_jax_fields(state, phi=phi, apar=apar, bpar=bpar), info
 
 
-def _evolve_stage_jax(
+def _evolve_stage(
     stage_state: JaxState,
     static: JaxStaticContext,
     *,
@@ -214,30 +177,30 @@ def _evolve_stage_jax(
     collog,
     solver_state: JaxSolverState,
 ):
-    field_inputs = field_inputs_jax(stage_state.f, static)
-    phi, apar, bpar, field_info = _solve_fields_jax(stage_state, static, field_inputs, solver_state)
+    inputs = field_inputs(stage_state.f, static)
+    phi, apar, bpar, field_info = _solve_fields(stage_state, static, inputs, solver_state)
     if solve_fields_before_rhs:
         stage_state = replace_jax_fields(stage_state, phi=phi, apar=apar, bpar=bpar)
 
-    pre_dynamic_df, _pre_dynamic_metrics = compute_pre_dynamic_rhs_jax(
+    pre_dynamic_df, _pre_dynamic_metrics = compute_pre_dynamic_rhs(
         stage_state,
         static,
         collog,
         collect_metrics=False,
     )
-    lambda_ohm, b_ohm, dfdvp = compute_ohm_buffers_jax(
+    lambda_ohm, b_ohm, dfdvp = compute_ohm_buffers(
         stage_state,
         pre_dynamic_df,
         static,
     )
-    e_parallel, ohms_info = _solve_ohms_jax(
+    e_parallel, ohms_info = _solve_ohms(
         stage_state,
         static,
         lambda_ohm,
         b_ohm,
         solver_state,
     )
-    rhs, _finish_metrics = finish_rhs_with_epar_jax(
+    rhs, _finish_metrics = finish_rhs_with_epar(
         stage_state,
         pre_dynamic_df,
         e_parallel,
@@ -258,20 +221,18 @@ def replace_jax_fields(state: JaxState, *, phi, apar, bpar) -> JaxState:
     return state._replace(phi=phi, apar=apar, bpar=bpar)
 
 
-def _solve_fields_jax(
+def _solve_fields(
     state: JaxState,
     static: JaxStaticContext,
     field_inputs: JaxFieldInputs,
     solver_state: JaxSolverState,
 ):
-    import jax
-    import jax.numpy as jnp
 
     n_phi = int(state.f.shape[0])
     if _uses_matrix_free_solver(solver_state.field_solver, static):
         def assemble_plane_iterative(phi_index):
             qn_coeffs, qn_rhs, qn_diag, qn_levels, amp_coeffs, amp_rhs, amp_diag, amp_levels = (
-                field_operator_hierarchies_for_stage_jax(field_inputs, static, phi_index)
+                field_operator_hierarchies_for_stage(field_inputs, static, phi_index)
             )
             if static.config.with_bpar:
                 bpar = field_inputs.b_bpar[phi_index]
@@ -282,10 +243,10 @@ def _solve_fields_jax(
         qn_coeffs, qn_rhs, qn_diag, qn_levels, amp_coeffs, amp_rhs, amp_diag, amp_levels, bpar_planes = jax.vmap(
             assemble_plane_iterative
         )(jnp.arange(n_phi, dtype=jnp.int32))
-        phi_planes, qn_info = _map_matrix_free_solves_jax(
+        phi_planes, qn_info = _map_matrix_free_solves(
             qn_coeffs, qn_rhs, qn_diag, static, solver_state, backend=solver_state.field_solver, level_operators=qn_levels
         )
-        apar_planes, amp_info = _map_matrix_free_solves_jax(
+        apar_planes, amp_info = _map_matrix_free_solves(
             amp_coeffs, amp_rhs, amp_diag, static, solver_state, backend=solver_state.field_solver, level_operators=amp_levels
         )
         residual_norms = jnp.stack([qn_info.max_residual_norm, amp_info.max_residual_norm], axis=-1)
@@ -294,11 +255,11 @@ def _solve_fields_jax(
             phi_planes,
             apar_planes,
             bpar_planes,
-            _compact_solver_arrays_jax(residual_norms, relative_residuals),
+            _compact_solver_arrays(residual_norms, relative_residuals),
         )
 
     def assemble_plane(phi_index):
-        qn_data, qn_rhs, amp_data, amp_rhs = field_systems_for_stage_jax(
+        qn_data, qn_rhs, amp_data, amp_rhs = field_systems_for_stage(
             field_inputs,
             static,
             phi_index,
@@ -310,34 +271,32 @@ def _solve_fields_jax(
         return qn_data, qn_rhs, amp_data, amp_rhs, bpar
 
     qn_data, qn_rhs, amp_data, amp_rhs, bpar_planes = jax.vmap(assemble_plane)(jnp.arange(n_phi, dtype=jnp.int32))
-    phi_planes, qn_info = _map_direct_solves_jax(qn_data, qn_rhs, static)
-    apar_planes, amp_info = _map_direct_solves_jax(amp_data, amp_rhs, static)
+    phi_planes, qn_info = _map_direct_solves(qn_data, qn_rhs, static)
+    apar_planes, amp_info = _map_direct_solves(amp_data, amp_rhs, static)
     residual_norms = jnp.stack([qn_info.max_residual_norm, amp_info.max_residual_norm], axis=-1)
     relative_residuals = jnp.stack([qn_info.max_relative_residual, amp_info.max_relative_residual], axis=-1)
     return (
         phi_planes,
         apar_planes,
         bpar_planes,
-        _compact_solver_arrays_jax(residual_norms, relative_residuals),
+        _compact_solver_arrays(residual_norms, relative_residuals),
     )
 
 
-def _solve_ohms_jax(
+def _solve_ohms(
     state: JaxState,
     static: JaxStaticContext,
     lambda_ohm,
     b_ohm,
     solver_state: JaxSolverState,
 ):
-    import jax
-    import jax.numpy as jnp
 
     n_phi = int(state.f.shape[0])
     if _uses_matrix_free_solver(solver_state.ohms_law_backend, static):
         coeffs, rhs, diag, levels = jax.vmap(
-            lambda phi_index: ohm_operator_hierarchy_for_stage_jax(lambda_ohm, b_ohm, static, phi_index)
+            lambda phi_index: ohm_operator_hierarchy_for_stage(lambda_ohm, b_ohm, static, phi_index)
         )(jnp.arange(n_phi, dtype=jnp.int32))
-        epar_planes, solver_info = _map_matrix_free_solves_jax(
+        epar_planes, solver_info = _map_matrix_free_solves(
             coeffs,
             rhs,
             diag,
@@ -346,32 +305,31 @@ def _solve_ohms_jax(
             backend=solver_state.ohms_law_backend,
             level_operators=levels,
         )
-        return epar_planes, _compact_solver_arrays_jax(
+        return epar_planes, _compact_solver_arrays(
             solver_info.max_residual_norm,
             solver_info.max_relative_residual,
         )
 
-    data, rhs = jax.vmap(lambda phi_index: ohm_system_for_stage_jax(lambda_ohm, b_ohm, static, phi_index))(
+    data, rhs = jax.vmap(lambda phi_index: ohm_system_for_stage(lambda_ohm, b_ohm, static, phi_index))(
         jnp.arange(n_phi, dtype=jnp.int32)
     )
-    epar_planes, solver_info = _map_direct_solves_jax(data, rhs, static)
-    return epar_planes, _compact_solver_arrays_jax(
+    epar_planes, solver_info = _map_direct_solves(data, rhs, static)
+    return epar_planes, _compact_solver_arrays(
         solver_info.max_residual_norm,
         solver_info.max_relative_residual,
     )
 
 
-def _map_direct_solves_jax(data, rhs, static: JaxStaticContext):
-    import jax
+def _map_direct_solves(data, rhs, static: JaxStaticContext):
 
     def solve_one(items):
         plane_data, plane_rhs = items
-        return solve_assembled_jax_direct_arrays(plane_data, plane_rhs, static)
+        return solve_assembled_direct_arrays(plane_data, plane_rhs, static)
 
     return jax.lax.map(solve_one, (data, rhs))
 
 
-def _map_matrix_free_solves_jax(
+def _map_matrix_free_solves(
     coeffs,
     rhs,
     diag,
@@ -381,7 +339,6 @@ def _map_matrix_free_solves_jax(
     backend: str,
     level_operators=None,
 ):
-    import jax
 
     def solve_one(items):
         if level_operators is None:
@@ -389,7 +346,7 @@ def _map_matrix_free_solves_jax(
             plane_levels = None
         else:
             plane_coeffs, plane_rhs, plane_diag, plane_levels = items
-        return _solve_field_operator_jax_gmg(
+        return solve_field_operator_gmg(
             plane_coeffs,
             plane_rhs,
             plane_diag,
@@ -414,8 +371,7 @@ def _uses_matrix_free_solver(backend: str, static: JaxStaticContext) -> bool:
     return False
 
 
-def _compact_solver_arrays_jax(residual_norms, relative_residuals) -> JaxSolveDiagnostics:
-    import jax.numpy as jnp
+def _compact_solver_arrays(residual_norms, relative_residuals) -> JaxSolveDiagnostics:
 
     return JaxSolveDiagnostics(
         max_residual_norm=jnp.max(jnp.asarray(residual_norms)),
@@ -423,8 +379,7 @@ def _compact_solver_arrays_jax(residual_norms, relative_residuals) -> JaxSolveDi
     )
 
 
-def _stack_stage_diagnostics(stages: list[JaxStageDiagnostics]) -> JaxStageDiagnostics:
-    import jax.numpy as jnp
+def _stack_stage_diagnostics(stages) -> JaxStageDiagnostics:
 
     return JaxStageDiagnostics(
         rhs_max_abs=jnp.stack([stage.rhs_max_abs for stage in stages]),
@@ -440,7 +395,6 @@ def _stack_stage_diagnostics(stages: list[JaxStageDiagnostics]) -> JaxStageDiagn
 
 
 def _max_abs(value):
-    import jax.numpy as jnp
 
     return jnp.max(jnp.abs(value))
 
@@ -451,94 +405,6 @@ def _state_plus_df(state: JaxState, df, *, scale, time, step_index) -> JaxState:
         step_index=step_index,
         f=state.f + scale * df,
     )
-
-
-def _step_diagnostics_to_host(value: JaxStepDiagnostics) -> dict[str, Any]:
-    host = _host_diagnostics(value)
-    stages = []
-    for index in range(len(host["stages"]["rhs_max_abs"])):
-        stages.append(
-            {
-                "stage": index + 1,
-                "rhs_max_abs": host["stages"]["rhs_max_abs"][index],
-                "field_solve": {
-                    "max_residual_norm": host["stages"]["field_solve"]["max_residual_norm"][index],
-                    "max_relative_residual": host["stages"]["field_solve"]["max_relative_residual"][index],
-                },
-                "ohms_law": {
-                    "max_residual_norm": host["stages"]["ohms_law"]["max_residual_norm"][index],
-                    "max_relative_residual": host["stages"]["ohms_law"]["max_relative_residual"][index],
-                },
-            }
-        )
-    return {
-        "schema": "genejax.refactor.execution.jax.rk4_step.v3",
-        "dt": host["dt"],
-        "rhs_max_abs": host["rhs_max_abs"],
-        "stages": stages,
-        "final_field_solve": host["final_field_solve"],
-    }
-
-
-def _solver_diagnostics_to_host(value: JaxSolveDiagnostics) -> dict[str, Any]:
-    host = _host_diagnostics(value)
-    return {
-        "schema": "genejax.refactor.execution.jax.solve_fields.v2",
-        **host,
-    }
-
-
-def _scan_diagnostics_to_host_list(value: JaxStepDiagnostics) -> list[dict[str, Any]]:
-    host = _host_diagnostics(value)
-    n_steps = len(host["rhs_max_abs"])
-    out = []
-    for step_index in range(n_steps):
-        stages = []
-        for stage_index in range(len(host["stages"]["rhs_max_abs"][step_index])):
-            stages.append(
-                {
-                    "stage": stage_index + 1,
-                    "rhs_max_abs": host["stages"]["rhs_max_abs"][step_index][stage_index],
-                    "field_solve": {
-                        "max_residual_norm": host["stages"]["field_solve"]["max_residual_norm"][step_index][stage_index],
-                        "max_relative_residual": host["stages"]["field_solve"]["max_relative_residual"][step_index][stage_index],
-                    },
-                    "ohms_law": {
-                        "max_residual_norm": host["stages"]["ohms_law"]["max_residual_norm"][step_index][stage_index],
-                        "max_relative_residual": host["stages"]["ohms_law"]["max_relative_residual"][step_index][stage_index],
-                    },
-                }
-            )
-        out.append(
-            {
-                "schema": "genejax.refactor.execution.jax.rk4_step.v3",
-                "dt": host["dt"][step_index],
-                "rhs_max_abs": host["rhs_max_abs"][step_index],
-                "stages": stages,
-                "final_field_solve": {
-                    "max_residual_norm": host["final_field_solve"]["max_residual_norm"][step_index],
-                    "max_relative_residual": host["final_field_solve"]["max_relative_residual"][step_index],
-                },
-            }
-        )
-    return out
-
-
-def _host_diagnostics(value):
-    if hasattr(value, "_asdict"):
-        return {key: _host_diagnostics(item) for key, item in value._asdict().items()}
-    if isinstance(value, dict):
-        return {key: _host_diagnostics(item) for key, item in value.items()}
-    if isinstance(value, list):
-        return [_host_diagnostics(item) for item in value]
-    if isinstance(value, tuple):
-        return tuple(_host_diagnostics(item) for item in value)
-    if hasattr(value, "shape"):
-        arr = np.asarray(value)
-        if arr.shape == ():
-            return arr.item()
-        return arr
-    return value
 
 
 def _require_supported_solver(value: str, *, name: str) -> None:

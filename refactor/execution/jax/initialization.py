@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import jax
+import jax.numpy as jnp
+
 from refactor.numerics.velocity_space import (
     MomentBasis,
     PLANE_SPECIES_MESH_VP_MU,
@@ -18,11 +21,9 @@ _QUASINEUTRALITY_CORRECTION_BASIS = MomentBasis(
 )
 
 
-def build_initial_distribution_jax(static: JaxStaticContext):
+def build_initial_distribution(static: JaxStaticContext):
     """Build profile Maxwellian distributions directly as a JAX array."""
 
-    import jax
-    import jax.numpy as jnp
 
     arrays = static.field_input_arrays
     init = static.initialization_arrays
@@ -44,15 +45,14 @@ def build_initial_distribution_jax(static: JaxStaticContext):
 
     n_sp = int(static.static_species_params.shape[0])
     f = jax.vmap(species_body)(jnp.arange(n_sp))
-    f = _quasineutrality_correction_jax(f, static)
+    f = _quasineutrality_correction(f, static)
     f = jnp.broadcast_to(f[None, ...], (static.n_phi,) + f.shape)
     if static.config.initial_perturbation == "deterministic_noise":
-        f = _deterministic_noise_perturbation_jax(f, static)
+        f = _deterministic_noise_perturbation(f, static)
     return f
 
 
 def _profile_rho_for_species(index, static: JaxStaticContext):
-    import jax.numpy as jnp
 
     arrays = static.field_input_arrays
     init = static.initialization_arrays
@@ -80,7 +80,6 @@ def _profile_rho_for_species(index, static: JaxStaticContext):
 
 
 def _profile_values(params, rho):
-    import jax.numpy as jnp
 
     profile_type, uniform, rho_min, rho_max, amp_min, amp_max = params
     midpoint = 0.5 * (amp_max + amp_min)
@@ -93,8 +92,7 @@ def _profile_values(params, rho):
     return jnp.where(profile_type == 0.0, uniform_values, sine_values)
 
 
-def _quasineutrality_correction_jax(f, static: JaxStaticContext):
-    import jax.numpy as jnp
+def _quasineutrality_correction(f, static: JaxStaticContext):
 
     arrays = static.field_input_arrays
     charge = static.field_input_arrays["charge"]
@@ -130,7 +128,7 @@ def _quasineutrality_correction_jax(f, static: JaxStaticContext):
     return jnp.where(electron_mask[:, None, None, None], f * ratio[None, :, None, None], f)
 
 
-def _deterministic_noise_perturbation_jax(f, static: JaxStaticContext):
+def _deterministic_noise_perturbation(f, static: JaxStaticContext):
     """Apply the GENEX/audit deterministic perturbation convention.
 
     The integer hash intentionally mirrors ``tools/init_audit/fortran_init_audit.f90``:
@@ -139,7 +137,6 @@ def _deterministic_noise_perturbation_jax(f, static: JaxStaticContext):
     match the Fortran loops.
     """
 
-    import jax.numpy as jnp
 
     noise_level = float(static.config.noise_level)
     if noise_level == 0.0:

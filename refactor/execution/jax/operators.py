@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import jax
+import jax.numpy as jnp
+
 from .array_ops import (
     CENTERED_4TH_OFFSETS,
-    centered_derivative_4th_jax,
-    hyperdiffusion_4th_jax,
-    shifted_derivative_reduction_jax,
+    centered_derivative_4th,
+    hyperdiffusion_4th,
+    shifted_derivative_reduction,
     vp_shift_slices,
 )
 from refactor.numerics.velocity_space import (
@@ -24,7 +27,6 @@ from .types import JaxFieldInputs, JaxStaticContext
 
 
 def _jax_collision_moments(f_stack, arrays, params):
-    import jax.numpy as jnp
 
     mass = arrays["mass"]
     charge = arrays["charge"]
@@ -66,7 +68,6 @@ def _jax_collision_moments(f_stack, arrays, params):
 
 
 def _jax_coulomb_logarithm(moments, params):
-    import jax.numpy as jnp
 
     electron_index = params["electron_index"]
     dens = moments[:, 0, electron_index]
@@ -77,12 +78,12 @@ def _jax_coulomb_logarithm(moments, params):
     return 0.5 * jnp.log(1.0 + sqlambda_d / (sqlambda_db + sqlambda_l))
 
 
-def static_rhs_jax(f, phi, apar, bpar, static: JaxStaticContext, *, dfdvp=None, hyp_vp=None):
+def static_rhs(f, phi, apar, bpar, static: JaxStaticContext, *, dfdvp=None, hyp_vp=None):
     """Compute static Vlasov RHS without leaving JAX arrays."""
 
     if f.ndim != 5:
         raise ValueError(
-            "static_rhs_jax requires a full toroidal distribution with shape "
+            "static_rhs requires a full toroidal distribution with shape "
             "(n_phi, n_species, n_mesh, n_vp, n_mu). Single-plane static RHS is physically invalid."
         )
     if dfdvp is not None and hyp_vp is not None:
@@ -108,10 +109,9 @@ def static_rhs_jax(f, phi, apar, bpar, static: JaxStaticContext, *, dfdvp=None, 
     )
 
 
-def collision_moments_jax(f, static: JaxStaticContext):
+def collision_moments(f, static: JaxStaticContext):
     """Compute BGK collision moments for all planes."""
 
-    import jax
 
     return jax.vmap(
         lambda f_plane: _jax_collision_moments(
@@ -122,19 +122,16 @@ def collision_moments_jax(f, static: JaxStaticContext):
     )(f)
 
 
-def coulomb_logarithm_jax(moments, static: JaxStaticContext):
+def coulomb_logarithm(moments, static: JaxStaticContext):
     """Compute Coulomb logarithm for all planes."""
 
-    import jax
 
     return jax.vmap(lambda item: _jax_coulomb_logarithm(item, static.collision_params))(moments)
 
 
-def collision_rhs_jax(f, collog, static: JaxStaticContext):
+def collision_rhs(f, collog, static: JaxStaticContext):
     """Compute BGK collision RHS without host conversion."""
 
-    import jax
-    import jax.numpy as jnp
 
     if static.config.coll_type_id != 1:
         return jnp.zeros_like(f)
@@ -148,12 +145,12 @@ def collision_rhs_jax(f, collog, static: JaxStaticContext):
         )
 
     if collog is None:
-        moments = collision_moments_jax(f, static)
-        collog = coulomb_logarithm_jax(moments, static)
+        moments = collision_moments(f, static)
+        collog = coulomb_logarithm(moments, static)
     return jax.vmap(plane_body, in_axes=(0, 0))(f, collog)
 
 
-def field_inputs_jax(f, static: JaxStaticContext) -> JaxFieldInputs:
+def field_inputs(f, static: JaxStaticContext) -> JaxFieldInputs:
     """Compute Maxwell-equation input buffers for all planes."""
 
     co_qn, b_qn, b_amps_law, b_bpar = static.field_inputs_kernel(
@@ -168,7 +165,7 @@ def field_inputs_jax(f, static: JaxStaticContext) -> JaxFieldInputs:
     )
 
 
-def _field_inputs_kernel(f, arrays):
+def field_inputs_kernel(f, arrays):
     """Separable Maxwell-input reduction over velocity space.
 
     The velocity-space volume factor contains
@@ -178,7 +175,6 @@ def _field_inputs_kernel(f, arrays):
     applies the mesh/species factors.
     """
 
-    import jax.numpy as jnp
 
     jacobian = arrays["jacobian"]
     abs_b = arrays["abs_b"]
@@ -215,7 +211,7 @@ def _field_inputs_kernel(f, arrays):
     return co_qn, b_qn, b_amps_law, b_bpar
 
 
-def ohms_inputs_jax(f, df_pre_dynamic, static: JaxStaticContext, *, dfdvp=None):
+def ohms_inputs(f, df_pre_dynamic, static: JaxStaticContext, *, dfdvp=None):
     """Compute Ohm-law lambda and RHS buffers for all planes."""
 
     arrays = static.ohms_arrays
@@ -225,12 +221,11 @@ def ohms_inputs_jax(f, df_pre_dynamic, static: JaxStaticContext, *, dfdvp=None):
 
 
 def _get_ohms_inputs_from_f_kernel():
-    kernel = getattr(ohms_inputs_jax, "_from_f_kernel", None)
+    kernel = getattr(ohms_inputs, "_from_f_kernel", None)
     if kernel is None:
-        import jax
 
         kernel = jax.jit(_ohms_inputs_from_f_kernel)
-        ohms_inputs_jax._from_f_kernel = kernel
+        ohms_inputs._from_f_kernel = kernel
     return kernel
 
 
@@ -241,7 +236,6 @@ def _ohms_inputs_from_f_kernel(f, df_pre_dynamic, arrays):
 def _ohms_inputs_from_f_reduced_kernel(f, df_pre_dynamic, arrays):
     """Compute Ohm-law inputs without materializing the full ``df/dvp`` array."""
 
-    import jax.numpy as jnp
 
     lambda_prefactors = arrays["lambda_prefactors"]
     b_prefactors = arrays["b_prefactors"]
@@ -258,7 +252,7 @@ def _ohms_inputs_from_f_reduced_kernel(f, df_pre_dynamic, arrays):
     velocity_area_vp = velocity_moment_weights(quadrature, GYRO_VP_MOMENT_BASIS)[0]
     velocity_area_vp2 = velocity_area_vp * vp[:, None]
 
-    lambda_base = shifted_derivative_reduction_jax(
+    lambda_base = shifted_derivative_reduction(
         f,
         vp,
         lambda target_v, source: reduce_species_velocity(
@@ -267,7 +261,7 @@ def _ohms_inputs_from_f_reduced_kernel(f, df_pre_dynamic, arrays):
             velocity_area_vp[target_v, :],
         )
     )
-    lambda_curl = shifted_derivative_reduction_jax(
+    lambda_curl = shifted_derivative_reduction(
         f,
         vp,
         lambda target_v, source: reduce_species_velocity(
@@ -302,7 +296,7 @@ def _ohms_inputs_from_f_reduced_kernel(f, df_pre_dynamic, arrays):
     )
 
 
-def _ohms_inputs_kernel(df_pre_dynamic, dfdvp, arrays):
+def ohms_inputs_kernel(df_pre_dynamic, dfdvp, arrays):
     """JIT body for Ohm-law buffers.
 
     The PARALLAX weights contain ``bps = |B| + c_s * vp * curl(b)``.  Keeping
@@ -310,7 +304,6 @@ def _ohms_inputs_kernel(df_pre_dynamic, dfdvp, arrays):
     dense weight tensors on every RK4 stage.
     """
 
-    import jax.numpy as jnp
 
     lambda_prefactors = arrays["lambda_prefactors"]
     b_prefactors = arrays["b_prefactors"]
@@ -372,7 +365,6 @@ def _finish_ohms_inputs(
     is_compute,
     not_in_target,
 ):
-    import jax.numpy as jnp
 
     lambda_full = abs_b[None, :] * lambda_base + curl_normb_y[None, :] * lambda_curl
     b_full = abs_b[None, :] * b_base + curl_normb_y[None, :] * b_curl
@@ -386,10 +378,9 @@ def _finish_ohms_inputs(
     return lambda_full, b_full
 
 
-def dynamic_rhs_jax(f, e_parallel, static: JaxStaticContext, *, dfdvp=None):
+def dynamic_rhs(f, e_parallel, static: JaxStaticContext, *, dfdvp=None):
     """Compute explicit-induction Vlasov RHS for all planes."""
 
-    import jax.numpy as jnp
 
     arrays = static.field_input_arrays
     if dfdvp is None:
@@ -408,17 +399,15 @@ def dynamic_rhs_jax(f, e_parallel, static: JaxStaticContext, *, dfdvp=None):
 
 
 def _get_dynamic_rhs_from_f_kernel():
-    kernel = getattr(dynamic_rhs_jax, "_from_f_kernel", None)
+    kernel = getattr(dynamic_rhs, "_from_f_kernel", None)
     if kernel is None:
-        import jax
 
         kernel = jax.jit(_dynamic_rhs_from_f_kernel)
-        dynamic_rhs_jax._from_f_kernel = kernel
+        dynamic_rhs._from_f_kernel = kernel
     return kernel
 
 
 def _dynamic_rhs_from_f_kernel(f, e_parallel, arrays):
-    import jax.numpy as jnp
 
     charge = arrays["charge"]
     mass = arrays["mass"]
@@ -440,41 +429,39 @@ def _dynamic_rhs_from_f_kernel(f, e_parallel, arrays):
     return out
 
 
-def centered_vp_derivative_jax(f, vp):
+def centered_vp_derivative(f, vp):
     """Fourth-order centered derivative in parallel velocity with zero ghosts."""
 
     return _get_centered_vp_derivative_kernel()(f, vp)
 
 
 def _get_centered_vp_derivative_kernel():
-    kernel = getattr(centered_vp_derivative_jax, "_kernel", None)
+    kernel = getattr(centered_vp_derivative, "_kernel", None)
     if kernel is None:
-        import jax
 
         kernel = jax.jit(_centered_vp_derivative_kernel)
-        centered_vp_derivative_jax._kernel = kernel
+        centered_vp_derivative._kernel = kernel
     return kernel
 
 
 def _centered_vp_derivative_kernel(f, vp):
-    return centered_derivative_4th_jax(f, vp)
+    return centered_derivative_4th(f, vp)
 
 
-def centered_vp_terms_jax(f, static: JaxStaticContext):
+def centered_vp_terms(f, static: JaxStaticContext):
     """Fourth-order ``vp`` derivative and hyperdiffusion terms for all planes."""
 
     return _get_centered_vp_terms_kernel()(f, static.ohms_arrays["vp"], static.static_prefactors["prefac_hyp_vp"])
 
 
 def _get_centered_vp_terms_kernel():
-    kernel = getattr(centered_vp_terms_jax, "_kernel", None)
+    kernel = getattr(centered_vp_terms, "_kernel", None)
     if kernel is None:
-        import jax
 
         kernel = jax.jit(_centered_vp_terms_kernel)
-        centered_vp_terms_jax._kernel = kernel
+        centered_vp_terms._kernel = kernel
     return kernel
 
 
 def _centered_vp_terms_kernel(f, vp, prefac_hyp_vp):
-    return centered_derivative_4th_jax(f, vp), hyperdiffusion_4th_jax(f, prefac_hyp_vp)
+    return centered_derivative_4th(f, vp), hyperdiffusion_4th(f, prefac_hyp_vp)

@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
-from refactor.execution.jax.operators import collision_moments_jax, collision_rhs_jax, coulomb_logarithm_jax
+from refactor.execution.jax.operators import (
+    collision_moments as _backend_collision_moments,
+    collision_rhs as _backend_collision_rhs,
+    coulomb_logarithm,
+)
 from refactor.execution.jax.types import JaxStaticContext
 
 from ..moments import CollisionMoments, collision_moments_from_backend
@@ -21,7 +25,7 @@ def collision_moments(state: PlasmaState, system: SystemLike) -> CollisionMoment
     static = execution_static(system)
     if static.config.coll_type_id != 1:
         return None
-    return collision_moments_from_backend(collision_moments_jax(state.distribution.values, static))
+    return collision_moments_from_backend(_backend_collision_moments(state.distribution.values, static))
 
 
 def collision_rhs(
@@ -32,7 +36,7 @@ def collision_rhs(
 ):
     """Return the BGK collision RHS for the current kinetic state."""
 
-    return collision_rhs_jax(
+    return _backend_collision_rhs(
         state.distribution.values,
         collision_context,
         execution_static(system),
@@ -47,8 +51,8 @@ def collision_parameters(state: PlasmaState, system: SystemLike):
     static = execution_static(system)
     if static.config.coll_type_id != 1:
         return None
-    backend_moments = collision_moments_jax(state.distribution.values, static)
-    return coulomb_logarithm_jax(
+    backend_moments = _backend_collision_moments(state.distribution.values, static)
+    return coulomb_logarithm(
         backend_moments,
         static,
     )

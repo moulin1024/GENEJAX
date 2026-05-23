@@ -5,13 +5,13 @@ from __future__ import annotations
 from typing import Any
 
 from refactor.execution.jax.field_assembly import (
-    assemble_field_operator_hierarchy_jax,
-    assemble_field_operator_jax,
-    assemble_field_system_jax,
-    solve_assembled_jax_direct,
+    assemble_field_operator_hierarchy,
+    assemble_field_operator,
+    assemble_field_system,
+    solve_assembled_direct_arrays,
+    solve_field_operator_gmg,
 )
-from refactor.execution.jax.types import JaxStaticContext
-from refactor.numerics.gmg_linear_solves import solve_field_operator_jax_gmg
+from refactor.execution.jax.types import JaxSolveDiagnostics, JaxStaticContext
 
 from ..field_equations import (
     CsrFieldSystem,
@@ -31,7 +31,7 @@ def solve_linear_field_system(
     *,
     policy: FieldSolverPolicy | str | None = None,
     equation: str | None = None,
-) -> tuple[Any, dict[str, Any]]:
+) -> tuple[Any, JaxSolveDiagnostics]:
     """Solve one field equation through the requested numerical policy.
 
     The physics layer passes a solver-independent field-equation request.  This
@@ -59,7 +59,7 @@ def assemble_csr_field_system(
     """Lower one field-equation request to the fixed CSR representation."""
 
     static = execution_static(system)
-    data, rhs = assemble_field_system_jax(
+    data, rhs = assemble_field_system(
         field_equation.coefficient,
         field_equation.xi,
         field_equation.lambda_,
@@ -79,7 +79,7 @@ def assemble_matrix_free_field_system(
 
     static = execution_static(system)
     if with_hierarchy:
-        coeffs, rhs, diag, levels = assemble_field_operator_hierarchy_jax(
+        coeffs, rhs, diag, levels = assemble_field_operator_hierarchy(
             field_equation.coefficient,
             field_equation.xi,
             field_equation.lambda_,
@@ -87,7 +87,7 @@ def assemble_matrix_free_field_system(
             static,
         )
         return MatrixFreeFieldSystem(coeffs=coeffs, rhs=rhs, diag=diag, level_operators=levels)
-    coeffs, rhs, diag = assemble_field_operator_jax(
+    coeffs, rhs, diag = assemble_field_operator(
         field_equation.coefficient,
         field_equation.xi,
         field_equation.lambda_,
@@ -100,16 +100,11 @@ def assemble_matrix_free_field_system(
 def solve_csr_direct_field_system(
     field_equation: FieldEquationRequest,
     system: SystemLike,
-) -> tuple[Any, dict[str, Any]]:
+) -> tuple[Any, JaxSolveDiagnostics]:
     """Solve one field equation through the CSR direct sparse surrogate."""
 
     csr = assemble_csr_field_system(field_equation, system)
-    return solve_assembled_jax_direct(
-        csr.data,
-        csr.rhs,
-        execution_static(system),
-        equation=field_equation.equation,
-    )
+    return solve_assembled_direct_arrays(csr.data, csr.rhs, execution_static(system))
 
 
 def solve_matrix_free_gmg_field_system(
@@ -117,12 +112,12 @@ def solve_matrix_free_gmg_field_system(
     system: SystemLike,
     *,
     policy: FieldSolverPolicy,
-) -> tuple[Any, dict[str, Any]]:
+) -> tuple[Any, JaxSolveDiagnostics]:
     """Solve one field equation through the matrix-free GMG policy."""
 
     static = execution_static(system)
     matrix_free = assemble_matrix_free_field_system(field_equation, static, with_hierarchy=True)
-    solution, diagnostics = solve_field_operator_jax_gmg(
+    return solve_field_operator_gmg(
         matrix_free.coeffs,
         matrix_free.rhs,
         matrix_free.diag,
@@ -132,18 +127,6 @@ def solve_matrix_free_gmg_field_system(
         atol=policy.atol,
         maxiter=policy.maxiter,
     )
-    return solution, {
-        "solver": policy.kind,
-        "tol": policy.tol,
-        "atol": policy.atol,
-        "maxiter": policy.maxiter,
-        "residual_norm": diagnostics["max_residual_norm"],
-        "relative_residual": diagnostics["max_relative_residual"],
-        "matrix_n": int(static.field_solver_arrays["n_points"]),
-        "equation": field_equation.equation,
-        "unknown": field_equation.unknown,
-        "assembly": "matrix_free_jax",
-    }
 
 
 def solve_quasineutrality(
@@ -151,7 +134,7 @@ def solve_quasineutrality(
     system: SystemLike,
     *,
     policy: FieldSolverPolicy | str | None = None,
-) -> tuple[Any, dict[str, Any]]:
+) -> tuple[Any, JaxSolveDiagnostics]:
     """Solve the quasineutrality equation for phi."""
 
     return solve_linear_field_system(
@@ -167,7 +150,7 @@ def solve_ampere(
     system: SystemLike,
     *,
     policy: FieldSolverPolicy | str | None = None,
-) -> tuple[Any, dict[str, Any]]:
+) -> tuple[Any, JaxSolveDiagnostics]:
     """Solve the parallel Ampere equation for A_parallel."""
 
     return solve_linear_field_system(
@@ -183,7 +166,7 @@ def solve_ohms_law(
     system: SystemLike,
     *,
     policy: FieldSolverPolicy | str | None = None,
-) -> tuple[Any, dict[str, Any]]:
+) -> tuple[Any, JaxSolveDiagnostics]:
     """Solve the discrete Ohm-law equation for E_parallel."""
 
     return solve_linear_field_system(

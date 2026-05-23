@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import jax.numpy as jnp
+from jax.experimental.sparse.linalg import spsolve
+
 from .types import JaxSolveDiagnostics, JaxStaticContext
 from refactor.numerics.gmg_linear_solves import (
-    build_field_operator_hierarchy_jax,
-    solve_field_operator_jax_gmg as _solve_field_operator_jax_gmg_numerics,
+    build_field_operator_hierarchy,
+    solve_field_operator_gmg as _solve_via_numerics,
 )
 
 
-def assemble_field_system_jax(co, xi, lambda_, source, static: JaxStaticContext):
+def assemble_field_system(co, xi, lambda_, source, static: JaxStaticContext):
     """Assemble CSR data and RHS for one field equation in JAX.
 
     The CSR ``indptr``/``indices`` structure is fixed in
@@ -17,7 +20,6 @@ def assemble_field_system_jax(co, xi, lambda_, source, static: JaxStaticContext)
     and RHS, matching the host audit assembly path.
     """
 
-    import jax.numpy as jnp
 
     arrays = static.field_solver_arrays
     fes = arrays["fes"]
@@ -52,14 +54,13 @@ def assemble_field_system_jax(co, xi, lambda_, source, static: JaxStaticContext)
     return data, rhs
 
 
-def assemble_field_operator_jax(co, xi, lambda_, source, static: JaxStaticContext):
+def assemble_field_operator(co, xi, lambda_, source, static: JaxStaticContext):
     """Assemble matrix-free operator coefficients, RHS, and Jacobi diagonal.
 
     The returned ``coeffs`` are aligned with ``field_solver_arrays["fes"]``:
     left, right, down, up, center.  Boundary and ghost rows are identity rows.
     """
 
-    import jax.numpy as jnp
 
     arrays = static.field_solver_arrays
     fes = arrays["fes"]
@@ -91,28 +92,27 @@ def assemble_field_operator_jax(co, xi, lambda_, source, static: JaxStaticContex
     return coeffs, rhs, diag
 
 
-def assemble_field_operator_hierarchy_jax(co, xi, lambda_, source, static: JaxStaticContext):
+def assemble_field_operator_hierarchy(co, xi, lambda_, source, static: JaxStaticContext):
     """Assemble finest operator plus rediscretized matrix-free GMG levels."""
 
-    coeffs, rhs, diag = assemble_field_operator_jax(co, xi, lambda_, source, static)
-    return coeffs, rhs, diag, build_field_operator_hierarchy_jax(co, xi, lambda_, static)
+    coeffs, rhs, diag = assemble_field_operator(co, xi, lambda_, source, static)
+    return coeffs, rhs, diag, build_field_operator_hierarchy(co, xi, lambda_, static)
 
 
-def field_matvec_jax(data, x, static: JaxStaticContext):
+def field_matvec(data, x, static: JaxStaticContext):
     """Compute ``A @ x`` for the fixed CSR structure in JAX."""
 
-    import jax.numpy as jnp
 
     arrays = static.field_solver_arrays
     products = data * x[arrays["indices"]]
     return jnp.zeros((arrays["n_points"],), dtype=jnp.float64).at[arrays["row_ids"]].add(products)
 
 
-def solve_assembled_jax_direct(data, rhs, static: JaxStaticContext, *, equation: str):
+def solve_assembled_direct(data, rhs, static: JaxStaticContext, *, equation: str):
     """Solve one assembled CSR field system with JAX's sparse direct surrogate."""
 
     arrays = static.field_solver_arrays
-    solution, diagnostics = solve_assembled_jax_direct_arrays(data, rhs, static)
+    solution, diagnostics = solve_assembled_direct_arrays(data, rhs, static)
     return solution, {
         "solver": "jax.experimental.sparse.linalg.spsolve",
         "tol": 1.0e-12,
@@ -126,11 +126,9 @@ def solve_assembled_jax_direct(data, rhs, static: JaxStaticContext, *, equation:
     }
 
 
-def solve_assembled_jax_direct_arrays(data, rhs, static: JaxStaticContext):
+def solve_assembled_direct_arrays(data, rhs, static: JaxStaticContext):
     """Solve one assembled CSR system and return fixed-shape JAX diagnostics."""
 
-    import jax.numpy as jnp
-    from jax.experimental.sparse.linalg import spsolve
 
     arrays = static.field_solver_arrays
     solution = spsolve(
@@ -141,7 +139,7 @@ def solve_assembled_jax_direct_arrays(data, rhs, static: JaxStaticContext):
         tol=1.0e-12,
         reorder=1,
     )
-    residual = field_matvec_jax(data, solution, static) - rhs
+    residual = field_matvec(data, solution, static) - rhs
     residual_norm = jnp.linalg.norm(residual)
     rhs_norm = jnp.linalg.norm(rhs)
     return solution, JaxSolveDiagnostics(
@@ -150,7 +148,7 @@ def solve_assembled_jax_direct_arrays(data, rhs, static: JaxStaticContext):
     )
 
 
-def _solve_field_operator_jax_gmg(
+def solve_field_operator_gmg(
     coeffs,
     rhs,
     diag,
@@ -163,7 +161,7 @@ def _solve_field_operator_jax_gmg(
 ):
     """Solve a matrix-free field system with BiCGSTAB and GMG preconditioning."""
 
-    solution, diagnostics = _solve_field_operator_jax_gmg_numerics(
+    solution, diagnostics = _solve_via_numerics(
         coeffs,
         rhs,
         diag,

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import jax.numpy as jnp
+
 from refactor.numerics.velocity_space import (
     KINETIC_MOMENT_BASIS,
     PHI_SPECIES_MESH_VP_MU,
@@ -11,10 +13,9 @@ from refactor.numerics.velocity_space import (
 from .types import JaxMomentProducts, JaxStaticContext
 
 
-def moments_jax(f, static: JaxStaticContext) -> JaxMomentProducts:
+def moments(f, static: JaxStaticContext) -> JaxMomentProducts:
     """Compute canonical moments for ``f`` with shape ``(phi, species, mesh, vp, mu)``."""
 
-    import jax.numpy as jnp
 
     arrays = static.field_input_arrays
     vp = arrays["vp"]
@@ -36,7 +37,7 @@ def moments_jax(f, static: JaxStaticContext) -> JaxMomentProducts:
     )
 
 
-def charge_density_jax(f, static: JaxStaticContext):
+def charge_density(f, static: JaxStaticContext):
     """Compute only canonical charge density for ``f``."""
 
-    return moments_jax(f, static).charge_density
+    return moments(f, static).charge_density

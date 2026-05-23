@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import jax.numpy as jnp
+
 from refactor.execution.jax.types import JaxStaticContext
 
 from ..state import PlasmaState
@@ -37,8 +39,6 @@ def pre_inductive_gyrokinetic_rhs(
     )
     metrics = {}
     if collect_metrics:
-        import jax.numpy as jnp
-
         metrics = {
             "static_max_abs": jnp.max(jnp.abs(static_df)),
             "collision_max_abs": jnp.max(jnp.abs(collision_df)),

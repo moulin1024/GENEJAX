@@ -2,22 +2,24 @@
 
 from __future__ import annotations
 
+import jax.numpy as jnp
+
 from .field_assembly import (
-    assemble_field_operator_hierarchy_jax,
-    assemble_field_operator_jax,
-    assemble_field_system_jax,
+    assemble_field_operator_hierarchy,
+    assemble_field_operator,
+    assemble_field_system,
 )
 from .operators import (
-    collision_rhs_jax,
-    dynamic_rhs_jax,
-    field_inputs_jax,
-    ohms_inputs_jax,
-    static_rhs_jax,
+    collision_rhs,
+    dynamic_rhs,
+    field_inputs,
+    ohms_inputs,
+    static_rhs,
 )
 from .types import JaxState, JaxStaticContext
 
 
-def compute_pre_dynamic_rhs_jax(
+def compute_pre_dynamic_rhs(
     stage_state: JaxState,
     static: JaxStaticContext,
     collog,
@@ -28,7 +30,7 @@ def compute_pre_dynamic_rhs_jax(
 ):
     """Return static+collision RHS and component diagnostics."""
 
-    static_df = static_rhs_jax(
+    static_df = static_rhs(
         stage_state.f,
         stage_state.phi,
         stage_state.apar,
@@ -37,7 +39,7 @@ def compute_pre_dynamic_rhs_jax(
         dfdvp=dfdvp,
         hyp_vp=hyp_vp,
     )
-    collision_df = collision_rhs_jax(stage_state.f, collog, static)
+    collision_df = collision_rhs(stage_state.f, collog, static)
     metrics = {}
     if collect_metrics:
         metrics = {
@@ -47,7 +49,7 @@ def compute_pre_dynamic_rhs_jax(
     return static_df + collision_df, metrics
 
 
-def compute_ohm_buffers_jax(
+def compute_ohm_buffers(
     stage_state: JaxState,
     pre_dynamic_df,
     static: JaxStaticContext,
@@ -56,11 +58,11 @@ def compute_ohm_buffers_jax(
 ):
     """Return Ohm-law lambda/RHS buffers for the current stage."""
 
-    lambda_ohm, b_ohm = ohms_inputs_jax(stage_state.f, pre_dynamic_df, static, dfdvp=dfdvp)
+    lambda_ohm, b_ohm = ohms_inputs(stage_state.f, pre_dynamic_df, static, dfdvp=dfdvp)
     return lambda_ohm, b_ohm, dfdvp
 
 
-def finish_rhs_with_epar_jax(
+def finish_rhs_with_epar(
     stage_state: JaxState,
     pre_dynamic_df,
     e_parallel,
@@ -71,7 +73,7 @@ def finish_rhs_with_epar_jax(
 ):
     """Add dynamic induction RHS after Ohm-law solve."""
 
-    dynamic_df = dynamic_rhs_jax(stage_state.f, e_parallel, static, dfdvp=dfdvp)
+    dynamic_df = dynamic_rhs(stage_state.f, e_parallel, static, dfdvp=dfdvp)
     rhs = pre_dynamic_df + dynamic_df
     metrics = {}
     if collect_metrics:
@@ -82,19 +84,19 @@ def finish_rhs_with_epar_jax(
     return rhs, metrics
 
 
-def field_systems_for_stage_jax(field_inputs, static: JaxStaticContext, phi_index: int):
+def field_systems_for_stage(field_inputs, static: JaxStaticContext, phi_index: int):
     """Assemble quasineutrality and Ampere systems for one plane."""
 
-    qn_xi, qn_lambda = field_xi_lambda_jax(static, equation="quasineutrality")
-    amp_xi, amp_lambda = field_xi_lambda_jax(static, equation="ampere")
-    qn_data, qn_rhs = assemble_field_system_jax(
+    qn_xi, qn_lambda = field_xi_lambda(static, equation="quasineutrality")
+    amp_xi, amp_lambda = field_xi_lambda(static, equation="ampere")
+    qn_data, qn_rhs = assemble_field_system(
         field_inputs.co_qn[phi_index],
         qn_xi,
         qn_lambda,
         field_inputs.b_qn[phi_index],
         static,
     )
-    amp_data, amp_rhs = assemble_field_system_jax(
+    amp_data, amp_rhs = assemble_field_system(
         static.field_input_arrays["jacobian"],
         amp_xi,
         amp_lambda,
@@ -104,19 +106,19 @@ def field_systems_for_stage_jax(field_inputs, static: JaxStaticContext, phi_inde
     return qn_data, qn_rhs, amp_data, amp_rhs
 
 
-def field_operators_for_stage_jax(field_inputs, static: JaxStaticContext, phi_index: int):
+def field_operators_for_stage(field_inputs, static: JaxStaticContext, phi_index: int):
     """Assemble matrix-free quasineutrality and Ampere operators for one plane."""
 
-    qn_xi, qn_lambda = field_xi_lambda_jax(static, equation="quasineutrality")
-    amp_xi, amp_lambda = field_xi_lambda_jax(static, equation="ampere")
-    qn_coeffs, qn_rhs, qn_diag = assemble_field_operator_jax(
+    qn_xi, qn_lambda = field_xi_lambda(static, equation="quasineutrality")
+    amp_xi, amp_lambda = field_xi_lambda(static, equation="ampere")
+    qn_coeffs, qn_rhs, qn_diag = assemble_field_operator(
         field_inputs.co_qn[phi_index],
         qn_xi,
         qn_lambda,
         field_inputs.b_qn[phi_index],
         static,
     )
-    amp_coeffs, amp_rhs, amp_diag = assemble_field_operator_jax(
+    amp_coeffs, amp_rhs, amp_diag = assemble_field_operator(
         static.field_input_arrays["jacobian"],
         amp_xi,
         amp_lambda,
@@ -126,19 +128,19 @@ def field_operators_for_stage_jax(field_inputs, static: JaxStaticContext, phi_in
     return qn_coeffs, qn_rhs, qn_diag, amp_coeffs, amp_rhs, amp_diag
 
 
-def field_operator_hierarchies_for_stage_jax(field_inputs, static: JaxStaticContext, phi_index: int):
+def field_operator_hierarchies_for_stage(field_inputs, static: JaxStaticContext, phi_index: int):
     """Assemble matrix-free field operators and rediscretized GMG hierarchy levels."""
 
-    qn_xi, qn_lambda = field_xi_lambda_jax(static, equation="quasineutrality")
-    amp_xi, amp_lambda = field_xi_lambda_jax(static, equation="ampere")
-    qn_coeffs, qn_rhs, qn_diag, qn_levels = assemble_field_operator_hierarchy_jax(
+    qn_xi, qn_lambda = field_xi_lambda(static, equation="quasineutrality")
+    amp_xi, amp_lambda = field_xi_lambda(static, equation="ampere")
+    qn_coeffs, qn_rhs, qn_diag, qn_levels = assemble_field_operator_hierarchy(
         field_inputs.co_qn[phi_index],
         qn_xi,
         qn_lambda,
         field_inputs.b_qn[phi_index],
         static,
     )
-    amp_coeffs, amp_rhs, amp_diag, amp_levels = assemble_field_operator_hierarchy_jax(
+    amp_coeffs, amp_rhs, amp_diag, amp_levels = assemble_field_operator_hierarchy(
         static.field_input_arrays["jacobian"],
         amp_xi,
         amp_lambda,
@@ -148,44 +150,43 @@ def field_operator_hierarchies_for_stage_jax(field_inputs, static: JaxStaticCont
     return qn_coeffs, qn_rhs, qn_diag, qn_levels, amp_coeffs, amp_rhs, amp_diag, amp_levels
 
 
-def ohm_system_for_stage_jax(lambda_ohm, b_ohm, static: JaxStaticContext, phi_index: int):
+def ohm_system_for_stage(lambda_ohm, b_ohm, static: JaxStaticContext, phi_index: int):
     """Assemble one Ohm-law system for one plane."""
 
-    return assemble_field_system_jax(
+    return assemble_field_system(
         static.field_input_arrays["jacobian"],
-        ohms_xi_jax(static),
+        ohms_xi(static),
         lambda_ohm[phi_index][static.field_solver_arrays["inner0"]],
         b_ohm[phi_index],
         static,
     )
 
 
-def ohm_operator_for_stage_jax(lambda_ohm, b_ohm, static: JaxStaticContext, phi_index: int):
+def ohm_operator_for_stage(lambda_ohm, b_ohm, static: JaxStaticContext, phi_index: int):
     """Assemble one matrix-free Ohm-law operator for one plane."""
 
-    return assemble_field_operator_jax(
+    return assemble_field_operator(
         static.field_input_arrays["jacobian"],
-        ohms_xi_jax(static),
+        ohms_xi(static),
         lambda_ohm[phi_index][static.field_solver_arrays["inner0"]],
         b_ohm[phi_index],
         static,
     )
 
 
-def ohm_operator_hierarchy_for_stage_jax(lambda_ohm, b_ohm, static: JaxStaticContext, phi_index: int):
+def ohm_operator_hierarchy_for_stage(lambda_ohm, b_ohm, static: JaxStaticContext, phi_index: int):
     """Assemble one Ohm-law matrix-free operator with rediscretized GMG hierarchy."""
 
-    return assemble_field_operator_hierarchy_jax(
+    return assemble_field_operator_hierarchy(
         static.field_input_arrays["jacobian"],
-        ohms_xi_jax(static),
+        ohms_xi(static),
         lambda_ohm[phi_index][static.field_solver_arrays["inner0"]],
         b_ohm[phi_index],
         static,
     )
 
 
-def field_xi_lambda_jax(static: JaxStaticContext, *, equation: str):
-    import jax.numpy as jnp
+def field_xi_lambda(static: JaxStaticContext, *, equation: str):
 
     inner0 = static.field_solver_arrays["inner0"]
     jacobian_inner = static.field_input_arrays["jacobian"][inner0]
@@ -202,8 +203,7 @@ def field_xi_lambda_jax(static: JaxStaticContext, *, equation: str):
     return xi, lambda_
 
 
-def ohms_xi_jax(static: JaxStaticContext):
-    import jax.numpy as jnp
+def ohms_xi(static: JaxStaticContext):
 
     inner0 = static.field_solver_arrays["inner0"]
     jacobian_inner = static.field_input_arrays["jacobian"][inner0]
@@ -217,6 +217,5 @@ def ohms_xi_jax(static: JaxStaticContext):
 
 
 def _max_abs(value):
-    import jax.numpy as jnp
 
     return jnp.max(jnp.abs(value))

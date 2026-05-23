@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any, NamedTuple
 
+import jax.numpy as jnp
+
 
 PLANE_SPECIES_MESH_VP_MU = "species_mesh_vp_mu"
 PHI_SPECIES_MESH_VP_MU = "phi_species_mesh_vp_mu"
@@ -86,7 +88,6 @@ def make_velocity_quadrature(vp, mu, vp_weights, mu_weights) -> VelocityQuadratu
 def velocity_moment_weights(quadrature: VelocityQuadrature, basis: MomentBasis):
     """Return ``(moment, vp, mu)`` quadrature weights for ``basis``."""
 
-    import jax.numpy as jnp
 
     if len(basis.vp_powers) != len(basis.mu_powers):
         raise ValueError("vp and mu basis powers must have the same length")
@@ -119,7 +120,6 @@ def velocity_moments(
     - ``phi_species_mesh_vp_mu`` -> output ``(phi, species, mesh, moment)``
     """
 
-    import jax.numpy as jnp
 
     weights = velocity_moment_weights(quadrature, basis)
     if layout == PLANE_SPECIES_MESH_VP_MU:
@@ -132,7 +132,6 @@ def velocity_moments(
 def reduce_species_velocity(values, species_weights, velocity_weights, *, species_factor=None):
     """Reduce ``values`` over species and velocity to ``(phi, mesh)``."""
 
-    import jax.numpy as jnp
 
     if species_factor is None:
         return jnp.einsum(

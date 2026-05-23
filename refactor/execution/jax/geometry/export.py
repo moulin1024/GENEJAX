@@ -12,10 +12,10 @@ from netCDF4 import Dataset
 from refactor.geometry.audit import read_int_order_from_params, read_normalization_from_params
 from refactor.geometry.mesh_products import MAP_SPECS, EquilibriumMeshProducts, read_equilibrium_reference_for_mesh
 
-from .mesh_products import build_equilibrium_mesh_products_jax
+from .mesh_products import build_equilibrium_mesh_products
 
 
-def generate_mesh_nc_jax(
+def generate_mesh_nc(
     *,
     template_mesh_path: Path,
     output_mesh_path: Path,
@@ -77,7 +77,7 @@ def generate_mesh_nc_jax(
         selected = tuple(range(n_phi)) if phi_indices is None else tuple(int(i) for i in phi_indices)
         products_by_phi: dict[int, EquilibriumMeshProducts] = {}
         for phi_index in selected:
-            products_by_phi[phi_index] = build_equilibrium_mesh_products_jax(
+            products_by_phi[phi_index] = build_equilibrium_mesh_products(
                 mesh=mesh,
                 reference=reference,
                 phi_index=phi_index,

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
+import jax
+import jax.numpy as jnp
 import numpy as np
 
 from refactor.numerics.velocity_space import (
@@ -13,8 +15,7 @@ from refactor.numerics.velocity_space import (
     velocity_moments,
 )
 
-def _jax_collision_cache(context: StaticContext, jnp: Any) -> dict[str, object]:
-    import jax
+def collision_cache(context: StaticContext, jnp: Any) -> dict[str, object]:
 
     cache = context.metadata.setdefault("_bgk_collision_jax_cache", {})
     if cache:
@@ -82,7 +83,6 @@ def _jax_collision_cache(context: StaticContext, jnp: Any) -> dict[str, object]:
 
 
 def _jax_bgk_collision_kernel(f_stack, collog_values, arrays, params):
-    import jax.numpy as jnp
 
     moments = _jax_collision_moments(f_stack, arrays, params)
     collog = (
@@ -175,7 +175,6 @@ def _jax_bgk_collision_kernel(f_stack, collog_values, arrays, params):
 
 
 def _jax_collision_moments(f_stack, arrays, params):
-    import jax.numpy as jnp
 
     mass = arrays["mass"]
     charge = arrays["charge"]
@@ -217,7 +216,6 @@ def _jax_collision_moments(f_stack, arrays, params):
 
 
 def _jax_coulomb_logarithm(moments, params):
-    import jax.numpy as jnp
 
     electron_index = params["electron_index"]
     dens = moments[:, 0, electron_index]

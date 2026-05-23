@@ -10,7 +10,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from refactor.geometry.parallax_bspline import ParallaxBSpline2D, _dbvalu_jax
+from refactor.geometry.parallax_bspline import ParallaxBSpline2D, dbvalu
 from refactor.geometry.parallax_geometry import NumericalEquilibriumReference, TWO_PI
 
 
@@ -127,21 +127,21 @@ def equilibrium_to_jax(reference: NumericalEquilibriumReference) -> JaxNumerical
     )
 
 
-def evaluate_components_jax(eq: JaxNumericalEquilibrium, r, z) -> dict[str, Any]:
+def evaluate_components(eq: JaxNumericalEquilibrium, r, z) -> dict[str, Any]:
     """Evaluate B-field components with PARALLAX normalization."""
 
     r = jnp.asarray(r, dtype=jnp.float64)
     z = jnp.asarray(z, dtype=jnp.float64)
-    psi = _spline_eval_jax(eq, r, z, dx=0, dy=0)
-    psi_r = _spline_eval_jax(eq, r, z, dx=1, dy=0)
-    psi_z = _spline_eval_jax(eq, r, z, dx=0, dy=1)
+    psi = _spline_eval(eq, r, z, dx=0, dy=0)
+    psi_r = _spline_eval(eq, r, z, dx=1, dy=0)
+    psi_z = _spline_eval(eq, r, z, dx=0, dy=1)
 
     denom = TWO_PI * r * eq.r0 * eq.r0 * eq.axis_btor
     edge_dist = jnp.minimum(
         jnp.minimum(r - eq.spline_r_min, eq.spline_r_max - r),
         jnp.minimum(z - eq.spline_z_min, eq.spline_z_max - z),
     )
-    edge_factor = 1.0 - _parallax_step_hermite_jax(edge_dist / 20.0)
+    edge_factor = 1.0 - _parallax_step_hermite(edge_dist / 20.0)
     b_r = -eq.poloidal_field_factor * psi_z / denom * edge_factor
     b_z = eq.poloidal_field_factor * psi_r / denom * edge_factor
     b_tor = 1.0 / r
@@ -149,10 +149,10 @@ def evaluate_components_jax(eq: JaxNumericalEquilibrium, r, z) -> dict[str, Any]
     return {"psi_raw": psi, "b_r": b_r, "b_z": b_z, "b_tor": b_tor, "absB": abs_b}
 
 
-def evaluate_fields_jax(eq: JaxNumericalEquilibrium, r, z) -> dict[str, Any]:
+def evaluate_fields(eq: JaxNumericalEquilibrium, r, z) -> dict[str, Any]:
     """Evaluate magnetic fields sampled on a mesh plane."""
 
-    components = evaluate_components_jax(eq, r, z)
+    components = evaluate_components(eq, r, z)
     psi = components["psi_raw"]
     b_r = components["b_r"]
     b_z = components["b_z"]
@@ -174,7 +174,7 @@ def evaluate_fields_jax(eq: JaxNumericalEquilibrium, r, z) -> dict[str, Any]:
 
 
 @partial(jax.jit, static_argnames=("substeps",))
-def rk4_trace_jax(eq: JaxNumericalEquilibrium, r0, z0, dphi, substeps: int):
+def rk4_trace(eq: JaxNumericalEquilibrium, r0, z0, dphi, substeps: int):
     """Fixed-step field-line RK4 tracing over a batch of R/Z points."""
 
     r = jnp.asarray(r0, dtype=jnp.float64)
@@ -183,7 +183,7 @@ def rk4_trace_jax(eq: JaxNumericalEquilibrium, r0, z0, dphi, substeps: int):
     length = jnp.zeros_like(r)
 
     def rhs(r_eval, z_eval):
-        fields = evaluate_components_jax(eq, r_eval, z_eval)
+        fields = evaluate_components(eq, r_eval, z_eval)
         b_r = fields["b_r"]
         b_z = fields["b_z"]
         b_tor = fields["b_tor"]
@@ -208,7 +208,7 @@ def rk4_trace_jax(eq: JaxNumericalEquilibrium, r0, z0, dphi, substeps: int):
     return {"r": r_out, "z": z_out, "phi": jnp.full_like(r_out, dphi), "arclength": jnp.abs(s_out)}
 
 
-def evaluate_derived_geometry_jax(eq: JaxNumericalEquilibrium, r, z) -> dict[str, Any]:
+def evaluate_derived_geometry(eq: JaxNumericalEquilibrium, r, z) -> dict[str, Any]:
     """Evaluate derived geometric factors, including y-derivatives by tracing."""
 
     h = jnp.asarray(1.0e-5, dtype=jnp.float64)
@@ -216,33 +216,33 @@ def evaluate_derived_geometry_jax(eq: JaxNumericalEquilibrium, r, z) -> dict[str
     r = jnp.asarray(r, dtype=jnp.float64)
     z = jnp.asarray(z, dtype=jnp.float64)
 
-    normb_r, normb_tor, normb_z = _norm_b_cartesian_jax(eq, r, jnp.zeros_like(r), z)
+    normb_r, normb_tor, normb_z = _norm_b_cartesian(eq, r, jnp.zeros_like(r), z)
     g = jnp.abs(normb_tor)
 
-    _, _, b_plus = _norm_b_cartesian_jax(eq, r + h, jnp.zeros_like(r), z)
-    _, _, b_minus = _norm_b_cartesian_jax(eq, r - h, jnp.zeros_like(r), z)
+    _, _, b_plus = _norm_b_cartesian(eq, r + h, jnp.zeros_like(r), z)
+    _, _, b_minus = _norm_b_cartesian(eq, r - h, jnp.zeros_like(r), z)
     dgyzdx = (b_plus - b_minus) / (2.0 * h)
 
-    b_plus, _, _ = _norm_b_cartesian_jax(eq, r, jnp.zeros_like(r), z + h)
-    b_minus, _, _ = _norm_b_cartesian_jax(eq, r, jnp.zeros_like(r), z - h)
+    b_plus, _, _ = _norm_b_cartesian(eq, r, jnp.zeros_like(r), z + h)
+    b_minus, _, _ = _norm_b_cartesian(eq, r, jnp.zeros_like(r), z - h)
     dgyxdz = (b_plus - b_minus) / (2.0 * h)
 
-    dabs_bdx = (evaluate_components_jax(eq, r + h, z)["absB"] - evaluate_components_jax(eq, r - h, z)["absB"]) / (2.0 * h)
-    dabs_bdz = (evaluate_components_jax(eq, r, z + h)["absB"] - evaluate_components_jax(eq, r, z - h)["absB"]) / (2.0 * h)
+    dabs_bdx = (evaluate_components(eq, r + h, z)["absB"] - evaluate_components(eq, r - h, z)["absB"]) / (2.0 * h)
+    dabs_bdz = (evaluate_components(eq, r, z + h)["absB"] - evaluate_components(eq, r, z - h)["absB"]) / (2.0 * h)
 
-    plus = rk4_trace_jax(eq, r, z, delta_phi, 1)
-    minus = rk4_trace_jax(eq, r, z, -delta_phi, 1)
+    plus = rk4_trace(eq, r, z, delta_phi, 1)
+    minus = rk4_trace(eq, r, z, -delta_phi, 1)
     xc_plus = plus["r"] * jnp.cos(delta_phi)
     yc_plus = plus["r"] * jnp.sin(delta_phi)
     xc_minus = minus["r"] * jnp.cos(-delta_phi)
     yc_minus = minus["r"] * jnp.sin(-delta_phi)
     denom = plus["arclength"] + minus["arclength"]
 
-    b_plus_x, _, b_plus_z = _norm_b_cartesian_jax(eq, xc_plus, yc_plus, plus["z"])
-    b_minus_x, _, b_minus_z = _norm_b_cartesian_jax(eq, xc_minus, yc_minus, minus["z"])
+    b_plus_x, _, b_plus_z = _norm_b_cartesian(eq, xc_plus, yc_plus, plus["z"])
+    b_minus_x, _, b_minus_z = _norm_b_cartesian(eq, xc_minus, yc_minus, minus["z"])
     dgyzdy = (b_plus_z - b_minus_z) / denom
     dgyxdy = (b_plus_x - b_minus_x) / denom
-    dabs_bdy = (evaluate_components_jax(eq, plus["r"], plus["z"])["absB"] - evaluate_components_jax(eq, minus["r"], minus["z"])["absB"]) / denom
+    dabs_bdy = (evaluate_components(eq, plus["r"], plus["z"])["absB"] - evaluate_components(eq, minus["r"], minus["z"])["absB"]) / denom
 
     return {
         "inv_g": 1.0 / g,
@@ -257,7 +257,7 @@ def evaluate_derived_geometry_jax(eq: JaxNumericalEquilibrium, r, z) -> dict[str
     }
 
 
-def _spline_eval_jax(eq: JaxNumericalEquilibrium, x, y, *, dx: int, dy: int):
+def _spline_eval(eq: JaxNumericalEquilibrium, x, y, *, dx: int, dy: int):
     x_b, y_b = jnp.broadcast_arrays(x, y)
     flat_x = jnp.ravel(x_b)
     flat_y = jnp.ravel(y_b)
@@ -271,19 +271,19 @@ def _spline_eval_jax(eq: JaxNumericalEquilibrium, x, y, *, dx: int, dy: int):
         def col_body(offset):
             col = first_col + offset
             coeff_col = eq.bcoef[:, col]
-            return _dbvalu_jax(eq.tx, coeff_col, eq.order_x, dx, xp)
+            return dbvalu(eq.tx, coeff_col, eq.order_x, dx, xp)
 
         wx = jnp.stack([col_body(i) for i in range(eq.order_y)])
         local_ty = jax.lax.dynamic_slice(eq.ty, (first_col,), (2 * eq.order_y,))
-        return _dbvalu_jax(local_ty, wx, eq.order_y, dy, yp)
+        return dbvalu(local_ty, wx, eq.order_y, dy, yp)
 
     values = jax.vmap(point_eval)(flat_x, flat_y)
     return jnp.reshape(values, x_b.shape)
 
 
-def _norm_b_cartesian_jax(eq: JaxNumericalEquilibrium, xc, yc, zc):
+def _norm_b_cartesian(eq: JaxNumericalEquilibrium, xc, yc, zc):
     r = jnp.sqrt(xc * xc + yc * yc)
-    fields = evaluate_components_jax(eq, r, zc)
+    fields = evaluate_components(eq, r, zc)
     abs_b = fields["absB"]
     bxc = (xc * fields["b_r"] - yc * fields["b_tor"]) / (r * abs_b)
     byc = (yc * fields["b_r"] + xc * fields["b_tor"]) / (r * abs_b)
@@ -291,7 +291,7 @@ def _norm_b_cartesian_jax(eq: JaxNumericalEquilibrium, xc, yc, zc):
     return bxc, byc, bzc
 
 
-def _parallax_step_hermite_jax(xn):
+def _parallax_step_hermite(xn):
     return jnp.where(
         xn <= 0.0,
         0.0,

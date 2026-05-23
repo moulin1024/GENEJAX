@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import jax.numpy as jnp
+
 CENTERED_4TH_OFFSETS = (
     (2, -1.0 / 12.0),
     (1, 2.0 / 3.0),
@@ -24,10 +26,9 @@ def vp_shift_slices(offset: int) -> tuple[slice, slice]:
     raise ValueError(f"unsupported vp offset {offset}")
 
 
-def vp_neighbor_arrays_jax(f):
+def vp_neighbor_arrays(f):
     """Return zero-extended ``vp`` neighbors ``left2, left1, right1, right2``."""
 
-    import jax.numpy as jnp
 
     zero1 = jnp.zeros_like(f[:, :, :, :1, :])
     zero2 = jnp.zeros_like(f[:, :, :, :2, :])
@@ -38,21 +39,21 @@ def vp_neighbor_arrays_jax(f):
     return left2, left1, right1, right2
 
 
-def centered_derivative_4th_jax(f, vp):
+def centered_derivative_4th(f, vp):
     """Fourth-order centered derivative in parallel velocity with zero ghosts."""
 
-    left2, left1, right1, right2 = vp_neighbor_arrays_jax(f)
+    left2, left1, right1, right2 = vp_neighbor_arrays(f)
     return (-right2 / 12.0 + 2.0 * right1 / 3.0 - 2.0 * left1 / 3.0 + left2 / 12.0) / (vp[1] - vp[0])
 
 
-def hyperdiffusion_4th_jax(f, prefac_hyp_vp):
+def hyperdiffusion_4th(f, prefac_hyp_vp):
     """Fourth-order ``vp`` hyperdiffusion term with zero ghost values."""
 
-    left2, left1, right1, right2 = vp_neighbor_arrays_jax(f)
+    left2, left1, right1, right2 = vp_neighbor_arrays(f)
     return -prefac_hyp_vp * (left2 - 4.0 * left1 + 6.0 * f - 4.0 * right1 + right2)
 
 
-def shifted_derivative_reduction_jax(values, vp, reducer):
+def shifted_derivative_reduction(values, vp, reducer):
     """Apply a centered derivative stencil while reducing each shifted source.
 
     ``reducer(target_slice, source_values)`` must return an array that can be

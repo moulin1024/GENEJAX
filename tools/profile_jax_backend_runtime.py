@@ -17,33 +17,33 @@ if str(ROOT) not in sys.path:
 
 from refactor.runtime.context import build_static_context_from_ref
 from refactor.runtime.adapters.jax_execution import build_jax_static_context, initialize_jax_state
-from refactor.execution.jax.integrator import make_solver_state, rk4_step_jax, run_production_jax
+from refactor.execution.jax.integrator import make_solver_state, rk4_step, run_production
 from refactor.execution.jax.field_assembly import (
     _solve_field_operator_jax_gmg,
-    solve_assembled_jax_direct_arrays,
+    solve_assembled_direct_arrays,
 )
 from refactor.execution.jax.operators import (
-    collision_moments_jax,
-    collision_rhs_jax,
-    coulomb_logarithm_jax,
-    dynamic_rhs_jax,
-    field_inputs_jax,
-    ohms_inputs_jax,
-    static_rhs_jax,
+    collision_moments,
+    collision_rhs,
+    coulomb_logarithm,
+    dynamic_rhs,
+    field_inputs,
+    ohms_inputs,
+    static_rhs,
 )
 from refactor.execution.jax.stage import (
-    field_operator_hierarchies_for_stage_jax,
-    field_systems_for_stage_jax,
-    ohm_operator_hierarchy_for_stage_jax,
-    ohm_system_for_stage_jax,
+    field_operator_hierarchies_for_stage,
+    field_systems_for_stage,
+    ohm_operator_hierarchy_for_stage,
+    ohm_system_for_stage,
 )
 from refactor.execution.jax.static_operator import (
-    _jax_arakawa,
-    _jax_prepare_field_terms,
-    _jax_vp_terms_all,
-    _jax_xz_distribution_stencils,
-    _jax_xz_distribution_stencils_and_arakawa,
-    _jax_y_first_hyper,
+    arakawa,
+    prepare_field_terms,
+    vp_terms_all,
+    xz_distribution_stencils,
+    xz_distribution_stencils_and_arakawa,
+    y_first_hyper,
 )
 
 
@@ -119,7 +119,7 @@ def _precompile_production_step(state, static, solver_state, *, n_steps: int, ru
     }
 
     def run(state_arg):
-        return run_production_jax(state_arg, static, solver_state=solver_state, n_steps=int(n_steps))
+        return run_production(state_arg, static, solver_state=solver_state, n_steps=int(n_steps))
 
     print(f"[precompile] building jitted production runner for n_steps={int(n_steps)}", flush=True)
     jitted = jax.jit(run, donate_argnums=(0,))
@@ -175,7 +175,7 @@ def _profile_static_subsystem(state, static, host_context, *, sample_planes: int
     with_buffer_diffusion = bool(np.any(np.asarray(arrays["prefac_buffer"])))
 
     def one_field_terms(phi_plane, apar_plane, bpar_plane):
-        return _jax_prepare_field_terms(
+        return prepare_field_terms(
             phi_plane,
             apar_plane,
             bpar_plane,
@@ -190,7 +190,7 @@ def _profile_static_subsystem(state, static, host_context, *, sample_planes: int
     def y_one_species(f_species):
         n_mesh, n_vp, n_mu = f_species.shape
         flat = jnp.reshape(f_species, (n_mesh, n_vp * n_mu))
-        return _jax_y_first_hyper(
+        return y_first_hyper(
             flat,
             arrays["maps"],
             arrays["y_prefac"],
@@ -200,7 +200,7 @@ def _profile_static_subsystem(state, static, host_context, *, sample_planes: int
     y_kernel = jax.jit(jax.vmap(jax.vmap(y_one_species, in_axes=0), in_axes=0))
 
     def vp_one_species(f_species):
-        return _jax_vp_terms_all(
+        return vp_terms_all(
             f_species,
             prefactors["prefac_cd_vp"],
             prefactors["prefac_hyp_vp"],
@@ -210,7 +210,7 @@ def _profile_static_subsystem(state, static, host_context, *, sample_planes: int
     vp_kernel = jax.jit(jax.vmap(jax.vmap(vp_one_species, in_axes=0), in_axes=0))
 
     def xz_one_mu(f_mu):
-        return _jax_xz_distribution_stencils(
+        return xz_distribution_stencils(
             f_mu,
             arrays["neighbor"],
             prefactors["prefac_cd_xz"],
@@ -247,7 +247,7 @@ def _profile_static_subsystem(state, static, host_context, *, sample_planes: int
             )
             if with_bpar:
                 zeta_base = zeta_base + prefac_bpar * mu_value * bpar_plane[:, None]
-            return _jax_arakawa(zeta_base, f_species[:, :, m_index], arrays["neighbor"])
+            return arakawa(zeta_base, f_species[:, :, m_index], arrays["neighbor"])
 
         return jax.vmap(mu_body)(jnp.arange(f_species.shape[2]))
 
@@ -284,7 +284,7 @@ def _profile_static_subsystem(state, static, host_context, *, sample_planes: int
             )
             if with_bpar:
                 zeta_base = zeta_base + prefac_bpar * mu_value * bpar_plane[:, None]
-            return _jax_xz_distribution_stencils_and_arakawa(
+            return xz_distribution_stencils_and_arakawa(
                 zeta_base,
                 f_species[:, :, m_index],
                 arrays["neighbor"],
@@ -326,7 +326,7 @@ def _profile_static_subsystem(state, static, host_context, *, sample_planes: int
 
     # Compile once before timed repeats.
     for value in (
-        static_rhs_jax(f, phi, apar, bpar, static),
+        static_rhs(f, phi, apar, bpar, static),
         field_terms_kernel(phi_sample, apar_sample, bpar_sample),
         y_kernel(f_sample),
         vp_kernel(f_sample),
@@ -337,7 +337,7 @@ def _profile_static_subsystem(state, static, host_context, *, sample_planes: int
         _block(value)
 
     report["full_static_rhs_jax"] = _time_call(
-        lambda: static_rhs_jax(f, phi, apar, bpar, static),
+        lambda: static_rhs(f, phi, apar, bpar, static),
         repeats=repeats,
     )
     for label, fn in (
@@ -389,8 +389,8 @@ def _profile_full_step_once(state, static, solver_state, *, collect: bool) -> tu
 
     setup_report: dict[str, Any] = {}
     if static.config.coll_type_id == 1:
-        moments = _profile_timed("collision_moments_for_collog_s", lambda: collision_moments_jax(initial.f, static), setup_report)
-        collog = _profile_timed("coulomb_logarithm_s", lambda: coulomb_logarithm_jax(moments, static), setup_report)
+        moments = _profile_timed("collision_moments_for_collog_s", lambda: collision_moments(initial.f, static), setup_report)
+        collog = _profile_timed("coulomb_logarithm_s", lambda: coulomb_logarithm(moments, static), setup_report)
     report["pre_step"] = setup_report
 
     stages = []
@@ -419,7 +419,7 @@ def _profile_full_step_once(state, static, solver_state, *, collect: bool) -> tu
                 stage_report,
             )
 
-        field_inputs = _profile_timed("field_inputs_s", lambda: field_inputs_jax(stage_state.f, static), stage_report)
+        field_inputs = _profile_timed("field_inputs_s", lambda: field_inputs(stage_state.f, static), stage_report)
         phi, apar, bpar, field_report = _profile_field_solve(stage_state, static, field_inputs, solver_state)
         stage_report["field_solve"] = field_report
         if stage_index != 1:
@@ -431,25 +431,25 @@ def _profile_full_step_once(state, static, solver_state, *, collect: bool) -> tu
 
         static_df = _profile_timed(
             "static_rhs_s",
-            lambda: static_rhs_jax(stage_state.f, stage_state.phi, stage_state.apar, stage_state.bpar, static),
+            lambda: static_rhs(stage_state.f, stage_state.phi, stage_state.apar, stage_state.bpar, static),
             stage_report,
         )
         collision_df = _profile_timed(
             "collision_rhs_s",
-            lambda: collision_rhs_jax(stage_state.f, collog, static),
+            lambda: collision_rhs(stage_state.f, collog, static),
             stage_report,
         )
         pre_dynamic_df = _profile_timed("pre_dynamic_add_s", lambda: static_df + collision_df, stage_report)
         lambda_ohm, b_ohm = _profile_timed(
             "ohms_inputs_s",
-            lambda: ohms_inputs_jax(stage_state.f, pre_dynamic_df, static),
+            lambda: ohms_inputs(stage_state.f, pre_dynamic_df, static),
             stage_report,
         )
         e_parallel, ohm_report = _profile_ohm_solve(static, lambda_ohm, b_ohm, solver_state)
         stage_report["ohms_solve"] = ohm_report
         dynamic_df = _profile_timed(
             "dynamic_rhs_s",
-            lambda: dynamic_rhs_jax(stage_state.f, e_parallel, static),
+            lambda: dynamic_rhs(stage_state.f, e_parallel, static),
             stage_report,
         )
         rhs = _profile_timed("rhs_add_s", lambda: pre_dynamic_df + dynamic_df, stage_report)
@@ -474,7 +474,7 @@ def _profile_full_step_once(state, static, solver_state, *, collect: bool) -> tu
         lambda: accumulated._replace(time=initial.time + dt, step_index=initial.step_index + 1),
         report,
     )
-    final_inputs = _profile_timed("final_field_inputs_s", lambda: field_inputs_jax(finished_input.f, static), report)
+    final_inputs = _profile_timed("final_field_inputs_s", lambda: field_inputs(finished_input.f, static), report)
     final_phi, final_apar, final_bpar, final_report = _profile_field_solve(
         finished_input,
         static,
@@ -517,7 +517,7 @@ def _profile_field_solve(state, static, field_inputs, solver_state) -> tuple[Any
     if _profile_uses_matrix_free_solver(solver_state.field_solver, static):
         def assemble_plane_iterative(phi_index):
             qn_coeffs, qn_rhs, qn_diag, qn_levels, amp_coeffs, amp_rhs, amp_diag, amp_levels = (
-                field_operator_hierarchies_for_stage_jax(field_inputs, static, phi_index)
+                field_operator_hierarchies_for_stage(field_inputs, static, phi_index)
             )
             if static.config.with_bpar:
                 bpar = field_inputs.b_bpar[phi_index]
@@ -563,7 +563,7 @@ def _profile_field_solve(state, static, field_inputs, solver_state) -> tuple[Any
         return phi_planes, apar_planes, bpar_planes, report
 
     def assemble_plane(phi_index):
-        qn_data, qn_rhs, amp_data, amp_rhs = field_systems_for_stage_jax(field_inputs, static, phi_index)
+        qn_data, qn_rhs, amp_data, amp_rhs = field_systems_for_stage(field_inputs, static, phi_index)
         if static.config.with_bpar:
             bpar = field_inputs.b_bpar[phi_index]
         else:
@@ -603,7 +603,7 @@ def _profile_ohm_solve(static, lambda_ohm, b_ohm, solver_state) -> tuple[Any, di
         coeffs, rhs, diag, levels = _profile_timed(
             "assembly_s",
             lambda: jax.vmap(
-                lambda phi_index: ohm_operator_hierarchy_for_stage_jax(lambda_ohm, b_ohm, static, phi_index)
+                lambda phi_index: ohm_operator_hierarchy_for_stage(lambda_ohm, b_ohm, static, phi_index)
             )(jnp.arange(n_phi, dtype=jnp.int32)),
             report,
         )
@@ -626,7 +626,7 @@ def _profile_ohm_solve(static, lambda_ohm, b_ohm, solver_state) -> tuple[Any, di
 
     data, rhs = _profile_timed(
         "assembly_s",
-        lambda: jax.vmap(lambda phi_index: ohm_system_for_stage_jax(lambda_ohm, b_ohm, static, phi_index))(
+        lambda: jax.vmap(lambda phi_index: ohm_system_for_stage(lambda_ohm, b_ohm, static, phi_index))(
             jnp.arange(n_phi, dtype=jnp.int32)
         ),
         report,
@@ -646,7 +646,7 @@ def _profile_map_direct_solves(data, rhs, static):
 
     def solve_one(items):
         plane_data, plane_rhs = items
-        return solve_assembled_jax_direct_arrays(plane_data, plane_rhs, static)
+        return solve_assembled_direct_arrays(plane_data, plane_rhs, static)
 
     return jax.lax.map(solve_one, (data, rhs))
 
@@ -869,7 +869,6 @@ def main() -> int:
     state = initialize_jax_state(context, static)
     ohms_law_backend = args.field_solver if args.ohms_law_backend is None else args.ohms_law_backend
     solver = make_solver_state(
-        context,
         field_solver=args.field_solver,
         ohms_law_backend=ohms_law_backend,
         iterative_tol=args.iterative_tol,
@@ -916,7 +915,7 @@ def main() -> int:
     for _ in range(int(args.warmup_steps)):
         print(f"[warmup] step {len(warmup_times) + 1}/{int(args.warmup_steps)}...", flush=True)
         t0 = time.perf_counter()
-        state, solver, _ = rk4_step_jax(state, static, solver)
+        state, _ = rk4_step(state, static, solver)
         _block(state)
         warmup_times.append(time.perf_counter() - t0)
         print(f"[warmup] step {len(warmup_times)} done in {warmup_times[-1]:.6f}s", flush=True)
@@ -925,7 +924,7 @@ def main() -> int:
     for _ in range(int(args.steps)):
         print(f"[measure] step {len(step_times) + 1}/{int(args.steps)}...", flush=True)
         t0 = time.perf_counter()
-        state, solver, _ = rk4_step_jax(state, static, solver)
+        state, _ = rk4_step(state, static, solver)
         _block(state)
         step_times.append(time.perf_counter() - t0)
         print(f"[measure] step {len(step_times)} done in {step_times[-1]:.6f}s", flush=True)

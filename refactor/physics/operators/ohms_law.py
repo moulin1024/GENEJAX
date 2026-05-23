@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from refactor.execution.jax.stage import compute_ohm_buffers_jax
+from refactor.execution.jax.stage import compute_ohm_buffers
 from refactor.execution.jax.types import JaxStaticContext
 
 from ..moments import OhmLawMoments, ohm_law_moments_from_backend
@@ -22,7 +22,7 @@ def ohms_law_moments(
 ):
     """Return moment buffers for the discrete Ohm-law equation."""
 
-    lambda_parallel, rhs, dfdvp = compute_ohm_buffers_jax(
+    lambda_parallel, rhs, dfdvp = compute_ohm_buffers(
         plasma_to_jax_state(state),
         pre_inductive_rhs,
         execution_static(system),

@@ -17,19 +17,21 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from refactor.physics import (  # noqa: E402
     plasma_from_jax_state,
     plasma_to_jax_state,
-    rk4_step,
+    rk4_step as physics_rk4_step,
     solve_field_equations,
     system_from_static,
     with_fields,
 )
 from refactor.execution.jax import (  # noqa: E402
     make_solver_state,
-    rk4_step_jax,
-    solve_fields_for_state_jax,
+    rk4_step as execution_rk4_step,
+    solve_fields_for_state,
 )
 from refactor.runtime.adapters.jax_execution import (  # noqa: E402
     build_jax_static_context,
     initialize_jax_state,
+    solve_diagnostics_to_dict,
+    step_diagnostics_to_dict,
 )
 from refactor.runtime.context import build_static_context_from_ref  # noqa: E402
 
@@ -59,18 +61,20 @@ def main() -> int:
     )
     static = build_jax_static_context(host_context, n_phi=int(host_context.run.mesh.n_points_phi))
     system = system_from_static(static)
-    solver_state = make_solver_state(host_context)
+    solver_state = make_solver_state()
 
     zero_field_state = initialize_jax_state(host_context, static)
-    execution_initial, execution_initial_info = solve_fields_for_state_jax(zero_field_state, static, solver_state)
+    execution_initial, execution_initial_diag = solve_fields_for_state(zero_field_state, static, solver_state)
+    execution_initial_info = solve_diagnostics_to_dict(execution_initial_diag)
 
     physics_initial = plasma_from_jax_state(zero_field_state)
     initial_fields, physics_initial_info = solve_field_equations(physics_initial, system)
     physics_initial = with_fields(physics_initial, initial_fields)
     physics_initial_jax = plasma_to_jax_state(physics_initial)
 
-    physics_next, physics_info = rk4_step(physics_initial, system)
-    execution_next, _, execution_info = rk4_step_jax(execution_initial, static, solver_state)
+    physics_next, physics_info = physics_rk4_step(physics_initial, system)
+    execution_next, execution_step_diag = execution_rk4_step(execution_initial, static, solver_state)
+    execution_info = step_diagnostics_to_dict(execution_step_diag)
     physics_next_jax = plasma_to_jax_state(physics_next)
 
     comparisons = {

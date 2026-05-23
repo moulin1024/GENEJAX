@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from refactor.execution.jax.operators import static_rhs_jax
+from refactor.execution.jax.operators import static_rhs
 from refactor.execution.jax.types import JaxStaticContext
 
 from ..state import PlasmaState
@@ -22,7 +22,7 @@ def static_phase_space_advection(
     """Return the static gyrokinetic phase-space advection RHS."""
 
     static = execution_static(system)
-    return static_rhs_jax(
+    return static_rhs(
         state.distribution.values,
         state.electrostatic_potential,
         state.parallel_vector_potential,

@@ -22,14 +22,14 @@ from refactor.geometry.parallax_mapping import (
 
 from .tracing import (
     equilibrium_to_jax,
-    evaluate_derived_geometry_jax,
-    evaluate_fields_jax,
-    rk4_trace_jax,
+    evaluate_derived_geometry,
+    evaluate_fields,
+    rk4_trace,
     to_numpy_dict,
 )
 
 
-def build_equilibrium_mesh_products_jax(
+def build_equilibrium_mesh_products(
     *,
     mesh: Any,
     reference: NumericalEquilibriumReference,
@@ -52,8 +52,8 @@ def build_equilibrium_mesh_products_jax(
     phi_spacing = float(phi[1] - phi[0])
     eq_jax = equilibrium_to_jax(reference)
 
-    fields = to_numpy_dict(evaluate_fields_jax(eq_jax, mesh_plane.r, mesh_plane.z))
-    derived_geometry = to_numpy_dict(evaluate_derived_geometry_jax(eq_jax, mesh_plane.r, mesh_plane.z))
+    fields = to_numpy_dict(evaluate_fields(eq_jax, mesh_plane.r, mesh_plane.z))
+    derived_geometry = to_numpy_dict(evaluate_derived_geometry(eq_jax, mesh_plane.r, mesh_plane.z))
 
     fieldline_lengths: dict[str, np.ndarray] = {}
     map_matrices: dict[str, dict[str, np.ndarray]] = {}
@@ -121,7 +121,7 @@ def build_equilibrium_mesh_products_jax(
 
 
 def _trace_numpy(eq_jax, mesh_plane: MeshPlane, dphi: float, rk4_substeps: int) -> dict[str, np.ndarray]:
-    traced = rk4_trace_jax(eq_jax, mesh_plane.r, mesh_plane.z, float(dphi), int(rk4_substeps))
+    traced = rk4_trace(eq_jax, mesh_plane.r, mesh_plane.z, float(dphi), int(rk4_substeps))
     return {name: np.asarray(value, dtype=np.float64) for name, value in traced.items()}
 
 

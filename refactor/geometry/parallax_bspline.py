@@ -122,7 +122,7 @@ def _spline_coefficients_2d(
 
 
 @partial(jax.jit, static_argnames=("order", "deriv"))
-def _dbvalu_jax(
+def dbvalu(
     knots: jnp.ndarray,
     coeffs: jnp.ndarray,
     order: int,
@@ -234,7 +234,7 @@ class ParallaxBSpline2D:
             def col_body(offset: int) -> jnp.ndarray:
                 col = first_col + offset
                 coeff_col = self._bcoef_jax[:, col]
-                return _dbvalu_jax(self._tx_jax, coeff_col, self.order_x, dx, xp)
+                return dbvalu(self._tx_jax, coeff_col, self.order_x, dx, xp)
 
             wx = jnp.stack([col_body(i) for i in range(self.order_y)])
             # db2val passes ty(kcol:) and n=ky.  JAX requires static slice
@@ -242,7 +242,7 @@ class ParallaxBSpline2D:
             local_ty = jax.lax.dynamic_slice(
                 self._ty_jax, (first_col,), (2 * self.order_y,)
             )
-            return _dbvalu_jax(local_ty, wx, self.order_y, dy, yp)
+            return dbvalu(local_ty, wx, self.order_y, dy, yp)
 
         values = jax.vmap(point_eval)(flat_x, flat_y)
         return np.asarray(jnp.reshape(values, x_b.shape))

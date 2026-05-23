@@ -4,14 +4,23 @@ from __future__ import annotations
 
 from dataclasses import replace
 
+import jax
+import jax.numpy as jnp
 import numpy as np
+from jax.experimental import sparse as jsparse
 
-from refactor.execution.jax.initialization import build_initial_distribution_jax
-from refactor.execution.jax.integrator import make_solver_state, rk4_step_jax
-from refactor.execution.jax.operators import _field_inputs_kernel, _ohms_inputs_kernel
-from refactor.execution.jax.collision_operator import _jax_collision_cache
-from refactor.execution.jax.static_operator import _jax_static_operator_cache
-from refactor.execution.jax.types import JaxRuntimeConfig, JaxState, JaxStaticContext
+from refactor.execution.jax.initialization import build_initial_distribution
+from refactor.execution.jax.integrator import make_solver_state, rk4_step
+from refactor.execution.jax.operators import field_inputs_kernel, ohms_inputs_kernel
+from refactor.execution.jax.collision_operator import collision_cache
+from refactor.execution.jax.static_operator import static_operator_cache
+from refactor.execution.jax.types import (
+    JaxRuntimeConfig,
+    JaxSolveDiagnostics,
+    JaxState,
+    JaxStaticContext,
+    JaxStepDiagnostics,
+)
 from refactor.numerics.field_linear_solves.csr_assembly import BND_TYPE_DIRICHLET_ZERO, BND_TYPE_NEUMANN
 from refactor.numerics.field_linear_solves.template import assembly_template
 from refactor.runtime.types import FieldState, SimulationState, SpeciesState, StaticContext
@@ -20,7 +29,6 @@ from refactor.runtime.types import FieldState, SimulationState, SpeciesState, St
 def configure_jax() -> None:
     """Enable the precision expected by GENEX/PARALLAX audits."""
 
-    import jax
 
     if not jax.config.x64_enabled:
         jax.config.update("jax_enable_x64", True)
@@ -30,13 +38,10 @@ def build_jax_static_context(host_context: StaticContext, *, n_phi: int | None =
     """Materialize JAX-side static arrays once from the host context."""
 
     configure_jax()
-    import jax
-    import jax.numpy as jnp
-    from jax.experimental import sparse as jsparse
 
     n_mesh = int(host_context.equilibrium.mesh_plane.r.size)
-    static_cache = _jax_static_operator_cache(host_context, n_mesh, jnp, jsparse)
-    collision_cache = _jax_collision_cache(host_context, jnp)
+    static_cache = static_operator_cache(host_context, n_mesh, jnp, jsparse)
+    coll_cache = collision_cache(host_context, jnp)
     species_names = tuple(item.name for item in host_context.run.species)
     static_species_params = jnp.stack(
         [static_cache["species_params_by_name"][name] for name in species_names],
@@ -139,15 +144,15 @@ def build_jax_static_context(host_context: StaticContext, *, n_phi: int | None =
         static_species_params=static_species_params,
         static_toroidal_kernel=static_cache["toroidal_kernel"],
         static_toroidal_kernel_with_vp_terms=static_cache["toroidal_kernel_with_vp_terms"],
-        collision_arrays=collision_cache["arrays"],
-        collision_params=collision_cache["params"],
-        collision_kernel=collision_cache["kernel"],
-        field_inputs_kernel=jax.jit(_field_inputs_kernel),
+        collision_arrays=coll_cache["arrays"],
+        collision_params=coll_cache["params"],
+        collision_kernel=coll_cache["kernel"],
+        field_inputs_kernel=jax.jit(field_inputs_kernel),
         field_input_arrays=field_input_arrays,
         field_solver_arrays=_build_jax_field_solver_arrays(host_context, jnp),
         initialization_arrays=_build_jax_initialization_arrays(host_context, jnp),
         ohms_arrays=ohms_arrays,
-        ohms_kernel=jax.jit(_ohms_inputs_kernel),
+        ohms_kernel=jax.jit(ohms_inputs_kernel),
         config=config,
     )
 
@@ -430,7 +435,6 @@ def to_jax_state(host_state: SimulationState, host_context: StaticContext) -> Ja
     """Stack host species/plane state into a JAX-first state."""
 
     configure_jax()
-    import jax.numpy as jnp
 
     phi = _field_to_planes(host_state.fields.phi, jnp)
     apar = _field_to_planes(host_state.fields.apar, jnp)
@@ -470,10 +474,9 @@ def initialize_jax_state(host_context: StaticContext, static: JaxStaticContext) 
     """Create an initialized JAX state directly on the JAX backend."""
 
     configure_jax()
-    import jax.numpy as jnp
 
     n_mesh = int(host_context.equilibrium.mesh_plane.r.size)
-    f = build_initial_distribution_jax(static)
+    f = build_initial_distribution(static)
     return JaxState(
         time=jnp.asarray(0.0, dtype=jnp.float64),
         step_index=jnp.asarray(0, dtype=jnp.int32),
@@ -540,8 +543,100 @@ def step_jax_first(
         field_solver=field_solver,
         ohms_law_backend=ohms_law_backend,
     )
-    out, _, diagnostics = rk4_step_jax(jax_state, static, solver_state)
-    return from_jax_state(out, host_context), diagnostics
+    out, typed_diagnostics = rk4_step(jax_state, static, solver_state)
+    return from_jax_state(out, host_context), step_diagnostics_to_dict(typed_diagnostics)
+
+
+def step_diagnostics_to_dict(value: JaxStepDiagnostics) -> dict[str, object]:
+    """Convert one-step JAX diagnostics to a host dict for reports/JSON."""
+
+    host = _host_diagnostics(value)
+    stages = [
+        {
+            "stage": index + 1,
+            "rhs_max_abs": host["stages"]["rhs_max_abs"][index],
+            "field_solve": {
+                "max_residual_norm": host["stages"]["field_solve"]["max_residual_norm"][index],
+                "max_relative_residual": host["stages"]["field_solve"]["max_relative_residual"][index],
+            },
+            "ohms_law": {
+                "max_residual_norm": host["stages"]["ohms_law"]["max_residual_norm"][index],
+                "max_relative_residual": host["stages"]["ohms_law"]["max_relative_residual"][index],
+            },
+        }
+        for index in range(len(host["stages"]["rhs_max_abs"]))
+    ]
+    return {
+        "schema": "genejax.refactor.execution.jax.rk4_step.v3",
+        "dt": host["dt"],
+        "rhs_max_abs": host["rhs_max_abs"],
+        "stages": stages,
+        "final_field_solve": host["final_field_solve"],
+    }
+
+
+def scan_diagnostics_to_dict_list(value: JaxStepDiagnostics) -> list[dict[str, object]]:
+    """Convert scan-stacked JAX diagnostics into a list of per-step host dicts."""
+
+    host = _host_diagnostics(value)
+    n_steps = len(host["rhs_max_abs"])
+    out: list[dict[str, object]] = []
+    for step_index in range(n_steps):
+        stages = [
+            {
+                "stage": stage_index + 1,
+                "rhs_max_abs": host["stages"]["rhs_max_abs"][step_index][stage_index],
+                "field_solve": {
+                    "max_residual_norm": host["stages"]["field_solve"]["max_residual_norm"][step_index][stage_index],
+                    "max_relative_residual": host["stages"]["field_solve"]["max_relative_residual"][step_index][stage_index],
+                },
+                "ohms_law": {
+                    "max_residual_norm": host["stages"]["ohms_law"]["max_residual_norm"][step_index][stage_index],
+                    "max_relative_residual": host["stages"]["ohms_law"]["max_relative_residual"][step_index][stage_index],
+                },
+            }
+            for stage_index in range(len(host["stages"]["rhs_max_abs"][step_index]))
+        ]
+        out.append(
+            {
+                "schema": "genejax.refactor.execution.jax.rk4_step.v3",
+                "dt": host["dt"][step_index],
+                "rhs_max_abs": host["rhs_max_abs"][step_index],
+                "stages": stages,
+                "final_field_solve": {
+                    "max_residual_norm": host["final_field_solve"]["max_residual_norm"][step_index],
+                    "max_relative_residual": host["final_field_solve"]["max_relative_residual"][step_index],
+                },
+            }
+        )
+    return out
+
+
+def solve_diagnostics_to_dict(value: JaxSolveDiagnostics) -> dict[str, object]:
+    """Convert solver diagnostics to a host dict for reports/JSON."""
+
+    host = _host_diagnostics(value)
+    return {
+        "schema": "genejax.refactor.execution.jax.solve_fields.v2",
+        **host,
+    }
+
+
+def _host_diagnostics(value):
+    if hasattr(value, "_asdict"):
+        return {key: _host_diagnostics(item) for key, item in value._asdict().items()}
+    if isinstance(value, dict):
+        return {key: _host_diagnostics(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_host_diagnostics(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_host_diagnostics(item) for item in value)
+    if hasattr(value, "shape"):
+        arr = np.asarray(value)
+        if arr.shape == ():
+            return arr.item()
+        return arr
+    return value
 
 
 def _field_to_planes(value, jnp):
