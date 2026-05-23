@@ -1,7 +1,7 @@
 """Mathematical operator facades for the JAX gyrokinetic runtime."""
 
 from .advection import static_phase_space_advection
-from .collisions import collision_parameters, collision_rhs
+from .collisions import collision_moments, collision_parameters, collision_rhs
 from .field_systems import (
     ampere_system,
     ampere_request,
@@ -13,21 +13,25 @@ from .field_systems import (
     quasineutrality_request,
     quasineutrality_system,
 )
-from .gyrokinetic import pre_inductive_gyrokinetic_rhs
 from .induction import inductive_parallel_acceleration
-from .moments import MaxwellSources, maxwell_sources
-from .ohms_law import ohms_law_sources
+from .kinetic_rhs import pre_inductive_gyrokinetic_rhs
+from .moments import MaxwellSources, kinetic_moments, maxwell_moments, maxwell_sources
+from .ohms_law import ohms_law_moments, ohms_law_sources
 
 __all__ = [
     "MaxwellSources",
     "ampere_system",
     "ampere_request",
+    "collision_moments",
     "collision_rhs",
     "collision_parameters",
     "field_equation_requests",
     "field_equation_systems",
     "inductive_parallel_acceleration",
+    "kinetic_moments",
+    "maxwell_moments",
     "maxwell_sources",
+    "ohms_law_moments",
     "ohms_law_system",
     "ohms_law_request",
     "ohms_law_sources",

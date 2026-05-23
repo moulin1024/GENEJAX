@@ -2,8 +2,20 @@
 
 from __future__ import annotations
 
-from .array_ops import integrate_plane_velocity_moments_jax
+from refactor.numerics.velocity_space import (
+    MomentBasis,
+    PLANE_SPECIES_MESH_VP_MU,
+    make_velocity_quadrature,
+    velocity_moments,
+)
 from .types import JaxStaticContext
+
+
+_QUASINEUTRALITY_CORRECTION_BASIS = MomentBasis(
+    vp_powers=(0, 1),
+    mu_powers=(0, 0),
+    include_gyro_angle=True,
+)
 
 
 def build_initial_distribution_jax(static: JaxStaticContext):
@@ -89,7 +101,18 @@ def _quasineutrality_correction_jax(f, static: JaxStaticContext):
     abs_b = arrays["abs_b"]
     curl_normb_y = arrays["curl_normb_y"]
     prefac_bps = arrays["prefac_bps"]
-    moments = integrate_plane_velocity_moments_jax(f, arrays["field_velocity_weights"][:2])
+    quadrature = make_velocity_quadrature(
+        arrays["vp"],
+        arrays["mu"],
+        arrays["vp_weights"],
+        arrays["mu_weights"],
+    )
+    moments = velocity_moments(
+        f,
+        quadrature,
+        _QUASINEUTRALITY_CORRECTION_BASIS,
+        layout=PLANE_SPECIES_MESH_VP_MU,
+    )
     moment_0 = moments[..., 0]
     moment_vp = moments[..., 1]
     charge_moment = (

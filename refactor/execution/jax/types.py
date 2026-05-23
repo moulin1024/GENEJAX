@@ -87,8 +87,8 @@ class JaxStaticContext(NamedTuple):
     static_arrays: dict[str, Any]
     static_prefactors: dict[str, Any]
     static_species_params: Any
-    static_kernel: Any
-    static_kernel_with_vp_terms: Any
+    static_toroidal_kernel: Any
+    static_toroidal_kernel_with_vp_terms: Any
     collision_arrays: dict[str, Any]
     collision_params: dict[str, Any]
     collision_kernel: Any

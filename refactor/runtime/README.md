@@ -51,8 +51,9 @@ Current scope:
 - `context.py`: builds `StaticContext` from `refactor/audit_ref`.
 - `grids/velocity.py`: GENEX-compatible `vp`/`mu` velocity-space grids and
   quadrature weights.
-- `grids/toroidal.py`: full 8-plane toroidal state wrappers, periodic exchange
-  metadata, per-plane field solves, and toroidal RK4 checkpoint audit adapters.
+- `grids/toroidal.py`: full toroidal state slicing/stacking helpers used at
+  audit and field-solve boundaries. Runtime states are always initialized as
+  full toroidal states.
 - `state/distribution.py`: profile-based isotropic Maxwellian initialization
   for species distributions, including canonical Maxwellian rho coordinates
   and electron quasineutrality correction.
@@ -83,21 +84,22 @@ Current scope:
   `compute_mask`.
 - `../physics/equations/fields.py`: quasineutrality, Ampere, B_parallel, and
   Ohm-law solves as mathematical field equations.
-- `../physics/equations/terms.py`: named gyrokinetic equation terms:
-  compatibility exports for the operator facade.
 - `../physics/equations/gyrokinetic.py`: the discrete GENEX-compatible
   gyrokinetic equation as a composition of field equations, static+collision
   pre-dynamic RHS, Ohm-law, and inductive dynamic RHS.
+- `../physics/operators/kinetic_rhs.py`: pre-inductive kinetic RHS
+  composition before Ohm-law coupling.
 - `../physics/operators/`: math-first operator facades for Maxwell source
   moments, quasineutrality/Ampere/Ohm-law field systems, static phase-space
   advection, BGK collision parameters/RHS, pre-inductive gyrokinetic RHS
   composition, Ohm-law source buffers, and inductive parallel acceleration.
-- `../physics/time_integration/base.py`: Diffrax-like fixed-step integrator
-  interface with `ButcherTableau`, `ExplicitRungeKutta.step(term, y0, ...)`,
-  and `StepResult`.
-- `../physics/time_integration/rk4.py`: classical RK4 coefficients and a
-  GENEX gyrokinetic term wrapper separated from the fixed-step integrator,
-  which supplies the field/Ohm-law stage ordering for the gyrokinetic equation.
+- `../numerics/time_integration/`: Diffrax-like fixed-step IVP integrators,
+  including `ButcherTableau`, `ExplicitRungeKutta.step(term, y0, ...)`,
+  `StepResult`, and classical RK4 coefficients.
+- `../numerics/velocity_space.py`: functional velocity-space quadrature and
+  moment reductions.
+- `../physics/dynamics/gyrokinetic.py`: GENEX-compatible gyrokinetic stage
+  protocol and `rk4_step`, including the field/Ohm-law stage ordering.
 - `audit/operators/`: host audit reproductions of GENEX collision moments,
   static Vlasov RHS, and dynamic Vlasov RHS. These are not runtime execution
   paths.
@@ -138,7 +140,7 @@ with JAX sparse-solved fields, reproduce the equilibrium-derived
 products and velocity grid nodes in `refactor/audit_ref/default/mesh.nc`, apply
 quasineutrality correction, build finite field-equation input buffers with
 GENEX mask semantics, produce a finite nonzero Vlasov RHS, execute a full RK4
-one-step runtime update, compare both single-plane and 8-plane toroidal updates
+one-step runtime update, compare the full toroidal update
 with `default/checkpoints/part_2/checkpoint_1.nc`, and satisfy the first clean
 JAX-native moment-layer contracts for zero and unit distributions.
 

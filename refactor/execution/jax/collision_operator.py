@@ -6,7 +6,12 @@ from typing import Any
 
 import numpy as np
 
-from .array_ops import collision_velocity_moment_weights_jax, integrate_plane_velocity_moments_jax
+from refactor.numerics.velocity_space import (
+    COLLISION_MOMENT_BASIS,
+    PLANE_SPECIES_MESH_VP_MU,
+    make_velocity_quadrature,
+    velocity_moments,
+)
 
 def _jax_collision_cache(context: StaticContext, jnp: Any) -> dict[str, object]:
     import jax
@@ -180,9 +185,12 @@ def _jax_collision_moments(f_stack, arrays, params):
     curl_normb_y = arrays["curl_normb_y"]
     vp = arrays["vp"]
     mu = arrays["mu"]
-    moments = integrate_plane_velocity_moments_jax(
+    quadrature = make_velocity_quadrature(vp, mu, arrays["vp_weights"], arrays["mu_weights"])
+    moments = velocity_moments(
         f_stack,
-        collision_velocity_moment_weights_jax(vp, mu, arrays["vp_weights"], arrays["mu_weights"]),
+        quadrature,
+        COLLISION_MOMENT_BASIS,
+        layout=PLANE_SPECIES_MESH_VP_MU,
     )
     moment_0 = moments[..., 0]
     moment_vp = moments[..., 1]

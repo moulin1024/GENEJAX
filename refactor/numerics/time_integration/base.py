@@ -25,8 +25,8 @@ class ExplicitRungeKutta(NamedTuple):
 
     ``term`` follows a Diffrax-like shape:
     ``term(t, y, args, stage_index=i) -> (dy, diagnostics)``.
-    ``state_update`` owns state algebra because ``PlasmaState`` only advances
-    its distribution inside the RK accumulation.
+    ``state_update`` owns state algebra so the integrator does not need to know
+    the structure of the evolved state.
     """
 
     tableau: ButcherTableau

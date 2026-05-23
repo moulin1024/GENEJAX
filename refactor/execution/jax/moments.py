@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
-from .array_ops import integrate_stacked_velocity_moments_jax, velocity_quadrature_weights_jax
+from refactor.numerics.velocity_space import (
+    KINETIC_MOMENT_BASIS,
+    PHI_SPECIES_MESH_VP_MU,
+    make_velocity_quadrature,
+    velocity_moments,
+)
 from .types import JaxMomentProducts, JaxStaticContext
 
 
@@ -17,17 +22,8 @@ def moments_jax(f, static: JaxStaticContext) -> JaxMomentProducts:
     abs_b = arrays["abs_b"]
     charge = arrays["charge"]
 
-    area = velocity_quadrature_weights_jax(arrays["vp_weights"], arrays["mu_weights"])
-    weights = jnp.stack(
-        (
-            area,
-            area * vp[:, None],
-            area * vp[:, None] * vp[:, None],
-            area * mu[None, :],
-        ),
-        axis=0,
-    )
-    moments = integrate_stacked_velocity_moments_jax(f, weights)
+    quadrature = make_velocity_quadrature(vp, mu, arrays["vp_weights"], arrays["mu_weights"])
+    moments = velocity_moments(f, quadrature, KINETIC_MOMENT_BASIS, layout=PHI_SPECIES_MESH_VP_MU)
     density = moments[..., 0]
     parallel_flow = moments[..., 1]
     energy = moments[..., 2] + abs_b[None, None, :] * moments[..., 3]

@@ -4,6 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SOURCE_DIR="${SOURCE_DIR:-${ROOT_DIR}/genex}"
 BUILD_DIR="${BUILD_DIR:-${ROOT_DIR}/build-genex-macos-paccx-slu-gcc}"
+PACCX_SOURCE_DIR="${PACCX_SOURCE_DIR:-${SOURCE_DIR}/parallax/paccx}"
 JOBS="${JOBS:-4}"
 
 OPENBLAS_LIB="${OPENBLAS_LIB:-/opt/homebrew/opt/openblas/lib/libopenblas.dylib}"
@@ -49,6 +50,7 @@ fi
 
 require_file "${OPENBLAS_LIB}"
 require_file "${SOURCE_DIR}/CMakeLists.txt"
+require_file "${PACCX_SOURCE_DIR}/CMakeLists.txt"
 
 export OMPI_CC="${OMPI_CC:-gcc-15}"
 export OMPI_CXX="${OMPI_CXX:-g++-15}"
@@ -66,6 +68,7 @@ patch_confix_sed_i_for_macos "${SOURCE_DIR}/reax/confix/cmake/ImportBuildInfoToS
 patch_confix_sed_i_for_macos "${SOURCE_DIR}/reax/parallax/confix/cmake/ImportBuildInfoToSource.cmake"
 
 echo "==> Configuring GENEX CPU build with PAccX + SuperLU direct solver"
+echo "==> Using checked-out PAccX source: ${PACCX_SOURCE_DIR}"
 cmake -U REAX_SET_FLAGS_FUNCTION \
   -S "${SOURCE_DIR}" \
   -B "${BUILD_DIR}" \
@@ -81,6 +84,8 @@ cmake -U REAX_SET_FLAGS_FUNCTION \
   -DREAX_ENABLE_MKL=OFF \
   -DPARALLAX_ENABLE_MKL=OFF \
   -DPARALLAX_ENABLE_PACCX=ON \
+  -DFETCHCONTENT_SOURCE_DIR_PACCX="${PACCX_SOURCE_DIR}" \
+  -DFETCHCONTENT_UPDATES_DISCONNECTED_PACCX=ON \
   -DPACCX_ENABLE_CODE=ON \
   -DPACCX_ENABLE_OPENMP=ON \
   -DPACCX_ENABLE_CUDA=OFF \

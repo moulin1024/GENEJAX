@@ -23,11 +23,9 @@ from .audit.stage import audit_genex_stage_dumps, load_genex_stage_dump
 from .grids.toroidal import (
     exchange_toroidal_state,
     load_genex_checkpoint_distribution_toroidal,
-    rk4_step_toroidal,
     slice_context_phi,
     slice_state_phi,
     stack_plane_states,
-    to_toroidal_state,
 )
 from .types import (
     CollisionConfig,
@@ -154,7 +152,6 @@ __all__ = [
     "rk4_step",
     "rk4_step_jax",
     "rk4_step_jax_arrays",
-    "rk4_step_toroidal",
     "run_production_jax",
     "run_steps_jax",
     "run_steps_jax_arrays",
@@ -162,7 +159,6 @@ __all__ = [
     "slice_context_phi",
     "slice_state_phi",
     "stack_plane_states",
-    "to_toroidal_state",
     "to_jax_state",
     "sine_profile_values",
     "simpson_weights",

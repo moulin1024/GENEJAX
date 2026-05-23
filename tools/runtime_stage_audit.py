@@ -35,13 +35,23 @@ def _json_value(value: Any) -> Any:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--dump-dir", type=Path, default=Path("refactor/audit_ref/forensic/stage"))
-    parser.add_argument("--params", type=Path, default=Path("refactor/audit_ref/default/params_in.txt"))
-    parser.add_argument("--mesh", type=Path, default=Path("refactor/audit_ref/default/mesh.nc"))
-    parser.add_argument("--equilibrium", type=Path, default=Path("refactor/audit_ref/default/TCV-X21.nc"))
-    parser.add_argument("--output", type=Path, default=Path("refactor/audit_ref/reports/runtime_stage_audit.json"))
+    parser.add_argument("--dump-dir", type=Path, default=Path("refactor/audit_ref/perturbation_direct/stage"))
+    parser.add_argument("--params", type=Path, default=Path("refactor/audit_ref/perturbation_direct/params_in.txt"))
+    parser.add_argument("--mesh", type=Path, default=Path("refactor/audit_ref/perturbation_direct/mesh.nc"))
+    parser.add_argument("--equilibrium", type=Path, default=Path("refactor/audit_ref/perturbation_direct/TCV-X21.nc"))
+    parser.add_argument("--output", type=Path, default=Path("refactor/audit_ref/perturbation_direct/reports/runtime_stage_audit.json"))
     parser.add_argument("--spline-backend", choices=("scipy", "parallax-jax"), default="parallax-jax")
     parser.add_argument("--rk4-substeps", type=int, default=1)
+    parser.add_argument(
+        "--initial-perturbation",
+        choices=("frozen", "params", "none", "deterministic_noise"),
+        default="params",
+        help=(
+            "Initial perturbation semantics for the replay. "
+            "'frozen' is retained for old unperturbed dumps and maps to 'none'; "
+            "'params' uses the params file as-is."
+        ),
+    )
     parser.add_argument("--atol", type=float, default=1.0e-9)
     parser.add_argument("--rtol", type=float, default=0.0)
     return parser.parse_args()
@@ -49,6 +59,12 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = parse_args()
+    if args.initial_perturbation == "params":
+        initial_perturbation_override = None
+    elif args.initial_perturbation == "frozen":
+        initial_perturbation_override = "none"
+    else:
+        initial_perturbation_override = args.initial_perturbation
     report = audit_genex_stage_dumps(
         dump_dir=args.dump_dir,
         params_path=args.params,
@@ -56,6 +72,7 @@ def main() -> int:
         equilibrium_path=args.equilibrium,
         spline_backend=args.spline_backend,
         rk4_substeps=args.rk4_substeps,
+        initial_perturbation_override=initial_perturbation_override,
         atol=args.atol,
         rtol=args.rtol,
     )

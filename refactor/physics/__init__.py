@@ -10,16 +10,22 @@ from .field_equations import (
     MaxwellFieldEquationRequests,
 )
 from .fields import MaxwellSources
+from .moments import CollisionMoments, KineticMoments, MaxwellMoments, OhmLawMoments
 from .operators import (
+    collision_moments,
     collision_parameters,
     collision_rhs,
     inductive_parallel_acceleration,
+    kinetic_moments,
+    maxwell_moments,
+    ohms_law_moments,
     ohms_law_sources,
     pre_inductive_gyrokinetic_rhs,
     static_phase_space_advection,
 )
 from .solvers import solve_ampere, solve_linear_field_system, solve_ohms_law, solve_quasineutrality
 from .diagnostics import EquationDiagnostics, RhsDiagnostics, Rk4StageDiagnostics, StepDiagnostics
+from .dynamics import genex_gyrokinetic_stage, genex_gyrokinetic_stage_term, rk4_integrate, rk4_step
 from .state import (
     ElectromagneticFields,
     KineticDistribution,
@@ -41,7 +47,7 @@ from .system import (
     execution_static,
     system_from_static,
 )
-from .time_integration import (
+from refactor.numerics.time_integration import (
     CLASSICAL_RK4,
     CLASSICAL_RK4_STEPPER,
     ButcherTableau,
@@ -49,16 +55,13 @@ from .time_integration import (
     Rk4Tableau,
     StepResult,
     explicit_runge_kutta_step,
-    genex_gyrokinetic_stage,
-    genex_gyrokinetic_stage_term,
-    rk4_integrate,
-    rk4_step,
 )
 
 __all__ = [
     "ButcherTableau",
     "CLASSICAL_RK4",
     "CLASSICAL_RK4_STEPPER",
+    "CollisionMoments",
     "CsrFieldSystem",
     "ElectromagneticFields",
     "EquationDiagnostics",
@@ -68,11 +71,14 @@ __all__ = [
     "FieldSolverPolicy",
     "Geometry",
     "GyrokineticSystem",
+    "KineticMoments",
     "KineticDistribution",
     "MatrixFreeFieldSystem",
     "MaxwellFieldEquationRequests",
     "MaxwellSources",
+    "MaxwellMoments",
     "Numerics",
+    "OhmLawMoments",
     "PlasmaState",
     "PlasmaFields",
     "RhsDiagnostics",
@@ -82,6 +88,7 @@ __all__ = [
     "StepDiagnostics",
     "VelocitySpace",
     "execution_static",
+    "collision_moments",
     "collision_rhs",
     "explicit_runge_kutta_step",
     "collision_parameters",
@@ -90,7 +97,10 @@ __all__ = [
     "genex_gyrokinetic_stage_term",
     "gyrokinetic_rhs",
     "inductive_parallel_acceleration",
+    "kinetic_moments",
     "maxwell_sources",
+    "maxwell_moments",
+    "ohms_law_moments",
     "ohms_law_sources",
     "plasma_from_jax_state",
     "plasma_to_jax_state",

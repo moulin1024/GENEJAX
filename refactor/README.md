@@ -189,13 +189,14 @@ runtime -> execution adapters
 
 physics.equations -> physics.operators
 physics.equations -> physics.solvers
-physics.time_integration -> physics.equations
+physics.dynamics -> physics.equations
+physics.dynamics -> numerics.time_integration
 
 physics.operators -> execution kernels through narrow facades
 physics.solvers -> execution sparse solve
 
 geometry -> numerical equilibrium readers and mesh products
-numerics -> mesh discretization, field linear systems, solver structures
+numerics -> mesh discretization, velocity-space quadrature, field linear systems, IVP integrators, solver structures
 
 audit -> runtime / physics / geometry / numerics / execution as needed
 ```
@@ -253,6 +254,9 @@ RK4 stage forensic audit:
 ```bash
 python tools/runtime_stage_audit.py
 ```
+
+By default this uses the frozen deterministic-perturbation direct-solve fixture
+under `refactor/audit_ref/perturbation_direct`.
 
 Equilibrium/PARALLAX mesh product audit:
 

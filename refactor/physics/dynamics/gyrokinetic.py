@@ -1,8 +1,15 @@
-"""Runge-Kutta integration of the discrete gyrokinetic system."""
+"""Gyrokinetic dynamical-system stage protocol."""
 
 from __future__ import annotations
 
 from typing import Any, Callable
+
+from refactor.numerics.time_integration import (
+    CLASSICAL_RK4,
+    CLASSICAL_RK4_STEPPER,
+    Rk4Tableau,
+    explicit_runge_kutta_step,
+)
 
 from ..diagnostics import RhsDiagnostics, Rk4StageDiagnostics, StepDiagnostics
 from ..equations.fields import maxwell_sources, solve_field_equations
@@ -10,17 +17,6 @@ from ..equations.gyrokinetic import gyrokinetic_rhs
 from ..operators import collision_parameters
 from ..state import KineticDistribution, PlasmaState, with_fields
 from ..system import GyrokineticSystem
-from .base import ButcherTableau, ExplicitRungeKutta, StepResult, explicit_runge_kutta_step
-
-
-Rk4Tableau = ButcherTableau
-
-
-CLASSICAL_RK4 = ButcherTableau(
-    nodes=(0.0, 0.5, 0.5, 1.0),
-    weights=(1.0 / 6.0, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 6.0),
-)
-CLASSICAL_RK4_STEPPER = ExplicitRungeKutta(tableau=CLASSICAL_RK4)
 
 
 def rk4_step(
@@ -79,7 +75,7 @@ def rk4_integrate(
     add_scaled: Callable[[Any, Any, Any, float], Any],
     tableau: Rk4Tableau = CLASSICAL_RK4,
 ):
-    """Apply the classical RK4 accumulation to an arbitrary state-like object."""
+    """Apply RK4 accumulation to an arbitrary physics state-like object."""
 
     t0 = getattr(initial, "time", 0.0)
 

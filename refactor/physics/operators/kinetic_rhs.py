@@ -1,4 +1,4 @@
-"""Composite gyrokinetic operators."""
+"""Composite kinetic RHS operators."""
 
 from __future__ import annotations
 

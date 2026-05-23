@@ -4,12 +4,10 @@ from __future__ import annotations
 
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
 
 import numpy as np
 from netCDF4 import Dataset
 
-from ..integrators.pipeline import rk4_step
 from ..types import FieldState, SimulationState, SpeciesState, StaticContext
 
 
@@ -29,38 +27,6 @@ def load_genex_checkpoint_distribution_toroidal(
     }
 
 
-def to_toroidal_state(state: SimulationState, context: StaticContext) -> SimulationState:
-    """Promote a one-plane state to a full periodic toroidal state."""
-
-    n_phi = int(context.equilibrium.phi.size)
-    fields = FieldState(
-        phi=np.broadcast_to(state.fields.phi, (n_phi, state.fields.phi.size)).copy(),
-        apar=np.broadcast_to(state.fields.apar, (n_phi, state.fields.apar.size)).copy(),
-        bpar=np.broadcast_to(state.fields.bpar, (n_phi, state.fields.bpar.size)).copy(),
-    )
-    species = tuple(
-        replace(
-            item,
-            distribution=np.broadcast_to(
-                item.distribution,
-                (n_phi,) + item.distribution.shape,
-            ).copy(),
-        )
-        for item in state.species
-    )
-    return replace(
-        state,
-        fields=fields,
-        species=species,
-        metadata={
-            **state.metadata,
-            "state_topology": "toroidal",
-            "n_phi": n_phi,
-            "distribution_axes": ("phi", "mesh", "vp", "mu"),
-        },
-    )
-
-
 def exchange_toroidal_state(state: SimulationState, context: StaticContext) -> SimulationState:
     """Apply periodic toroidal exchange metadata.
 
@@ -69,6 +35,7 @@ def exchange_toroidal_state(state: SimulationState, context: StaticContext) -> S
     and future toroidal y-map kernels.
     """
 
+    _require_toroidal_state(state, context)
     return replace(
         state,
         metadata={
@@ -77,47 +44,6 @@ def exchange_toroidal_state(state: SimulationState, context: StaticContext) -> S
                 "type": "periodic_global_state",
                 "n_phi": int(context.equilibrium.phi.size),
             },
-        },
-    )
-
-
-def rk4_step_toroidal(
-    state: SimulationState,
-    context: StaticContext,
-    *,
-    field_solver: str = "jax_direct",
-    ohms_law_backend: str = "jax_direct",
-) -> tuple[SimulationState, dict[str, Any]]:
-    """Advance a toroidal state through the JAX-only RK4 stage flow."""
-
-    n_phi = int(context.equilibrium.phi.size)
-    toroidal = state if _is_toroidal_state(state) else to_toroidal_state(state, context)
-    toroidal = exchange_toroidal_state(toroidal, context)
-    next_plane_states: list[SimulationState] = []
-    plane_reports: list[dict[str, Any]] = []
-    for phi_index in range(n_phi):
-        plane_context = slice_context_phi(context, phi_index)
-        plane_state = slice_state_phi(toroidal, phi_index)
-        next_plane, diagnostics = rk4_step(
-            plane_state,
-            plane_context,
-            field_solver=field_solver,
-            ohms_law_backend=ohms_law_backend,
-        )
-        next_plane_states.append(next_plane)
-        plane_reports.append(
-            {
-                "phi_index": phi_index,
-                "diagnostics": diagnostics,
-            }
-        )
-    next_state = stack_plane_states(next_plane_states, context)
-    return (
-        exchange_toroidal_state(next_state, context),
-        {
-            "schema": "genejax.refactor.runtime.rk4_toroidal_step.jax.v1",
-            "n_phi": n_phi,
-            "plane_reports": plane_reports,
         },
     )
 
@@ -144,7 +70,7 @@ def slice_state_phi(state: SimulationState, phi_index: int) -> SimulationState:
     """Return a one-plane state view from a toroidal state."""
 
     if not _is_toroidal_state(state):
-        return state
+        raise ValueError("slice_state_phi requires a full toroidal state")
     return replace(
         state,
         fields=FieldState(
@@ -204,3 +130,14 @@ def stack_plane_states(
 
 def _is_toroidal_state(state: SimulationState) -> bool:
     return bool(state.species and np.asarray(state.species[0].distribution).ndim == 4)
+
+
+def _require_toroidal_state(state: SimulationState, context: StaticContext) -> None:
+    if not _is_toroidal_state(state):
+        raise ValueError("expected a full toroidal state")
+    n_phi = int(context.equilibrium.phi.size)
+    if int(np.asarray(state.fields.phi).shape[0]) != n_phi:
+        raise ValueError(f"field state has n_phi={np.asarray(state.fields.phi).shape[0]}, expected {n_phi}")
+    for item in state.species:
+        if int(np.asarray(item.distribution).shape[0]) != n_phi:
+            raise ValueError(f"species {item.name!r} has n_phi={item.distribution.shape[0]}, expected {n_phi}")

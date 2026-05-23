@@ -86,7 +86,7 @@ description.  It groups:
   - `magnetic_moment`
   - `parallel_velocity_weights`
   - `magnetic_moment_weights`
-  - `moment_weights`
+  - `quadrature`
 - `SpeciesSet`
   - species names
   - stacked species parameters
@@ -101,7 +101,33 @@ description.  It groups:
 representation.  Highest-level equation and time-integration APIs should accept
 `GyrokineticSystem`, not execution static contexts.
 
-## Field Sources
+## Moments And Field Sources
+
+`moments.py` defines physics-named products obtained by reducing the kinetic
+distribution:
+
+- `KineticMoments`
+  - `density`
+  - `parallel_flow`
+  - `energy`
+  - `charge_density`
+- `MaxwellMoments`
+  - `quasineutrality_coefficient`
+  - `quasineutrality_rhs`
+  - `ampere_rhs`
+  - `parallel_magnetic_perturbation_rhs`
+- `OhmLawMoments`
+  - `lambda_parallel`
+  - `rhs`
+  - optional cached `dfdvp`
+- `CollisionMoments`
+  - `density`
+  - `parallel_flow`
+  - `temperature`
+
+This layer is the vocabulary boundary between raw array reductions and
+physical operators.  Execution code can still compute the arrays, but physics
+code should pass around named moment products whenever possible.
 
 `fields.py` defines `MaxwellSources`, the physics names for field-equation
 source moments:
@@ -134,6 +160,8 @@ execution kernels because they are the adapter boundary between mathematical
 names and executable array kernels.
 
 - `moments.py`
+  - `kinetic_moments(state, system)`
+  - `maxwell_moments(state, system)`
   - `maxwell_sources(state, system)`
 - `field_systems.py`
   - `field_equation_requests(...)`
@@ -148,11 +176,13 @@ names and executable array kernels.
 - `advection.py`
   - `static_phase_space_advection(...)`
 - `collisions.py`
+  - `collision_moments(...)`
   - `collision_parameters(...)`
   - `collision_rhs(...)`
-- `gyrokinetic.py`
+- `kinetic_rhs.py`
   - `pre_inductive_gyrokinetic_rhs(...)`
 - `ohms_law.py`
+  - `ohms_law_moments(...)`
   - `ohms_law_sources(...)`
 - `induction.py`
   - `inductive_parallel_acceleration(...)`
@@ -212,9 +242,10 @@ This layer accepts `FieldEquationRequest` and lowers it according to
 The unifying object is the field-equation request, not an assembled matrix.
 This keeps equations independent of each solver backend's preferred input.
 
-## Time Integration
+## Dynamics And Time Integration
 
-`time_integration/base.py` defines a Diffrax-like fixed-step interface:
+Generic IVP methods live in `refactor.numerics.time_integration`, not in the
+physics layer.  That package defines the Diffrax-like fixed-step interface:
 
 ```python
 stepper.step(
@@ -233,11 +264,19 @@ stepper.step(
 term(t, y, args, stage_index=i) -> (dy, diagnostics)
 ```
 
-`time_integration/rk4.py` provides:
+and provides:
 
 - `CLASSICAL_RK4`
 - `CLASSICAL_RK4_STEPPER`
+- `ButcherTableau`
+- `ExplicitRungeKutta`
+
+`physics/dynamics/gyrokinetic.py` contains the GENEX-compatible dynamical
+system protocol:
+
 - `rk4_step(state, system)`
+- `rk4_integrate(...)`
+- `genex_gyrokinetic_stage(...)`
 - `genex_gyrokinetic_stage_term(...)`
 
 GENEX-specific stage behavior, such as field solves, Ohm-law solves, fixed

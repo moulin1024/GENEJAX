@@ -182,6 +182,54 @@ def _jax_static_operator_cache(
             with_buffer_diffusion=with_buffer_diffusion,
         )
 
+    def toroidal_kernel(f, phi, apar, bpar, species_params_stack, arrays, prefactors):
+        return _jax_static_toroidal_kernel(
+            f,
+            phi,
+            apar,
+            bpar,
+            species_params_stack,
+            arrays,
+            prefactors,
+            with_bpar=with_bpar,
+            with_em_flutter=with_em_flutter,
+            with_nlin_polarization=with_nlin_polarization,
+            with_hyp_y=with_hyp_y,
+            with_hyp_xz=with_hyp_xz,
+            with_hyp_vp=with_hyp_vp,
+            with_buffer_diffusion=with_buffer_diffusion,
+        )
+
+    def toroidal_kernel_with_vp_terms(
+        f,
+        phi,
+        apar,
+        bpar,
+        dfdvp,
+        hyp_vp,
+        species_params_stack,
+        arrays,
+        prefactors,
+    ):
+        return _jax_static_toroidal_kernel(
+            f,
+            phi,
+            apar,
+            bpar,
+            species_params_stack,
+            arrays,
+            prefactors,
+            dfdvp_stack=dfdvp,
+            hyp_vp_stack=hyp_vp,
+            with_bpar=with_bpar,
+            with_em_flutter=with_em_flutter,
+            with_nlin_polarization=with_nlin_polarization,
+            with_hyp_y=with_hyp_y,
+            with_hyp_xz=with_hyp_xz,
+            with_hyp_vp=with_hyp_vp,
+            with_buffer_diffusion=with_buffer_diffusion,
+        )
+
     cache.update(
         {
             "arrays": arrays,
@@ -189,6 +237,8 @@ def _jax_static_operator_cache(
             "species_params_by_name": species_params_by_name,
             "stack_kernel": jax.jit(stack_kernel),
             "stack_kernel_with_vp_terms": jax.jit(stack_kernel_with_vp_terms),
+            "toroidal_kernel": jax.jit(toroidal_kernel),
+            "toroidal_kernel_with_vp_terms": jax.jit(toroidal_kernel_with_vp_terms),
         }
     )
     return cache
@@ -532,6 +582,72 @@ def _jax_prepare_field_terms(
     }
 
 
+def _jax_prepare_field_terms_toroidal(
+    phi_all,
+    apar_all,
+    bpar_all,
+    phi_index,
+    arrays,
+    prefactors,
+    *,
+    with_bpar: bool,
+    with_nlin_polarization: bool,
+):
+    import jax
+    import jax.numpy as jnp
+
+    phi = phi_all[phi_index]
+    apar = apar_all[phi_index]
+    bpar = bpar_all[phi_index]
+    dphidx, dphidz = _jax_xz_first_derivatives(phi, arrays["neighbor"], prefactors["prefac_cd_xz"])
+    dadx, dadz = _jax_xz_first_derivatives(apar, arrays["neighbor"], prefactors["prefac_cd_xz"])
+    if with_bpar:
+        dbpdx, dbpdz = _jax_xz_first_derivatives(bpar, arrays["neighbor"], prefactors["prefac_cd_xz"])
+    else:
+        dbpdx = jnp.zeros_like(phi)
+        dbpdz = jnp.zeros_like(phi)
+    if with_nlin_polarization:
+        def h2_plane(phi_plane):
+            dphidx_h2, dphidz_h2 = _jax_xz_second_order_derivatives(
+                phi_plane,
+                arrays["neighbor"],
+                prefactors["prefac_cd_xz"],
+            )
+            return -prefactors["prefac_h2"] * (dphidx_h2 * dphidx_h2 + dphidz_h2 * dphidz_h2) / (
+                2.0 * arrays["abs_b"] * arrays["abs_b"]
+            )
+
+        h2_all = jax.vmap(h2_plane)(phi_all)
+        h2 = h2_all[phi_index]
+        dh2dx, dh2dz = _jax_xz_first_derivatives(h2, arrays["neighbor"], prefactors["prefac_cd_xz"])
+    else:
+        h2_all = jnp.zeros_like(phi_all)
+        h2 = jnp.zeros_like(phi)
+        dh2dx = jnp.zeros_like(phi)
+        dh2dz = jnp.zeros_like(phi)
+    phi_y = _jax_y_stencils_toroidal(phi_all, arrays["maps"], phi_index)
+    apar_y = _jax_y_stencils_toroidal(apar_all, arrays["maps"], phi_index)
+    if with_bpar:
+        bpar_y = _jax_y_stencils_toroidal(bpar_all, arrays["maps"], phi_index)
+    if with_nlin_polarization:
+        h2_y = _jax_y_stencils_toroidal(h2_all, arrays["maps"], phi_index)
+    return {
+        "dphidx": dphidx,
+        "dphidz": dphidz,
+        "dadx": dadx,
+        "dadz": dadz,
+        "dbpdx": dbpdx,
+        "dbpdz": dbpdz,
+        "h2": h2,
+        "dh2dx": dh2dx,
+        "dh2dz": dh2dz,
+        "dphidy": _jax_y_first(phi, phi_y, arrays["y_prefac"]),
+        "dady": _jax_y_first(apar, apar_y, arrays["y_prefac"]),
+        "dbpdy": _jax_y_first(bpar, bpar_y, arrays["y_prefac"]) if with_bpar else jnp.zeros_like(phi),
+        "dh2dy": _jax_y_first(h2, h2_y, arrays["y_prefac"]) if with_nlin_polarization else jnp.zeros_like(phi),
+    }
+
+
 def _jax_static_stack_kernel(
     f_stack,
     phi,
@@ -597,6 +713,73 @@ def _jax_static_stack_kernel(
     )
 
 
+def _jax_static_toroidal_kernel(
+    f,
+    phi,
+    apar,
+    bpar,
+    species_params_stack,
+    arrays,
+    prefactors,
+    *,
+    dfdvp_stack=None,
+    hyp_vp_stack=None,
+    with_bpar: bool,
+    with_em_flutter: bool,
+    with_nlin_polarization: bool,
+    with_hyp_y: bool,
+    with_hyp_xz: bool,
+    with_hyp_vp: bool,
+    with_buffer_diffusion: bool,
+):
+    import jax
+    import jax.numpy as jnp
+
+    use_external_vp_terms = dfdvp_stack is not None and hyp_vp_stack is not None
+    if not use_external_vp_terms:
+        dfdvp_stack = f
+        hyp_vp_stack = f
+
+    def plane_body(phi_index):
+        field_terms = _jax_prepare_field_terms_toroidal(
+            phi,
+            apar,
+            bpar,
+            phi_index,
+            arrays,
+            prefactors,
+            with_bpar=with_bpar,
+            with_nlin_polarization=with_nlin_polarization,
+        )
+
+        def species_body(species_index, species_params):
+            return _jax_static_species_kernel(
+                f[phi_index, species_index],
+                phi[phi_index],
+                apar[phi_index],
+                bpar[phi_index],
+                field_terms,
+                species_params,
+                arrays,
+                prefactors,
+                dfdvp_all=dfdvp_stack[phi_index, species_index],
+                hyp_vp_all=hyp_vp_stack[phi_index, species_index],
+                use_external_vp_terms=use_external_vp_terms,
+                with_bpar=with_bpar,
+                with_em_flutter=with_em_flutter,
+                with_hyp_y=with_hyp_y,
+                with_hyp_xz=with_hyp_xz,
+                with_hyp_vp=with_hyp_vp,
+                with_buffer_diffusion=with_buffer_diffusion,
+                f_toroidal=f[:, species_index],
+                phi_index=phi_index,
+            )
+
+        return jax.vmap(species_body)(jnp.arange(f.shape[1]), species_params_stack)
+
+    return jax.vmap(plane_body)(jnp.arange(f.shape[0]))
+
+
 def _jax_static_species_kernel(
     f,
     phi,
@@ -616,6 +799,8 @@ def _jax_static_species_kernel(
     with_hyp_xz: bool,
     with_hyp_vp: bool,
     with_buffer_diffusion: bool,
+    f_toroidal=None,
+    phi_index=None,
 ):
     import jax
     import jax.numpy as jnp
@@ -658,12 +843,22 @@ def _jax_static_species_kernel(
             + prefac_bpar * mu_value * field_terms["dbpdz"]
         )
         f_mu = f[:, :, m_index]
-        dfdy, hyp_y = _jax_y_first_hyper(
-            f_mu,
-            arrays["maps"],
-            arrays["y_prefac"],
-            with_hyp_y=with_hyp_y,
-        )
+        if f_toroidal is None:
+            dfdy, hyp_y = _jax_y_first_hyper(
+                f_mu,
+                arrays["maps"],
+                arrays["y_prefac"],
+                with_hyp_y=with_hyp_y,
+            )
+        else:
+            dfdy, hyp_y = _jax_y_first_hyper_toroidal(
+                f_mu,
+                f_toroidal[:, :, :, m_index],
+                arrays["maps"],
+                arrays["y_prefac"],
+                phi_index,
+                with_hyp_y=with_hyp_y,
+            )
         dfdx, dfdz, hyp_xz, dif_xz = _jax_xz_distribution_stencils(
             f_mu,
             arrays["neighbor"],
@@ -981,6 +1176,16 @@ def _jax_y_stencils(values, maps):
     }
 
 
+def _jax_y_stencils_toroidal(values, maps, phi_index):
+    n_phi = values.shape[0]
+    return {
+        "mm": _jax_padded_map_apply(values[(phi_index - 2) % n_phi], maps["mm"]),
+        "m": _jax_padded_map_apply(values[(phi_index - 1) % n_phi], maps["m"]),
+        "p": _jax_padded_map_apply(values[(phi_index + 1) % n_phi], maps["p"]),
+        "pp": _jax_padded_map_apply(values[(phi_index + 2) % n_phi], maps["pp"]),
+    }
+
+
 def _jax_padded_map_apply(values, padded_map):
     import jax.numpy as jnp
 
@@ -1012,6 +1217,30 @@ def _jax_y_first_hyper(center, maps, prefac, *, with_hyp_y: bool):
         if with_hyp_y:
             hyp_y = hyp_y + p[hyp_key] * mapped
     return dfdy, -hyp_y
+
+
+def _jax_y_first_hyper_toroidal(center, values, maps, prefac, phi_index, *, with_hyp_y: bool):
+    import jax.numpy as jnp
+
+    p = _jax_y_prefac_for(center, prefac)
+    mapped = _jax_y_stencils_toroidal(values, maps, phi_index)
+    dfdy = (
+        p["cd_mm"] * mapped["mm"]
+        + p["cd_m"] * mapped["m"]
+        + p["cd_o"] * center
+        + p["cd_p"] * mapped["p"]
+        + p["cd_pp"] * mapped["pp"]
+    )
+    if not with_hyp_y:
+        return dfdy, jnp.zeros_like(center)
+    hyp_y = -(
+        p["hyp_mm"] * mapped["mm"]
+        + p["hyp_m"] * mapped["m"]
+        + p["hyp_o"] * center
+        + p["hyp_p"] * mapped["p"]
+        + p["hyp_pp"] * mapped["pp"]
+    )
+    return dfdy, hyp_y
 
 
 def _jax_y_prefac_for(values, prefac):

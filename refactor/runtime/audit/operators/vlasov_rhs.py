@@ -75,6 +75,9 @@ def compute_vlasov_dynamic_rhs(
 def compute_vlasov_static_rhs(
     state: SimulationState,
     context: StaticContext,
+    *,
+    toroidal_state: SimulationState | None = None,
+    phi_index: int | None = None,
 ) -> tuple[SpeciesState, ...]:
     """Compute the GENEX structured-grid static Vlasov RHS for one plane.
 
@@ -136,10 +139,24 @@ def compute_vlasov_static_rhs(
     )
     dh2dx, dh2dz = _xz_first_derivatives(h2, neighbor, prefac_cd_xz)
 
-    phi_y = _y_stencils(phi, maps)
-    apar_y = _y_stencils(apar, maps)
-    bpar_y = _y_stencils(bpar, maps)
-    h2_y = _y_stencils(h2, maps)
+    h2_all = None
+    if toroidal_state is not None:
+        phi_index = int(context.metadata.get("phi_index", 0) if phi_index is None else phi_index)
+        phi_all = np.asarray(toroidal_state.fields.phi, dtype=np.float64)
+        apar_all = np.asarray(toroidal_state.fields.apar, dtype=np.float64)
+        bpar_all = np.asarray(toroidal_state.fields.bpar, dtype=np.float64)
+        h2_all = _h2_for_toroidal_fields(phi_all, neighbor, prefac_cd_xz, prefac_h2, abs_b)
+        phi_y = _y_stencils_toroidal(phi_all, maps, phi_index)
+        apar_y = _y_stencils_toroidal(apar_all, maps, phi_index)
+        bpar_y = _y_stencils_toroidal(bpar_all, maps, phi_index)
+        h2_y = _y_stencils_toroidal(h2_all, maps, phi_index)
+        h2 = h2_all[phi_index]
+        dh2dx, dh2dz = _xz_first_derivatives(h2, neighbor, prefac_cd_xz)
+    else:
+        phi_y = _y_stencils(phi, maps)
+        apar_y = _y_stencils(apar, maps)
+        bpar_y = _y_stencils(bpar, maps)
+        h2_y = _y_stencils(h2, maps)
     dphidy = _y_first(phi, phi_y, y_prefac)
     dady = _y_first(apar, apar_y, y_prefac)
     dbpdy = _y_first(bpar, bpar_y, y_prefac)
@@ -175,12 +192,20 @@ def compute_vlasov_static_rhs(
             prefac_flutter_xyz = 0.0
             prefac_flutter_vp = 0.0
 
-        f = np.asarray(item.distribution, dtype=np.float64)
-        out = np.zeros_like(f, dtype=np.float64)
         n_vp = int(vp_grid.size)
         n_mu = int(mu_grid.size)
-        f_flat = f.reshape(n_mesh, n_vp * n_mu)
-        f_y_flat = _y_stencils(f_flat, maps)
+        if toroidal_state is None:
+            f = np.asarray(item.distribution, dtype=np.float64)
+            f_flat = f.reshape(n_mesh, n_vp * n_mu)
+            f_y_flat = _y_stencils(f_flat, maps)
+        else:
+            full_item = next(full for full in toroidal_state.species if full.name == item.name)
+            f_all = np.asarray(full_item.distribution, dtype=np.float64)
+            f = np.asarray(f_all[int(phi_index)], dtype=np.float64)
+            f_flat = f.reshape(n_mesh, n_vp * n_mu)
+            f_flat_all = f_all.reshape(f_all.shape[0], n_mesh, n_vp * n_mu)
+            f_y_flat = _y_stencils_toroidal(f_flat_all, maps, int(phi_index))
+        out = np.zeros_like(f, dtype=np.float64)
         dfdy_flat = _y_first(f_flat, f_y_flat, y_prefac)
         hyp_y_flat = _y_hyper(f_flat, f_y_flat, y_prefac)
         dfdx_flat, dfdz_flat, hyp_xz_flat, dif_xz_flat = _xz_distribution_stencils(
@@ -276,6 +301,37 @@ def compute_vlasov_static_rhs(
             ) * is_compute[:, None]
         rhs.append(SpeciesState(name=item.name, distribution=out))
     return tuple(rhs)
+
+
+def compute_vlasov_static_rhs_toroidal(
+    state: SimulationState,
+    context: StaticContext,
+) -> tuple[SpeciesState, ...]:
+    """Compute static RHS for a full toroidal state with GENEX exchange semantics."""
+
+    n_phi = int(np.asarray(state.fields.phi).shape[0])
+    by_plane: list[tuple[SpeciesState, ...]] = []
+    from ...grids.toroidal import slice_context_phi, slice_state_phi
+
+    for phi_index in range(n_phi):
+        by_plane.append(
+            compute_vlasov_static_rhs(
+                slice_state_phi(state, phi_index),
+                slice_context_phi(context, phi_index),
+                toroidal_state=state,
+                phi_index=phi_index,
+            )
+        )
+    return tuple(
+        SpeciesState(
+            name=by_plane[0][species_index].name,
+            distribution=np.stack(
+                [plane[species_index].distribution for plane in by_plane],
+                axis=0,
+            ),
+        )
+        for species_index in range(len(by_plane[0]))
+    )
 
 
 def compute_vlasov_rhs(
@@ -560,6 +616,39 @@ def _y_stencils(
         "p": np.asarray(maps["p"] @ arr, dtype=np.float64),
         "pp": np.asarray(maps["pp"] @ arr, dtype=np.float64),
     }
+
+
+def _y_stencils_toroidal(
+    values: np.ndarray,
+    maps: dict[str, sparse.csr_matrix],
+    phi_index: int,
+) -> dict[str, np.ndarray]:
+    arr = np.asarray(values, dtype=np.float64)
+    n_phi = int(arr.shape[0])
+    return {
+        "mm": np.asarray(maps["mm"] @ arr[(phi_index - 2) % n_phi], dtype=np.float64),
+        "m": np.asarray(maps["m"] @ arr[(phi_index - 1) % n_phi], dtype=np.float64),
+        "p": np.asarray(maps["p"] @ arr[(phi_index + 1) % n_phi], dtype=np.float64),
+        "pp": np.asarray(maps["pp"] @ arr[(phi_index + 2) % n_phi], dtype=np.float64),
+    }
+
+
+def _h2_for_toroidal_fields(
+    phi_all: np.ndarray,
+    neighbor: dict[tuple[int, int], np.ndarray],
+    prefac_cd_xz: float,
+    prefac_h2: float,
+    abs_b: np.ndarray,
+) -> np.ndarray:
+    planes = []
+    for plane in np.asarray(phi_all, dtype=np.float64):
+        dphidx_h2, dphidz_h2 = _xz_second_order_derivatives(plane, neighbor, prefac_cd_xz)
+        planes.append(
+            -prefac_h2
+            * (dphidx_h2 * dphidx_h2 + dphidz_h2 * dphidz_h2)
+            / (2.0 * abs_b * abs_b)
+        )
+    return np.stack(planes, axis=0)
 
 
 def _y_first(

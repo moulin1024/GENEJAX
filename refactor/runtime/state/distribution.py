@@ -155,7 +155,18 @@ def velocity_area_weights_for_species(context: StaticContext, species_name: str)
 
 
 def build_initial_species_states(context: StaticContext) -> tuple[SpeciesState, ...]:
-    """Build initial species distributions from profiles and velocity grid."""
+    """Build one sliced toroidal plane for GENEX stage-audit replay.
+
+    Normal runtime initialization is JAX-native and produces a full toroidal
+    state.  This host helper is intentionally limited to contexts created by
+    ``slice_context_phi`` so it cannot silently reintroduce single-plane runs.
+    """
+
+    if "phi_index" not in context.metadata:
+        raise ValueError(
+            "host Maxwellian initialization is only valid for a sliced audit plane; "
+            "normal runtime must use initialize_jax_state for a full toroidal state."
+        )
 
     profile_rho = np.asarray(context.equilibrium.fields["rho"], dtype=np.float64)
     mesh_masks = context.metadata.get("mesh_masks", {})
@@ -205,7 +216,6 @@ def apply_deterministic_noise_perturbation(
     if noise_level == 0.0:
         return states
 
-    n_phi = 1
     n_mesh = int(context.equilibrium.mesh_plane.r.size)
     n_vp = int(context.velocity.vp.size)
     n_mu = int(context.velocity.mu.size)
@@ -216,7 +226,7 @@ def apply_deterministic_noise_perturbation(
     point_axis = np.arange(1, n_mesh + 1, dtype=np.int64)[None, :, None, None]
     vp_axis = np.arange(1, n_vp + 1, dtype=np.int64)[None, None, :, None]
     mu_axis = np.arange(1, n_mu + 1, dtype=np.int64)[None, None, None, :]
-    phi_index = 1
+    phi_index = int(context.metadata.get("phi_index", 0)) + 1
     key = (
         np.int64(seed)
         + species_axis * np.int64(1000003)

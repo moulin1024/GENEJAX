@@ -5,14 +5,20 @@ from __future__ import annotations
 from .array_ops import (
     CENTERED_4TH_OFFSETS,
     centered_derivative_4th_jax,
-    collision_velocity_moment_weights_jax,
     hyperdiffusion_4th_jax,
-    integrate_plane_velocity_moments_jax,
-    integrate_stacked_velocity_moments_jax,
-    reduce_species_velocity_jax,
     shifted_derivative_reduction_jax,
-    velocity_area_weights_jax,
     vp_shift_slices,
+)
+from refactor.numerics.velocity_space import (
+    COLLISION_MOMENT_BASIS,
+    FIELD_MOMENT_BASIS,
+    GYRO_VP_MOMENT_BASIS,
+    PHI_SPECIES_MESH_VP_MU,
+    PLANE_SPECIES_MESH_VP_MU,
+    make_velocity_quadrature,
+    reduce_species_velocity,
+    velocity_moment_weights,
+    velocity_moments,
 )
 from .types import JaxFieldInputs, JaxStaticContext
 
@@ -28,9 +34,12 @@ def _jax_collision_moments(f_stack, arrays, params):
     curl_normb_y = arrays["curl_normb_y"]
     vp = arrays["vp"]
     mu = arrays["mu"]
-    moments = integrate_plane_velocity_moments_jax(
+    quadrature = make_velocity_quadrature(vp, mu, arrays["vp_weights"], arrays["mu_weights"])
+    moments = velocity_moments(
         f_stack,
-        collision_velocity_moment_weights_jax(vp, mu, arrays["vp_weights"], arrays["mu_weights"]),
+        quadrature,
+        COLLISION_MOMENT_BASIS,
+        layout=PLANE_SPECIES_MESH_VP_MU,
     )
     moment_0 = moments[..., 0]
     moment_vp = moments[..., 1]
@@ -71,43 +80,32 @@ def _jax_coulomb_logarithm(moments, params):
 def static_rhs_jax(f, phi, apar, bpar, static: JaxStaticContext, *, dfdvp=None, hyp_vp=None):
     """Compute static Vlasov RHS without leaving JAX arrays."""
 
-    import jax
-
+    if f.ndim != 5:
+        raise ValueError(
+            "static_rhs_jax requires a full toroidal distribution with shape "
+            "(n_phi, n_species, n_mesh, n_vp, n_mu). Single-plane static RHS is physically invalid."
+        )
     if dfdvp is not None and hyp_vp is not None:
-        def plane_body_with_terms(f_plane, phi_plane, apar_plane, bpar_plane, dfdvp_plane, hyp_vp_plane):
-            return static.static_kernel_with_vp_terms(
-                f_plane,
-                phi_plane,
-                apar_plane,
-                bpar_plane,
-                dfdvp_plane,
-                hyp_vp_plane,
-                static.static_species_params,
-                static.static_arrays,
-                static.static_prefactors,
-            )
-
-        return jax.vmap(plane_body_with_terms, in_axes=(0, 0, 0, 0, 0, 0))(
+        return static.static_toroidal_kernel_with_vp_terms(
             f,
             phi,
             apar,
             bpar,
             dfdvp,
             hyp_vp,
-        )
-
-    def plane_body(f_plane, phi_plane, apar_plane, bpar_plane):
-        return static.static_kernel(
-            f_plane,
-            phi_plane,
-            apar_plane,
-            bpar_plane,
             static.static_species_params,
             static.static_arrays,
             static.static_prefactors,
         )
-
-    return jax.vmap(plane_body, in_axes=(0, 0, 0, 0))(f, phi, apar, bpar)
+    return static.static_toroidal_kernel(
+        f,
+        phi,
+        apar,
+        bpar,
+        static.static_species_params,
+        static.static_arrays,
+        static.static_prefactors,
+    )
 
 
 def collision_moments_jax(f, static: JaxStaticContext):
@@ -193,7 +191,8 @@ def _field_inputs_kernel(f, arrays):
     prefac_bps = arrays["prefac_bps"]
     jac_over_b2 = jacobian / (abs_b * abs_b)
 
-    moments = integrate_stacked_velocity_moments_jax(f, arrays["field_velocity_weights"])
+    quadrature = make_velocity_quadrature(arrays["vp"], arrays["mu"], arrays["vp_weights"], arrays["mu_weights"])
+    moments = velocity_moments(f, quadrature, FIELD_MOMENT_BASIS, layout=PHI_SPECIES_MESH_VP_MU)
     moment_0 = moments[..., 0]
     moment_vp = moments[..., 1]
     moment_vp2 = moments[..., 2]
@@ -255,13 +254,14 @@ def _ohms_inputs_from_f_reduced_kernel(f, df_pre_dynamic, arrays):
     vp_weights = arrays["vp_weights"]
     mu_weights = arrays["mu_weights"]
 
-    velocity_area_vp = velocity_area_weights_jax(vp_weights, mu_weights) * vp[:, None]
+    quadrature = make_velocity_quadrature(vp, jnp.ones_like(mu_weights), vp_weights, mu_weights)
+    velocity_area_vp = velocity_moment_weights(quadrature, GYRO_VP_MOMENT_BASIS)[0]
     velocity_area_vp2 = velocity_area_vp * vp[:, None]
 
     lambda_base = shifted_derivative_reduction_jax(
         f,
         vp,
-        lambda target_v, source: reduce_species_velocity_jax(
+        lambda target_v, source: reduce_species_velocity(
             source,
             lambda_prefactors,
             velocity_area_vp[target_v, :],
@@ -270,7 +270,7 @@ def _ohms_inputs_from_f_reduced_kernel(f, df_pre_dynamic, arrays):
     lambda_curl = shifted_derivative_reduction_jax(
         f,
         vp,
-        lambda target_v, source: reduce_species_velocity_jax(
+        lambda target_v, source: reduce_species_velocity(
             source,
             lambda_prefactors,
             velocity_area_vp2[target_v, :],
@@ -278,12 +278,12 @@ def _ohms_inputs_from_f_reduced_kernel(f, df_pre_dynamic, arrays):
         ),
     )
 
-    b_base = reduce_species_velocity_jax(
+    b_base = reduce_species_velocity(
         df_pre_dynamic,
         b_prefactors,
         velocity_area_vp,
     )
-    b_curl = reduce_species_velocity_jax(
+    b_curl = reduce_species_velocity(
         df_pre_dynamic,
         b_prefactors,
         velocity_area_vp2,
@@ -323,26 +323,27 @@ def _ohms_inputs_kernel(df_pre_dynamic, dfdvp, arrays):
     vp_weights = arrays["vp_weights"]
     mu_weights = arrays["mu_weights"]
 
-    velocity_area_vp = velocity_area_weights_jax(vp_weights, mu_weights) * vp[:, None]
+    quadrature = make_velocity_quadrature(vp, jnp.ones_like(mu_weights), vp_weights, mu_weights)
+    velocity_area_vp = velocity_moment_weights(quadrature, GYRO_VP_MOMENT_BASIS)[0]
     velocity_area_vp2 = velocity_area_vp * vp[:, None]
 
-    lambda_base = reduce_species_velocity_jax(
+    lambda_base = reduce_species_velocity(
         dfdvp,
         lambda_prefactors,
         velocity_area_vp,
     )
-    lambda_curl = reduce_species_velocity_jax(
+    lambda_curl = reduce_species_velocity(
         dfdvp,
         lambda_prefactors,
         velocity_area_vp2,
         species_factor=prefac_bps,
     )
-    b_base = reduce_species_velocity_jax(
+    b_base = reduce_species_velocity(
         df_pre_dynamic,
         b_prefactors,
         velocity_area_vp,
     )
-    b_curl = reduce_species_velocity_jax(
+    b_curl = reduce_species_velocity(
         df_pre_dynamic,
         b_prefactors,
         velocity_area_vp2,

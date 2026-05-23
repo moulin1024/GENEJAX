@@ -6,9 +6,8 @@ from dataclasses import replace
 
 import numpy as np
 
-from ..context import build_static_context_from_ref, initialize_empty_state
+from ..context import build_static_context_from_ref
 from ..adapters.jax_execution import build_jax_static_context, from_jax_state, to_jax_state
-from ..state.distribution import with_initial_distribution
 from ..types import FieldState, SimulationState, SpeciesState, StateDerivative, StaticContext
 
 
@@ -16,13 +15,24 @@ def initialize_simulation(
     *,
     solve_initial_fields: bool = True,
     field_solver: str = "jax_direct",
+    initial_perturbation_override: str | None = None,
     **kwargs,
 ) -> tuple[StaticContext, SimulationState]:
     """Build static context and initial plasma state."""
 
     _require_jax_direct(field_solver, name="field_solver")
     context = build_static_context_from_ref(**kwargs)
-    state = with_initial_distribution(initialize_empty_state(context), context)
+    if initial_perturbation_override is not None:
+        initial_condition = replace(
+            context.run.initial_condition,
+            initial_perturbation=str(initial_perturbation_override),
+            noise_level=0.0 if str(initial_perturbation_override) == "none" else context.run.initial_condition.noise_level,
+        )
+        context = replace(context, run=replace(context.run, initial_condition=initial_condition))
+    from refactor.runtime.adapters.jax_execution import initialize_jax_state
+
+    static = build_jax_static_context(context, n_phi=int(context.run.mesh.n_points_phi))
+    state = from_jax_state(initialize_jax_state(context, static), context)
     if solve_initial_fields:
         from refactor.physics import (
             plasma_from_jax_state,
@@ -32,7 +42,6 @@ def initialize_simulation(
             with_fields,
         )
 
-        static = _jax_static_context_for_state(state, context)
         system = system_from_static(static)
         plasma = plasma_from_jax_state(to_jax_state(state, context))
         fields, info = solve_field_equations(plasma, system)
@@ -107,7 +116,15 @@ def rk4_step(
 
 def _jax_static_context_for_state(state: SimulationState, context: StaticContext):
     first_distribution = np.asarray(state.species[0].distribution)
-    n_phi = int(first_distribution.shape[0]) if first_distribution.ndim == 4 else 1
+    if first_distribution.ndim != 4:
+        raise ValueError(
+            "runtime state must be full toroidal: species distributions must have shape "
+            "(n_phi, n_mesh, n_vp, n_mu)."
+        )
+    n_phi = int(first_distribution.shape[0])
+    expected_n_phi = int(context.run.mesh.n_points_phi)
+    if n_phi != expected_n_phi:
+        raise ValueError(f"runtime state has n_phi={n_phi}, expected {expected_n_phi}.")
     cache = context.metadata.setdefault("_jax_execution_cache", {})
     static = cache.get("static_context")
     if static is None or int(static.n_phi) != n_phi:
@@ -120,9 +137,9 @@ def _state_derivative_from_jax_df(state: SimulationState, df, *, metadata: dict)
     df_np = np.asarray(df, dtype=np.float64)
     species: list[SpeciesState] = []
     for index, item in enumerate(state.species):
+        if np.asarray(item.distribution).ndim != 4:
+            raise ValueError("runtime derivatives require full toroidal input state")
         values = df_np[:, index]
-        if item.distribution.ndim == 3:
-            values = values[0]
         species.append(replace(item, distribution=values))
     return StateDerivative(
         fields=FieldState(

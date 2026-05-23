@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any, NamedTuple
 
 from refactor.execution.jax.types import JaxStaticContext
+from refactor.numerics.velocity_space import make_velocity_quadrature
 
 
 class FieldGeometry(NamedTuple):
@@ -32,7 +33,7 @@ class VelocitySpace(NamedTuple):
     magnetic_moment: Any
     parallel_velocity_weights: Any
     magnetic_moment_weights: Any
-    moment_weights: Any
+    quadrature: Any
 
 
 class SpeciesSet(NamedTuple):
@@ -86,7 +87,12 @@ def system_from_static(static: JaxStaticContext) -> GyrokineticSystem:
             magnetic_moment=static.field_input_arrays["mu"],
             parallel_velocity_weights=static.field_input_arrays["vp_weights"],
             magnetic_moment_weights=static.field_input_arrays["mu_weights"],
-            moment_weights=static.field_input_arrays["field_velocity_weights"],
+            quadrature=make_velocity_quadrature(
+                static.field_input_arrays["vp"],
+                static.field_input_arrays["mu"],
+                static.field_input_arrays["vp_weights"],
+                static.field_input_arrays["mu_weights"],
+            ),
         ),
         species=SpeciesSet(
             names=static.species_names,
