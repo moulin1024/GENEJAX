@@ -67,6 +67,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--tol", type=float, default=1.0e-10)
     parser.add_argument("--atol", type=float, default=1.0e-12)
     parser.add_argument("--maxiter", type=int, default=15)
+    parser.add_argument("--gmg-presweeps", type=int, default=None)
+    parser.add_argument("--gmg-postsweeps", type=int, default=None)
+    parser.add_argument("--gmg-coarsest-sweeps", type=int, default=None)
     parser.add_argument("--output", type=Path, default=None)
     return parser.parse_args()
 
@@ -87,6 +90,7 @@ def main() -> int:
         run=replace(context.run, mesh=replace(context.run.mesh, n_levels=int(args.n_levels))),
     )
     static = build_jax_static_context(context, n_phi=int(context.run.mesh.n_points_phi))
+    _override_gmg_sweeps(static, args)
     state = initialize_jax_state(context, static)
     inputs = field_inputs(state.f, static)
     _block((state, inputs))
@@ -218,6 +222,15 @@ def _rhs_by_level(rhs, static):
 
 def _without_last(result: dict[str, Any]) -> dict[str, Any]:
     return {key: value for key, value in result.items() if key != "last"}
+
+
+def _override_gmg_sweeps(static, args) -> None:
+    if args.gmg_presweeps is not None:
+        static.field_solver_arrays["gmg_presweeps"] = int(args.gmg_presweeps)
+    if args.gmg_postsweeps is not None:
+        static.field_solver_arrays["gmg_postsweeps"] = int(args.gmg_postsweeps)
+    if args.gmg_coarsest_sweeps is not None:
+        static.field_solver_arrays["gmg_coarsest_sweeps"] = int(args.gmg_coarsest_sweeps)
 
 
 def _print_report(report: dict[str, Any]) -> None:

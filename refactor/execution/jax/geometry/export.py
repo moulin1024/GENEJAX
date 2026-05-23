@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import shutil
 from pathlib import Path
-from typing import Iterable
+from typing import Callable, Iterable
 
 import numpy as np
 from netCDF4 import Dataset
@@ -32,6 +32,7 @@ def generate_mesh_nc(
     rk4_substeps: int = 1,
     audit_maps: bool = True,
     zero_unmapped_fll: bool = False,
+    progress: Callable[[str], None] | None = None,
 ) -> dict[str, object]:
     """Generate a mesh file with JAX-accelerated equilibrium products.
 
@@ -44,9 +45,11 @@ def generate_mesh_nc(
     output_mesh_path = Path(output_mesh_path)
     equilibrium_path = Path(equilibrium_path)
     params_path = Path(params_path)
+    log = progress if progress is not None else (lambda _message: None)
     if template_mesh_path.resolve() == output_mesh_path.resolve():
         raise ValueError("output_mesh_path must differ from template_mesh_path")
 
+    log(f"reading normalization from {params_path}")
     resolved_l_ref = l_ref
     resolved_b_ref = b_ref
     if resolved_l_ref is None or resolved_b_ref is None:
@@ -58,6 +61,7 @@ def generate_mesh_nc(
     if resolved_b_ref is None:
         resolved_b_ref = equilibrium_b_ref_fallback
 
+    log(f"loading equilibrium reference from {equilibrium_path}")
     reference = read_equilibrium_reference_for_mesh(
         equilibrium_path,
         l_ref=float(resolved_l_ref),
@@ -68,15 +72,19 @@ def generate_mesh_nc(
         spline_backend="parallax-jax",
     )
     intorder = read_int_order_from_params(params_path)
+    log(f"using intorder={intorder}, l_ref={float(resolved_l_ref):.12g}, b_ref={float(resolved_b_ref):.12g}")
 
     output_mesh_path.parent.mkdir(parents=True, exist_ok=True)
+    log(f"copying template mesh {template_mesh_path} -> {output_mesh_path}")
     shutil.copy2(template_mesh_path, output_mesh_path)
 
     with Dataset(output_mesh_path, "r+") as mesh:
         n_phi = int(mesh.dimensions["dim_phi"].size)
         selected = tuple(range(n_phi)) if phi_indices is None else tuple(int(i) for i in phi_indices)
+        log(f"opened output mesh with n_phi={n_phi}; generating {len(selected)} plane(s)")
         products_by_phi: dict[int, EquilibriumMeshProducts] = {}
-        for phi_index in selected:
+        for count, phi_index in enumerate(selected, start=1):
+            log(f"[{count}/{len(selected)}] building geometry products for phi_index={phi_index}")
             products_by_phi[phi_index] = build_equilibrium_mesh_products(
                 mesh=mesh,
                 reference=reference,
@@ -86,14 +94,18 @@ def generate_mesh_nc(
                 audit_maps=audit_maps,
                 zero_unmapped_fll=zero_unmapped_fll,
             )
+            log(f"[{count}/{len(selected)}] writing plane products for phi_index={phi_index}")
             _write_plane_products(mesh, products_by_phi[phi_index], phi_index)
 
         first_phi = selected[0] if selected else 0
         if audit_maps and first_phi in products_by_phi:
+            log(f"writing map matrices from phi_index={first_phi}")
             _write_map_matrices(mesh, products_by_phi[first_phi])
 
+        log("writing magnetic-field attributes")
         _write_magnetic_attributes(mesh, reference, float(resolved_l_ref), float(resolved_b_ref))
 
+    log(f"finished writing {output_mesh_path}")
     return {
         "schema": "genejax.refactor.execution.jax.geometry.export.v1",
         "template_mesh": str(template_mesh_path),

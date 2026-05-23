@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -47,6 +48,16 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = parse_args()
+    t0 = time.perf_counter()
+    print("[generate-mesh] starting JAX mesh generation", flush=True)
+    print(f"[generate-mesh] params: {args.params}", flush=True)
+    print(f"[generate-mesh] template mesh: {args.template_mesh}", flush=True)
+    print(f"[generate-mesh] equilibrium: {args.equilibrium}", flush=True)
+    print(f"[generate-mesh] output mesh: {args.output_mesh}", flush=True)
+    if args.phi_index is not None:
+        print(f"[generate-mesh] phi indices: {args.phi_index}", flush=True)
+    else:
+        print("[generate-mesh] phi indices: all", flush=True)
     summary = generate_mesh_nc(
         template_mesh_path=args.template_mesh,
         output_mesh_path=args.output_mesh,
@@ -63,12 +74,16 @@ def main() -> int:
         rk4_substeps=args.rk4_substeps,
         audit_maps=args.audit_maps,
         zero_unmapped_fll=args.zero_unmapped_fll,
+        progress=lambda message: print(f"[generate-mesh] {message}", flush=True),
     )
+    print(f"[generate-mesh] generation done in {time.perf_counter() - t0:.3f}s", flush=True)
     print(json.dumps(_json_value(summary), indent=2, sort_keys=True))
 
     if not args.audit:
         return 0
 
+    audit_t0 = time.perf_counter()
+    print("[generate-mesh] running audit", flush=True)
     audit = parallax_mesh_audit(
         mesh_path=args.output_mesh,
         equilibrium_path=args.equilibrium,
@@ -91,6 +106,7 @@ def main() -> int:
         zero_unmapped_fll=args.zero_unmapped_fll,
     )
     output = write_parallax_mesh_audit(audit, args.report)
+    print(f"[generate-mesh] audit done in {time.perf_counter() - audit_t0:.3f}s", flush=True)
     print(f"wrote {output}")
     print(f"passed={audit['passed']}")
     return 0 if audit["passed"] else 1
