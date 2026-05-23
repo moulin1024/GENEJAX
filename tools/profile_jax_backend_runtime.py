@@ -6,6 +6,7 @@ import argparse
 import json
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -17,9 +18,9 @@ if str(ROOT) not in sys.path:
 
 from refactor.runtime.context import build_static_context_from_ref
 from refactor.runtime.adapters.jax_execution import build_jax_static_context, initialize_jax_state
-from refactor.execution.jax.integrator import make_solver_state, rk4_step, run_production
+from refactor.execution.jax.integrator import compile_production_runner, make_solver_state, rk4_step
 from refactor.execution.jax.field_assembly import (
-    _solve_field_operator_jax_gmg,
+    solve_field_operator_gmg,
     solve_assembled_direct_arrays,
 )
 from refactor.execution.jax.operators import (
@@ -37,14 +38,14 @@ from refactor.execution.jax.stage import (
     ohm_operator_hierarchy_for_stage,
     ohm_system_for_stage,
 )
-from refactor.execution.jax.static_operator import (
+from refactor.execution.jax._stencils import (
     arakawa,
-    prepare_field_terms,
     vp_terms_all,
     xz_distribution_stencils,
     xz_distribution_stencils_and_arakawa,
     y_first_hyper,
 )
+from refactor.execution.jax.static_operator import prepare_field_terms
 
 
 def _block(value: Any) -> None:
@@ -105,8 +106,6 @@ def _configure_jax_runtime(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def _precompile_production_step(state, static, solver_state, *, n_steps: int, run_once: bool) -> tuple[Any, dict[str, Any]]:
-    import jax
-
     report: dict[str, Any] = {
         "schema": "genejax.profile.jax_execution_precompile.v1",
         "n_steps": int(n_steps),
@@ -118,22 +117,18 @@ def _precompile_production_step(state, static, solver_state, *, n_steps: int, ru
         ),
     }
 
-    def run(state_arg):
-        return run_production(state_arg, static, solver_state=solver_state, n_steps=int(n_steps))
-
     print(f"[precompile] building jitted production runner for n_steps={int(n_steps)}", flush=True)
-    jitted = jax.jit(run, donate_argnums=(0,))
-    print("[precompile] lowering...", flush=True)
-    lower_t0 = time.perf_counter()
-    lowered = jitted.lower(state)
-    report["lower_s"] = time.perf_counter() - lower_t0
-    print(f"[precompile] lower done in {report['lower_s']:.6f}s", flush=True)
-
-    print("[precompile] compiling executable...", flush=True)
     compile_t0 = time.perf_counter()
-    compiled = lowered.compile()
+    compiled = compile_production_runner(
+        state,
+        static,
+        solver_state=solver_state,
+        n_steps=int(n_steps),
+        donate_state=True,
+    )
+    report["lower_s"] = None
     report["compile_s"] = time.perf_counter() - compile_t0
-    print(f"[precompile] compile done in {report['compile_s']:.6f}s", flush=True)
+    print(f"[precompile] lower+compile done in {report['compile_s']:.6f}s", flush=True)
 
     if run_once:
         print("[precompile] running compiled executable once...", flush=True)
@@ -419,8 +414,8 @@ def _profile_full_step_once(state, static, solver_state, *, collect: bool) -> tu
                 stage_report,
             )
 
-        field_inputs = _profile_timed("field_inputs_s", lambda: field_inputs(stage_state.f, static), stage_report)
-        phi, apar, bpar, field_report = _profile_field_solve(stage_state, static, field_inputs, solver_state)
+        field_in = _profile_timed("field_inputs_s", lambda: field_inputs(stage_state.f, static), stage_report)
+        phi, apar, bpar, field_report = _profile_field_solve(stage_state, static, field_in, solver_state)
         stage_report["field_solve"] = field_report
         if stage_index != 1:
             stage_state = _profile_timed(
@@ -660,7 +655,7 @@ def _profile_map_matrix_free_solves(coeffs, rhs, diag, static, solver_state, *, 
             plane_levels = None
         else:
             plane_coeffs, plane_rhs, plane_diag, plane_levels = items
-        return _solve_field_operator_jax_gmg(
+        return solve_field_operator_gmg(
             plane_coeffs,
             plane_rhs,
             plane_diag,
@@ -724,6 +719,18 @@ def _effective_solver_label(requested: str, static) -> str:
     return requested
 
 
+def _solver_config_report(static) -> dict[str, Any]:
+    levels = static.field_solver_arrays.get("gmg_hierarchy", ())
+    return {
+        "gmg_n_levels": int(static.field_solver_arrays.get("gmg_n_levels", 1)),
+        "gmg_level_points": [int(level["n_points"]) for level in levels],
+        "gmg_presweeps": int(static.field_solver_arrays.get("gmg_presweeps", 0)),
+        "gmg_postsweeps": int(static.field_solver_arrays.get("gmg_postsweeps", 0)),
+        "gmg_coarsest_solver": "jacobi",
+        "gmg_coarsest_sweeps": int(static.field_solver_arrays.get("gmg_coarsest_sweeps", 0)),
+    }
+
+
 def _print_report(report: dict[str, Any]) -> None:
     print("JAX execution profile")
     print(f"shape: {tuple(report['shape'])}")
@@ -738,6 +745,18 @@ def _print_report(report: dict[str, Any]) -> None:
             f"field={report['effective_solvers']['field_solver']} "
             f"ohms={report['effective_solvers']['ohms_law_backend']}"
         )
+    if "solver_config" in report:
+        solver_config = report["solver_config"]
+        print(
+            "GMG config: "
+            f"levels={solver_config['gmg_n_levels']} "
+            f"points={solver_config['gmg_level_points']} "
+            f"sweeps={solver_config['gmg_presweeps']}/{solver_config['gmg_postsweeps']} "
+            f"coarsest={solver_config['gmg_coarsest_solver']}:{solver_config['gmg_coarsest_sweeps']}"
+        )
+    print(f"execution: {report.get('execution_mode', 'eager')}")
+    if report.get("compile_s") is not None:
+        print(f"compile: {report['compile_s']:.6f}s")
     print(f"setup: {report['setup_s']:.6f}s")
     print(f"warmup: {', '.join(f'{x:.6f}' for x in report['warmup_times_s'])}")
     print(
@@ -819,8 +838,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--params", type=Path, default=Path("refactor/audit_ref/default/params_in.txt"))
     parser.add_argument("--mesh", type=Path, default=Path("refactor/audit_ref/default/mesh.nc"))
     parser.add_argument("--equilibrium", type=Path, default=Path("refactor/audit_ref/default/TCV-X21.nc"))
+    parser.add_argument("--n-levels", type=int, default=None, help="Override params_mesh.n_levels for GMG profiling.")
     parser.add_argument("--warmup-steps", type=int, default=1)
     parser.add_argument("--steps", type=int, default=3)
+    parser.add_argument(
+        "--execution-mode",
+        choices=("compiled", "eager"),
+        default="compiled",
+        help="Use precompiled production execution by default. 'eager' is diagnostic-only.",
+    )
     parser.add_argument(
         "--field-solver",
         choices=("jax_direct", "jax_gmg"),
@@ -836,6 +862,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--iterative-tol", type=float, default=1.0e-10)
     parser.add_argument("--iterative-atol", type=float, default=1.0e-12)
     parser.add_argument("--iterative-maxiter", type=int, default=15)
+    parser.add_argument("--gmg-presweeps", type=int, default=None)
+    parser.add_argument("--gmg-postsweeps", type=int, default=None)
+    parser.add_argument("--gmg-coarsest-sweeps", type=int, default=None)
     parser.add_argument("--static-repeats", type=int, default=3)
     parser.add_argument("--static-sample-planes", type=int, default=2)
     parser.add_argument("--full-profile", action=argparse.BooleanOptionalAction, default=True)
@@ -865,7 +894,15 @@ def main() -> int:
         mesh_path=args.mesh,
         equilibrium_path=args.equilibrium,
     )
+    if args.n_levels is not None:
+        if int(args.n_levels) < 1:
+            raise ValueError(f"--n-levels must be >= 1, got {args.n_levels}")
+        context = replace(
+            context,
+            run=replace(context.run, mesh=replace(context.run.mesh, n_levels=int(args.n_levels))),
+        )
     static = build_jax_static_context(context, n_phi=int(context.run.mesh.n_points_phi))
+    _override_gmg_sweeps(static, args)
     state = initialize_jax_state(context, static)
     ohms_law_backend = args.field_solver if args.ohms_law_backend is None else args.ohms_law_backend
     solver = make_solver_state(
@@ -901,7 +938,8 @@ def main() -> int:
         print(f"shape: {tuple(report['shape'])}")
         print(f"cache_dir: {jax_report['cache_dir']}")
         print(f"setup: {setup_s:.6f}s")
-        print(f"lower: {precompile_report['lower_s']:.6f}s")
+        if precompile_report["lower_s"] is not None:
+            print(f"lower: {precompile_report['lower_s']:.6f}s")
         print(f"compile: {precompile_report['compile_s']:.6f}s")
         if precompile_report["run_once_s"] is not None:
             print(f"run_once: {precompile_report['run_once_s']:.6f}s")
@@ -911,11 +949,31 @@ def main() -> int:
             print(f"\nwrote {args.output}")
         return 0
 
+    if args.execution_mode == "compiled":
+        print("[compile] compiling one-step production runner...", flush=True)
+        compile_t0 = time.perf_counter()
+        compiled_step = compile_production_runner(
+            state,
+            static,
+            solver_state=solver,
+            n_steps=1,
+            donate_state=True,
+        )
+        compile_s = time.perf_counter() - compile_t0
+        print(f"[compile] done in {compile_s:.6f}s", flush=True)
+    else:
+        print("[warning] using eager rk4_step timing; this is diagnostic-only and includes JAX dispatch noise.", flush=True)
+        compiled_step = None
+        compile_s = None
+
     warmup_times = []
     for _ in range(int(args.warmup_steps)):
         print(f"[warmup] step {len(warmup_times) + 1}/{int(args.warmup_steps)}...", flush=True)
         t0 = time.perf_counter()
-        state, _ = rk4_step(state, static, solver)
+        if compiled_step is None:
+            state, _ = rk4_step(state, static, solver)
+        else:
+            state, _ = compiled_step(state)
         _block(state)
         warmup_times.append(time.perf_counter() - t0)
         print(f"[warmup] step {len(warmup_times)} done in {warmup_times[-1]:.6f}s", flush=True)
@@ -924,7 +982,10 @@ def main() -> int:
     for _ in range(int(args.steps)):
         print(f"[measure] step {len(step_times) + 1}/{int(args.steps)}...", flush=True)
         t0 = time.perf_counter()
-        state, _ = rk4_step(state, static, solver)
+        if compiled_step is None:
+            state, _ = rk4_step(state, static, solver)
+        else:
+            state, _ = compiled_step(state)
         _block(state)
         step_times.append(time.perf_counter() - t0)
         print(f"[measure] step {len(step_times)} done in {step_times[-1]:.6f}s", flush=True)
@@ -945,6 +1006,7 @@ def main() -> int:
         "params": args.params,
         "mesh": args.mesh,
         "equilibrium": args.equilibrium,
+        "n_levels_override": args.n_levels,
         "solvers": {
             "field_solver": args.field_solver,
             "ohms_law_backend": ohms_law_backend,
@@ -953,9 +1015,12 @@ def main() -> int:
             "field_solver": _effective_solver_label(args.field_solver, static),
             "ohms_law_backend": _effective_solver_label(ohms_law_backend, static),
         },
+        "solver_config": _solver_config_report(static),
         "jax": jax_report,
         "shape": tuple(int(x) for x in state.f.shape),
         "setup_s": setup_s,
+        "execution_mode": args.execution_mode,
+        "compile_s": compile_s,
         "warmup_times_s": warmup_times,
         "step_times_s": step_times,
         "step_mean_s": float(np.mean(step_times)),
@@ -977,6 +1042,15 @@ def main() -> int:
         args.output.write_text(json.dumps(_json_value(report), indent=2) + "\n", encoding="utf-8")
         print(f"\nwrote {args.output}")
     return 0
+
+
+def _override_gmg_sweeps(static, args) -> None:
+    if args.gmg_presweeps is not None:
+        static.field_solver_arrays["gmg_presweeps"] = int(args.gmg_presweeps)
+    if args.gmg_postsweeps is not None:
+        static.field_solver_arrays["gmg_postsweeps"] = int(args.gmg_postsweeps)
+    if args.gmg_coarsest_sweeps is not None:
+        static.field_solver_arrays["gmg_coarsest_sweeps"] = int(args.gmg_coarsest_sweeps)
 
 
 if __name__ == "__main__":

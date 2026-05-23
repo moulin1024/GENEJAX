@@ -156,6 +156,28 @@ def run_production(
     return run_steps(state, static, solver_state=solver_state, n_steps=int(n_steps))
 
 
+def compile_production_runner(
+    state: JaxState,
+    static: JaxStaticContext,
+    *,
+    solver_state: JaxSolverState | None = None,
+    n_steps: int,
+    donate_state: bool = True,
+):
+    """Lower and compile the production runner for fixed shapes/configuration."""
+
+    if solver_state is None:
+        solver_state = make_solver_state()
+    _require_supported_solver(solver_state.field_solver, name="field_solver")
+    _require_supported_solver(solver_state.ohms_law_backend, name="ohms_law_backend")
+
+    def run(state_arg):
+        return run_production(state_arg, static, solver_state=solver_state, n_steps=int(n_steps))
+
+    donate_argnums = (0,) if bool(donate_state) else ()
+    return jax.jit(run, donate_argnums=donate_argnums).lower(state).compile()
+
+
 def solve_fields_for_state(
     state: JaxState,
     static: JaxStaticContext,

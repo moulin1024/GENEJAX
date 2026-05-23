@@ -10,6 +10,11 @@ import numpy as np
 from jax.experimental import sparse as jsparse
 
 from refactor.execution.jax.initialization import build_initial_distribution
+from refactor.execution.jax.field_assembly import (
+    assemble_field_operator_hierarchy,
+    restrict_field_co_levels,
+    restrict_field_inner_levels,
+)
 from refactor.execution.jax.integrator import make_solver_state, rk4_step
 from refactor.execution.jax.operators import field_inputs_kernel, ohms_inputs_kernel
 from refactor.execution.jax.collision_operator import collision_cache
@@ -134,7 +139,8 @@ def build_jax_static_context(host_context: StaticContext, *, n_phi: int | None =
     )
     if n_phi is None:
         n_phi = int(host_context.run.mesh.n_points_phi)
-    return JaxStaticContext(
+    field_solver_arrays = _build_jax_field_solver_arrays(host_context, jnp)
+    static_context = JaxStaticContext(
         n_phi=int(n_phi),
         species_names=species_names,
         arrays={},
@@ -149,11 +155,71 @@ def build_jax_static_context(host_context: StaticContext, *, n_phi: int | None =
         collision_kernel=coll_cache["kernel"],
         field_inputs_kernel=jax.jit(field_inputs_kernel),
         field_input_arrays=field_input_arrays,
-        field_solver_arrays=_build_jax_field_solver_arrays(host_context, jnp),
+        field_solver_arrays=field_solver_arrays,
         initialization_arrays=_build_jax_initialization_arrays(host_context, jnp),
         ohms_arrays=ohms_arrays,
         ohms_kernel=jax.jit(ohms_inputs_kernel),
         config=config,
+    )
+    field_solver_arrays["quasineutrality_static_hierarchy"] = _build_quasineutrality_static_hierarchy(
+        static_context
+    )
+    field_solver_arrays["ohm_static_hierarchy"] = _build_ohm_static_hierarchy(static_context)
+    field_solver_arrays["ampere_operator_hierarchy"] = _build_ampere_operator_hierarchy(static_context, jnp)
+    return static_context
+
+
+def _build_quasineutrality_static_hierarchy(static: JaxStaticContext) -> dict[str, object]:
+    xi, lambda_ = _field_xi_lambda(static, equation="quasineutrality")
+    return {
+        "xi_levels": restrict_field_inner_levels(xi, static),
+        "lambda_levels": restrict_field_inner_levels(lambda_, static),
+    }
+
+
+def _build_ohm_static_hierarchy(static: JaxStaticContext) -> dict[str, object]:
+    return {
+        "co_levels": restrict_field_co_levels(static.field_input_arrays["jacobian"], static),
+        "xi_levels": restrict_field_inner_levels(_ohms_xi(static), static),
+    }
+
+
+def _build_ampere_operator_hierarchy(static: JaxStaticContext, jnp) -> dict[str, object]:
+    xi, lambda_ = _field_xi_lambda(static, equation="ampere")
+    source = jnp.zeros((int(static.field_solver_arrays["n_points"]),), dtype=jnp.float64)
+    coeffs, _rhs, diag, levels = assemble_field_operator_hierarchy(
+        static.field_input_arrays["jacobian"],
+        xi,
+        lambda_,
+        source,
+        static,
+    )
+    return {"coeffs": coeffs, "diag": diag, "levels": levels}
+
+
+def _field_xi_lambda(static: JaxStaticContext, *, equation: str):
+    inner0 = static.field_solver_arrays["inner0"]
+    jacobian_inner = static.field_input_arrays["jacobian"][inner0]
+    not_in_target_inner = static.ohms_arrays["not_in_target"][inner0]
+    target = not_in_target_inner != 1.0
+    if equation == "quasineutrality":
+        xi_non_target = 1.0 / jacobian_inner
+    elif equation == "ampere":
+        xi_non_target = static.static_prefactors["rho_over_l"] ** 2 / jacobian_inner
+    else:
+        raise ValueError(f"unknown field equation: {equation!r}")
+    return jnp.where(target, 0.0, xi_non_target), jnp.where(target, 1.0, 0.0)
+
+
+def _ohms_xi(static: JaxStaticContext):
+    inner0 = static.field_solver_arrays["inner0"]
+    jacobian_inner = static.field_input_arrays["jacobian"][inner0]
+    not_in_target_inner = static.ohms_arrays["not_in_target"][inner0]
+    target = not_in_target_inner != 1.0
+    return jnp.where(
+        target,
+        0.0,
+        static.static_prefactors["rho_over_l"] ** 2 / jacobian_inner,
     )
 
 
@@ -209,7 +275,7 @@ def _build_jax_field_solver_arrays(host_context: StaticContext, jnp) -> dict[str
         "gmg_n_levels": int(host_context.run.mesh.n_levels),
         "gmg_presweeps": 5,
         "gmg_postsweeps": 5,
-        "gmg_coarsest_sweeps": 20,
+        "gmg_coarsest_sweeps": 10,
     }
 
 

@@ -7,7 +7,10 @@ from jax.experimental.sparse.linalg import spsolve
 
 from .types import JaxSolveDiagnostics, JaxStaticContext
 from refactor.numerics.gmg_linear_solves import (
+    build_operator_hierarchy_from_components,
     build_field_operator_hierarchy,
+    restrict_field_co_hierarchy,
+    restrict_field_inner_hierarchy,
     solve_field_operator_gmg as _solve_via_numerics,
 )
 
@@ -92,11 +95,42 @@ def assemble_field_operator(co, xi, lambda_, source, static: JaxStaticContext):
     return coeffs, rhs, diag
 
 
+def assemble_field_rhs(source, static: JaxStaticContext):
+    """Assemble only the RHS for a field equation with the fixed boundary rows."""
+
+    arrays = static.field_solver_arrays
+    rhs = jnp.zeros((arrays["n_points"],), dtype=jnp.float64)
+    rhs = rhs.at[arrays["inner0"]].set(source[arrays["inner0"]])
+    return rhs.at[arrays["boundary0"]].set(arrays["boundary_rhs"])
+
+
 def assemble_field_operator_hierarchy(co, xi, lambda_, source, static: JaxStaticContext):
     """Assemble finest operator plus rediscretized matrix-free GMG levels."""
 
     coeffs, rhs, diag = assemble_field_operator(co, xi, lambda_, source, static)
     return coeffs, rhs, diag, build_field_operator_hierarchy(co, xi, lambda_, static)
+
+
+def assemble_field_operator_hierarchy_from_components(co_levels, xi_levels, lambda_levels, source, static: JaxStaticContext):
+    """Assemble finest operator/RHS plus GMG levels from restricted components."""
+
+    levels = build_operator_hierarchy_from_components(co_levels, xi_levels, lambda_levels, static)
+    coeffs = levels[0]["coeffs"]
+    diag = levels[0]["diag"]
+    rhs = assemble_field_rhs(source, static)
+    return coeffs, rhs, diag, levels
+
+
+def restrict_field_co_levels(co, static: JaxStaticContext):
+    """Restrict full-point field coefficients through the static GMG hierarchy."""
+
+    return restrict_field_co_hierarchy(co, static)
+
+
+def restrict_field_inner_levels(values, static: JaxStaticContext):
+    """Restrict inner-row field values through the static GMG hierarchy."""
+
+    return restrict_field_inner_hierarchy(values, static)
 
 
 def field_matvec(data, x, static: JaxStaticContext):

@@ -8,6 +8,9 @@ from jax.scipy.sparse.linalg import bicgstab
 
 __all__ = [
     "build_field_operator_hierarchy",
+    "build_operator_hierarchy_from_components",
+    "restrict_field_co_hierarchy",
+    "restrict_field_inner_hierarchy",
     "field_operator_residual",
     "solve_field_operator_gmg",
 ]
@@ -16,22 +19,22 @@ __all__ = [
 def build_field_operator_hierarchy(co, xi, lambda_, static):
     """Build per-level matrix-free operators by rediscretizing restricted inputs."""
 
+    co_levels = restrict_field_co_hierarchy(co, static)
+    xi_levels = restrict_field_inner_hierarchy(xi, static)
+    lambda_levels = restrict_field_inner_hierarchy(lambda_, static)
+    return build_operator_hierarchy_from_components(co_levels, xi_levels, lambda_levels, static)
+
+
+def restrict_field_co_hierarchy(co, static):
+    """Restrict full-point field coefficient values through all GMG levels."""
 
     levels = static.field_solver_arrays["gmg_hierarchy"]
     n_levels = int(static.field_solver_arrays.get("gmg_n_levels", len(levels)))
-    operators = []
     level_co = co
-    level_xi = xi
-    level_lambda = lambda_
+    co_levels = []
     for level_index in range(n_levels):
         level = levels[int(level_index)]
-        level_coeffs, level_diag = _assemble_level_operator_coeffs(
-            level_co,
-            level_xi,
-            level_lambda,
-            level,
-        )
-        operators.append({"coeffs": level_coeffs, "diag": level_diag})
+        co_levels.append(level_co)
         if level_index == n_levels - 1:
             break
         next_level = levels[int(level_index) + 1]
@@ -41,8 +44,40 @@ def build_field_operator_hierarchy(co, xi, lambda_, static):
             next_level,
             boundary_types=jnp.full_like(next_level["boundary_types"], 2),
         )
-        level_xi = _restrict_inner_to_coarse(level_xi, level, next_level)
-        level_lambda = _restrict_inner_to_coarse(level_lambda, level, next_level)
+    return tuple(co_levels)
+
+
+def restrict_field_inner_hierarchy(values, static):
+    """Restrict inner-row field values through all GMG levels."""
+
+    levels = static.field_solver_arrays["gmg_hierarchy"]
+    n_levels = int(static.field_solver_arrays.get("gmg_n_levels", len(levels)))
+    level_values = values
+    value_levels = []
+    for level_index in range(n_levels):
+        value_levels.append(level_values)
+        if level_index == n_levels - 1:
+            break
+        level = levels[int(level_index)]
+        next_level = levels[int(level_index) + 1]
+        level_values = _restrict_inner_to_coarse(level_values, level, next_level)
+    return tuple(value_levels)
+
+
+def build_operator_hierarchy_from_components(co_levels, xi_levels, lambda_levels, static):
+    """Assemble matrix-free GMG operators from already restricted components."""
+
+    levels = static.field_solver_arrays["gmg_hierarchy"]
+    n_levels = int(static.field_solver_arrays.get("gmg_n_levels", len(levels)))
+    operators = []
+    for level_index in range(n_levels):
+        level_coeffs, level_diag = _assemble_level_operator_coeffs(
+            co_levels[int(level_index)],
+            xi_levels[int(level_index)],
+            lambda_levels[int(level_index)],
+            levels[int(level_index)],
+        )
+        operators.append({"coeffs": level_coeffs, "diag": level_diag})
     return tuple(operators)
 
 
@@ -209,7 +244,7 @@ def _gmg_vcycle_preconditioner(coeffs, rhs, diag, static, *, level_operators=Non
         raise ValueError("GMG V-cycle requires n_levels > 1")
     presweeps = int(static.field_solver_arrays.get("gmg_presweeps", 2))
     postsweeps = int(static.field_solver_arrays.get("gmg_postsweeps", 2))
-    coarsest_sweeps = int(static.field_solver_arrays.get("gmg_coarsest_sweeps", 20))
+    coarsest_sweeps = int(static.field_solver_arrays.get("gmg_coarsest_sweeps", 10))
 
     def restrict_diag(diag_values, level_index: int):
         coarse = _restrict_to_coarse(diag_values, levels[int(level_index)])
