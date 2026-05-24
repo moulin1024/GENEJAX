@@ -89,7 +89,7 @@ def audit_genex_stage_dumps(
     params_path: Path = Path("run_genex/params_in.txt"),
     mesh_path: Path = Path("run_genex/mesh.nc"),
     equilibrium_path: Path = Path("run_genex/TCV-X21.nc"),
-    spline_backend: str = "parallax-jax",
+    spline_backend: str = "parallax-numpy",
     rk4_substeps: int = 1,
     initial_perturbation_override: str | None = None,
     atol: float = 1.0e-9,

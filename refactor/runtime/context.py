@@ -27,7 +27,7 @@ def build_static_context_from_ref(
     mesh_path: Path = Path("refactor/audit_ref/default/mesh.nc"),
     equilibrium_path: Path = Path("refactor/audit_ref/default/TCV-X21.nc"),
     phi_index: int = 0,
-    spline_backend: str = "parallax-jax",
+    spline_backend: str = "parallax-numpy",
     rk4_substeps: int = 1,
     prefer_mesh_products: bool = True,
 ) -> StaticContext:

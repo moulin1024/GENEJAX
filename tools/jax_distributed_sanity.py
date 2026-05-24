@@ -12,6 +12,7 @@ import argparse
 import os
 import socket
 import subprocess
+import time
 from typing import Any
 
 import numpy as np
@@ -31,6 +32,8 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--coordinator-port", type=int, default=None)
     parser.add_argument("--skip-distributed", action="store_true")
+    parser.add_argument("--skip-local-sum", action="store_true")
+    parser.add_argument("--skip-reduction", action="store_true")
     parser.add_argument("--print-shards", action=argparse.BooleanOptionalAction, default=True)
     return parser.parse_args()
 
@@ -95,10 +98,24 @@ def main() -> int:
                 flush=True,
             )
 
-    local_sum = sum(float(np.asarray(shard.data).sum()) for shard in array.addressable_shards)
-    global_sum = float(jnp.sum(array).block_until_ready())
-    print(f"[sanity] local_addressable_sum={local_sum:.6e}", flush=True)
-    print(f"[sanity] global_sum={global_sum:.6e}", flush=True)
+    if args.skip_local_sum:
+        print("[sanity] local_addressable_sum skipped", flush=True)
+    else:
+        start = time.perf_counter()
+        print("[sanity] computing local_addressable_sum...", flush=True)
+        local_sum = sum(float(np.asarray(shard.data).sum()) for shard in array.addressable_shards)
+        print(
+            f"[sanity] local_addressable_sum={local_sum:.6e} "
+            f"elapsed={time.perf_counter() - start:.6f}s",
+            flush=True,
+        )
+    if args.skip_reduction:
+        print("[sanity] global_sum skipped", flush=True)
+    else:
+        start = time.perf_counter()
+        print("[sanity] computing global_sum...", flush=True)
+        global_sum = float(jnp.sum(array).block_until_ready())
+        print(f"[sanity] global_sum={global_sum:.6e} elapsed={time.perf_counter() - start:.6f}s", flush=True)
     if distributed is not None:
         jax.distributed.shutdown()
     return 0

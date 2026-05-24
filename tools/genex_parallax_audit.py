@@ -37,7 +37,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--spline-backend",
-        choices=("scipy", "parallax-jax"),
+        choices=("scipy", "parallax-numpy"),
         default="scipy",
         help="Use SciPy RectBivariateSpline or a JAX evaluator matching bspline-fortran.",
     )

@@ -184,7 +184,7 @@ def audit_static_context_against_ref(
     mom_2d_path: Path = Path("refactor/audit_ref/diagnostic/part_1/mom_2d.nc"),
     em_fields_path: Path = Path("refactor/audit_ref/diagnostic/part_1/em_fields.nc"),
     phi_index: int = 0,
-    spline_backend: str = "parallax-jax",
+    spline_backend: str = "parallax-numpy",
     rk4_substeps: int = 1,
     include_diagnostics: bool = False,
 ) -> dict[str, Any]:

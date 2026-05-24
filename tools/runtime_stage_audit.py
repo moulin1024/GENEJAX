@@ -40,7 +40,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--mesh", type=Path, default=Path("refactor/audit_ref/perturbation_direct/mesh.nc"))
     parser.add_argument("--equilibrium", type=Path, default=Path("refactor/audit_ref/perturbation_direct/TCV-X21.nc"))
     parser.add_argument("--output", type=Path, default=Path("refactor/audit_ref/perturbation_direct/reports/runtime_stage_audit.json"))
-    parser.add_argument("--spline-backend", choices=("scipy", "parallax-jax"), default="parallax-jax")
+    parser.add_argument("--spline-backend", choices=("scipy", "parallax-numpy"), default="parallax-numpy")
     parser.add_argument("--rk4-substeps", type=int, default=1)
     parser.add_argument(
         "--initial-perturbation",
