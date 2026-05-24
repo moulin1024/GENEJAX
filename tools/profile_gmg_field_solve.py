@@ -143,36 +143,36 @@ def main() -> int:
         assemble = lambda: _assemble_direct_fields(inputs, static, jnp)
         solve_qn = lambda assembled: _solve_direct_equation(assembled[0], assembled[1], static)
         solve_amp = lambda assembled: _solve_direct_equation(assembled[2], assembled[3], static)
+
+    def solve_combined(assembled):
+        return solve_qn(assembled), solve_amp(assembled)
+
     if args.jit:
         assemble = jax.jit(assemble)
-        solve_qn = jax.jit(solve_qn)
-        solve_amp = jax.jit(solve_amp)
+        solve_combined = jax.jit(solve_combined)
 
     for index in range(int(args.warmup)):
         print(f"[warmup] field solve {index + 1}/{int(args.warmup)}...", flush=True)
         assembled = assemble()
-        _block((solve_qn(assembled), solve_amp(assembled)))
+        _block(solve_combined(assembled))
 
     assembly_times: list[float] = []
-    qn_solve_times: list[float] = []
-    amp_solve_times: list[float] = []
+    combined_solve_times: list[float] = []
     total_times: list[float] = []
     last_solution = None
     for index in range(int(args.repeats)):
         print(f"[measure] field solve {index + 1}/{int(args.repeats)}...", flush=True)
         total_t0 = time.perf_counter()
         assembled, assembly_s = _timed(assemble)
-        qn, qn_s = _timed(lambda: solve_qn(assembled))
-        amp, amp_s = _timed(lambda: solve_amp(assembled))
+        (qn, amp), solve_s = _timed(lambda: solve_combined(assembled))
         total_s = time.perf_counter() - total_t0
         assembly_times.append(assembly_s)
-        qn_solve_times.append(qn_s)
-        amp_solve_times.append(amp_s)
+        combined_solve_times.append(solve_s)
         total_times.append(total_s)
         last_solution = (qn, amp)
         print(
-            f"[measure] assembly={assembly_s:.6f}s qn={qn_s:.6f}s "
-            f"amp={amp_s:.6f}s total={total_s:.6f}s",
+            f"[measure] assembly={assembly_s:.6f}s solve={solve_s:.6f}s "
+            f"total={total_s:.6f}s",
             flush=True,
         )
 
@@ -193,8 +193,7 @@ def main() -> int:
         "repeats": int(args.repeats),
         "jit": bool(args.jit),
         "assembly": _stats(assembly_times),
-        "quasineutrality_solve": _stats(qn_solve_times),
-        "ampere_solve": _stats(amp_solve_times),
+        "combined_solve": _stats(combined_solve_times),
         "total": _stats(total_times),
         "quasineutrality_residual_norm": jnp.max(jnp.asarray(qn_diag.max_residual_norm)),
         "quasineutrality_relative_residual": jnp.max(jnp.asarray(qn_diag.max_relative_residual)),
@@ -299,8 +298,7 @@ def _print_report(report: dict[str, Any]) -> None:
         "measured: "
         f"total_mean={report['total']['mean_s']:.6f}s "
         f"assembly_mean={report['assembly']['mean_s']:.6f}s "
-        f"qn_mean={report['quasineutrality_solve']['mean_s']:.6f}s "
-        f"amp_mean={report['ampere_solve']['mean_s']:.6f}s"
+        f"solve_mean={report['combined_solve']['mean_s']:.6f}s"
     )
     print(
         "residuals: "

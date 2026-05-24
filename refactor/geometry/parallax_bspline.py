@@ -246,3 +246,138 @@ class ParallaxBSpline2D:
 
         values = jax.vmap(point_eval)(flat_x, flat_y)
         return np.asarray(jnp.reshape(values, x_b.shape))
+
+
+@dataclass(frozen=True)
+class ParallaxBSpline2DCuPy:
+    """CuPy evaluator with the same PARALLAX/bspline-fortran semantics."""
+
+    x: np.ndarray
+    y: np.ndarray
+    values: np.ndarray
+    order_x: int = 4
+    order_y: int = 4
+
+    def __post_init__(self) -> None:
+        x = np.asarray(self.x, dtype=np.float64)
+        y = np.asarray(self.y, dtype=np.float64)
+        values = np.asarray(self.values, dtype=np.float64)
+        if values.shape != (x.size, y.size):
+            raise ValueError(
+                f"values shape {values.shape} does not match {(x.size, y.size)}"
+            )
+        tx = parallax_auto_knots(x, self.order_x)
+        ty = parallax_auto_knots(y, self.order_y)
+        bcoef = _spline_coefficients_2d(
+            x,
+            y,
+            values,
+            order_x=self.order_x,
+            order_y=self.order_y,
+            tx=tx,
+            ty=ty,
+        )
+        object.__setattr__(self, "x", x)
+        object.__setattr__(self, "y", y)
+        object.__setattr__(self, "values", values)
+        object.__setattr__(self, "tx", tx)
+        object.__setattr__(self, "ty", ty)
+        object.__setattr__(self, "bcoef", bcoef)
+
+    def ev(self, xval: np.ndarray, yval: np.ndarray, dx: int = 0, dy: int = 0) -> np.ndarray:
+        """Evaluate like ``bspline_2d%evaluate`` on a CuPy device."""
+
+        import cupy as cp
+
+        x_arr = cp.asarray(xval, dtype=cp.float64)
+        y_arr = cp.asarray(yval, dtype=cp.float64)
+        x_b, y_b = cp.broadcast_arrays(x_arr, y_arr)
+        flat_x = cp.ravel(x_b)
+        flat_y = cp.ravel(y_b)
+        n_points = int(flat_x.size)
+
+        tx = cp.asarray(self.tx, dtype=cp.float64)
+        ty = cp.asarray(self.ty, dtype=cp.float64)
+        bcoef = cp.asarray(self.bcoef, dtype=cp.float64)
+        kx = int(self.order_x)
+        ky = int(self.order_y)
+
+        start_x = _local_start_cupy(tx, self.x.size, kx, flat_x)
+        start_y = _local_start_cupy(ty, self.y.size, ky, flat_y)
+        local_tx = _local_knots_cupy(tx, start_x, 2 * kx)
+        local_ty = _local_knots_cupy(ty, start_y, 2 * ky)
+
+        x_offsets = cp.arange(kx, dtype=cp.int64)[None, :]
+        wx = cp.empty((n_points, ky), dtype=cp.float64)
+        for y_offset in range(ky):
+            y_cols = start_y + y_offset
+            coeffs = bcoef[start_x[:, None] + x_offsets, y_cols[:, None]]
+            wx[:, y_offset] = _dbvalu_local_cupy(local_tx, coeffs, kx, int(dx), flat_x)
+
+        values = _dbvalu_local_cupy(local_ty, wx, ky, int(dy), flat_y)
+        return cp.asnumpy(cp.reshape(values, x_b.shape))
+
+
+def _local_start_cupy(knots, n: int, order: int, x):
+    import cupy as cp
+
+    k = int(order)
+    left0 = cp.searchsorted(knots[: n + 1], x, side="right") - 1
+    left0 = cp.clip(left0, k - 1, n - 1)
+    return (left0 - k + 1).astype(cp.int64)
+
+
+def _local_knots_cupy(knots, start, width: int):
+    import cupy as cp
+
+    offsets = cp.arange(int(width), dtype=cp.int64)[None, :]
+    return knots[start[:, None] + offsets]
+
+
+def _dbvalu_local_cupy(local_knots, local_coeffs, order: int, deriv: int, x):
+    import cupy as cp
+
+    k = int(order)
+    ideriv = int(deriv)
+    if ideriv < 0 or ideriv >= k:
+        raise ValueError(f"invalid spline derivative {ideriv} for order {k}")
+
+    n_points = int(x.size)
+    work = cp.zeros((n_points, 3 * k), dtype=cp.float64)
+    work[:, :k] = local_coeffs
+    left0 = k - 1
+
+    for j in range(1, ideriv + 1):
+        kmj = k - j
+        for jj in range(1, kmj + 1):
+            ihi_1based = (left0 + 1) + jj
+            ihmkmj_1based = ihi_1based - kmj
+            denom = local_knots[:, ihi_1based - 1] - local_knots[:, ihmkmj_1based - 1]
+            value = (work[:, jj] - work[:, jj - 1]) / denom * float(kmj)
+            work[:, jj - 1] = value
+
+    kmider = k - ideriv
+    km1 = k - 1
+    if ideriv != km1:
+        ip1_1based = (left0 + 1) + 1
+        kpk = k + k
+        for j_1based in range(1, kmider + 1):
+            ipj_1based = (left0 + 1) + j_1based
+            ip1mj_1based = ip1_1based - j_1based
+            work[:, k + j_1based - 1] = local_knots[:, ipj_1based - 1] - x
+            work[:, kpk + j_1based - 1] = x - local_knots[:, ip1mj_1based - 1]
+
+        for j_1based in range(ideriv + 1, km1 + 1):
+            kmj = k - j_1based
+            ilo = kmj
+            for jj_1based in range(1, kmj + 1):
+                numerator = (
+                    work[:, jj_1based] * work[:, kpk + ilo - 1]
+                    + work[:, jj_1based - 1] * work[:, k + jj_1based - 1]
+                )
+                denominator = work[:, kpk + ilo - 1] + work[:, k + jj_1based - 1]
+                work[:, jj_1based - 1] = numerator / denominator
+                ilo -= 1
+
+    in_range = (x >= local_knots[:, k - 1]) & (x <= local_knots[:, k])
+    return cp.where(in_range, work[:, 0], 0.0)

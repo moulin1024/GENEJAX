@@ -27,6 +27,18 @@ def compute_field_equation_inputs(
     mu = np.asarray(context.velocity.mu, dtype=np.float64)
     vpw = np.asarray(context.velocity.vp_weights, dtype=np.float64)
     muw = np.asarray(context.velocity.mu_weights, dtype=np.float64)
+    jac_over_b2 = jacobian / (abs_b * abs_b)
+    velocity_weight = vpw[:, None] * muw[None, :]
+    velocity_moment_weights = np.stack(
+        (
+            velocity_weight,
+            vp[:, None] * velocity_weight,
+            (vp * vp)[:, None] * velocity_weight,
+            mu[None, :] * velocity_weight,
+            vp[:, None] * mu[None, :] * velocity_weight,
+        ),
+        axis=-1,
+    ).reshape(vp.size * mu.size, 5)
 
     mesh_masks = context.metadata.get("mesh_masks", {})
     is_compute = np.asarray(
@@ -60,15 +72,21 @@ def compute_field_equation_inputs(
         prefac_b_bpar = -0.5 * float(context.run.normalization.beta_ref) * temp_scaling
         f = np.asarray(item.distribution, dtype=np.float64)
 
-        for m, (mu_value, mu_weight) in enumerate(zip(mu, muw, strict=True)):
-            for l, (vp_value, vp_weight) in enumerate(zip(vp, vpw, strict=True)):
-                bps = abs_b + prefac_bps * vp_value * curl_normb_y
-                area = vp_weight * mu_weight * bps * np.pi
-                weighted_f = f[:, l, m] * area
-                co_qn += prefac_co_qn * weighted_f * (jacobian / (abs_b * abs_b))
-                b_qn += prefac_b_qn * weighted_f
-                b_amps_law += prefac_b_amp * vp_value * weighted_f
-                b_bpar += prefac_b_bpar * mu_value * weighted_f
+        moments = f.reshape(n_mesh, vp.size * mu.size) @ velocity_moment_weights
+        moment0 = moments[:, 0]
+        moment_vp = moments[:, 1]
+        moment_vp2 = moments[:, 2]
+        moment_mu = moments[:, 3]
+        moment_vp_mu = moments[:, 4]
+
+        weighted_density = np.pi * (abs_b * moment0 + prefac_bps * curl_normb_y * moment_vp)
+        weighted_parallel = np.pi * (abs_b * moment_vp + prefac_bps * curl_normb_y * moment_vp2)
+        weighted_mu = np.pi * (abs_b * moment_mu + prefac_bps * curl_normb_y * moment_vp_mu)
+
+        co_qn += prefac_co_qn * weighted_density * jac_over_b2
+        b_qn += prefac_b_qn * weighted_density
+        b_amps_law += prefac_b_amp * weighted_parallel
+        b_bpar += prefac_b_bpar * weighted_mu
 
     if not preserve_noncompute_sources:
         b_qn = np.where(is_compute == 1.0, b_qn, 0.0)

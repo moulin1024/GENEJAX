@@ -9,7 +9,9 @@ import numpy as np
 from netCDF4 import Dataset
 
 from refactor.geometry import (
+    EquilibriumMeshProducts,
     build_equilibrium_mesh_products,
+    mesh_plane_from_netcdf,
     read_equilibrium_reference_for_mesh,
 )
 
@@ -26,6 +28,7 @@ def build_static_context_from_ref(
     phi_index: int = 0,
     spline_backend: str = "parallax-jax",
     rk4_substeps: int = 1,
+    prefer_mesh_products: bool = True,
 ) -> StaticContext:
     """Build the first functional static context from the audit reference data."""
 
@@ -38,32 +41,34 @@ def build_static_context_from_ref(
         spline_backend=spline_backend,
     )
     with Dataset(mesh_path) as mesh:
-        equilibrium = build_equilibrium_mesh_products(
-            mesh=mesh,
-            reference=reference,
-            phi_index=phi_index,
-            intorder=run.mesh.int_order,
-            rk4_substeps=rk4_substeps,
-            audit_maps=True,
-            zero_unmapped_fll=False,
-        )
-        if "map_matrices" in mesh.groups:
-            equilibrium = replace(
-                equilibrium,
-                map_matrices={
-                    name: {
-                        "i": np.asarray(group["i"][:], dtype=np.int64),
-                        "j": np.asarray(group["j"][:], dtype=np.int64),
-                        "val": np.asarray(group["val"][:], dtype=np.float64),
-                    }
-                    for name, group in mesh["map_matrices"].groups.items()
-                },
-                metadata={
-                    **equilibrium.metadata,
-                    "map_matrices_source": "mesh.nc",
-                },
+        if prefer_mesh_products and _mesh_has_runtime_products(mesh):
+            equilibrium = _equilibrium_products_from_mesh(
+                mesh=mesh,
+                reference=reference,
+                phi_index=phi_index,
+                intorder=run.mesh.int_order,
+                rk4_substeps=rk4_substeps,
             )
-        if "parcon" in mesh.groups:
+        else:
+            equilibrium = build_equilibrium_mesh_products(
+                mesh=mesh,
+                reference=reference,
+                phi_index=phi_index,
+                intorder=run.mesh.int_order,
+                rk4_substeps=rk4_substeps,
+                audit_maps=True,
+                zero_unmapped_fll=False,
+            )
+            if "map_matrices" in mesh.groups:
+                equilibrium = replace(
+                    equilibrium,
+                    map_matrices=_read_map_matrices(mesh),
+                    metadata={
+                        **equilibrium.metadata,
+                        "map_matrices_source": "mesh.nc",
+                    },
+                )
+        if not (prefer_mesh_products and _mesh_has_runtime_products(mesh)) and "parcon" in mesh.groups:
             fll_names = (
                 "fll_positive1",
                 "fll_positive2",
@@ -124,6 +129,7 @@ def build_static_context_from_ref(
             "phi_index": int(phi_index),
             "spline_backend": spline_backend,
             "rk4_substeps": int(rk4_substeps),
+            "prefer_mesh_products": bool(prefer_mesh_products),
             "mesh_masks": {
                 "district": district,
                 "not_ghost": not_ghost,
@@ -145,6 +151,140 @@ def build_static_context_from_ref(
             "field_mesh": field_mesh_data,
         },
     )
+
+
+def _mesh_has_runtime_products(mesh: Dataset) -> bool:
+    if "magnetic_field" not in mesh.groups or "parcon" not in mesh.groups:
+        return False
+    magnetic = mesh["magnetic_field"]
+    parcon = mesh["parcon"]
+    return all(
+        name in magnetic.variables
+        for name in (
+            "absB",
+            "normb_R",
+            "normb_Z",
+            "normb_tor",
+            "curl_normb_y",
+            "dgyxdy_over_g",
+            "dgyzdy_over_g",
+            "dgyxdz_over_g",
+            "dgyzdx_over_g",
+            "inv_g",
+            "dabsBdx",
+            "dabsBdz",
+            "dabsBdy",
+            "rho",
+            "theta",
+            "psi",
+        )
+    ) and all(
+        name in parcon.variables
+        for name in (
+            "not_in_target",
+            "maps_on_mesh",
+            "fll_positive1",
+            "fll_positive2",
+            "fll_negative1",
+            "fll_negative2",
+            "parcon_positive1",
+            "parcon_positive2",
+            "parcon_negative1",
+            "parcon_negative2",
+        )
+    )
+
+
+def _equilibrium_products_from_mesh(
+    *,
+    mesh: Dataset,
+    reference,
+    phi_index: int,
+    intorder: int,
+    rk4_substeps: int,
+) -> EquilibriumMeshProducts:
+    magnetic = mesh["magnetic_field"]
+    parcon = mesh["parcon"]
+    mesh_plane = mesh_plane_from_netcdf(mesh, phi_index)
+    phi = np.asarray(mesh["phi_grid"]["phi"][:], dtype=np.float64)
+    phi_spacing = float(phi[1] - phi[0]) if phi.size > 1 else 0.0
+    fields = {
+        "psi": np.asarray(magnetic["psi"][phi_index, :], dtype=np.float64),
+        "rho": np.asarray(magnetic["rho"][phi_index, :], dtype=np.float64),
+        "theta": np.asarray(magnetic["theta"][phi_index, :], dtype=np.float64),
+        "absB": np.asarray(magnetic["absB"][phi_index, :], dtype=np.float64),
+        "normb_R": np.asarray(magnetic["normb_R"][phi_index, :], dtype=np.float64),
+        "normb_Z": np.asarray(magnetic["normb_Z"][phi_index, :], dtype=np.float64),
+        "normb_tor": np.asarray(magnetic["normb_tor"][phi_index, :], dtype=np.float64),
+        "jacobian": np.asarray(mesh["RZ_grid"]["jacobian"][phi_index, :], dtype=np.float64),
+    }
+    derived_geometry = {
+        name: np.asarray(magnetic[name][phi_index, :], dtype=np.float64)
+        for name in (
+            "curl_normb_y",
+            "dgyxdy_over_g",
+            "dgyzdy_over_g",
+            "dgyxdz_over_g",
+            "dgyzdx_over_g",
+            "inv_g",
+            "dabsBdx",
+            "dabsBdz",
+            "dabsBdy",
+        )
+    }
+    fieldline_lengths = {
+        name: np.asarray(parcon[name][phi_index, :], dtype=np.float64)
+        for name in (
+            "fll_positive1",
+            "fll_positive2",
+            "fll_negative1",
+            "fll_negative2",
+        )
+    }
+    parcon_arrays = {
+        name: np.asarray(parcon[name][phi_index, :], dtype=np.int32)
+        for name in (
+            "parcon_positive1",
+            "parcon_positive2",
+            "parcon_negative1",
+            "parcon_negative2",
+        )
+    }
+    return EquilibriumMeshProducts(
+        reference=reference,
+        mesh_plane=mesh_plane,
+        phi=phi,
+        phi_spacing=phi_spacing,
+        fields=fields,
+        derived_geometry=derived_geometry,
+        fieldline_lengths=fieldline_lengths,
+        map_matrices=_read_map_matrices(mesh),
+        not_in_target=np.asarray(parcon["not_in_target"][phi_index, :], dtype=np.float64),
+        maps_on_mesh=np.asarray(parcon["maps_on_mesh"][phi_index, :], dtype=np.float64),
+        parcon=parcon_arrays,
+        metadata={
+            "schema": "genejax.refactor.geometry.mesh_products.v1",
+            "phi_index": int(phi_index),
+            "intorder": int(intorder),
+            "rk4_substeps": int(rk4_substeps),
+            "audit_maps": True,
+            "zero_unmapped_fll": False,
+            "source": "mesh.nc",
+        },
+    )
+
+
+def _read_map_matrices(mesh: Dataset) -> dict[str, dict[str, np.ndarray]]:
+    if "map_matrices" not in mesh.groups:
+        return {}
+    return {
+        name: {
+            "i": np.asarray(group["i"][:], dtype=np.int64),
+            "j": np.asarray(group["j"][:], dtype=np.int64),
+            "val": np.asarray(group["val"][:], dtype=np.float64),
+        }
+        for name, group in mesh["map_matrices"].groups.items()
+    }
 
 
 def initialize_empty_state(context: StaticContext) -> SimulationState:

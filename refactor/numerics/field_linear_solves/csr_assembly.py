@@ -248,26 +248,37 @@ def _fill_inner_values(
     """Fill inner CSR rows."""
     inner_indices = np.asarray(mesh.inner_indices, dtype=np.int32)
     two_h2_inv = 1.0 / (2.0 * spacing_f * spacing_f)
+    if inner_indices.size == 0:
+        return
 
-    for ki in range(inner_indices.size):
-        row = int(inner_indices[ki])
-        if co is not None:
-            c0 = co[fes[ki, 0] - 1] + co[fes[ki, 4] - 1]
-            c1 = co[fes[ki, 1] - 1] + co[fes[ki, 4] - 1]
-            c2 = co[fes[ki, 2] - 1] + co[fes[ki, 4] - 1]
-            c3 = co[fes[ki, 3] - 1] + co[fes[ki, 4] - 1]
-        else:
-            c0 = c1 = c2 = c3 = 2.0
-        c4 = -(c0 + c1 + c2 + c3)
-        xiv = (1.0 if xi is None else xi[ki]) * two_h2_inv
-        lambdav = 1.0 if lambda_ is None else lambda_[ki]
-        stencil_values = np.array(
-            [-xiv * c0, -xiv * c1, -xiv * c2, -xiv * c3, -xiv * c4 + lambdav],
-            dtype=np.float64,
-        )
-        seg = slice(int(indptr[row - 1]), int(indptr[row]))
-        order = row_order[seg]
-        val[seg] = stencil_values[order]
+    if co is not None:
+        co_np = np.asarray(co, dtype=np.float64)
+        center = co_np[fes[:, 4] - 1]
+        c0 = co_np[fes[:, 0] - 1] + center
+        c1 = co_np[fes[:, 1] - 1] + center
+        c2 = co_np[fes[:, 2] - 1] + center
+        c3 = co_np[fes[:, 3] - 1] + center
+    else:
+        c0 = c1 = c2 = c3 = np.full(inner_indices.size, 2.0, dtype=np.float64)
+    c4 = -(c0 + c1 + c2 + c3)
+    xi_values = (
+        np.ones(inner_indices.size, dtype=np.float64)
+        if xi is None
+        else np.asarray(xi, dtype=np.float64)
+    )
+    lambda_values = (
+        np.ones(inner_indices.size, dtype=np.float64)
+        if lambda_ is None
+        else np.asarray(lambda_, dtype=np.float64)
+    )
+    xiv = xi_values * two_h2_inv
+    lambdav = lambda_values
+    stencil_values = np.column_stack(
+        (-xiv * c0, -xiv * c1, -xiv * c2, -xiv * c3, -xiv * c4 + lambdav)
+    )
+    positions = indptr[inner_indices - 1, None] + np.arange(5, dtype=indptr.dtype)
+    order = row_order[positions]
+    val[positions] = np.take_along_axis(stencil_values, order, axis=1)
 
 
 def _fill_boundary_values(
@@ -299,9 +310,9 @@ def _fill_boundary_values(
 
 def _fill_ghost_values(val: np.ndarray, indptr: np.ndarray, mesh: FieldEquationMesh) -> None:
     """Fill ghost CSR rows as identity rows."""
-    for kg in range(mesh.ghost_indices.size):
-        row = int(mesh.ghost_indices[kg])
-        val[int(indptr[row - 1])] = 1.0
+    ghost_indices = np.asarray(mesh.ghost_indices, dtype=np.int32)
+    if ghost_indices.size:
+        val[indptr[ghost_indices - 1]] = 1.0
 
 
 def build_field_equation_system(

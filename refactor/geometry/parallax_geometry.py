@@ -10,7 +10,9 @@ import numpy as np
 from netCDF4 import Dataset
 from scipy.interpolate import RectBivariateSpline
 
-from .parallax_bspline import ParallaxBSpline2D
+from refactor.numerics.time_integration import CLASSICAL_RK4_STEPPER
+
+from .parallax_bspline import ParallaxBSpline2D, ParallaxBSpline2DCuPy
 
 
 TWO_PI = 2.0 * np.pi
@@ -139,6 +141,14 @@ def read_reference_equilibrium(
         )
     elif spline_backend == "parallax-jax":
         psi_spline = ParallaxBSpline2D(
+            r_axis,
+            z_spline,
+            psi_spline_values,
+            order_x=spline_degree + 1,
+            order_y=spline_degree + 1,
+        )
+    elif spline_backend == "parallax-cupy":
+        psi_spline = ParallaxBSpline2DCuPy(
             r_axis,
             z_spline,
             psi_spline_values,
@@ -336,15 +346,30 @@ def rk4_trace(
         ds = np.sqrt((b_r / b_tor) ** 2 + (b_z / b_tor) ** 2 + 1.0) * jac
         return dr, dz, ds
 
+    def term(_phi, state, _args, *, stage_index):
+        r_eval, z_eval, _length_eval = state
+        return rhs(r_eval, z_eval), None
+
+    def state_update(state, derivative, scale, _time):
+        state_r, state_z, state_length = state
+        dr, dz, ds = derivative
+        return (
+            state_r + scale * dr,
+            state_z + scale * dz,
+            state_length + scale * ds,
+        )
+
     for _ in range(substeps):
-        k1_r, k1_z, k1_s = rhs(r, z)
-        k2_r, k2_z, k2_s = rhs(r + 0.5 * h * k1_r, z + 0.5 * h * k1_z)
-        k3_r, k3_z, k3_s = rhs(r + 0.5 * h * k2_r, z + 0.5 * h * k2_z)
-        k4_r, k4_z, k4_s = rhs(r + h * k3_r, z + h * k3_z)
-        r += h / 6.0 * (k1_r + 2.0 * k2_r + 2.0 * k3_r + k4_r)
-        z += h / 6.0 * (k1_z + 2.0 * k2_z + 2.0 * k3_z + k4_z)
+        result = CLASSICAL_RK4_STEPPER.step(
+            term,
+            (r, z, length),
+            t0=phi,
+            dt=h,
+            args=None,
+            state_update=state_update,
+        )
+        r, z, length = result.state
         phi += h
-        length += h / 6.0 * (k1_s + 2.0 * k2_s + 2.0 * k3_s + k4_s)
 
     return {"r": r, "z": z, "phi": phi, "arclength": np.abs(length)}
 

@@ -7,8 +7,12 @@ from .audit import (
 )
 from .config import read_namelist_subset, read_run_config
 from .context import build_static_context_from_ref, initialize_empty_state
+from .restart import read_restart_h5, write_restart_h5
 from .state.distribution import (
     apply_quasineutrality_correction,
+    build_initial_distribution,
+    build_initial_distribution_cupy,
+    build_initial_distribution_host,
     build_initial_species_states,
     canonical_rho_for_species,
     maxwellian_distribution,
@@ -135,6 +139,9 @@ __all__ = [
     "gauss_laguerre_grid",
     "build_static_context_from_ref",
     "build_initial_species_states",
+    "build_initial_distribution",
+    "build_initial_distribution_cupy",
+    "build_initial_distribution_host",
     "canonical_rho_for_species",
     "initialize_empty_state",
     "initialize_jax_state",
@@ -148,6 +155,7 @@ __all__ = [
     "midpoint_weights",
     "read_namelist_subset",
     "read_run_config",
+    "read_restart_h5",
     "rhs",
     "rk4_step",
     "run_production",
@@ -169,4 +177,5 @@ __all__ = [
     "velocity_area_weights_for_species",
     "velocity_weight_2d",
     "with_initial_distribution",
+    "write_restart_h5",
 ]

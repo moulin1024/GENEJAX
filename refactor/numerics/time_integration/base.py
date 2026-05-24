@@ -4,8 +4,6 @@ from __future__ import annotations
 
 from typing import Any, Callable, NamedTuple
 
-import jax.numpy as jnp
-
 
 class ButcherTableau(NamedTuple):
     """Explicit Runge-Kutta nodes and final weights."""
@@ -51,7 +49,7 @@ class ExplicitRungeKutta(NamedTuple):
             zip(self.tableau.nodes, self.tableau.weights, strict=True),
             start=1,
         ):
-            stage_time = t0 + jnp.asarray(node, dtype=jnp.float64) * dt
+            stage_time = t0 + node * dt
             if stage_index == 1:
                 stage_state = y0
             else:
@@ -60,7 +58,7 @@ class ExplicitRungeKutta(NamedTuple):
                 stage_state = state_update(
                     y0,
                     previous_derivative,
-                    jnp.asarray(node, dtype=jnp.float64) * dt,
+                    node * dt,
                     stage_time,
                 )
 
@@ -73,7 +71,7 @@ class ExplicitRungeKutta(NamedTuple):
             accumulated = state_update(
                 accumulated,
                 derivative,
-                jnp.asarray(weight, dtype=jnp.float64) * dt,
+                weight * dt,
                 t0,
             )
             previous_derivative = derivative

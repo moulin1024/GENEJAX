@@ -264,18 +264,29 @@ Equilibrium/PARALLAX mesh product audit:
 python tools/genex_parallax_audit.py
 ```
 
-JAX-accelerated initialization can generate a PARALLAX-compatible `mesh.nc`
-from the compact audit reference without rerunning GENEX:
+Host preprocessing can generate a PARALLAX-compatible `mesh.nc` from
+params/equilibrium without rerunning GENEX or copying a template mesh:
 
 ```bash
-python tools/generate_mesh_jax.py \
-  --output-mesh /private/tmp/mesh_jax.nc \
-  --report /private/tmp/mesh_jax_audit.json
+python -m refactor.preprocessing.mesh \
+  --output-mesh /private/tmp/mesh_preprocessed.nc \
+  --backend numpy \
+  --report /private/tmp/mesh_preprocessed_audit.json
 ```
 
-This path keeps equilibrium sampling and field-line RK4 tracing in JAX arrays.
-It still uses a template mesh for topology/netCDF schema and writes sparse map
-rows on the host boundary.
+Initial restart generation is a separate app that consumes the generated mesh:
+
+```bash
+python -m refactor.preprocessing.initial_restart \
+  --backend numpy \
+  --mesh /private/tmp/mesh_preprocessed.nc \
+  --output-restart /private/tmp/restart_initial.h5
+```
+
+These paths build mesh topology, netCDF schema, equilibrium products, field-line
+tracing, sparse map matrices, distribution initialization, and initial fields in
+preprocessing.  The legacy `tools/generate_mesh_jax.py` wrapper is kept for
+existing scripts, but `--template-mesh` is ignored.
 For production runtime input, leave `--zero-unmapped-fll` at its default
 `False`; zero-filled unmapped field-line lengths are useful for forensic
 checks, but they make the y-direction finite-difference stencil singular at

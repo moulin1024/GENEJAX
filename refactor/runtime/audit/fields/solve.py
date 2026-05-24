@@ -34,7 +34,8 @@ def _runtime_field_mesh(context: StaticContext) -> FieldEquationMesh:
 
 def _xi_lambda_from_not_in_target(context: StaticContext, *, equation: str) -> tuple[np.ndarray, np.ndarray]:
     cache = context.metadata.setdefault("_runtime_field_solver_cache", {})
-    xi_key = f"{equation}_xi_lambda"
+    phi_index = context.metadata.get("phi_index")
+    xi_key = f"{equation}_xi_lambda" if phi_index is None else f"{equation}_xi_lambda_phi_{int(phi_index)}"
     if xi_key in cache:
         return cache[xi_key]
     mesh = _runtime_field_mesh(context)

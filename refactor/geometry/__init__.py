@@ -1,108 +1,67 @@
 """Numerical-equilibrium initialization utilities for the refactor package."""
 
-from .audit import (
-    build_audit_payload,
-    parallax_mesh_audit,
-    precision_audit_against_legacy,
-    read_int_order_from_params,
-    read_normalization_from_params,
-    write_audit_output,
-    write_parallax_mesh_audit,
-)
-from .domain_grid import (
-    build_domain_grid,
-    classify_districts,
-    ghost_node_mask,
-    grid_from_spacing,
-    polygon_mask,
-    rho_from_psi,
-    sample_psi,
-)
-from .geometry_fields import sample_domain_geometry, sample_geometry_fields
-from .mesh_products import (
-    EquilibriumMeshProducts,
-    build_equilibrium_mesh_products,
-    read_equilibrium_reference_for_mesh,
-)
-from .numerical_2d import read_numerical_equilibrium_2d
-from .parallax_geometry import (
-    NumericalEquilibriumReference,
-    evaluate_derived_geometry,
-    evaluate_fields,
-    read_reference_equilibrium,
-    rk4_fieldline_length,
-    rk4_trace,
-)
-from .parallax_mapping import (
-    MeshPlane,
-    build_map_csr,
-    build_maps_on_mesh,
-    build_not_in_target,
-    build_parcon_array,
-    mesh_plane_from_netcdf,
-    mesh_plane_from_netcdf_group,
-)
-from .types import (
-    DISTRICT_CLOSED,
-    DISTRICT_CORE,
-    DISTRICT_DOME,
-    DISTRICT_OUT,
-    DISTRICT_PRIVFLUX,
-    DISTRICT_SOL,
-    DISTRICT_WALL,
-    SOLVED_DISTRICTS,
-    DomainGrid,
-    FluxRegion,
-    GeometryFields,
-    GridLimits,
-    NumericalEquilibrium2D,
-)
+from __future__ import annotations
 
-__all__ = [
-    "DISTRICT_CLOSED",
-    "DISTRICT_CORE",
-    "DISTRICT_DOME",
-    "DISTRICT_OUT",
-    "DISTRICT_PRIVFLUX",
-    "DISTRICT_SOL",
-    "DISTRICT_WALL",
-    "SOLVED_DISTRICTS",
-    "DomainGrid",
-    "EquilibriumMeshProducts",
-    "FluxRegion",
-    "GeometryFields",
-    "GridLimits",
-    "NumericalEquilibrium2D",
-    "NumericalEquilibriumReference",
-    "MeshPlane",
-    "build_audit_payload",
-    "build_domain_grid",
-    "build_equilibrium_mesh_products",
-    "build_map_csr",
-    "build_maps_on_mesh",
-    "build_not_in_target",
-    "build_parcon_array",
-    "classify_districts",
-    "evaluate_derived_geometry",
-    "evaluate_fields",
-    "ghost_node_mask",
-    "grid_from_spacing",
-    "mesh_plane_from_netcdf",
-    "mesh_plane_from_netcdf_group",
-    "parallax_mesh_audit",
-    "polygon_mask",
-    "precision_audit_against_legacy",
-    "read_int_order_from_params",
-    "read_equilibrium_reference_for_mesh",
-    "read_numerical_equilibrium_2d",
-    "read_normalization_from_params",
-    "read_reference_equilibrium",
-    "rho_from_psi",
-    "rk4_fieldline_length",
-    "rk4_trace",
-    "sample_domain_geometry",
-    "sample_geometry_fields",
-    "sample_psi",
-    "write_audit_output",
-    "write_parallax_mesh_audit",
-]
+_EXPORT_MODULES = {
+    "DISTRICT_CLOSED": ".types",
+    "DISTRICT_CORE": ".types",
+    "DISTRICT_DOME": ".types",
+    "DISTRICT_OUT": ".types",
+    "DISTRICT_PRIVFLUX": ".types",
+    "DISTRICT_SOL": ".types",
+    "DISTRICT_WALL": ".types",
+    "SOLVED_DISTRICTS": ".types",
+    "DomainGrid": ".types",
+    "EquilibriumMeshProducts": ".mesh_products",
+    "FluxRegion": ".types",
+    "GeometryFields": ".types",
+    "GridLimits": ".types",
+    "MeshPlane": ".parallax_mapping",
+    "NumericalEquilibrium2D": ".types",
+    "NumericalEquilibriumReference": ".parallax_geometry",
+    "build_audit_payload": ".audit",
+    "build_domain_grid": ".domain_grid",
+    "build_equilibrium_mesh_products": ".mesh_products",
+    "build_map_csr": ".parallax_mapping",
+    "build_maps_on_mesh": ".parallax_mapping",
+    "build_not_in_target": ".parallax_mapping",
+    "build_parcon_array": ".parallax_mapping",
+    "classify_districts": ".domain_grid",
+    "evaluate_derived_geometry": ".parallax_geometry",
+    "evaluate_fields": ".parallax_geometry",
+    "ghost_node_mask": ".domain_grid",
+    "grid_from_spacing": ".domain_grid",
+    "mesh_plane_from_netcdf": ".parallax_mapping",
+    "mesh_plane_from_netcdf_group": ".parallax_mapping",
+    "parallax_mesh_audit": ".audit",
+    "polygon_mask": ".domain_grid",
+    "precision_audit_against_legacy": ".audit",
+    "read_equilibrium_reference_for_mesh": ".mesh_products",
+    "read_int_order_from_params": ".audit",
+    "read_normalization_from_params": ".audit",
+    "read_numerical_equilibrium_2d": ".numerical_2d",
+    "read_reference_equilibrium": ".parallax_geometry",
+    "rho_from_psi": ".domain_grid",
+    "rk4_fieldline_length": ".parallax_geometry",
+    "rk4_trace": ".parallax_geometry",
+    "sample_domain_geometry": ".geometry_fields",
+    "sample_geometry_fields": ".geometry_fields",
+    "sample_psi": ".domain_grid",
+    "write_audit_output": ".audit",
+    "write_parallax_mesh_audit": ".audit",
+}
+
+__all__ = list(_EXPORT_MODULES)
+
+
+def __getattr__(name):
+    module_name = _EXPORT_MODULES.get(name)
+    if module_name is None:
+        raise AttributeError(name)
+
+    from importlib import import_module
+
+    module = import_module(module_name, __name__)
+    value = getattr(module, name)
+    globals()[name] = value
+    return value

@@ -9,12 +9,6 @@ import jax.numpy as jnp
 import numpy as np
 from jax.experimental import sparse as jsparse
 
-from refactor.execution.jax.initialization import build_initial_distribution
-from refactor.execution.jax.field_assembly import (
-    assemble_field_operator_hierarchy,
-    restrict_field_co_levels,
-    restrict_field_inner_levels,
-)
 from refactor.execution.jax.integrator import make_solver_state, rk4_step
 from refactor.execution.jax.operators import field_inputs_kernel, ohms_inputs_kernel
 from refactor.execution.jax.collision_operator import collision_cache
@@ -28,6 +22,7 @@ from refactor.execution.jax.types import (
 )
 from refactor.numerics.field_linear_solves.csr_assembly import BND_TYPE_DIRICHLET_ZERO, BND_TYPE_NEUMANN
 from refactor.numerics.field_linear_solves.template import assembly_template
+from refactor.runtime.state.distribution import build_initial_distribution_host
 from refactor.runtime.types import FieldState, SimulationState, SpeciesState, StaticContext
 
 
@@ -140,6 +135,7 @@ def build_jax_static_context(host_context: StaticContext, *, n_phi: int | None =
     if n_phi is None:
         n_phi = int(host_context.run.mesh.n_points_phi)
     field_solver_arrays = _build_jax_field_solver_arrays(host_context, jnp)
+    field_solver_arrays.update(_build_host_static_gmg_caches(host_context, field_solver_arrays, jnp))
     static_context = JaxStaticContext(
         n_phi=int(n_phi),
         species_names=species_names,
@@ -161,65 +157,210 @@ def build_jax_static_context(host_context: StaticContext, *, n_phi: int | None =
         ohms_kernel=jax.jit(ohms_inputs_kernel),
         config=config,
     )
-    field_solver_arrays["quasineutrality_static_hierarchy"] = _build_quasineutrality_static_hierarchy(
-        static_context
-    )
-    field_solver_arrays["ohm_static_hierarchy"] = _build_ohm_static_hierarchy(static_context)
-    field_solver_arrays["ampere_operator_hierarchy"] = _build_ampere_operator_hierarchy(static_context, jnp)
     return static_context
 
 
-def _build_quasineutrality_static_hierarchy(static: JaxStaticContext) -> dict[str, object]:
-    xi, lambda_ = _field_xi_lambda(static, equation="quasineutrality")
-    return {
-        "xi_levels": restrict_field_inner_levels(xi, static),
-        "lambda_levels": restrict_field_inner_levels(lambda_, static),
-    }
+def _build_host_static_gmg_caches(host_context: StaticContext, field_solver_arrays: dict[str, object], jnp) -> dict[str, object]:
+    levels = field_solver_arrays.pop("_gmg_hierarchy_host")
+    jacobian = np.asarray(host_context.equilibrium.fields["jacobian"], dtype=np.float64)
+    masks = host_context.metadata.get("mesh_masks", {})
+    not_in_target = np.asarray(masks.get("not_in_target", np.ones(jacobian.shape)), dtype=np.float64)
+    rho_over_l = float(host_context.run.normalization.rho_ref) / float(host_context.run.normalization.l_ref)
 
-
-def _build_ohm_static_hierarchy(static: JaxStaticContext) -> dict[str, object]:
-    return {
-        "co_levels": restrict_field_co_levels(static.field_input_arrays["jacobian"], static),
-        "xi_levels": restrict_field_inner_levels(_ohms_xi(static), static),
-    }
-
-
-def _build_ampere_operator_hierarchy(static: JaxStaticContext, jnp) -> dict[str, object]:
-    xi, lambda_ = _field_xi_lambda(static, equation="ampere")
-    source = jnp.zeros((int(static.field_solver_arrays["n_points"]),), dtype=jnp.float64)
-    coeffs, _rhs, diag, levels = assemble_field_operator_hierarchy(
-        static.field_input_arrays["jacobian"],
-        xi,
-        lambda_,
-        source,
-        static,
+    qn_xi, qn_lambda = _field_xi_lambda_host(
+        jacobian,
+        not_in_target,
+        levels,
+        equation="quasineutrality",
+        rho_over_l=rho_over_l,
     )
-    return {"coeffs": coeffs, "diag": diag, "levels": levels}
+    amp_xi, amp_lambda = _field_xi_lambda_host(
+        jacobian,
+        not_in_target,
+        levels,
+        equation="ampere",
+        rho_over_l=rho_over_l,
+    )
+    ohm_xi = _ohms_xi_host(jacobian, not_in_target, levels, rho_over_l=rho_over_l)
+
+    amp_co_levels = _restrict_field_co_hierarchy_host(jacobian, levels)
+    amp_xi_levels = _restrict_field_inner_hierarchy_host(amp_xi, levels)
+    amp_lambda_levels = _restrict_field_inner_hierarchy_host(amp_lambda, levels)
+    amp_levels = _build_operator_hierarchy_host(amp_co_levels, amp_xi_levels, amp_lambda_levels, levels)
+    amp_coeffs = amp_levels[0]["coeffs"]
+    amp_diag = amp_levels[0]["diag"]
+
+    return {
+        "quasineutrality_static_hierarchy": {
+            "xi_levels": _jaxify_array_tuple(_restrict_field_inner_hierarchy_host(qn_xi, levels), jnp),
+            "lambda_levels": _jaxify_array_tuple(_restrict_field_inner_hierarchy_host(qn_lambda, levels), jnp),
+        },
+        "ohm_static_hierarchy": {
+            "co_levels": _jaxify_array_tuple(_restrict_field_co_hierarchy_host(jacobian, levels), jnp),
+            "xi_levels": _jaxify_array_tuple(_restrict_field_inner_hierarchy_host(ohm_xi, levels), jnp),
+        },
+        "ampere_operator_hierarchy": {
+            "coeffs": jnp.asarray(amp_coeffs, dtype=jnp.float64),
+            "diag": jnp.asarray(amp_diag, dtype=jnp.float64),
+            "levels": _jaxify_operator_hierarchy(amp_levels, jnp),
+        },
+    }
 
 
-def _field_xi_lambda(static: JaxStaticContext, *, equation: str):
-    inner0 = static.field_solver_arrays["inner0"]
-    jacobian_inner = static.field_input_arrays["jacobian"][inner0]
-    not_in_target_inner = static.ohms_arrays["not_in_target"][inner0]
-    target = not_in_target_inner != 1.0
+def _field_xi_lambda_host(
+    jacobian: np.ndarray,
+    not_in_target: np.ndarray,
+    levels: tuple[dict[str, object], ...],
+    *,
+    equation: str,
+    rho_over_l: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    inner0 = np.asarray(levels[0]["inner0"], dtype=np.int32)
+    jacobian_inner = jacobian[inner0]
+    target = not_in_target[inner0] != 1.0
     if equation == "quasineutrality":
         xi_non_target = 1.0 / jacobian_inner
     elif equation == "ampere":
-        xi_non_target = static.static_prefactors["rho_over_l"] ** 2 / jacobian_inner
+        xi_non_target = float(rho_over_l) ** 2 / jacobian_inner
     else:
         raise ValueError(f"unknown field equation: {equation!r}")
-    return jnp.where(target, 0.0, xi_non_target), jnp.where(target, 1.0, 0.0)
+    return np.where(target, 0.0, xi_non_target), np.where(target, 1.0, 0.0)
 
 
-def _ohms_xi(static: JaxStaticContext):
-    inner0 = static.field_solver_arrays["inner0"]
-    jacobian_inner = static.field_input_arrays["jacobian"][inner0]
-    not_in_target_inner = static.ohms_arrays["not_in_target"][inner0]
-    target = not_in_target_inner != 1.0
-    return jnp.where(
-        target,
-        0.0,
-        static.static_prefactors["rho_over_l"] ** 2 / jacobian_inner,
+def _ohms_xi_host(
+    jacobian: np.ndarray,
+    not_in_target: np.ndarray,
+    levels: tuple[dict[str, object], ...],
+    *,
+    rho_over_l: float,
+) -> np.ndarray:
+    inner0 = np.asarray(levels[0]["inner0"], dtype=np.int32)
+    target = not_in_target[inner0] != 1.0
+    return np.where(target, 0.0, float(rho_over_l) ** 2 / jacobian[inner0])
+
+
+def _restrict_field_co_hierarchy_host(
+    values: np.ndarray,
+    levels: tuple[dict[str, object], ...],
+) -> tuple[np.ndarray, ...]:
+    level_values = np.asarray(values, dtype=np.float64)
+    out = []
+    for level_index, level in enumerate(levels):
+        out.append(level_values)
+        if level_index == len(levels) - 1:
+            break
+        next_level = levels[level_index + 1]
+        level_values = _restrict_to_coarse_host(level_values, level)
+        level_values = _project_boundary_correction_host(
+            level_values,
+            next_level,
+            boundary_types=np.full_like(np.asarray(next_level["boundary_types"]), BND_TYPE_NEUMANN),
+        )
+    return tuple(out)
+
+
+def _restrict_field_inner_hierarchy_host(
+    values: np.ndarray,
+    levels: tuple[dict[str, object], ...],
+) -> tuple[np.ndarray, ...]:
+    level_values = np.asarray(values, dtype=np.float64)
+    out = []
+    for level_index, level in enumerate(levels):
+        out.append(level_values)
+        if level_index == len(levels) - 1:
+            break
+        next_level = levels[level_index + 1]
+        coarse = np.zeros((int(np.asarray(next_level["inner0"]).shape[0]),), dtype=np.float64)
+        fine0 = np.asarray(level["inner_restriction_fine0"], dtype=np.int32)
+        coarse0 = np.asarray(level["inner_restriction_coarse0"], dtype=np.int32)
+        weights = np.asarray(level["inner_restriction_weights"], dtype=np.float64)
+        np.add.at(coarse, coarse0, level_values[fine0] * weights)
+        level_values = coarse
+    return tuple(out)
+
+
+def _restrict_to_coarse_host(values: np.ndarray, level: dict[str, object]) -> np.ndarray:
+    coarse = np.zeros((int(level["coarse_n_points"]),), dtype=np.float64)
+    fine_to_coarse = np.asarray(level["fine_to_coarse"], dtype=np.int32)
+    weights = np.asarray(level["restriction_weights"], dtype=np.float64)
+    np.add.at(coarse, fine_to_coarse, np.asarray(values, dtype=np.float64) * weights)
+    return coarse
+
+
+def _project_boundary_correction_host(
+    values: np.ndarray,
+    level: dict[str, object],
+    *,
+    boundary_types: np.ndarray | None = None,
+) -> np.ndarray:
+    out = np.asarray(values, dtype=np.float64).copy()
+    if int(level.get("n_boundary", 0)) == 0:
+        return out
+    boundary0 = np.asarray(level["boundary0"], dtype=np.int32)
+    if boundary_types is None:
+        boundary_types = np.asarray(level["boundary_types"], dtype=np.int32)
+    upstream0 = np.asarray(level["boundary_upstream0"], dtype=np.int32)
+    upstream1 = np.asarray(level["boundary_upstream1"], dtype=np.int32)
+    has_upstream1 = np.asarray(level["boundary_has_upstream1"], dtype=bool)
+    upstream = np.where(has_upstream1, 0.5 * (out[upstream0] + out[upstream1]), out[upstream0])
+    out[boundary0] = np.where(np.asarray(boundary_types, dtype=np.int32) == BND_TYPE_NEUMANN, upstream, 0.0)
+    return out
+
+
+def _build_operator_hierarchy_host(
+    co_levels: tuple[np.ndarray, ...],
+    xi_levels: tuple[np.ndarray, ...],
+    lambda_levels: tuple[np.ndarray, ...],
+    levels: tuple[dict[str, object], ...],
+) -> tuple[dict[str, np.ndarray], ...]:
+    return tuple(
+        _assemble_level_operator_coeffs_host(co, xi, lambda_, level)
+        for co, xi, lambda_, level in zip(co_levels, xi_levels, lambda_levels, levels, strict=True)
+    )
+
+
+def _assemble_level_operator_coeffs_host(
+    co: np.ndarray,
+    xi: np.ndarray,
+    lambda_: np.ndarray,
+    level: dict[str, object],
+) -> dict[str, np.ndarray]:
+    fes = np.asarray(level["fes"], dtype=np.int32)
+    inner0 = np.asarray(level["inner0"], dtype=np.int32)
+    co_center = co[fes[:, 4] - 1]
+    c0 = co[fes[:, 0] - 1] + co_center
+    c1 = co[fes[:, 1] - 1] + co_center
+    c2 = co[fes[:, 2] - 1] + co_center
+    c3 = co[fes[:, 3] - 1] + co_center
+    c4 = -(c0 + c1 + c2 + c3)
+    two_h2_inv = 1.0 / (2.0 * float(np.asarray(level["spacing"])) * float(np.asarray(level["spacing"])))
+    xiv = xi * two_h2_inv
+    coeffs = np.stack(
+        [
+            -xiv * c0,
+            -xiv * c1,
+            -xiv * c2,
+            -xiv * c3,
+            -xiv * c4 + lambda_,
+        ],
+        axis=1,
+    )
+    diag = np.ones((int(level["n_points"]),), dtype=np.float64)
+    diag[inner0] = coeffs[:, 4]
+    return {"coeffs": coeffs.astype(np.float64), "diag": diag}
+
+
+def _jaxify_array_tuple(values: tuple[np.ndarray, ...], jnp) -> tuple[object, ...]:
+    return tuple(jnp.asarray(value, dtype=jnp.float64) for value in values)
+
+
+def _jaxify_operator_hierarchy(levels: tuple[dict[str, np.ndarray], ...], jnp) -> tuple[dict[str, object], ...]:
+    return tuple(
+        {
+            "coeffs": jnp.asarray(level["coeffs"], dtype=jnp.float64),
+            "diag": jnp.asarray(level["diag"], dtype=jnp.float64),
+        }
+        for level in levels
     )
 
 
@@ -254,12 +395,14 @@ def _build_jax_field_solver_arrays(host_context: StaticContext, jnp) -> dict[str
     boundary_values_valid = boundary_values[boundary_mask]
     ghost_positions = indptr[ghost0]
     row_ids = np.repeat(np.arange(int(mesh.n_points), dtype=np.int32), np.diff(indptr))
+    gmg_hierarchy_host = _build_gmg_hierarchy_host(host_context, mesh, template["boundary_types"])
 
     return {
         "n_points": int(mesh.n_points),
         "nnz": int(indptr[-1]),
         "spacing_f": jnp.asarray(float(mesh.spacing_f), dtype=jnp.float64),
-        "gmg_hierarchy": _build_gmg_hierarchy(host_context, mesh, template["boundary_types"], jnp),
+        "gmg_hierarchy": _jaxify_gmg_hierarchy(gmg_hierarchy_host, jnp),
+        "_gmg_hierarchy_host": gmg_hierarchy_host,
         "indptr": jnp.asarray(indptr, dtype=jnp.int32),
         "indices": jnp.asarray(indices, dtype=jnp.int32),
         "row_ids": jnp.asarray(row_ids, dtype=jnp.int32),
@@ -279,11 +422,10 @@ def _build_jax_field_solver_arrays(host_context: StaticContext, jnp) -> dict[str
     }
 
 
-def _build_gmg_hierarchy(
+def _build_gmg_hierarchy_host(
     host_context: StaticContext,
     mesh,
     finest_boundary_types: np.ndarray,
-    jnp,
 ) -> tuple[dict[str, object], ...]:
     n_levels = int(host_context.run.mesh.n_levels)
     if n_levels < 1:
@@ -309,29 +451,29 @@ def _build_gmg_hierarchy(
             "level": level_index + 1,
             "n_points": int(cart_i.size),
             "n_boundary": int(boundary0.size),
-            "spacing": jnp.asarray(spacing, dtype=jnp.float64),
-            "cart_i": jnp.asarray(cart_i, dtype=jnp.int32),
-            "cart_j": jnp.asarray(cart_j, dtype=jnp.int32),
-            "pinfo": jnp.asarray(pinfo, dtype=jnp.int32),
-            "inner0": jnp.asarray(inner0, dtype=jnp.int32),
-            "fes": jnp.asarray(fes, dtype=jnp.int32),
-            "boundary0": jnp.asarray(boundary0, dtype=jnp.int32),
-            "ghost0": jnp.asarray(ghost0, dtype=jnp.int32),
-            "boundary_types": jnp.asarray(projection["boundary_types"], dtype=jnp.int32),
-            "boundary_upstream0": jnp.asarray(projection["upstream0"], dtype=jnp.int32),
-            "boundary_upstream1": jnp.asarray(projection["upstream1"], dtype=jnp.int32),
-            "boundary_has_upstream1": jnp.asarray(projection["has_upstream1"], dtype=bool),
+            "spacing": np.asarray(spacing, dtype=np.float64),
+            "cart_i": np.asarray(cart_i, dtype=np.int32),
+            "cart_j": np.asarray(cart_j, dtype=np.int32),
+            "pinfo": np.asarray(pinfo, dtype=np.int32),
+            "inner0": np.asarray(inner0, dtype=np.int32),
+            "fes": np.asarray(fes, dtype=np.int32),
+            "boundary0": np.asarray(boundary0, dtype=np.int32),
+            "ghost0": np.asarray(ghost0, dtype=np.int32),
+            "boundary_types": np.asarray(projection["boundary_types"], dtype=np.int32),
+            "boundary_upstream0": np.asarray(projection["upstream0"], dtype=np.int32),
+            "boundary_upstream1": np.asarray(projection["upstream1"], dtype=np.int32),
+            "boundary_has_upstream1": np.asarray(projection["has_upstream1"], dtype=bool),
         }
         levels.append(level)
         if level_index == n_levels - 1:
             break
 
         transfer = _coarsen_geometry_level(cart_i, cart_j, pinfo, boundary_types_by_point)
-        level["fine_to_coarse"] = jnp.asarray(transfer["fine_to_coarse"], dtype=jnp.int32)
-        level["restriction_weights"] = jnp.asarray(transfer["restriction_weights"], dtype=jnp.float64)
-        level["inner_restriction_fine0"] = jnp.asarray(transfer["inner_restriction_fine0"], dtype=jnp.int32)
-        level["inner_restriction_coarse0"] = jnp.asarray(transfer["inner_restriction_coarse0"], dtype=jnp.int32)
-        level["inner_restriction_weights"] = jnp.asarray(transfer["inner_restriction_weights"], dtype=jnp.float64)
+        level["fine_to_coarse"] = np.asarray(transfer["fine_to_coarse"], dtype=np.int32)
+        level["restriction_weights"] = np.asarray(transfer["restriction_weights"], dtype=np.float64)
+        level["inner_restriction_fine0"] = np.asarray(transfer["inner_restriction_fine0"], dtype=np.int32)
+        level["inner_restriction_coarse0"] = np.asarray(transfer["inner_restriction_coarse0"], dtype=np.int32)
+        level["inner_restriction_weights"] = np.asarray(transfer["inner_restriction_weights"], dtype=np.float64)
         level["coarse_n_points"] = int(transfer["coarse_cart_i"].size)
         cart_i = transfer["coarse_cart_i"]
         cart_j = transfer["coarse_cart_j"]
@@ -339,6 +481,40 @@ def _build_gmg_hierarchy(
         boundary_types_by_point = transfer["coarse_boundary_types_by_point"]
         spacing *= 2.0
     return tuple(levels)
+
+
+def _jaxify_gmg_hierarchy(levels: tuple[dict[str, object], ...], jnp) -> tuple[dict[str, object], ...]:
+    out = []
+    for level in levels:
+        item = {
+            "level": int(level["level"]),
+            "n_points": int(level["n_points"]),
+            "n_boundary": int(level["n_boundary"]),
+            "spacing": jnp.asarray(level["spacing"], dtype=jnp.float64),
+            "cart_i": jnp.asarray(level["cart_i"], dtype=jnp.int32),
+            "cart_j": jnp.asarray(level["cart_j"], dtype=jnp.int32),
+            "pinfo": jnp.asarray(level["pinfo"], dtype=jnp.int32),
+            "inner0": jnp.asarray(level["inner0"], dtype=jnp.int32),
+            "fes": jnp.asarray(level["fes"], dtype=jnp.int32),
+            "boundary0": jnp.asarray(level["boundary0"], dtype=jnp.int32),
+            "ghost0": jnp.asarray(level["ghost0"], dtype=jnp.int32),
+            "boundary_types": jnp.asarray(level["boundary_types"], dtype=jnp.int32),
+            "boundary_upstream0": jnp.asarray(level["boundary_upstream0"], dtype=jnp.int32),
+            "boundary_upstream1": jnp.asarray(level["boundary_upstream1"], dtype=jnp.int32),
+            "boundary_has_upstream1": jnp.asarray(level["boundary_has_upstream1"], dtype=bool),
+        }
+        if "fine_to_coarse" in level:
+            item["fine_to_coarse"] = jnp.asarray(level["fine_to_coarse"], dtype=jnp.int32)
+            item["restriction_weights"] = jnp.asarray(level["restriction_weights"], dtype=jnp.float64)
+            item["inner_restriction_fine0"] = jnp.asarray(level["inner_restriction_fine0"], dtype=jnp.int32)
+            item["inner_restriction_coarse0"] = jnp.asarray(level["inner_restriction_coarse0"], dtype=jnp.int32)
+            item["inner_restriction_weights"] = jnp.asarray(
+                level["inner_restriction_weights"],
+                dtype=jnp.float64,
+            )
+            item["coarse_n_points"] = int(level["coarse_n_points"])
+        out.append(item)
+    return tuple(out)
 
 
 def _coarsen_geometry_level(
@@ -537,12 +713,12 @@ def to_jax_state(host_state: SimulationState, host_context: StaticContext) -> Ja
 
 
 def initialize_jax_state(host_context: StaticContext, static: JaxStaticContext) -> JaxState:
-    """Create an initialized JAX state directly on the JAX backend."""
+    """Create an initialized JAX state from a host NumPy distribution."""
 
     configure_jax()
 
     n_mesh = int(host_context.equilibrium.mesh_plane.r.size)
-    f = build_initial_distribution(static)
+    f = jnp.asarray(build_initial_distribution_host(host_context), dtype=jnp.float64)
     return JaxState(
         time=jnp.asarray(0.0, dtype=jnp.float64),
         step_index=jnp.asarray(0, dtype=jnp.int32),
