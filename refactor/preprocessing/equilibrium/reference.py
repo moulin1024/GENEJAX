@@ -413,6 +413,9 @@ def evaluate_derived_geometry(
     r: np.ndarray,
     z: np.ndarray,
 ) -> dict[str, np.ndarray]:
+    if type(eq.psi_spline).__name__ == "ParallaxBSpline2DCuPy":
+        return _evaluate_derived_geometry_cupy(eq, r, z)
+
     h = 1.0e-5
     delta_phi = TWO_PI * 1.0e-6
 
@@ -464,6 +467,163 @@ def evaluate_derived_geometry(
         "dabsBdy": dabs_bdy,
         "curl_normb_y": (dgyzdy * normb_r - dgyxdy * normb_z + (dgyxdz - dgyzdx)) / g,
     }
+
+
+def _evaluate_derived_geometry_cupy(
+    eq: NumericalEquilibriumReference,
+    r: np.ndarray,
+    z: np.ndarray,
+) -> dict[str, np.ndarray]:
+    import cupy as cp
+
+    r_gpu = cp.asarray(r, dtype=cp.float64)
+    z_gpu = cp.asarray(z, dtype=cp.float64)
+    h = 1.0e-5
+    delta_phi = 2.0 * cp.pi * 1.0e-6
+
+    normb_r, normb_tor, normb_z = _norm_b_cartesian_cupy(eq, r_gpu, 0.0, z_gpu)
+    g = cp.abs(normb_tor)
+
+    _, _, b_plus = _norm_b_cartesian_cupy(eq, r_gpu + h, 0.0, z_gpu)
+    _, _, b_minus = _norm_b_cartesian_cupy(eq, r_gpu - h, 0.0, z_gpu)
+    dgyzdx = (b_plus - b_minus) / (2.0 * h)
+
+    b_plus, _, _ = _norm_b_cartesian_cupy(eq, r_gpu, 0.0, z_gpu + h)
+    b_minus, _, _ = _norm_b_cartesian_cupy(eq, r_gpu, 0.0, z_gpu - h)
+    dgyxdz = (b_plus - b_minus) / (2.0 * h)
+
+    dabs_bdx = (
+        _evaluate_components_cupy(eq, r_gpu + h, z_gpu)["absB"]
+        - _evaluate_components_cupy(eq, r_gpu - h, z_gpu)["absB"]
+    ) / (2.0 * h)
+    dabs_bdz = (
+        _evaluate_components_cupy(eq, r_gpu, z_gpu + h)["absB"]
+        - _evaluate_components_cupy(eq, r_gpu, z_gpu - h)["absB"]
+    ) / (2.0 * h)
+
+    plus = _rk4_trace_cupy(eq, r_gpu, z_gpu, delta_phi, substeps=1, phi0=0.0)
+    minus = _rk4_trace_cupy(eq, r_gpu, z_gpu, -delta_phi, substeps=1, phi0=0.0)
+    xc_plus = plus["r"] * cp.cos(delta_phi)
+    yc_plus = plus["r"] * cp.sin(delta_phi)
+    xc_minus = minus["r"] * cp.cos(-delta_phi)
+    yc_minus = minus["r"] * cp.sin(-delta_phi)
+    denom = plus["arclength"] + minus["arclength"]
+
+    b_plus_x, _, b_plus_z = _norm_b_cartesian_cupy(eq, xc_plus, yc_plus, plus["z"])
+    b_minus_x, _, b_minus_z = _norm_b_cartesian_cupy(eq, xc_minus, yc_minus, minus["z"])
+    dgyzdy = (b_plus_z - b_minus_z) / denom
+    dgyxdy = (b_plus_x - b_minus_x) / denom
+    dabs_bdy = (
+        _evaluate_components_cupy(eq, plus["r"], plus["z"])["absB"]
+        - _evaluate_components_cupy(eq, minus["r"], minus["z"])["absB"]
+    ) / denom
+
+    out = {
+        "inv_g": 1.0 / g,
+        "dgyxdy_over_g": dgyxdy / g,
+        "dgyzdy_over_g": dgyzdy / g,
+        "dgyxdz_over_g": dgyxdz / g,
+        "dgyzdx_over_g": dgyzdx / g,
+        "dabsBdx": dabs_bdx,
+        "dabsBdz": dabs_bdz,
+        "dabsBdy": dabs_bdy,
+        "curl_normb_y": (dgyzdy * normb_r - dgyxdy * normb_z + (dgyxdz - dgyzdx)) / g,
+    }
+    return {name: cp.asnumpy(values) for name, values in out.items()}
+
+
+def _norm_b_cartesian_cupy(
+    eq: NumericalEquilibriumReference,
+    xc,
+    yc,
+    zc,
+):
+    import cupy as cp
+
+    xc = cp.asarray(xc, dtype=cp.float64)
+    yc = cp.asarray(yc, dtype=cp.float64)
+    zc = cp.asarray(zc, dtype=cp.float64)
+    r = cp.sqrt(xc * xc + yc * yc)
+    fields = _evaluate_components_cupy(eq, r, zc)
+    abs_b = fields["absB"]
+    bxc = (xc * fields["b_r"] - yc * fields["b_tor"]) / (r * abs_b)
+    byc = (yc * fields["b_r"] + xc * fields["b_tor"]) / (r * abs_b)
+    bzc = fields["b_z"] / abs_b
+    return bxc, byc, bzc
+
+
+def _rk4_trace_cupy(
+    eq: NumericalEquilibriumReference,
+    r0,
+    z0,
+    dphi,
+    *,
+    substeps: int,
+    phi0: float = 0.0,
+):
+    import cupy as cp
+
+    r = cp.asarray(r0, dtype=cp.float64).copy()
+    z = cp.asarray(z0, dtype=cp.float64).copy()
+    phi = cp.full_like(r, float(phi0), dtype=cp.float64)
+    length = cp.zeros_like(r)
+    h = dphi / float(substeps)
+
+    def rhs(r_eval, z_eval):
+        fields = _evaluate_components_cupy(eq, r_eval, z_eval)
+        b_r = fields["b_r"]
+        b_z = fields["b_z"]
+        b_tor = fields["b_tor"]
+        jac = r_eval
+        dr = b_r / b_tor * jac
+        dz = b_z / b_tor * jac
+        ds = cp.sqrt((b_r / b_tor) ** 2 + (b_z / b_tor) ** 2 + 1.0) * jac
+        return dr, dz, ds
+
+    for _ in range(int(substeps)):
+        k1 = rhs(r, z)
+        k2 = rhs(r + 0.5 * h * k1[0], z + 0.5 * h * k1[1])
+        k3 = rhs(r + 0.5 * h * k2[0], z + 0.5 * h * k2[1])
+        k4 = rhs(r + h * k3[0], z + h * k3[1])
+        r = r + h / 6.0 * (k1[0] + 2.0 * k2[0] + 2.0 * k3[0] + k4[0])
+        z = z + h / 6.0 * (k1[1] + 2.0 * k2[1] + 2.0 * k3[1] + k4[1])
+        length = length + h / 6.0 * (k1[2] + 2.0 * k2[2] + 2.0 * k3[2] + k4[2])
+        phi = phi + h
+
+    return {"r": r, "z": z, "phi": phi, "arclength": cp.abs(length)}
+
+
+def _evaluate_components_cupy(eq: NumericalEquilibriumReference, r, z) -> dict[str, object]:
+    import cupy as cp
+
+    psi, psi_r, psi_z = eq.psi_spline.ev_many(
+        r,
+        z,
+        ((0, 0), (1, 0), (0, 1)),
+        return_cupy=True,
+    )
+    denom = 2.0 * cp.pi * r * eq.r0 * eq.r0 * eq.axis_btor
+    edge_dist = cp.minimum(
+        cp.minimum(r - eq.spline_r_min, eq.spline_r_max - r),
+        cp.minimum(z - eq.spline_z_min, eq.spline_z_max - z),
+    )
+    edge_factor = 1.0 - _parallax_step_hermite_cupy(edge_dist / 20.0)
+    b_r = -eq.poloidal_field_factor * psi_z / denom * edge_factor
+    b_z = eq.poloidal_field_factor * psi_r / denom * edge_factor
+    b_tor = 1.0 / r
+    abs_b = cp.sqrt(b_r * b_r + b_z * b_z + b_tor * b_tor)
+    return {"psi_raw": psi, "b_r": b_r, "b_z": b_z, "b_tor": b_tor, "absB": abs_b}
+
+
+def _parallax_step_hermite_cupy(xn):
+    import cupy as cp
+
+    x = cp.asarray(xn, dtype=cp.float64)
+    return cp.where(
+        x <= 0.0,
+        0.0,
+        cp.where(x >= 1.0, 1.0, x**3 * (10.0 - 15.0 * x + 6.0 * x * x)),
+    )
 
 
 def _parallax_step_hermite(xn: np.ndarray) -> np.ndarray:

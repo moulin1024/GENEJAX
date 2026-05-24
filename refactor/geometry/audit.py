@@ -12,6 +12,7 @@ from typing import Any
 import numpy as np
 from netCDF4 import Dataset
 
+from refactor.mesh_variables import read_phi_variable
 from .domain_grid import build_domain_grid
 from .geometry_fields import sample_domain_geometry
 from .mesh_products import (
@@ -510,7 +511,7 @@ def parallax_mesh_audit(
 
         field_comparisons = {
             name: _mesh_comparison_stats(
-                np.asarray(magnetic_field[name][phi_index, :], dtype=np.float64),
+                read_phi_variable(magnetic_field[name], phi_index, dtype=np.float64),
                 expected,
                 atol=atol,
                 rtol=rtol,
@@ -519,7 +520,7 @@ def parallax_mesh_audit(
             if name in magnetic_field.variables
         }
         field_comparisons["jacobian"] = _mesh_comparison_stats(
-            np.asarray(mesh["RZ_grid"]["jacobian"][phi_index, :], dtype=np.float64),
+            read_phi_variable(mesh["RZ_grid"]["jacobian"], phi_index, dtype=np.float64),
             products.fields["jacobian"],
             atol=atol,
             rtol=rtol,
@@ -527,7 +528,7 @@ def parallax_mesh_audit(
 
         derived_comparisons = {
             name: _mesh_comparison_stats(
-                np.asarray(magnetic_field[name][phi_index, :], dtype=np.float64),
+                read_phi_variable(magnetic_field[name], phi_index, dtype=np.float64),
                 expected,
                 atol=derived_atol,
                 rtol=derived_rtol,
@@ -540,7 +541,7 @@ def parallax_mesh_audit(
         for _map_name, name, _parcon_name, _multiplier in MAP_SPECS:
             if name not in parcon.variables:
                 continue
-            actual_fll = np.asarray(parcon[name][phi_index, :], dtype=np.float64)
+            actual_fll = read_phi_variable(parcon[name], phi_index, dtype=np.float64)
             expected_fll = products.fieldline_lengths[name]
             if zero_unmapped_fll:
                 expected_fll = np.where(actual_fll == 0.0, 0.0, expected_fll)
@@ -563,7 +564,7 @@ def parallax_mesh_audit(
                     expected_fll,
                     atol=trace_atol,
                     rtol=trace_rtol,
-                    mask=np.asarray(parcon["maps_on_mesh"][phi_index, :], dtype=np.float64) != 0.0,
+                    mask=read_phi_variable(parcon["maps_on_mesh"], phi_index, dtype=np.float64) != 0.0,
                 )
                 if "maps_on_mesh" in parcon.variables
                 else None,
@@ -587,20 +588,20 @@ def parallax_mesh_audit(
         parcon_comparisons: dict[str, Any] = {}
         if products.not_in_target is not None and products.maps_on_mesh is not None:
             parcon_comparisons["not_in_target"] = _mesh_comparison_stats(
-                np.asarray(parcon["not_in_target"][phi_index, :], dtype=np.int64),
+                read_phi_variable(parcon["not_in_target"], phi_index, dtype=np.int64),
                 products.not_in_target,
                 atol=0.0,
                 rtol=0.0,
             )
             parcon_comparisons["maps_on_mesh"] = _mesh_comparison_stats(
-                np.asarray(parcon["maps_on_mesh"][phi_index, :], dtype=np.float64),
+                read_phi_variable(parcon["maps_on_mesh"], phi_index, dtype=np.float64),
                 products.maps_on_mesh,
                 atol=0.0,
                 rtol=0.0,
             )
             for _map_name, _fll_name, parcon_name, _multiplier in MAP_SPECS:
                 parcon_comparisons[parcon_name] = _mesh_comparison_stats(
-                    np.asarray(parcon[parcon_name][phi_index, :], dtype=np.int64),
+                    read_phi_variable(parcon[parcon_name], phi_index, dtype=np.int64),
                     products.parcon[parcon_name],
                     atol=0.0,
                     rtol=0.0,

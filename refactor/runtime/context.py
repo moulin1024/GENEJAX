@@ -8,6 +8,7 @@ from pathlib import Path
 import numpy as np
 from netCDF4 import Dataset
 
+from refactor.mesh_variables import read_all_phi_variable, read_phi_variable
 from refactor.geometry import (
     EquilibriumMeshProducts,
     build_equilibrium_mesh_products,
@@ -79,7 +80,7 @@ def build_static_context_from_ref(
                 equilibrium = replace(
                     equilibrium,
                     fieldline_lengths={
-                        name: np.asarray(mesh["parcon"][name][phi_index, :], dtype=np.float64)
+                        name: read_phi_variable(mesh["parcon"][name], phi_index, dtype=np.float64)
                         for name in fll_names
                     },
                     metadata={
@@ -103,14 +104,15 @@ def build_static_context_from_ref(
             "ghost_indices": np.asarray(mesh_level["ghost_indices"][:], dtype=np.int32),
             "index_neighbor": np.asarray(mesh_level["index_neighbor"][:], dtype=np.int32),
         }
-        not_ghost = np.asarray(mesh["RZ_grid"]["not_ghost"][phi_index, :], dtype=np.float64)
-        not_filler = np.asarray(mesh["RZ_grid"]["not_filler"][phi_index, :], dtype=np.float64)
-        buf_zone = np.asarray(mesh["RZ_grid"]["buf_zone"][phi_index, :], dtype=np.int32)
-        not_in_target = np.asarray(mesh["parcon"]["not_in_target"][phi_index, :], dtype=np.float64)
-        not_ghost_all = np.asarray(mesh["RZ_grid"]["not_ghost"][:], dtype=np.float64)
-        not_filler_all = np.asarray(mesh["RZ_grid"]["not_filler"][:], dtype=np.float64)
-        buf_zone_all = np.asarray(mesh["RZ_grid"]["buf_zone"][:], dtype=np.int32)
-        not_in_target_all = np.asarray(mesh["parcon"]["not_in_target"][:], dtype=np.float64)
+        n_phi = int(mesh.dimensions["dim_phi"].size)
+        not_ghost = read_phi_variable(mesh["RZ_grid"]["not_ghost"], phi_index, dtype=np.float64)
+        not_filler = read_phi_variable(mesh["RZ_grid"]["not_filler"], phi_index, dtype=np.float64)
+        buf_zone = read_phi_variable(mesh["RZ_grid"]["buf_zone"], phi_index, dtype=np.int32)
+        not_in_target = read_phi_variable(mesh["parcon"]["not_in_target"], phi_index, dtype=np.float64)
+        not_ghost_all = read_all_phi_variable(mesh["RZ_grid"]["not_ghost"], n_phi, dtype=np.float64)
+        not_filler_all = read_all_phi_variable(mesh["RZ_grid"]["not_filler"], n_phi, dtype=np.float64)
+        buf_zone_all = read_all_phi_variable(mesh["RZ_grid"]["buf_zone"], n_phi, dtype=np.int32)
+        not_in_target_all = read_all_phi_variable(mesh["parcon"]["not_in_target"], n_phi, dtype=np.float64)
     velocity = build_velocity_grid(run.mesh)
 
     outside_closed = np.isin(district, [815, 816, 817, 818, 819])
@@ -209,17 +211,17 @@ def _equilibrium_products_from_mesh(
     phi = np.asarray(mesh["phi_grid"]["phi"][:], dtype=np.float64)
     phi_spacing = float(phi[1] - phi[0]) if phi.size > 1 else 0.0
     fields = {
-        "psi": np.asarray(magnetic["psi"][phi_index, :], dtype=np.float64),
-        "rho": np.asarray(magnetic["rho"][phi_index, :], dtype=np.float64),
-        "theta": np.asarray(magnetic["theta"][phi_index, :], dtype=np.float64),
-        "absB": np.asarray(magnetic["absB"][phi_index, :], dtype=np.float64),
-        "normb_R": np.asarray(magnetic["normb_R"][phi_index, :], dtype=np.float64),
-        "normb_Z": np.asarray(magnetic["normb_Z"][phi_index, :], dtype=np.float64),
-        "normb_tor": np.asarray(magnetic["normb_tor"][phi_index, :], dtype=np.float64),
-        "jacobian": np.asarray(mesh["RZ_grid"]["jacobian"][phi_index, :], dtype=np.float64),
+        "psi": read_phi_variable(magnetic["psi"], phi_index, dtype=np.float64),
+        "rho": read_phi_variable(magnetic["rho"], phi_index, dtype=np.float64),
+        "theta": read_phi_variable(magnetic["theta"], phi_index, dtype=np.float64),
+        "absB": read_phi_variable(magnetic["absB"], phi_index, dtype=np.float64),
+        "normb_R": read_phi_variable(magnetic["normb_R"], phi_index, dtype=np.float64),
+        "normb_Z": read_phi_variable(magnetic["normb_Z"], phi_index, dtype=np.float64),
+        "normb_tor": read_phi_variable(magnetic["normb_tor"], phi_index, dtype=np.float64),
+        "jacobian": read_phi_variable(mesh["RZ_grid"]["jacobian"], phi_index, dtype=np.float64),
     }
     derived_geometry = {
-        name: np.asarray(magnetic[name][phi_index, :], dtype=np.float64)
+        name: read_phi_variable(magnetic[name], phi_index, dtype=np.float64)
         for name in (
             "curl_normb_y",
             "dgyxdy_over_g",
@@ -233,7 +235,7 @@ def _equilibrium_products_from_mesh(
         )
     }
     fieldline_lengths = {
-        name: np.asarray(parcon[name][phi_index, :], dtype=np.float64)
+        name: read_phi_variable(parcon[name], phi_index, dtype=np.float64)
         for name in (
             "fll_positive1",
             "fll_positive2",
@@ -242,7 +244,7 @@ def _equilibrium_products_from_mesh(
         )
     }
     parcon_arrays = {
-        name: np.asarray(parcon[name][phi_index, :], dtype=np.int32)
+        name: read_phi_variable(parcon[name], phi_index, dtype=np.int32)
         for name in (
             "parcon_positive1",
             "parcon_positive2",
@@ -258,9 +260,10 @@ def _equilibrium_products_from_mesh(
         fields=fields,
         derived_geometry=derived_geometry,
         fieldline_lengths=fieldline_lengths,
+        fieldline_endpoints={},
         map_matrices=_read_map_matrices(mesh),
-        not_in_target=np.asarray(parcon["not_in_target"][phi_index, :], dtype=np.float64),
-        maps_on_mesh=np.asarray(parcon["maps_on_mesh"][phi_index, :], dtype=np.float64),
+        not_in_target=read_phi_variable(parcon["not_in_target"], phi_index, dtype=np.float64),
+        maps_on_mesh=read_phi_variable(parcon["maps_on_mesh"], phi_index, dtype=np.float64),
         parcon=parcon_arrays,
         metadata={
             "schema": "genejax.refactor.geometry.mesh_products.v1",

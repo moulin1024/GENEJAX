@@ -3,31 +3,25 @@
 from __future__ import annotations
 
 from pathlib import Path
+from time import perf_counter
 from typing import Callable, Iterable
 
+import numpy as np
 from netCDF4 import Dataset
 
 from refactor.preprocessing.equilibrium import read_int_order_from_params, read_normalization_from_params
 from refactor.runtime.config import read_run_config
 
 from .backend import resolve_geometry_backend
-from .fieldline import MAP_SPECS, EquilibriumMeshProducts, build_equilibrium_mesh_products, read_equilibrium_reference_for_mesh
-from .mapping import (
-    build_map_csr,
-    build_not_in_target,
-    build_parcon_array,
-    build_parcon_array_cupy,
-    csr_row_has_entries,
-    csr_row_has_entries_cupy,
-)
+from .fieldline import EquilibriumMeshProducts, build_equilibrium_mesh_products, read_equilibrium_reference_for_mesh
+from .mapping import mesh_plane_from_topology
 from .products import (
-    mask_fieldline_lengths,
+    compute_buffer_zone,
+    write_axisymmetric_buffer_zone_values,
+    write_axisymmetric_plane_products,
     write_buffer_zone,
     write_magnetic_attributes,
     write_map_matrix,
-    write_maps_on_mesh,
-    write_not_in_target,
-    write_parcon,
     write_plane_products,
 )
 from .schema import create_base_mesh_nc
@@ -51,6 +45,8 @@ def generate_mesh_nc(
     audit_maps: bool = True,
     zero_unmapped_fll: bool = False,
     geometry_backend: str = "",
+    mesh_layout: str = "legacy",
+    spline_backend_override: str | None = None,
     progress: Callable[[str], None] | None = None,
 ) -> dict[str, object]:
     """Generate a GENEX/PARALLAX-compatible runtime mesh file."""
@@ -77,7 +73,8 @@ def generate_mesh_nc(
         resolved_b_ref = equilibrium_b_ref_fallback
 
     log(f"loading equilibrium reference from {equilibrium_path}")
-    spline_backend = "parallax-cupy" if resolved_geometry_backend == "cupy" else "scipy"
+    default_spline_backend = "parallax-cupy" if resolved_geometry_backend == "cupy" else "scipy"
+    spline_backend = default_spline_backend if spline_backend_override is None else str(spline_backend_override)
     reference = read_equilibrium_reference_for_mesh(
         equilibrium_path,
         l_ref=float(resolved_l_ref),
@@ -95,13 +92,31 @@ def generate_mesh_nc(
     )
 
     output_mesh_path.parent.mkdir(parents=True, exist_ok=True)
+    layout = str(mesh_layout).lower()
+    if layout not in {"legacy", "compressed"}:
+        raise ValueError(f"unknown mesh layout: {mesh_layout!r}")
+    selected_for_layout = None if phi_indices is None else tuple(int(i) for i in phi_indices)
+    compressed_axisymmetric = layout == "compressed"
+    if compressed_axisymmetric:
+        if int(run_config.mesh.equilibrium_type) != 3:
+            raise ValueError("mesh_layout='compressed' requires axisymmetric equilibrium_type=3")
+        if selected_for_layout is not None:
+            raise ValueError("mesh_layout='compressed' requires generating all phi planes")
+
     log(f"creating base mesh {output_mesh_path}")
-    create_base_mesh_nc(
+    topology = create_base_mesh_nc(
         output_mesh_path=output_mesh_path,
         equilibrium_path=equilibrium_path,
         params_path=params_path,
         reference=reference,
         flip_z=flip_z,
+        initialize_product_arrays=phi_indices is not None,
+        compressed_axisymmetric=compressed_axisymmetric,
+        progress=log,
+    )
+    generated_mesh_plane = mesh_plane_from_topology(
+        topology,
+        build_cart_lookup=resolved_geometry_backend != "cupy",
     )
 
     with Dataset(output_mesh_path, "r+") as mesh:
@@ -119,27 +134,29 @@ def generate_mesh_nc(
                 phi_index=first_phi,
                 intorder=intorder,
                 rk4_substeps=rk4_substeps,
-                audit_maps=False,
-                zero_unmapped_fll=False,
+                audit_maps=audit_maps,
+                zero_unmapped_fll=zero_unmapped_fll,
                 geometry_backend=resolved_geometry_backend,
+                mesh_plane=generated_mesh_plane,
             )
-            for count, phi_index in enumerate(selected, start=1):
-                log(f"[{count}/{len(selected)}] writing plane products for phi_index={phi_index}")
-                products_by_phi[phi_index] = first_products
-                write_plane_products(mesh, first_products, phi_index)
+            _log_product_timings(first_products, log)
             if audit_maps:
-                _stream_maps_for_products(
-                    mesh,
-                    first_products,
-                    phi_indices=selected,
-                    intorder=intorder,
-                    rk4_substeps=rk4_substeps,
-                    zero_unmapped_fll=zero_unmapped_fll,
-                    backend=resolved_geometry_backend,
-                    log=log,
-                )
+                t_stage = perf_counter()
+                log("writing generated map matrices")
+                _write_map_matrices(mesh, first_products)
+                log(f"  write map matrices: {perf_counter() - t_stage:.3f}s")
             for phi_index in selected:
-                write_buffer_zone(mesh, first_products, phi_index, params_path)
+                products_by_phi[phi_index] = first_products
+            plane_t0 = perf_counter()
+            log(f"writing axisymmetric plane products for {len(selected)} phi plane(s)")
+            write_axisymmetric_plane_products(mesh, first_products, selected)
+            log(f"  write plane products: {perf_counter() - plane_t0:.3f}s")
+            buffer_compute_t0 = perf_counter()
+            buffer_values = compute_buffer_zone(mesh, first_products, first_phi, params_path)
+            log(f"  compute buffer zone: {perf_counter() - buffer_compute_t0:.3f}s")
+            buffer_write_t0 = perf_counter()
+            write_axisymmetric_buffer_zone_values(mesh, selected, buffer_values)
+            log(f"  write buffer zones: {perf_counter() - buffer_write_t0:.3f}s")
         else:
             for count, phi_index in enumerate(selected, start=1):
                 log(f"[{count}/{len(selected)}] building geometry products for phi_index={phi_index}")
@@ -149,27 +166,39 @@ def generate_mesh_nc(
                     phi_index=phi_index,
                     intorder=intorder,
                     rk4_substeps=rk4_substeps,
-                    audit_maps=False,
-                    zero_unmapped_fll=False,
+                    audit_maps=audit_maps,
+                    zero_unmapped_fll=zero_unmapped_fll,
                     geometry_backend=resolved_geometry_backend,
+                    mesh_plane=generated_mesh_plane,
                 )
-                log(f"[{count}/{len(selected)}] writing plane products for phi_index={phi_index}")
-                write_plane_products(mesh, products_by_phi[phi_index], phi_index)
+                _log_product_timings(products_by_phi[phi_index], log)
                 if audit_maps:
-                    _stream_maps_for_products(
-                        mesh,
-                        products_by_phi[phi_index],
-                        phi_indices=(phi_index,),
-                        intorder=intorder,
-                        rk4_substeps=rk4_substeps,
-                        zero_unmapped_fll=zero_unmapped_fll,
-                        backend=resolved_geometry_backend,
-                        log=log,
-                    )
+                    t_stage = perf_counter()
+                    log(f"[{count}/{len(selected)}] writing generated map matrices for phi_index={phi_index}")
+                    _write_map_matrices(mesh, products_by_phi[phi_index])
+                    log(f"  write map matrices: {perf_counter() - t_stage:.3f}s")
+                log(f"[{count}/{len(selected)}] writing plane products for phi_index={phi_index}")
+                t_stage = perf_counter()
+                write_plane_products(mesh, products_by_phi[phi_index], phi_index)
+                log(f"  write plane products: {perf_counter() - t_stage:.3f}s")
+                t_stage = perf_counter()
                 write_buffer_zone(mesh, products_by_phi[phi_index], phi_index, params_path)
+                log(f"  write buffer zone: {perf_counter() - t_stage:.3f}s")
 
+        attr_t0 = perf_counter()
         log("writing magnetic-field attributes")
-        write_magnetic_attributes(mesh, reference, float(resolved_l_ref), float(resolved_b_ref))
+        abs_b_max = None
+        if products_by_phi:
+            first_product = next(iter(products_by_phi.values()))
+            abs_b_max = float(np.max(np.asarray(first_product.fields["absB"], dtype=np.float64)))
+        write_magnetic_attributes(
+            mesh,
+            reference,
+            float(resolved_l_ref),
+            float(resolved_b_ref),
+            abs_b_max=abs_b_max,
+        )
+        log(f"  write magnetic attributes: {perf_counter() - attr_t0:.3f}s")
 
     log(f"finished writing {output_mesh_path}")
     return {
@@ -185,63 +214,19 @@ def generate_mesh_nc(
         "zero_unmapped_fll": bool(zero_unmapped_fll),
         "geometry_backend": resolved_geometry_backend,
         "spline_backend": spline_backend,
+        "mesh_layout": "axisymmetric-compressed" if compressed_axisymmetric else "legacy-2d",
     }
 
 
-def _stream_maps_for_products(
-    mesh: Dataset,
-    products: EquilibriumMeshProducts,
-    *,
-    phi_indices: Iterable[int],
-    intorder: int,
-    rk4_substeps: int,
-    zero_unmapped_fll: bool,
-    backend: str,
-    log: Callable[[str], None],
-) -> None:
-    phi_indices = tuple(int(index) for index in phi_indices)
-    if not phi_indices:
-        return
-
-    district = mesh["multigrid"]["multigrid_plane001"]["mesh_lvl_001"]["district"][:]
-    first_phi = phi_indices[0]
-    not_filler = mesh["RZ_grid"]["not_filler"][first_phi, :]
-    not_in_target = build_not_in_target(
-        products.reference,
-        products.mesh_plane,
-        district,
-        not_filler,
-    )
-    for phi_index in phi_indices:
-        write_not_in_target(mesh, phi_index, not_in_target)
-
-    maps_on_mesh_mask = None
-    for map_index, (map_name, _fll_name, parcon_name, multiplier) in enumerate(MAP_SPECS, start=1):
-        log(f"streaming map {map_index}/{len(MAP_SPECS)}: {map_name}")
-        csr = build_map_csr(
-            products.reference,
-            products.mesh_plane,
-            multiplier * products.phi_spacing,
-            intorder=intorder,
-            rk4_substeps=rk4_substeps,
-        )
+def _write_map_matrices(mesh: Dataset, products: EquilibriumMeshProducts) -> None:
+    for map_name, csr in products.map_matrices.items():
         write_map_matrix(mesh, map_name, csr)
-        if backend == "cupy":
-            parcon_values = build_parcon_array_cupy(not_in_target, csr)
-        else:
-            parcon_values = build_parcon_array(not_in_target, csr)
-        for phi_index in phi_indices:
-            write_parcon(mesh, phi_index, parcon_name, parcon_values)
-        row_has_entries = (
-            csr_row_has_entries_cupy(csr)
-            if backend == "cupy"
-            else csr_row_has_entries(csr)
-        )
-        maps_on_mesh_mask = row_has_entries if maps_on_mesh_mask is None else (maps_on_mesh_mask & row_has_entries)
-        del csr
 
-    maps_on_mesh = maps_on_mesh_mask.astype(float)
-    for phi_index in phi_indices:
-        write_maps_on_mesh(mesh, phi_index, maps_on_mesh)
-        if zero_unmapped_fll:
-            mask_fieldline_lengths(mesh, phi_index, maps_on_mesh != 0.0)
+
+def _log_product_timings(products: EquilibriumMeshProducts, log: Callable[[str], None]) -> None:
+    timings = products.metadata.get("timings")
+    if not isinstance(timings, dict):
+        return
+    log("  product timings:")
+    for name, seconds in timings.items():
+        log(f"    {name}: {float(seconds):.3f}s")

@@ -28,6 +28,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--spline-degree", type=int, default=3)
     parser.add_argument("--rk4-substeps", type=int, default=1)
     parser.add_argument("--backend", choices=("numpy", "cupy"), required=True)
+    parser.add_argument("--mesh-layout", choices=("legacy", "compressed"), default="legacy")
     parser.add_argument("--audit-maps", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--zero-unmapped-fll", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--audit", action=argparse.BooleanOptionalAction, default=False)
@@ -52,6 +53,7 @@ def main() -> int:
     print(f"[preprocess] equilibrium: {args.equilibrium}", flush=True)
     print(f"[preprocess] output mesh: {args.output_mesh}", flush=True)
     print(f"[preprocess] backend: {args.backend}", flush=True)
+    print(f"[preprocess] mesh layout: {args.mesh_layout}", flush=True)
     if args.phi_index is not None:
         print(f"[preprocess] phi indices: {args.phi_index}", flush=True)
     else:
@@ -75,6 +77,7 @@ def main() -> int:
         audit_maps=args.audit_maps,
         zero_unmapped_fll=args.zero_unmapped_fll,
         geometry_backend=args.backend,
+        mesh_layout=args.mesh_layout,
         progress=lambda message: print(f"[preprocess] {message}", flush=True),
     )
     mesh_elapsed = time.perf_counter() - mesh_t0
@@ -113,6 +116,7 @@ def main() -> int:
     total_elapsed = time.perf_counter() - t0
     product_summary = {
         "backend": args.backend,
+        "mesh_layout": args.mesh_layout,
         "mesh": _mesh_product_summary(args.output_mesh),
         "reports": {
             "mesh_generation": mesh_report,
@@ -199,6 +203,7 @@ def _format_product_summary(summary: dict[str, Any]) -> str:
     magnetic = mesh.get("magnetic_field", {})
     lines = [
         f"  Backend: {summary['backend']}",
+        f"  Mesh layout: {summary.get('mesh_layout', 'legacy')}",
         "  Timings:",
         f"    mesh generation: {_format_seconds(timings.get('mesh_generation'))}",
         f"    audit: {_format_seconds(timings.get('audit'))}",

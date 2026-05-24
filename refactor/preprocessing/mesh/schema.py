@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from pathlib import Path
+from time import perf_counter
+from typing import Callable
 
 import numpy as np
 from netCDF4 import Dataset
@@ -23,9 +25,16 @@ def create_base_mesh_nc(
     params_path: Path,
     reference: NumericalEquilibriumReference,
     flip_z: bool,
-) -> None:
+    initialize_product_arrays: bool = True,
+    compressed_axisymmetric: bool = False,
+    progress: Callable[[str], None] | None = None,
+) -> dict[str, np.ndarray]:
+    log = progress if progress is not None else (lambda _message: None)
+    stage_start = perf_counter()
     run = read_run_config(params_path)
     eq = read_numerical_equilibrium_2d(equilibrium_path)
+    log(f"  base mesh: read config/equilibrium in {perf_counter() - stage_start:.3f}s")
+    stage_start = perf_counter()
     topo = mesh_cart_topology(
         reference=reference,
         grid_limits=eq.grid_limits,
@@ -33,36 +42,69 @@ def create_base_mesh_nc(
         spacing=float(run.mesh.spacing_rz),
         flip_z=flip_z,
     )
+    log(f"  base mesh: topology in {perf_counter() - stage_start:.3f}s")
+    timings = topo.get("timings")
+    if isinstance(timings, dict):
+        for name, seconds in timings.items():
+            log(f"    topology:{name}: {float(seconds):.3f}s")
     n_phi = int(run.mesh.n_points_phi)
     n_points = int(topo["r"].size)
 
     with Dataset(output_mesh_path, "w") as mesh:
+        mesh.set_fill_off()
+        mesh.setncattr("mesh_layout", "axisymmetric-compressed" if compressed_axisymmetric else "legacy-2d")
         mesh.createDimension("dim_RZ", n_points)
         mesh.createDimension("dim_phi", n_phi)
 
-        create_rz_grid(mesh, topo, n_phi)
+        stage_start = perf_counter()
+        create_rz_grid(mesh, topo, n_phi, compressed_axisymmetric=compressed_axisymmetric)
+        log(f"  base mesh: RZ grid write in {perf_counter() - stage_start:.3f}s")
+        stage_start = perf_counter()
         create_phi_grid(mesh, n_phi)
         create_velocity_grids(mesh, run)
+        log(f"  base mesh: phi/velocity grids write in {perf_counter() - stage_start:.3f}s")
+        stage_start = perf_counter()
         create_multigrid_level(mesh, topo)
-        create_field_groups(mesh, n_phi, n_points)
+        log(f"  base mesh: multigrid write in {perf_counter() - stage_start:.3f}s")
+        stage_start = perf_counter()
+        create_field_groups(
+            mesh,
+            n_phi,
+            n_points,
+            initialize=initialize_product_arrays,
+            compressed_axisymmetric=compressed_axisymmetric,
+        )
+        log(f"  base mesh: field/parcon allocation in {perf_counter() - stage_start:.3f}s")
+    return topo
 
 
-def create_rz_grid(mesh: Dataset, topo: dict[str, np.ndarray], n_phi: int) -> None:
+def create_rz_grid(
+    mesh: Dataset,
+    topo: dict[str, np.ndarray],
+    n_phi: int,
+    *,
+    compressed_axisymmetric: bool = False,
+) -> None:
     group = mesh.createGroup("RZ_grid")
-    dims = ("dim_phi", "dim_RZ")
+    dims = ("dim_RZ",) if compressed_axisymmetric else ("dim_phi", "dim_RZ")
+
+    def write_axisymmetric(name: str, dtype: str, values: np.ndarray) -> None:
+        arr = np.asarray(values)
+        if compressed_axisymmetric:
+            group.createVariable(name, dtype, dims)[:] = arr
+        else:
+            group.createVariable(name, dtype, dims)[:] = np.broadcast_to(arr, (n_phi, arr.size))
+
     for name in ("not_ghost", "not_filler"):
-        group.createVariable(name, "f8", dims)[:] = np.broadcast_to(topo[name], (n_phi, topo[name].size))
-    group.createVariable("buf_zone", "i4", dims)[:] = np.broadcast_to(topo["buf_zone"], (n_phi, topo["buf_zone"].size))
-    group.createVariable("R", "f8", dims)[:] = np.broadcast_to(topo["r"], (n_phi, topo["r"].size))
-    group.createVariable("Z", "f8", dims)[:] = np.broadcast_to(topo["z"], (n_phi, topo["z"].size))
-    group.createVariable("RZw", "f8", dims)[:] = np.ones((n_phi, topo["r"].size), dtype=np.float64)
-    group.createVariable("x_ind", "i4", dims)[:] = np.broadcast_to(topo["cart_i"], (n_phi, topo["r"].size))
-    group.createVariable("z_ind", "i4", dims)[:] = np.broadcast_to(topo["cart_j"], (n_phi, topo["r"].size))
-    group.createVariable("RZ_ind", "i4", dims)[:] = np.broadcast_to(
-        np.arange(1, topo["r"].size + 1, dtype=np.int32),
-        (n_phi, topo["r"].size),
-    )
-    group.createVariable("jacobian", "f8", dims)[:] = np.broadcast_to(topo["r"], (n_phi, topo["r"].size))
+        write_axisymmetric(name, "f8", topo[name])
+    write_axisymmetric("buf_zone", "i4", topo["buf_zone"])
+    write_axisymmetric("R", "f8", topo["r"])
+    write_axisymmetric("Z", "f8", topo["z"])
+    write_axisymmetric("RZw", "f8", np.ones(topo["r"].size, dtype=np.float64))
+    write_axisymmetric("x_ind", "i4", topo["cart_i"])
+    write_axisymmetric("z_ind", "i4", topo["cart_j"])
+    write_axisymmetric("RZ_ind", "i4", np.arange(1, topo["r"].size + 1, dtype=np.int32))
+    write_axisymmetric("jacobian", "f8", topo["r"])
 
 
 def create_phi_grid(mesh: Dataset, n_phi: int) -> None:
@@ -107,8 +149,15 @@ def create_multigrid_level(mesh: Dataset, topo: dict[str, np.ndarray]) -> None:
     level.createVariable("redblack_indices", "i4", ("n_points",))[:] = topo["redblack_indices"]
 
 
-def create_field_groups(mesh: Dataset, n_phi: int, n_points: int) -> None:
-    dims = ("dim_phi", "dim_RZ")
+def create_field_groups(
+    mesh: Dataset,
+    n_phi: int,
+    n_points: int,
+    *,
+    initialize: bool = True,
+    compressed_axisymmetric: bool = False,
+) -> None:
+    dims = ("dim_RZ",) if compressed_axisymmetric else ("dim_phi", "dim_RZ")
     magnetic = mesh.createGroup("magnetic_field")
     for name in (
         "absB",
@@ -128,7 +177,10 @@ def create_field_groups(mesh: Dataset, n_phi: int, n_points: int) -> None:
         "theta",
         "psi",
     ):
-        magnetic.createVariable(name, "f8", dims)[:] = np.zeros((n_phi, n_points), dtype=np.float64)
+        variable = magnetic.createVariable(name, "f8", dims, fill_value=False)
+        if initialize:
+            shape = (n_points,) if compressed_axisymmetric else (n_phi, n_points)
+            variable[:] = np.zeros(shape, dtype=np.float64)
     parcon = mesh.createGroup("parcon")
     for name in (
         "not_in_target",
@@ -138,6 +190,12 @@ def create_field_groups(mesh: Dataset, n_phi: int, n_points: int) -> None:
         "fll_negative1",
         "fll_negative2",
     ):
-        parcon.createVariable(name, "f8", dims)[:] = np.zeros((n_phi, n_points), dtype=np.float64)
+        variable = parcon.createVariable(name, "f8", dims, fill_value=False)
+        if initialize:
+            shape = (n_points,) if compressed_axisymmetric else (n_phi, n_points)
+            variable[:] = np.zeros(shape, dtype=np.float64)
     for name in ("parcon_positive1", "parcon_positive2", "parcon_negative1", "parcon_negative2"):
-        parcon.createVariable(name, "i4", dims)[:] = np.zeros((n_phi, n_points), dtype=np.int32)
+        variable = parcon.createVariable(name, "i4", dims, fill_value=False)
+        if initialize:
+            shape = (n_points,) if compressed_axisymmetric else (n_phi, n_points)
+            variable[:] = np.zeros(shape, dtype=np.int32)

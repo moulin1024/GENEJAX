@@ -4,10 +4,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+from time import perf_counter
 from typing import Any
 
 import numpy as np
 
+from refactor.mesh_variables import read_phi_variable
 from refactor.preprocessing.equilibrium import (
     TWO_PI,
     NumericalEquilibriumReference,
@@ -20,6 +22,7 @@ from .mapping import (
     build_maps_on_mesh,
     build_maps_on_mesh_cupy,
     build_map_csr,
+    build_map_csr_cupy,
     build_not_in_target,
     build_parcon_array,
     build_parcon_array_cupy,
@@ -27,7 +30,7 @@ from .mapping import (
     csr_row_has_entries_cupy,
     mesh_plane_from_netcdf,
 )
-from .tracing import fieldline_length
+from .tracing import trace_fieldline
 
 
 MAP_SPECS = (
@@ -49,6 +52,7 @@ class EquilibriumMeshProducts:
     fields: dict[str, np.ndarray]
     derived_geometry: dict[str, np.ndarray]
     fieldline_lengths: dict[str, np.ndarray]
+    fieldline_endpoints: dict[str, dict[str, Any]]
     map_matrices: dict[str, dict[str, np.ndarray]]
     not_in_target: np.ndarray | None
     maps_on_mesh: np.ndarray | None
@@ -88,6 +92,7 @@ def build_equilibrium_mesh_products(
     audit_maps: bool = True,
     zero_unmapped_fll: bool = False,
     geometry_backend: str = "numpy",
+    mesh_plane: MeshPlane | None = None,
 ) -> EquilibriumMeshProducts:
     """Build the canonical equilibrium product bundle for one mesh plane.
 
@@ -102,55 +107,82 @@ def build_equilibrium_mesh_products(
     if backend == "cupy":
         _require_cupy()
 
-    mesh_plane = mesh_plane_from_netcdf(mesh, phi_index)
+    stage_start = perf_counter()
+    mesh_plane = mesh_plane_from_netcdf(mesh, phi_index) if mesh_plane is None else mesh_plane
     phi = np.asarray(mesh["phi_grid"]["phi"][:], dtype=np.float64)
     phi_spacing = float(phi[1] - phi[0])
+    timings: dict[str, float] = {"mesh_plane": perf_counter() - stage_start}
 
+    stage_start = perf_counter()
     fields = evaluate_fields(reference, mesh_plane.r, mesh_plane.z)
+    timings["fields"] = perf_counter() - stage_start
+    stage_start = perf_counter()
     derived_geometry = evaluate_derived_geometry(reference, mesh_plane.r, mesh_plane.z)
+    timings["derived_geometry"] = perf_counter() - stage_start
 
     fieldline_lengths: dict[str, np.ndarray] = {}
+    fieldline_endpoints: dict[str, dict[str, Any]] = {}
     map_matrices: dict[str, dict[str, np.ndarray]] = {}
     for map_name, fll_name, _parcon_name, multiplier in MAP_SPECS:
         dphi = multiplier * phi_spacing
-        fieldline_lengths[fll_name] = np.abs(
-            fieldline_length(
-                reference,
-                mesh_plane.r,
-                mesh_plane.z,
-                dphi,
-                substeps=rk4_substeps,
-            )
+        stage_start = perf_counter()
+        endpoints = trace_fieldline(
+            reference,
+            mesh_plane.r,
+            mesh_plane.z,
+            dphi,
+            substeps=rk4_substeps,
+            return_cupy=backend == "cupy",
         )
+        timings[f"trace:{map_name}"] = perf_counter() - stage_start
+        fieldline_endpoints[map_name] = endpoints
+        if backend == "cupy":
+            import cupy as cp
+
+            stage_start = perf_counter()
+            fieldline_lengths[fll_name] = cp.asnumpy(cp.abs(endpoints["arclength"]))
+            timings[f"fll_copy:{map_name}"] = perf_counter() - stage_start
+        else:
+            fieldline_lengths[fll_name] = np.abs(np.asarray(endpoints["arclength"], dtype=np.float64))
         if audit_maps:
-            map_matrices[map_name] = build_map_csr(
+            map_builder = build_map_csr_cupy if backend == "cupy" else build_map_csr
+            stage_start = perf_counter()
+            map_matrices[map_name] = map_builder(
                 reference,
                 mesh_plane,
                 dphi,
                 intorder=intorder,
                 rk4_substeps=rk4_substeps,
+                endpoints=endpoints,
             )
+            timings[f"map:{map_name}"] = perf_counter() - stage_start
 
     not_in_target = None
     maps_on_mesh = None
     parcon: dict[str, np.ndarray] = {}
     required_map_names = tuple(spec[0] for spec in MAP_SPECS)
     if all(name in map_matrices for name in required_map_names):
+        stage_start = perf_counter()
         district = np.asarray(
             mesh["multigrid"]["multigrid_plane001"]["mesh_lvl_001"]["district"][:],
             dtype=np.int64,
         )
-        not_filler = np.asarray(mesh["RZ_grid"]["not_filler"][phi_index, :], dtype=np.float64)
+        not_filler = read_phi_variable(mesh["RZ_grid"]["not_filler"], phi_index, dtype=np.float64)
         not_in_target = build_not_in_target(reference, mesh_plane, district, not_filler)
+        timings["not_in_target"] = perf_counter() - stage_start
+        stage_start = perf_counter()
         if backend == "cupy":
             maps_on_mesh = build_maps_on_mesh_cupy(tuple(map_matrices[name] for name in required_map_names))
         else:
             maps_on_mesh = build_maps_on_mesh(tuple(map_matrices[name] for name in required_map_names))
+        timings["maps_on_mesh"] = perf_counter() - stage_start
         for map_name, _fll_name, parcon_name, _multiplier in MAP_SPECS:
+            stage_start = perf_counter()
             if backend == "cupy":
                 parcon[parcon_name] = build_parcon_array_cupy(not_in_target, map_matrices[map_name])
             else:
                 parcon[parcon_name] = build_parcon_array(not_in_target, map_matrices[map_name])
+            timings[f"parcon:{map_name}"] = perf_counter() - stage_start
 
     if zero_unmapped_fll:
         if maps_on_mesh is not None:
@@ -175,6 +207,7 @@ def build_equilibrium_mesh_products(
         "audit_maps": bool(audit_maps),
         "zero_unmapped_fll": bool(zero_unmapped_fll),
         "geometry_backend": backend,
+        "timings": timings,
     }
     return EquilibriumMeshProducts(
         reference=reference,
@@ -184,6 +217,7 @@ def build_equilibrium_mesh_products(
         fields=fields,
         derived_geometry=derived_geometry,
         fieldline_lengths=fieldline_lengths,
+        fieldline_endpoints=fieldline_endpoints,
         map_matrices=map_matrices,
         not_in_target=not_in_target,
         maps_on_mesh=maps_on_mesh,

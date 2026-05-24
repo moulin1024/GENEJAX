@@ -2,9 +2,21 @@
 
 from __future__ import annotations
 
+import atexit
 from dataclasses import dataclass
+import os
 
 import numpy as np
+
+
+_CUPY_PSI_GRAD_KERNEL = None
+_CUPY_PROFILE_REGISTERED = False
+_CUPY_PROFILE_STATS = {
+    "raw_calls": 0,
+    "raw_points": 0,
+    "raw_ms": 0.0,
+    "fallback_calls": 0,
+}
 
 
 def parallax_auto_knots(x: np.ndarray, order: int) -> np.ndarray:
@@ -277,6 +289,12 @@ class ParallaxBSpline2DCuPy:
 
         import cupy as cp
 
+        requested = tuple((int(dx), int(dy)) for dx, dy in derivatives)
+        supported = {(0, 0), (1, 0), (0, 1)}
+        if _cupy_raw_kernel_enabled() and requested and set(requested).issubset(supported):
+            return self._ev_psi_grad_raw(xval, yval, requested, return_cupy=return_cupy)
+
+        _record_cupy_fallback_call()
         x_arr = cp.asarray(xval, dtype=cp.float64)
         y_arr = cp.asarray(yval, dtype=cp.float64)
         x_b, y_b = cp.broadcast_arrays(x_arr, y_arr)
@@ -319,15 +337,73 @@ class ParallaxBSpline2DCuPy:
 
         return tuple(value for value in outputs if value is not None)
 
+    def _ev_psi_grad_raw(
+        self,
+        xval: np.ndarray,
+        yval: np.ndarray,
+        derivatives: tuple[tuple[int, int], ...],
+        *,
+        return_cupy: bool,
+    ):
+        import cupy as cp
+
+        x_arr = cp.asarray(xval, dtype=cp.float64)
+        y_arr = cp.asarray(yval, dtype=cp.float64)
+        x_b, y_b = cp.broadcast_arrays(x_arr, y_arr)
+        flat_x = cp.ascontiguousarray(cp.ravel(x_b))
+        flat_y = cp.ascontiguousarray(cp.ravel(y_b))
+        n_points = int(flat_x.size)
+        outputs = {
+            (0, 0): cp.empty(n_points, dtype=cp.float64),
+            (1, 0): cp.empty(n_points, dtype=cp.float64),
+            (0, 1): cp.empty(n_points, dtype=cp.float64),
+        }
+        if n_points:
+            tx, ty, bcoef = self._cupy_arrays()
+            kernel = _cupy_psi_grad_kernel()
+            threads = 256
+            blocks = (n_points + threads - 1) // threads
+            args = (
+                tx,
+                ty,
+                bcoef,
+                np.int32(self.x.size),
+                np.int32(self.y.size),
+                np.int64(bcoef.strides[0] // bcoef.dtype.itemsize),
+                np.int64(bcoef.strides[1] // bcoef.dtype.itemsize),
+                flat_x,
+                flat_y,
+                np.int64(n_points),
+                outputs[(0, 0)],
+                outputs[(1, 0)],
+                outputs[(0, 1)],
+            )
+            if _cupy_profile_enabled():
+                start = cp.cuda.Event()
+                stop = cp.cuda.Event()
+                start.record()
+                kernel((blocks,), (threads,), args)
+                stop.record()
+                stop.synchronize()
+                _record_cupy_raw_call(n_points, cp.cuda.get_elapsed_time(start, stop))
+            else:
+                kernel((blocks,), (threads,), args)
+
+        result = []
+        for derivative in derivatives:
+            reshaped = cp.reshape(outputs[derivative], x_b.shape)
+            result.append(reshaped if return_cupy else cp.asnumpy(reshaped))
+        return tuple(result)
+
     def _cupy_arrays(self):
         import cupy as cp
 
         cached = self._cupy_cache
         if cached is None:
             cached = (
-                cp.asarray(self.tx, dtype=cp.float64),
-                cp.asarray(self.ty, dtype=cp.float64),
-                cp.asarray(self.bcoef, dtype=cp.float64),
+                cp.ascontiguousarray(cp.asarray(self.tx, dtype=cp.float64)),
+                cp.ascontiguousarray(cp.asarray(self.ty, dtype=cp.float64)),
+                cp.ascontiguousarray(cp.asarray(self.bcoef, dtype=cp.float64)),
             )
             object.__setattr__(self, "_cupy_cache", cached)
         return cached
@@ -340,6 +416,192 @@ def _local_start_cupy(knots, n: int, order: int, x):
     left0 = cp.searchsorted(knots[: n + 1], x, side="right") - 1
     left0 = cp.clip(left0, k - 1, n - 1)
     return (left0 - k + 1).astype(cp.int64)
+
+
+def _cupy_psi_grad_kernel():
+    global _CUPY_PSI_GRAD_KERNEL
+    if _CUPY_PSI_GRAD_KERNEL is not None:
+        return _CUPY_PSI_GRAD_KERNEL
+
+    import cupy as cp
+
+    code = r'''
+extern "C" {
+
+__device__ int local_start4(const double* knots, const int n, const double x) {
+    int lo = 0;
+    int hi = n + 1;
+    while (lo < hi) {
+        int mid = (lo + hi) >> 1;
+        if (knots[mid] <= x) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    int left0 = lo - 1;
+    if (left0 < 3) {
+        left0 = 3;
+    }
+    if (left0 > n - 1) {
+        left0 = n - 1;
+    }
+    return left0 - 3;
+}
+
+__device__ double dbvalu4_local(
+    const double* local_knots,
+    const double* coeffs,
+    const int deriv,
+    const double x
+) {
+    double w0 = coeffs[0];
+    double w1 = coeffs[1];
+    double w2 = coeffs[2];
+    double w3 = coeffs[3];
+
+    if (deriv >= 1) {
+        w0 = 3.0 * (coeffs[1] - coeffs[0]) / (local_knots[4] - local_knots[1]);
+        w1 = 3.0 * (coeffs[2] - coeffs[1]) / (local_knots[5] - local_knots[2]);
+        w2 = 3.0 * (coeffs[3] - coeffs[2]) / (local_knots[6] - local_knots[3]);
+    }
+
+    if (deriv >= 2) {
+        double d0 = 2.0 * (w1 - w0) / (local_knots[4] - local_knots[2]);
+        double d1 = 2.0 * (w2 - w1) / (local_knots[5] - local_knots[3]);
+        w0 = d0;
+        w1 = d1;
+    }
+
+    if (deriv >= 3) {
+        w0 = (w1 - w0) / (local_knots[4] - local_knots[3]);
+    }
+
+    if (deriv != 3) {
+        const double a4 = local_knots[4] - x;
+        const double b8 = x - local_knots[3];
+        if (deriv <= 1) {
+            const double a5 = local_knots[5] - x;
+            const double b9 = x - local_knots[2];
+            if (deriv == 0) {
+                const double a6 = local_knots[6] - x;
+                const double b10 = x - local_knots[1];
+                const double n0 = (w1 * b10 + w0 * a4) / (b10 + a4);
+                const double n1 = (w2 * b9 + w1 * a5) / (b9 + a5);
+                const double n2 = (w3 * b8 + w2 * a6) / (b8 + a6);
+                w0 = n0;
+                w1 = n1;
+                w2 = n2;
+            }
+            const double n0 = (w1 * b9 + w0 * a4) / (b9 + a4);
+            const double n1 = (w2 * b8 + w1 * a5) / (b8 + a5);
+            w0 = n0;
+            w1 = n1;
+        }
+        w0 = (w1 * b8 + w0 * a4) / (b8 + a4);
+    }
+
+    if (x >= local_knots[3] && x <= local_knots[4]) {
+        return w0;
+    }
+    return 0.0;
+}
+
+__global__ void psi_grad_kernel(
+    const double* tx,
+    const double* ty,
+    const double* bcoef,
+    const int nx,
+    const int ny,
+    const long long bcoef_stride0,
+    const long long bcoef_stride1,
+    const double* x,
+    const double* y,
+    const long long n_points,
+    double* psi,
+    double* psi_r,
+    double* psi_z
+) {
+    const long long p = static_cast<long long>(blockDim.x) * blockIdx.x + threadIdx.x;
+    if (p >= n_points) {
+        return;
+    }
+
+    const double xp = x[p];
+    const double yp = y[p];
+    const int sx = local_start4(tx, nx, xp);
+    const int sy = local_start4(ty, ny, yp);
+
+    double local_tx[8];
+    double local_ty[8];
+    for (int i = 0; i < 8; ++i) {
+        local_tx[i] = tx[sx + i];
+        local_ty[i] = ty[sy + i];
+    }
+
+    double wx0[4];
+    double wx1[4];
+    for (int jy = 0; jy < 4; ++jy) {
+        double coeff_x[4];
+        for (int ix = 0; ix < 4; ++ix) {
+            coeff_x[ix] = bcoef[(sx + ix) * bcoef_stride0 + (sy + jy) * bcoef_stride1];
+        }
+        wx0[jy] = dbvalu4_local(local_tx, coeff_x, 0, xp);
+        wx1[jy] = dbvalu4_local(local_tx, coeff_x, 1, xp);
+    }
+
+    psi[p] = dbvalu4_local(local_ty, wx0, 0, yp);
+    psi_r[p] = dbvalu4_local(local_ty, wx1, 0, yp);
+    psi_z[p] = dbvalu4_local(local_ty, wx0, 1, yp);
+}
+
+}
+'''
+    _CUPY_PSI_GRAD_KERNEL = cp.RawKernel(code, "psi_grad_kernel")
+    return _CUPY_PSI_GRAD_KERNEL
+
+
+def _cupy_profile_enabled() -> bool:
+    enabled = os.environ.get("GENEJAX_BSPLINE_PROFILE", "").strip().lower()
+    return enabled in {"1", "true", "yes", "on"}
+
+
+def _cupy_raw_kernel_enabled() -> bool:
+    disabled = os.environ.get("GENEJAX_BSPLINE_DISABLE_RAW_KERNEL", "").strip().lower()
+    return disabled not in {"1", "true", "yes", "on"}
+
+
+def _register_cupy_profile_report() -> None:
+    global _CUPY_PROFILE_REGISTERED
+    if _CUPY_PROFILE_REGISTERED or not _cupy_profile_enabled():
+        return
+    atexit.register(_print_cupy_profile_report)
+    _CUPY_PROFILE_REGISTERED = True
+
+
+def _record_cupy_raw_call(n_points: int, milliseconds: float) -> None:
+    _register_cupy_profile_report()
+    _CUPY_PROFILE_STATS["raw_calls"] += 1
+    _CUPY_PROFILE_STATS["raw_points"] += int(n_points)
+    _CUPY_PROFILE_STATS["raw_ms"] += float(milliseconds)
+
+
+def _record_cupy_fallback_call() -> None:
+    _register_cupy_profile_report()
+    _CUPY_PROFILE_STATS["fallback_calls"] += 1
+
+
+def _print_cupy_profile_report() -> None:
+    raw_calls = int(_CUPY_PROFILE_STATS["raw_calls"])
+    raw_points = int(_CUPY_PROFILE_STATS["raw_points"])
+    raw_ms = float(_CUPY_PROFILE_STATS["raw_ms"])
+    fallback_calls = int(_CUPY_PROFILE_STATS["fallback_calls"])
+    avg_us_per_point = (raw_ms * 1000.0 / raw_points) if raw_points else 0.0
+    print(
+        "[bspline-profile] "
+        f"raw_calls={raw_calls} raw_points={raw_points} raw_kernel_time={raw_ms:.3f}ms "
+        f"avg={avg_us_per_point:.6f}us/point fallback_calls={fallback_calls}"
+    )
 
 
 def _local_start_np(knots: np.ndarray, n: int, order: int, x: np.ndarray) -> np.ndarray:
