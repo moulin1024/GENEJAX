@@ -117,6 +117,14 @@ def main() -> int:
         global_sum = float(jnp.sum(array).block_until_ready())
         print(f"[sanity] global_sum={global_sum:.6e} elapsed={time.perf_counter() - start:.6f}s", flush=True)
     if distributed is not None:
+        try:
+            from jax.experimental import multihost_utils
+
+            print("[sanity] synchronizing before distributed shutdown...", flush=True)
+            multihost_utils.sync_global_devices("jax_distributed_sanity_done")
+            print("[sanity] shutdown barrier complete", flush=True)
+        except Exception as exc:  # pragma: no cover - shutdown diagnostics only
+            print(f"[sanity] shutdown barrier failed: {exc!r}", flush=True)
         jax.distributed.shutdown()
     return 0
 
@@ -136,7 +144,7 @@ def _initialize_jax_distributed(port: int | None) -> dict[str, Any]:
 
 
 def _resolve_jax_distributed_config(port: int | None) -> dict[str, Any]:
-    selected_port = int(port if port is not None else os.environ.get("GENEJAX_JAX_COORDINATOR_PORT", "28991"))
+    selected_port = _resolve_coordinator_port(port)
     coordinator = os.environ.get("GENEJAX_JAX_COORDINATOR_ADDRESS")
     bind = os.environ.get("GENEJAX_JAX_COORDINATOR_BIND_ADDRESS")
     num_processes = _first_int_env(("GENEJAX_JAX_NUM_PROCESSES", "SLURM_NTASKS", "OMPI_COMM_WORLD_SIZE", "PMI_SIZE", "PMIX_SIZE"))
@@ -164,13 +172,29 @@ def _resolve_jax_distributed_config(port: int | None) -> dict[str, Any]:
     }
 
 
+def _resolve_coordinator_port(port: int | None) -> int:
+    if port is not None:
+        return int(port)
+    explicit = os.environ.get("GENEJAX_JAX_COORDINATOR_PORT")
+    if explicit:
+        return int(explicit)
+    slurm_job_id = os.environ.get("SLURM_JOB_ID")
+    if slurm_job_id:
+        try:
+            return 20000 + (int(slurm_job_id) % 20000)
+        except ValueError:
+            pass
+    return 28991
+
+
 def _resolve_local_device_ids() -> list[int] | None:
     explicit = os.environ.get("GENEJAX_JAX_LOCAL_DEVICE_IDS")
     if explicit:
         return [int(item) for item in explicit.split(",") if item.strip()]
-    visible = os.environ.get("CUDA_VISIBLE_DEVICES")
-    if visible and visible not in {"", "NoDevFiles"}:
-        return list(range(len([item for item in visible.split(",") if item.strip()])))
+    # Do not infer from CUDA_VISIBLE_DEVICES.  Some Slurm GPU-bind/cgroup
+    # setups expose a single physical GPU while CUDA_VISIBLE_DEVICES is "0" on
+    # every rank; passing local_device_ids=[0] can then disagree with PJRT's
+    # physical device ordinal and break NCCL collectives.
     return None
 
 

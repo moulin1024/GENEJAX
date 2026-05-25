@@ -17,7 +17,8 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from refactor.runtime.context import build_static_context_from_ref
-from refactor.runtime.adapters.jax_execution import build_jax_static_context, initialize_jax_state
+from refactor.runtime.adapters.jax_execution import build_jax_static_context, to_jax_state
+from refactor.runtime.restart import read_restart_h5
 from refactor.execution.jax.integrator import compile_production_runner, make_solver_state, rk4_step
 from refactor.execution.jax.field_assembly import (
     solve_field_operator_gmg,
@@ -838,6 +839,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--params", type=Path, default=Path("refactor/audit_ref/default/params_in.txt"))
     parser.add_argument("--mesh", type=Path, default=Path("refactor/audit_ref/default/mesh.nc"))
     parser.add_argument("--equilibrium", type=Path, default=Path("refactor/audit_ref/default/TCV-X21.nc"))
+    parser.add_argument(
+        "--restart",
+        type=Path,
+        required=True,
+        help="Initial full restart file. Runtime profiling never constructs an implicit initial state.",
+    )
     parser.add_argument("--n-levels", type=int, default=None, help="Override params_mesh.n_levels for GMG profiling.")
     parser.add_argument("--warmup-steps", type=int, default=1)
     parser.add_argument("--steps", type=int, default=3)
@@ -903,7 +910,8 @@ def main() -> int:
         )
     static = build_jax_static_context(context, n_phi=int(context.run.mesh.n_points_phi))
     _override_gmg_sweeps(static, args)
-    state = initialize_jax_state(context, static)
+    print(f"[setup] reading initial state from restart: {args.restart}", flush=True)
+    state = to_jax_state(read_restart_h5(args.restart), context)
     ohms_law_backend = args.field_solver if args.ohms_law_backend is None else args.ohms_law_backend
     solver = make_solver_state(
         field_solver=args.field_solver,
@@ -929,6 +937,7 @@ def main() -> int:
             "params": args.params,
             "mesh": args.mesh,
             "equilibrium": args.equilibrium,
+            "restart": args.restart,
             "jax": jax_report,
             "shape": tuple(int(x) for x in state.f.shape),
             "setup_s": setup_s,
@@ -1006,6 +1015,7 @@ def main() -> int:
         "params": args.params,
         "mesh": args.mesh,
         "equilibrium": args.equilibrium,
+        "restart": args.restart,
         "n_levels_override": args.n_levels,
         "solvers": {
             "field_solver": args.field_solver,

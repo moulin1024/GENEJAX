@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
 import os
 import resource
 import sys
@@ -19,7 +20,21 @@ from refactor.runtime.context import build_static_context_from_ref
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--backend", choices=("numpy", "cupy"), required=True)
+    parser.add_argument(
+        "--implementation",
+        choices=("numpy", "cupy", "jax-distributed"),
+        default=None,
+        help=(
+            "initial restart implementation: numpy full restart, cupy full restart, "
+            "or distributed JAX sharded restart"
+        ),
+    )
+    parser.add_argument(
+        "--backend",
+        choices=("numpy", "cupy"),
+        default=None,
+        help="legacy alias used with --layout full/sharded; prefer --implementation",
+    )
     parser.add_argument("--layout", choices=("full", "sharded"), default="full")
     parser.add_argument("--sharded-reduction", choices=("host", "jax"), default="host")
     parser.add_argument("--mesh", type=Path, required=True)
@@ -37,30 +52,43 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+@dataclass(frozen=True)
+class InitialRestartImplementation:
+    name: str
+    backend: str
+    layout: str
+    sharded_reduction: str
+    jax_distributed: bool
+
+
 def main() -> int:
     args = parse_args()
+    implementation = _resolve_implementation(args)
     t0 = time.perf_counter()
+    distributed_initialized = False
     print("[initial-restart] starting initial restart preprocessing", flush=True)
     print(f"[initial-restart] params: {args.params}", flush=True)
     print(f"[initial-restart] mesh: {args.mesh}", flush=True)
     print(f"[initial-restart] equilibrium: {args.equilibrium}", flush=True)
-    print(f"[initial-restart] layout: {args.layout}", flush=True)
-    if args.layout == "full":
+    print(f"[initial-restart] implementation: {implementation.name}", flush=True)
+    print(f"[initial-restart] layout: {implementation.layout}", flush=True)
+    if implementation.layout == "full":
         print(f"[initial-restart] output restart: {args.output_restart}", flush=True)
     else:
         print(f"[initial-restart] output dir: {args.output_dir}", flush=True)
-    print(f"[initial-restart] backend: {args.backend}", flush=True)
-    if args.layout == "full":
+    print(f"[initial-restart] backend: {implementation.backend}", flush=True)
+    if implementation.layout == "full":
         print(f"[initial-restart] solve initial fields: {bool(args.solve_initial_fields)}", flush=True)
     else:
         print("[initial-restart] initial fields: zero/recomputed by runtime", flush=True)
-        print(f"[initial-restart] sharded reduction: {args.sharded_reduction}", flush=True)
-        if args.jax_distributed:
+        print(f"[initial-restart] sharded reduction: {implementation.sharded_reduction}", flush=True)
+        if implementation.jax_distributed:
             print("[initial-restart] jax distributed: auto", flush=True)
 
     jax_world = None
-    if args.layout == "sharded" and args.sharded_reduction == "jax" and args.jax_distributed:
+    if implementation.layout == "sharded" and implementation.sharded_reduction == "jax" and implementation.jax_distributed:
         distributed = _initialize_jax_distributed_from_environment()
+        distributed_initialized = True
         from refactor.preprocessing.initial_restart.sharded import ProcessWorld
 
         jax_world = ProcessWorld(
@@ -87,7 +115,7 @@ def main() -> int:
     context_memory = _memory_snapshot()
     print(f"[initial-restart] loaded runtime context in {context_elapsed:.3f}s", flush=True)
 
-    if args.layout == "sharded":
+    if implementation.layout == "sharded":
         restart_t0 = time.perf_counter()
         report = generate_sharded_initial_restart(
             context,
@@ -95,8 +123,8 @@ def main() -> int:
             params_path=args.params,
             mesh_path=args.mesh,
             equilibrium_path=args.equilibrium,
-            backend=args.backend,
-            reduction_backend=args.sharded_reduction,
+            backend=implementation.backend,
+            reduction_backend=implementation.sharded_reduction,
             world=jax_world,
             serial_all_ranks=bool(args.serial_all_ranks),
         )
@@ -105,7 +133,8 @@ def main() -> int:
         print(f"[initial-restart] wrote sharded initial restart {args.output_dir}", flush=True)
         print(f"[initial-restart] sharded restart generation done in {restart_elapsed:.3f}s", flush=True)
         summary = {
-            "backend": args.backend,
+            "implementation": implementation.name,
+            "backend": implementation.backend,
             "layout": "sharded",
             "input_mesh": str(args.mesh),
             "sharded_restart": report,
@@ -118,6 +147,8 @@ def main() -> int:
         }
         print("[initial-restart] product summary", flush=True)
         print(_format_sharded_product_summary(summary), flush=True)
+        if distributed_initialized:
+            _shutdown_jax_distributed()
         return 0
 
     restart_t0 = time.perf_counter()
@@ -125,14 +156,15 @@ def main() -> int:
         context,
         args.output_restart,
         solve_initial_fields=bool(args.solve_initial_fields),
-        distribution_backend=args.backend,
+        distribution_backend=implementation.backend,
     )
     restart_elapsed = time.perf_counter() - restart_t0
     total_elapsed = time.perf_counter() - t0
     print(f"[initial-restart] wrote initial restart {restart_path}", flush=True)
     print(f"[initial-restart] restart generation done in {restart_elapsed:.3f}s", flush=True)
     summary = {
-        "backend": args.backend,
+        "implementation": implementation.name,
+        "backend": implementation.backend,
         "layout": "full",
         "input_mesh": str(args.mesh),
         "restart": _restart_product_summary(restart_path, report),
@@ -149,6 +181,75 @@ def main() -> int:
     print("[initial-restart] product summary", flush=True)
     print(_format_product_summary(summary), flush=True)
     return 0
+
+
+def _resolve_implementation(args: argparse.Namespace) -> InitialRestartImplementation:
+    if args.implementation is not None:
+        if args.implementation == "numpy":
+            _reject_sharded_only_options(args, implementation=args.implementation)
+            return InitialRestartImplementation(
+                name="numpy",
+                backend="numpy",
+                layout="full",
+                sharded_reduction="host",
+                jax_distributed=False,
+            )
+        if args.implementation == "cupy":
+            _reject_sharded_only_options(args, implementation=args.implementation)
+            return InitialRestartImplementation(
+                name="cupy",
+                backend="cupy",
+                layout="full",
+                sharded_reduction="host",
+                jax_distributed=False,
+            )
+        if args.backend is not None:
+            raise ValueError("--implementation jax-distributed fixes the shard writer backend to numpy; do not pass --backend")
+        if args.sharded_reduction != "host":
+            raise ValueError("--implementation jax-distributed fixes --sharded-reduction internally; do not pass it")
+        if args.jax_distributed:
+            raise ValueError("--implementation jax-distributed enables distributed JAX internally; do not pass --jax-distributed")
+        if args.serial_all_ranks:
+            raise ValueError("--implementation jax-distributed writes addressable shards only; do not pass --serial-all-ranks")
+        return InitialRestartImplementation(
+            name="jax-distributed",
+            backend="numpy",
+            layout="sharded",
+            sharded_reduction="jax",
+            jax_distributed=True,
+        )
+
+    # Legacy compatibility path.
+    backend = args.backend or "numpy"
+    if args.layout == "full":
+        return InitialRestartImplementation(
+            name=backend,
+            backend=backend,
+            layout="full",
+            sharded_reduction="host",
+            jax_distributed=False,
+        )
+    name = "jax-distributed" if args.sharded_reduction == "jax" and args.jax_distributed else f"sharded-{args.sharded_reduction}"
+    return InitialRestartImplementation(
+        name=name,
+        backend=backend,
+        layout="sharded",
+        sharded_reduction=args.sharded_reduction,
+        jax_distributed=bool(args.jax_distributed),
+    )
+
+
+def _reject_sharded_only_options(args: argparse.Namespace, *, implementation: str) -> None:
+    if args.layout != "full":
+        raise ValueError(f"--implementation {implementation} uses the full layout; do not pass --layout {args.layout}")
+    if args.sharded_reduction != "host":
+        raise ValueError(f"--implementation {implementation} does not use --sharded-reduction")
+    if args.jax_distributed:
+        raise ValueError(f"--implementation {implementation} does not use --jax-distributed")
+    if args.serial_all_ranks:
+        raise ValueError(f"--implementation {implementation} does not use --serial-all-ranks")
+    if args.backend is not None and args.backend != implementation:
+        raise ValueError(f"--implementation {implementation} conflicts with --backend {args.backend}")
 
 
 def _restart_product_summary(path: Path, report: dict[str, Any]) -> dict[str, Any]:
@@ -387,8 +488,22 @@ def _initialize_jax_distributed_from_environment() -> dict[str, Any]:
     return config
 
 
+def _shutdown_jax_distributed() -> None:
+    import jax
+
+    try:
+        from jax.experimental import multihost_utils
+
+        print("[initial-restart] synchronizing before jax distributed shutdown...", flush=True)
+        multihost_utils.sync_global_devices("initial_restart_done")
+        print("[initial-restart] shutdown barrier complete", flush=True)
+    except Exception as exc:  # pragma: no cover - shutdown diagnostics only
+        print(f"[initial-restart] shutdown barrier failed: {exc!r}", flush=True)
+    jax.distributed.shutdown()
+
+
 def _resolve_jax_distributed_config() -> dict[str, Any]:
-    port = int(os.environ.get("GENEJAX_JAX_COORDINATOR_PORT", "28991"))
+    port = _resolve_coordinator_port()
     coordinator = os.environ.get("GENEJAX_JAX_COORDINATOR_ADDRESS")
     bind = os.environ.get("GENEJAX_JAX_COORDINATOR_BIND_ADDRESS")
     num_processes = _first_int_env(("GENEJAX_JAX_NUM_PROCESSES", "SLURM_NTASKS", "OMPI_COMM_WORLD_SIZE", "PMI_SIZE", "PMIX_SIZE"))
@@ -404,7 +519,7 @@ def _resolve_jax_distributed_config() -> dict[str, Any]:
                 "--jax-distributed requires SLURM_JOB_NODELIST or "
                 "GENEJAX_JAX_COORDINATOR_ADDRESS/GENEJAX_JAX_COORDINATOR_HOST"
             )
-        coordinator = f"{host}:{int(port)}"
+        coordinator = f"{host}:{port}"
     if bind is None:
         bind = coordinator
     return {
@@ -416,13 +531,23 @@ def _resolve_jax_distributed_config() -> dict[str, Any]:
     }
 
 
+def _resolve_coordinator_port() -> int:
+    explicit = os.environ.get("GENEJAX_JAX_COORDINATOR_PORT")
+    if explicit:
+        return int(explicit)
+    slurm_job_id = os.environ.get("SLURM_JOB_ID")
+    if slurm_job_id:
+        try:
+            return 20000 + (int(slurm_job_id) % 20000)
+        except ValueError:
+            pass
+    return 28991
+
+
 def _resolve_local_device_ids() -> list[int] | None:
     explicit = os.environ.get("GENEJAX_JAX_LOCAL_DEVICE_IDS")
     if explicit:
         return [int(item) for item in explicit.split(",") if item.strip()]
-    visible = os.environ.get("CUDA_VISIBLE_DEVICES")
-    if visible and visible not in {"", "NoDevFiles"}:
-        return list(range(len([item for item in visible.split(",") if item.strip()])))
     return None
 
 

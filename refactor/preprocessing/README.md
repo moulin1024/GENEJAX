@@ -12,10 +12,10 @@ The current apps are:
 
 - `python -m refactor.preprocessing.mesh`: generate a GENEX/PARALLAX-aligned `mesh.nc` from a numerical equilibrium file
   and runtime parameter file
-- `python -m refactor.preprocessing.initial_restart`: generate either a full audit-scale initial restart file or sharded
-  initial distribution files for production-style layouts
+- `python -m refactor.preprocessing.initial_restart`: generate one of three initial restart implementations:
+  single-core NumPy baseline, single-GPU CuPy full restart, or JAX distributed sharded production restart
 
-Both apps require an explicit `--backend numpy|cupy`.
+Mesh generation requires an explicit `--backend numpy|cupy`.
 The CuPy path uses a PARALLAX-compatible CuPy B-spline evaluator for field-line
 RK tracing, accelerates map/parcon CSR post-processing, and builds the full
 runtime distribution `f` on the GPU before copying it back to the host for
@@ -34,69 +34,48 @@ python -m refactor.preprocessing.mesh \
   --backend numpy
 ```
 
-Recommended initial restart generation:
+Recommended CPU baseline initial restart generation:
 
 ```bash
 python -m refactor.preprocessing.initial_restart \
-  --backend numpy \
+  --implementation numpy \
   --params refactor/audit_ref/default/params_in.txt \
   --equilibrium refactor/audit_ref/default/TCV-X21.nc \
   --mesh refactor/audit_ref/generated/mesh.nc \
   --output-restart refactor/audit_ref/generated/restart_initial.h5
 ```
 
-Recommended sharded initial restart smoke test:
+Recommended single-GPU CuPy initial restart generation:
 
 ```bash
 python -m refactor.preprocessing.initial_restart \
-  --layout sharded \
-  --backend numpy \
+  --implementation cupy \
   --params refactor/audit_ref/default/params_in.txt \
   --equilibrium refactor/audit_ref/default/TCV-X21.nc \
   --mesh refactor/audit_ref/generated/mesh.nc \
-  --output-dir refactor/audit_ref/generated/restart_initial_sharded
+  --output-restart refactor/audit_ref/generated/restart_initial.h5
 ```
 
-The sharded layout uses `params_parallelization` to map global
+Recommended JAX distributed sharded initial restart generation:
+
+```bash
+srun bash -lc '
+  export GENEJAX_JAX_LOCAL_DEVICE_IDS=${SLURM_LOCALID}
+
+  python -m refactor.preprocessing.initial_restart \
+    --implementation jax-distributed \
+    --params refactor/audit_ref/default/params_in.txt \
+    --equilibrium refactor/audit_ref/default/TCV-X21.nc \
+    --mesh refactor/audit_ref/generated/mesh.nc \
+    --output-dir refactor/audit_ref/generated/restart_initial_sharded
+'
+```
+
+The JAX distributed layout uses `params_parallelization` to map global
 `f(phi, sp, mesh, vp, mu)` slices onto rank-local HDF5 files.  It does not
 require MPI-enabled HDF5; under an MPI launcher each process writes its own
-`rank_XXXXXX.h5` file.  For local smoke tests without a launcher, add
-`--serial-all-ranks` to write every rank shard from one process.
-
-For local JAX collective reduction smoke tests, expose enough CPU devices and
-select the JAX sharded reduction path:
-
-```bash
-XLA_FLAGS=--xla_force_host_platform_device_count=8 \
-python -m refactor.preprocessing.initial_restart \
-  --layout sharded \
-  --sharded-reduction jax \
-  --backend numpy \
-  --params refactor/audit_ref/default/params_in.txt \
-  --equilibrium refactor/audit_ref/default/TCV-X21.nc \
-  --mesh refactor/audit_ref/generated/mesh.nc \
-  --output-dir refactor/audit_ref/generated/restart_initial_sharded \
-  --serial-all-ranks
-```
-
-The JAX reduction path computes the quasineutrality electron-rescale moment
-with `jax.lax.psum` across the logical rank shards.  It currently targets
-single-process local device-mesh tests and multi-process JAX distributed jobs.
-For a two-process local distributed smoke test:
-
-```bash
-XLA_FLAGS=--xla_force_host_platform_device_count=4 \
-JAX_ENABLE_X64=true \
-python -m refactor.preprocessing.initial_restart \
-  --layout sharded \
-  --sharded-reduction jax \
-  --backend numpy \
-  --params refactor/audit_ref/default/params_in.txt \
-  --equilibrium refactor/audit_ref/default/TCV-X21.nc \
-  --mesh refactor/audit_ref/generated/mesh.nc \
-  --output-dir refactor/audit_ref/generated/restart_initial_sharded \
-  --jax-distributed
-```
+`rank_XXXXXX.h5` file.  The JAX reduction path computes the quasineutrality
+electron-rescale moment with `jax.lax.psum` across the logical rank shards.
 
 Set `GENEJAX_JAX_COORDINATOR_HOST`, `GENEJAX_JAX_COORDINATOR_BIND_ADDRESS`,
 `GENEJAX_JAX_COORDINATOR_PORT`, `GENEJAX_JAX_LOCAL_DEVICE_IDS`, `SLURM_NTASKS`,

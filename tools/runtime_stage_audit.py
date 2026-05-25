@@ -39,6 +39,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--params", type=Path, default=Path("refactor/audit_ref/perturbation_direct/params_in.txt"))
     parser.add_argument("--mesh", type=Path, default=Path("refactor/audit_ref/perturbation_direct/mesh.nc"))
     parser.add_argument("--equilibrium", type=Path, default=Path("refactor/audit_ref/perturbation_direct/TCV-X21.nc"))
+    parser.add_argument(
+        "--restart",
+        type=Path,
+        required=True,
+        help="Initial full restart file. Stage audit never constructs an implicit initial state.",
+    )
     parser.add_argument("--output", type=Path, default=Path("refactor/audit_ref/perturbation_direct/reports/runtime_stage_audit.json"))
     parser.add_argument("--spline-backend", choices=("scipy", "parallax-numpy"), default="parallax-numpy")
     parser.add_argument("--rk4-substeps", type=int, default=1)
@@ -70,6 +76,7 @@ def main() -> int:
         params_path=args.params,
         mesh_path=args.mesh,
         equilibrium_path=args.equilibrium,
+        restart_path=args.restart,
         spline_backend=args.spline_backend,
         rk4_substeps=args.rk4_substeps,
         initial_perturbation_override=initial_perturbation_override,

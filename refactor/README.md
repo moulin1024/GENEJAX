@@ -278,7 +278,7 @@ Initial restart generation is a separate app that consumes the generated mesh:
 
 ```bash
 python -m refactor.preprocessing.initial_restart \
-  --backend numpy \
+  --implementation numpy \
   --mesh /private/tmp/mesh_preprocessed.nc \
   --output-restart /private/tmp/restart_initial.h5
 ```

@@ -9,8 +9,8 @@ from typing import Any
 import numpy as np
 
 from ..state.boundary_conditions import apply_boundary_conditions
-from ..context import build_static_context_from_ref, initialize_empty_state
-from ..state.distribution import with_initial_distribution
+from ..context import build_static_context_from_ref
+from ..restart import read_restart_h5
 from .operators.collisions import (
     compute_bgk_collision_rhs,
     compute_collision_moments,
@@ -89,6 +89,7 @@ def audit_genex_stage_dumps(
     params_path: Path = Path("run_genex/params_in.txt"),
     mesh_path: Path = Path("run_genex/mesh.nc"),
     equilibrium_path: Path = Path("run_genex/TCV-X21.nc"),
+    restart_path: Path,
     spline_backend: str = "parallax-numpy",
     rk4_substeps: int = 1,
     initial_perturbation_override: str | None = None,
@@ -103,6 +104,7 @@ def audit_genex_stage_dumps(
         equilibrium_path=equilibrium_path,
         spline_backend=spline_backend,
         rk4_substeps=rk4_substeps,
+        restart_path=restart_path,
         initial_perturbation_override=initial_perturbation_override,
     )
     dt = float(context.run.time_loop.dt)
@@ -192,16 +194,10 @@ def _initialize_toroidal_stage_audit_state(
     equilibrium_path: Path,
     spline_backend: str,
     rk4_substeps: int,
+    restart_path: Path,
     initial_perturbation_override: str | None,
 ) -> tuple[StaticContext, SimulationState]:
-    """Build the exact toroidal initial state used by stage-dump replay.
-
-    Deterministic GENEX perturbations depend on the 1-based toroidal plane
-    index ``k``.  Building one plane and broadcasting it is therefore only
-    valid for unperturbed references.
-    """
-
-    from dataclasses import replace
+    """Load the explicit toroidal initial state used by stage-dump replay."""
 
     context = build_static_context_from_ref(
         params_path=params_path,
@@ -211,20 +207,8 @@ def _initialize_toroidal_stage_audit_state(
         rk4_substeps=rk4_substeps,
     )
     if initial_perturbation_override is not None:
-        initial_condition = replace(
-            context.run.initial_condition,
-            initial_perturbation=str(initial_perturbation_override),
-            noise_level=0.0 if str(initial_perturbation_override) == "none" else context.run.initial_condition.noise_level,
-        )
-        context = replace(context, run=replace(context.run, initial_condition=initial_condition))
-
-    planes: list[SimulationState] = []
-    for phi_index in range(int(context.equilibrium.phi.size)):
-        plane_context = slice_context_phi(context, phi_index)
-        plane_state = with_initial_distribution(initialize_empty_state(plane_context), plane_context)
-        fields, _ = solve_fields_direct(plane_state, plane_context)
-        planes.append(replace(plane_state, fields=fields))
-    return context, stack_plane_states(planes, context)
+        raise ValueError("--initial-perturbation is not compatible with explicit --restart initialization")
+    return context, read_restart_h5(restart_path)
 
 
 def _evolve_toroidal_stage(
