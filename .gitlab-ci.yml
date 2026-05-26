@@ -56,6 +56,7 @@ run-genex-public-audit-config:
     GENEJAX_CI_PARALLAX_TRACE_RK4_SUBSTEPS: "1"
   script:
     - bash audit/ci/run_genex_public_audit_config.sh
+    - python -m pip install -U jax
     - >
       GENEJAX_AUDIT_OUTPUT_DIR="${GENEJAX_CI_AUDIT_OUTPUT_DIR}"
       JAX_PLATFORMS=cpu
