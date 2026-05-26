@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+if [[ "${1:-}" == "install" ]]; then
+    shift
+    has_no_build_isolation=0
+    for arg in "$@"; do
+        if [[ "${arg}" == "--no-build-isolation" ]]; then
+            has_no_build_isolation=1
+            break
+        fi
+    done
+
+    if [[ "${has_no_build_isolation}" == "0" ]]; then
+        exec python3 -m pip install --no-build-isolation "$@"
+    fi
+
+    exec python3 -m pip install "$@"
+fi
+
+exec python3 -m pip "$@"

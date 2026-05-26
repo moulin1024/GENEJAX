@@ -1,0 +1,85 @@
+diff --git a/src/mappings/fieldline_tracer_m.f90 b/src/mappings/fieldline_tracer_m.f90
+index fef6781..c3d9bb7 100644
+--- a/src/mappings/fieldline_tracer_m.f90
++++ b/src/mappings/fieldline_tracer_m.f90
+@@ -55,6 +55,53 @@ module fieldline_tracer_m
+ 
+ contains
+ 
++    logical function use_rk4_trace()
++        !! Enable a fixed-step RK4 trace for audit builds.
++        character(len=32) :: value
++        integer :: status
++
++        call get_environment_variable("PARALLAX_TRACE_INTEGRATOR", value, &
++                                      status=status)
++        use_rk4_trace = status == 0 .and. trim(value) == "rk4"
++
++    end function use_rk4_trace
++
++    integer function rk4_trace_substeps()
++        !! Number of fixed RK4 substeps. GENEJAX's mesh audit uses one by
++        !! default, but this keeps the knob external for sensitivity checks.
++        character(len=32) :: value
++        integer :: status, parsed
++
++        rk4_trace_substeps = 1
++        call get_environment_variable("PARALLAX_TRACE_RK4_SUBSTEPS", value, &
++                                      status=status)
++        if (status == 0) then
++            read(value, *, iostat=status) parsed
++            if (status == 0 .and. parsed > 0) rk4_trace_substeps = parsed
++        endif
++
++    end function rk4_trace_substeps
++
++    subroutine rk4_step(odeint, h, y)
++        !! One classical RK4 step using the same trace RHS as DOP853.
++        type(dop853_equi_t), intent(inout) :: odeint
++        real(DP), intent(in) :: h
++        real(DP), dimension(neq), intent(inout) :: y
++
++        real(DP), dimension(neq) :: k1, k2, k3, k4, ywrk
++
++        call integrands(odeint, y(1), y, k1)
++        ywrk = y + 0.5_DP * h * k1
++        call integrands(odeint, ywrk(1), ywrk, k2)
++        ywrk = y + 0.5_DP * h * k2
++        call integrands(odeint, ywrk(1), ywrk, k3)
++        ywrk = y + h * k3
++        call integrands(odeint, ywrk(1), ywrk, k4)
++
++        y = y + h / 6.0_DP * (k1 + 2.0_DP * k2 + 2.0_DP * k3 + k4)
++
++    end subroutine rk4_step
++
+     logical function condition_default(x, y, phi)
+         real(FP), intent(in) :: x, y, phi
+ 
+@@ -211,8 +258,9 @@ contains
+         type(dop853_equi_t) :: odeint
+ 
+         logical :: odestat_ok
+-        integer :: idid, trace_error_code
++        integer :: idid, istep, nsteps, trace_error_code
+         real(DP) :: phi_init_dp, phi_end_dp
++        real(DP) :: h
+         real(DP), dimension(neq) :: y
+ 
+         if (present(istat)) then
+@@ -266,7 +314,14 @@ contains
+         y(5) = 0.0_DP
+ 
+         ! Perform integration
+-        if(present(stop_int)) then
++        if (use_rk4_trace() .and. .not. present(condition) &
++            .and. .not. present(stop_int) .and. .not. present(maxstep)) then
++            nsteps = rk4_trace_substeps()
++            h = (phi_end_dp - phi_init_dp) / real(nsteps, kind=DP)
++            do istep = 1, nsteps
++                call rk4_step(odeint, h, y)
++            enddo
++        elseif(present(stop_int)) then
+             if(stop_int) then
+                 odeint%stop_integration = stop_int
+                 call odeint%integrate(phi_init_dp, y, phi_end_dp, rtol, atol, &

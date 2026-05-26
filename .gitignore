@@ -17,3 +17,6 @@ refactor/.jax_compile_cache
 *.nc
 *.bin
 refactor/audit_ref/generated
+audit/build/
+audit/install/
+.jax_compile_cache

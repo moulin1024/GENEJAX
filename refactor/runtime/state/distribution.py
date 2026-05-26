@@ -7,6 +7,13 @@ import numpy as np
 from ..types import ProfileConfig, SimulationState, SpeciesState, StaticContext
 
 
+def uses_deterministic_initial_noise(context: StaticContext) -> bool:
+    """Return whether the audit-compatible deterministic noise should be applied."""
+
+    perturbation = str(context.run.initial_condition.initial_perturbation).strip().lower()
+    return perturbation in {"deterministic_noise", "noise"}
+
+
 def sine_profile_values(
     rho: np.ndarray,
     *,
@@ -201,7 +208,7 @@ def build_initial_species_states(context: StaticContext) -> tuple[SpeciesState, 
             )
         )
     states_out = apply_quasineutrality_correction(tuple(states), context)
-    if context.run.initial_condition.initial_perturbation == "deterministic_noise":
+    if uses_deterministic_initial_noise(context):
         states_out = apply_deterministic_noise_perturbation(states_out, context)
     return states_out
 
@@ -247,7 +254,7 @@ def build_initial_distribution_host(context: StaticContext) -> np.ndarray:
     corrected = apply_quasineutrality_correction(tuple(species_states), context)
     f_plane = np.stack([state.distribution for state in corrected], axis=0)
     f = np.broadcast_to(f_plane[None, ...], (n_phi,) + f_plane.shape).copy()
-    if context.run.initial_condition.initial_perturbation == "deterministic_noise":
+    if uses_deterministic_initial_noise(context):
         apply_full_toroidal_deterministic_noise_inplace(f, context)
     return f
 
@@ -313,7 +320,7 @@ def build_initial_distribution_cupy(context: StaticContext) -> np.ndarray:
     corrected_plane = _apply_quasineutrality_correction_cupy(species_distributions, context, cp)
     f_plane = cp.stack(corrected_plane, axis=0)
     f = cp.broadcast_to(f_plane[None, ...], (n_phi,) + tuple(f_plane.shape)).copy()
-    if context.run.initial_condition.initial_perturbation == "deterministic_noise":
+    if uses_deterministic_initial_noise(context):
         _apply_full_toroidal_deterministic_noise_cupy(f, context, cp)
     return cp.asnumpy(f)
 
@@ -420,11 +427,11 @@ def _apply_quasineutrality_correction_cupy(distributions: list, context: StaticC
             electron_charge_density += charge_moment
         else:
             ion_charge_density += charge_moment
-    ratio = cp.divide(
-        ion_charge_density,
-        electron_charge_density,
-        out=cp.ones_like(ion_charge_density),
-        where=electron_charge_density > cp.finfo(cp.float64).eps,
+    valid_electron_density = electron_charge_density > cp.finfo(cp.float64).eps
+    ratio = cp.where(
+        valid_electron_density,
+        ion_charge_density / electron_charge_density,
+        cp.ones_like(ion_charge_density),
     )
     out = []
     for dist, item in zip(distributions, species, strict=True):

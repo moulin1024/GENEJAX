@@ -449,7 +449,7 @@ def parallax_mesh_audit(
     equilibrium_l_ref_fallback: float = 1.0,
     equilibrium_b_ref_fallback: float = 1.0,
     spline_degree: int = 3,
-    spline_backend: str = "scipy",
+    spline_backend: str = "parallax-numpy",
     rk4_substeps: int = 1,
     atol: float = DEFAULT_ATOL,
     rtol: float = DEFAULT_RTOL,

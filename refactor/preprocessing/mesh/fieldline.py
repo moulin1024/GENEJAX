@@ -19,6 +19,7 @@ from refactor.preprocessing.equilibrium import (
 )
 from .mapping import (
     MeshPlane,
+    PINFO_INNER,
     build_maps_on_mesh,
     build_maps_on_mesh_cupy,
     build_map_csr,
@@ -68,7 +69,7 @@ def read_equilibrium_reference_for_mesh(
     flip_z: bool = True,
     poloidal_field_factor: float = 1.0,
     spline_degree: int = 3,
-    spline_backend: str = "scipy",
+    spline_backend: str = "parallax-numpy",
 ) -> NumericalEquilibriumReference:
     """Read the NC equilibrium with the normalization used by GENEX mesh dumps."""
 
@@ -183,6 +184,11 @@ def build_equilibrium_mesh_products(
             else:
                 parcon[parcon_name] = build_parcon_array(not_in_target, map_matrices[map_name])
             timings[f"parcon:{map_name}"] = perf_counter() - stage_start
+
+    if mesh_plane.pinfo is not None:
+        inner_rows = np.asarray(mesh_plane.pinfo, dtype=np.int64) == PINFO_INNER
+        for fll_name in fieldline_lengths:
+            fieldline_lengths[fll_name] = np.where(inner_rows, fieldline_lengths[fll_name], 0.0)
 
     if zero_unmapped_fll:
         if maps_on_mesh is not None:

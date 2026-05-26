@@ -25,6 +25,11 @@ def build_initial_state_host(
     *,
     solve_initial_fields: bool = True,
     distribution_backend: str = "numpy",
+    initial_field_solver: str = "scipy_direct",
+    n_levels: int | None = None,
+    iterative_tol: float = 1.0e-10,
+    iterative_atol: float = 1.0e-12,
+    iterative_maxiter: int = 15,
 ) -> tuple[SimulationState, dict[str, Any]]:
     """Build a full toroidal initial state and optionally solve initial fields."""
 
@@ -68,33 +73,30 @@ def build_initial_state_host(
         }
 
     field_t0 = time.perf_counter()
-    context.metadata.setdefault("_runtime_field_solver_cache", {})
-    phi = np.zeros((n_phi, n_mesh), dtype=np.float64)
-    apar = np.zeros((n_phi, n_mesh), dtype=np.float64)
-    bpar = np.zeros((n_phi, n_mesh), dtype=np.float64)
-    field_reports = []
-    for phi_index in range(n_phi):
-        plane_context = slice_context_phi(context, phi_index)
-        plane_state = slice_state_phi(state, phi_index)
-        field_inputs = compute_field_equation_inputs(plane_state, plane_context)
-        solved, report = solve_fields_direct(plane_state, plane_context, field_inputs)
-        phi[phi_index] = solved.phi
-        apar[phi_index] = solved.apar
-        bpar[phi_index] = solved.bpar
-        field_reports.append(report)
+    initial_field_solver = str(initial_field_solver)
+    if initial_field_solver == "scipy_direct":
+        state, field_report = _solve_initial_fields_scipy_direct(state, context)
+    elif initial_field_solver in {"jax_direct", "jax_gmg"}:
+        state, field_report = _solve_initial_fields_jax(
+            state,
+            context,
+            field_solver=initial_field_solver,
+            n_levels=n_levels,
+            iterative_tol=iterative_tol,
+            iterative_atol=iterative_atol,
+            iterative_maxiter=iterative_maxiter,
+        )
+    else:
+        raise ValueError(f"unknown initial_field_solver: {initial_field_solver!r}")
     field_elapsed = time.perf_counter() - field_t0
     field_memory = _memory_snapshot()
 
-    state = replace(
-        state,
-        fields=FieldState(phi=phi, apar=apar, bpar=bpar),
-        metadata={**state.metadata, "initial_fields": "scipy_direct"},
-    )
+    state = replace(state, metadata={**state.metadata, "initial_fields": initial_field_solver})
     return state, {
         "schema": "genejax.refactor.preprocessing.initial_state.v1",
-        "initial_fields": "scipy_direct",
+        "initial_fields": initial_field_solver,
         "distribution_backend": str(distribution_backend),
-        "field_solve": field_reports,
+        "field_solve": field_report,
         "timings": {
             "distribution_s": distribution_elapsed,
             "field_solve_s": field_elapsed,
@@ -112,6 +114,11 @@ def generate_initial_restart(
     *,
     solve_initial_fields: bool = True,
     distribution_backend: str = "numpy",
+    initial_field_solver: str = "scipy_direct",
+    n_levels: int | None = None,
+    iterative_tol: float = 1.0e-10,
+    iterative_atol: float = 1.0e-12,
+    iterative_maxiter: int = 15,
 ) -> tuple[Path, dict[str, Any]]:
     """Generate and write an initial runtime restart file."""
 
@@ -120,6 +127,11 @@ def generate_initial_restart(
         context,
         solve_initial_fields=solve_initial_fields,
         distribution_backend=distribution_backend,
+        initial_field_solver=initial_field_solver,
+        n_levels=n_levels,
+        iterative_tol=iterative_tol,
+        iterative_atol=iterative_atol,
+        iterative_maxiter=iterative_maxiter,
     )
     build_elapsed = time.perf_counter() - t0
     write_t0 = time.perf_counter()
@@ -140,6 +152,94 @@ def generate_initial_restart(
         },
     }
     return output, report
+
+
+def _solve_initial_fields_scipy_direct(
+    state: SimulationState,
+    context: StaticContext,
+) -> tuple[SimulationState, list[dict[str, Any]]]:
+    context.metadata.setdefault("_runtime_field_solver_cache", {})
+    n_phi = int(context.run.mesh.n_points_phi)
+    n_mesh = int(context.equilibrium.mesh_plane.r.size)
+    phi = np.zeros((n_phi, n_mesh), dtype=np.float64)
+    apar = np.zeros((n_phi, n_mesh), dtype=np.float64)
+    bpar = np.zeros((n_phi, n_mesh), dtype=np.float64)
+    field_reports = []
+    for phi_index in range(n_phi):
+        plane_context = slice_context_phi(context, phi_index)
+        plane_state = slice_state_phi(state, phi_index)
+        field_inputs = compute_field_equation_inputs(plane_state, plane_context)
+        solved, report = solve_fields_direct(plane_state, plane_context, field_inputs)
+        phi[phi_index] = solved.phi
+        apar[phi_index] = solved.apar
+        bpar[phi_index] = solved.bpar
+        field_reports.append(report)
+    return replace(state, fields=FieldState(phi=phi, apar=apar, bpar=bpar)), field_reports
+
+
+def _solve_initial_fields_jax(
+    state: SimulationState,
+    context: StaticContext,
+    *,
+    field_solver: str,
+    n_levels: int | None,
+    iterative_tol: float,
+    iterative_atol: float,
+    iterative_maxiter: int,
+) -> tuple[SimulationState, dict[str, Any]]:
+    import jax
+
+    from refactor.execution.jax.integrator import _solve_fields, make_solver_state, replace_jax_fields
+    from refactor.execution.jax.operators import field_inputs
+    from refactor.runtime.adapters.jax_execution import build_jax_static_context, from_jax_state, to_jax_state
+
+    solve_context = _with_n_levels(context, n_levels)
+    static = build_jax_static_context(solve_context, n_phi=int(solve_context.run.mesh.n_points_phi))
+    jax_state = to_jax_state(state, solve_context)
+    solver_state = make_solver_state(
+        field_solver=field_solver,
+        ohms_law_backend=field_solver,
+        iterative_tol=iterative_tol,
+        iterative_atol=iterative_atol,
+        iterative_maxiter=iterative_maxiter,
+    )
+    inputs = field_inputs(jax_state.f, static)
+    phi, apar, bpar, diagnostics = _solve_fields(jax_state, static, inputs, solver_state)
+    jax_state = replace_jax_fields(jax_state, phi=phi, apar=apar, bpar=bpar)
+    jax.block_until_ready((jax_state.phi, jax_state.apar, jax_state.bpar))
+    solved = from_jax_state(jax_state, solve_context)
+    field_report = {
+        "schema": "genejax.refactor.preprocessing.initial_state.jax_field_solve.v1",
+        "field_solver": field_solver,
+        "effective_field_solver": _effective_jax_field_solver(field_solver, static),
+        "n_levels": int(static.field_solver_arrays.get("gmg_n_levels", 1)),
+        "hierarchy_points": [
+            int(level["n_points"]) for level in static.field_solver_arrays.get("gmg_hierarchy", ())
+        ],
+        "iterative_tol": float(iterative_tol),
+        "iterative_atol": float(iterative_atol),
+        "iterative_maxiter": int(iterative_maxiter),
+        "max_residual_norm": float(np.asarray(diagnostics.max_residual_norm)),
+        "max_relative_residual": float(np.asarray(diagnostics.max_relative_residual)),
+    }
+    return solved, field_report
+
+
+def _with_n_levels(context: StaticContext, n_levels: int | None) -> StaticContext:
+    if n_levels is None:
+        return context
+    if int(n_levels) < 1:
+        raise ValueError(f"n_levels must be >= 1, got {n_levels}")
+    return replace(
+        context,
+        run=replace(context.run, mesh=replace(context.run.mesh, n_levels=int(n_levels))),
+    )
+
+
+def _effective_jax_field_solver(field_solver: str, static) -> str:
+    if field_solver == "jax_gmg" and int(static.field_solver_arrays.get("gmg_n_levels", 1)) <= 1:
+        return "jax_direct_coarsest"
+    return field_solver
 
 
 def _memory_snapshot() -> dict[str, Any]:
