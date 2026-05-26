@@ -24,6 +24,7 @@ build-genex-public-cpu-intel:
     GENEJAX_CI_TOOLCHAIN: "mpcdf_image-cpu-intel"
     GENEJAX_CI_BUILD_TYPE: "Release"
     GENEJAX_CI_BUILD_DIR: "audit/build/genex-public-mpcdf_image-cpu-intel"
+    GENEJAX_CI_JOBS: "4"
   script:
     - bash audit/ci/build_genex_public_mpcdf_image_cpu_intel.sh
   artifacts:
@@ -50,7 +51,7 @@ run-genex-public-audit-config:
     GENEJAX_CI_AUDIT_CONFIG_DIR: "audit/config"
     GENEJAX_CI_AUDIT_OUTPUT_DIR: "audit/output/genex-public-audit-config"
     GENEJAX_CI_AUDIT_MPI_RANKS: "1"
-    GENEJAX_CI_AUDIT_OMP_THREADS: "1"
+    GENEJAX_CI_AUDIT_OMP_THREADS: "4"
     GENEJAX_CI_PARALLAX_TRACE_INTEGRATOR: "rk4"
     GENEJAX_CI_PARALLAX_TRACE_RK4_SUBSTEPS: "1"
   script:
