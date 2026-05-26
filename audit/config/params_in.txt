@@ -69,7 +69,7 @@
     length_mu           = 64
     quad_type_vp	    = "simpson"
     grid_type_mu	    = "gauss-laguerre"
-    n_levels            = 3
+    n_levels            = 1
 /
 
 &equi_numerical_params

@@ -1,5 +1,6 @@
 stages:
   - build
+  - audit
 
 workflow:
   rules:
@@ -30,6 +31,35 @@ build-genex-public-cpu-intel:
     expire_in: 1 week
     paths:
       - audit/build/genex-public-mpcdf_image-cpu-intel/
+  rules:
+    - if: $CI_COMMIT_TAG
+      when: never
+    - if: $CI_COMMIT_BRANCH
+
+run-genex-public-audit-config:
+  stage: audit
+  image: gitlab-registry.mpcdf.mpg.de/mpcdf/ci-module-image/intel-impi:latest
+  tags:
+    - mpcdf-shared
+  needs:
+    - job: build-genex-public-cpu-intel
+      artifacts: true
+  variables:
+    GENEJAX_CI_TOOLCHAIN: "mpcdf_image-cpu-intel"
+    GENEJAX_CI_BUILD_DIR: "audit/build/genex-public-mpcdf_image-cpu-intel"
+    GENEJAX_CI_AUDIT_CONFIG_DIR: "audit/config"
+    GENEJAX_CI_AUDIT_OUTPUT_DIR: "audit/output/genex-public-audit-config"
+    GENEJAX_CI_AUDIT_MPI_RANKS: "1"
+    GENEJAX_CI_AUDIT_OMP_THREADS: "1"
+    GENEJAX_CI_PARALLAX_TRACE_INTEGRATOR: "rk4"
+    GENEJAX_CI_PARALLAX_TRACE_RK4_SUBSTEPS: "1"
+  script:
+    - bash audit/ci/run_genex_public_audit_config.sh
+  artifacts:
+    when: always
+    expire_in: 1 week
+    paths:
+      - audit/output/genex-public-audit-config/
   rules:
     - if: $CI_COMMIT_TAG
       when: never
