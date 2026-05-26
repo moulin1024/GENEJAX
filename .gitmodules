@@ -4,7 +4,7 @@
 	branch = release
 [submodule "audit/confix"]
 	path = audit/confix
-	url = git@gitlab.mpcdf.mpg.de:phoenix/confix.git
+	url = git@gitlab.mpcdf.mpg.de:phoenix-public/confix.git
 	branch = main
 [submodule "audit/paccx"]
 	path = audit/paccx
@@ -12,13 +12,12 @@
 	branch = main
 [submodule "audit/parallax"]
 	path = audit/parallax
-	url = git@gitlab.mpcdf.mpg.de:phoenix/parallax.git
-	branch = master
+	url = git@gitlab.mpcdf.mpg.de:phoenix-public/parallax.git
 [submodule "audit/pim"]
 	path = audit/pim
 	url = git@gitlab.mpcdf.mpg.de:phoenix/pim.git
 	branch = main
 [submodule "audit/reax"]
 	path = audit/reax
-	url = git@gitlab.mpcdf.mpg.de:phoenix/reax.git
-	branch = master
+	url = git@gitlab.mpcdf.mpg.de:phoenix-public/reax.git
+	branch = release

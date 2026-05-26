@@ -1,0 +1,35 @@
+stages:
+  - build
+
+workflow:
+  rules:
+    - if: $CI_COMMIT_TAG
+      when: never
+    - if: $CI_COMMIT_BRANCH
+
+variables:
+  GIT_SUBMODULE_STRATEGY: normal
+  GIT_SUBMODULE_DEPTH: "1"
+  GIT_SUBMODULE_FORCE_HTTPS: "true"
+  GIT_SUBMODULE_PATHS: "audit/confix audit/genex-public audit/paccx audit/parallax audit/pim audit/reax"
+  GIT_LFS_SKIP_SMUDGE: "1"
+
+build-genex-public-cpu-intel:
+  stage: build
+  image: gitlab-registry.mpcdf.mpg.de/mpcdf/ci-module-image/intel-impi:latest
+  variables:
+    GENEJAX_CI_TOOLCHAIN: "mpcdf_image-cpu-intel"
+    GENEJAX_CI_BUILD_TYPE: "Release"
+    GENEJAX_CI_BUILD_DIR: "audit/build/genex-public-mpcdf_image-cpu-intel"
+  script:
+    - bash audit/ci/build_genex_public_mpcdf_image_cpu_intel.sh
+  artifacts:
+    when: always
+    expire_in: 1 week
+    paths:
+      - audit/build/genex-public-mpcdf_image-cpu-intel/
+  rules:
+    - if: $CI_COMMIT_TAG
+      when: never
+    - if: $CI_COMMIT_BRANCH
+
