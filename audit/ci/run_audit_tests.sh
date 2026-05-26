@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+audit_dir="$(cd "${script_dir}/.." && pwd)"
+repo_root="$(cd "${audit_dir}/.." && pwd)"
+
+toolchain="${GENEJAX_CI_TOOLCHAIN:-mpcdf_image-cpu-intel}"
+audit_output_dir="${GENEJAX_CI_AUDIT_OUTPUT_DIR:-audit/output/genex-public-audit-config}"
+
+ensure_module_command() {
+  if type module >/dev/null 2>&1; then
+    return 0
+  fi
+
+  local init_script
+  for init_script in /etc/profile.d/modules.sh /etc/profile.d/lmod.sh /usr/share/Modules/init/bash; do
+    if [[ -r "${init_script}" ]]; then
+      # shellcheck source=/dev/null
+      source "${init_script}"
+      break
+    fi
+  done
+
+  type module >/dev/null 2>&1
+}
+
+cd "${repo_root}"
+
+if [[ "${GENEJAX_CI_SKIP_MODULE_LOAD:-0}" != "1" ]]; then
+  ensure_module_command || {
+    echo "The environment module command is not available." >&2
+    exit 1
+  }
+  # shellcheck source=/dev/null
+  source "${audit_dir}/confix/load_modules.sh" "${toolchain}"
+fi
+
+if ! command -v python >/dev/null 2>&1; then
+  echo "python was not found after loading ${toolchain}" >&2
+  exit 1
+fi
+
+python -m pip install -U jax
+
+GENEJAX_AUDIT_OUTPUT_DIR="${audit_output_dir}" \
+JAX_PLATFORMS=cpu \
+python -m pytest \
+  tests/test_audit_suite.py::test_mesh_audit \
+  tests/test_audit_suite.py::test_initial_checkpoint_audit \
+  tests/test_audit_suite.py::test_rk4_checkpoint_audit \
+  -q

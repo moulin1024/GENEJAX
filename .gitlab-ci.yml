@@ -56,15 +56,7 @@ run-genex-public-audit-config:
     GENEJAX_CI_PARALLAX_TRACE_RK4_SUBSTEPS: "1"
   script:
     - bash audit/ci/run_genex_public_audit_config.sh
-    - python -m pip install -U jax
-    - >
-      GENEJAX_AUDIT_OUTPUT_DIR="${GENEJAX_CI_AUDIT_OUTPUT_DIR}"
-      JAX_PLATFORMS=cpu
-      python -m pytest
-      tests/test_audit_suite.py::test_mesh_audit
-      tests/test_audit_suite.py::test_initial_checkpoint_audit
-      tests/test_audit_suite.py::test_rk4_checkpoint_audit
-      -q
+    - bash audit/ci/run_audit_tests.sh
   artifacts:
     when: always
     expire_in: 1 week
