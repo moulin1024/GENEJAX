@@ -17,6 +17,8 @@ variables:
 build-genex-public-cpu-intel:
   stage: build
   image: gitlab-registry.mpcdf.mpg.de/mpcdf/ci-module-image/intel-impi:latest
+  tags:
+    - mpcdf-shared
   variables:
     GENEJAX_CI_TOOLCHAIN: "mpcdf_image-cpu-intel"
     GENEJAX_CI_BUILD_TYPE: "Release"
@@ -32,4 +34,3 @@ build-genex-public-cpu-intel:
     - if: $CI_COMMIT_TAG
       when: never
     - if: $CI_COMMIT_BRANCH
-
