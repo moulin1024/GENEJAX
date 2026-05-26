@@ -44,6 +44,16 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--params", type=Path, default=Path("refactor/audit_ref/default/params_in.txt"))
     parser.add_argument("--solve-initial-fields", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument(
+        "--initial-field-solver",
+        choices=("scipy_direct", "jax_direct", "jax_gmg"),
+        default="scipy_direct",
+        help="solver used to initialize phi/apar/bpar in full restart files",
+    )
+    parser.add_argument("--n-levels", type=int, default=None, help="override params_mesh.n_levels for JAX initial field solves")
+    parser.add_argument("--iterative-tol", type=float, default=1.0e-10)
+    parser.add_argument("--iterative-atol", type=float, default=1.0e-12)
+    parser.add_argument("--iterative-maxiter", type=int, default=15)
+    parser.add_argument(
         "--serial-all-ranks",
         action="store_true",
         help="write all rank shards from one process for local smoke tests",
@@ -79,6 +89,10 @@ def main() -> int:
     print(f"[initial-restart] backend: {implementation.backend}", flush=True)
     if implementation.layout == "full":
         print(f"[initial-restart] solve initial fields: {bool(args.solve_initial_fields)}", flush=True)
+        if args.solve_initial_fields:
+            print(f"[initial-restart] initial field solver: {args.initial_field_solver}", flush=True)
+            if str(args.initial_field_solver).startswith("jax"):
+                print(f"[initial-restart] JAX field n_levels: {args.n_levels}", flush=True)
     else:
         print("[initial-restart] initial fields: zero/recomputed by runtime", flush=True)
         print(f"[initial-restart] sharded reduction: {implementation.sharded_reduction}", flush=True)
@@ -157,6 +171,11 @@ def main() -> int:
         args.output_restart,
         solve_initial_fields=bool(args.solve_initial_fields),
         distribution_backend=implementation.backend,
+        initial_field_solver=args.initial_field_solver,
+        n_levels=args.n_levels,
+        iterative_tol=args.iterative_tol,
+        iterative_atol=args.iterative_atol,
+        iterative_maxiter=args.iterative_maxiter,
     )
     restart_elapsed = time.perf_counter() - restart_t0
     total_elapsed = time.perf_counter() - t0
@@ -267,6 +286,15 @@ def _restart_product_summary(path: Path, report: dict[str, Any]) -> dict[str, An
 
 
 def _field_solve_summary(field_solve: Any) -> dict[str, Any] | None:
+    if isinstance(field_solve, dict):
+        return {
+            "solver": field_solve.get("field_solver"),
+            "effective_solver": field_solve.get("effective_field_solver"),
+            "n_levels": field_solve.get("n_levels"),
+            "hierarchy_points": field_solve.get("hierarchy_points", []),
+            "max_residual_norm": field_solve.get("max_residual_norm"),
+            "max_relative_residual": field_solve.get("max_relative_residual"),
+        }
     if not isinstance(field_solve, list) or not field_solve:
         return None
     qn_times = []
@@ -313,12 +341,7 @@ def _format_product_summary(summary: dict[str, Any]) -> str:
             f"    size: {_format_bytes(restart.get('size_bytes'))}",
             f"    distribution backend: {restart.get('distribution_backend')}",
             f"    initial fields: {restart.get('initial_fields')}",
-            (
-                "    field solve mean: "
-                f"qn={_format_seconds(field_solve.get('quasineutrality_mean_s'))} "
-                f"amp={_format_seconds(field_solve.get('ampere_mean_s'))} "
-                f"n={field_solve.get('n_solves', 0)}"
-            ),
+            f"    field solve: {_format_field_solve_summary(field_solve)}",
             (
                 "    internal timings: "
                 f"distribution={_format_seconds(restart_timings.get('distribution_s'))} "
@@ -331,6 +354,24 @@ def _format_product_summary(summary: dict[str, Any]) -> str:
                 for name, snapshot in phase_memory
             ],
         ]
+    )
+
+
+def _format_field_solve_summary(field_solve: dict[str, Any]) -> str:
+    if not field_solve:
+        return "none"
+    if "solver" in field_solve:
+        return (
+            f"solver={field_solve.get('solver')} "
+            f"effective={field_solve.get('effective_solver')} "
+            f"levels={field_solve.get('n_levels')} "
+            f"res={_format_scientific(field_solve.get('max_residual_norm'))} "
+            f"rel={_format_scientific(field_solve.get('max_relative_residual'))}"
+        )
+    return (
+        f"qn={_format_seconds(field_solve.get('quasineutrality_mean_s'))} "
+        f"amp={_format_seconds(field_solve.get('ampere_mean_s'))} "
+        f"n={field_solve.get('n_solves', 0)}"
     )
 
 
@@ -396,6 +437,12 @@ def _format_bytes(value: Any) -> str:
             return f"{size:.1f} {unit}" if unit != "B" else f"{int(size)} B"
         size /= 1024.0
     return f"{int(value)} B"
+
+
+def _format_scientific(value: Any) -> str:
+    if value is None:
+        return "n/a"
+    return f"{float(value):.3e}"
 
 
 def _memory_snapshot() -> dict[str, Any]:
