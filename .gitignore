@@ -13,4 +13,7 @@ tracx
 build-*
 run_genex
 legacy
-refactor/audit_ref
+refactor/.jax_compile_cache
+*.nc
+*.bin
+refactor/audit_ref/generated
