@@ -14,6 +14,7 @@ from refactor.preprocessing.equilibrium import (
     read_numerical_equilibrium_2d,
 )
 from refactor.runtime.config import read_run_config
+from refactor.runtime.grids.velocity import build_velocity_grid
 
 from .topology import mesh_cart_topology
 
@@ -113,20 +114,13 @@ def create_phi_grid(mesh: Dataset, n_phi: int) -> None:
 
 
 def create_velocity_grids(mesh: Dataset, run) -> None:
+    velocity = build_velocity_grid(run.mesh)
     vp_group = mesh.createGroup("vp_grid")
     vp_group.createDimension("dim_vp_grid", int(run.mesh.n_points_vp))
-    vp_group.createVariable("vp", "f8", ("dim_vp_grid",))[:] = np.linspace(
-        -float(run.mesh.length_vp),
-        float(run.mesh.length_vp),
-        int(run.mesh.n_points_vp),
-    )
+    vp_group.createVariable("vp", "f8", ("dim_vp_grid",))[:] = velocity.vp
     mu_group = mesh.createGroup("mu_grid")
     mu_group.createDimension("dim_mu_grid", int(run.mesh.n_points_mu))
-    mu_group.createVariable("mu", "f8", ("dim_mu_grid",))[:] = np.linspace(
-        0.0,
-        float(run.mesh.length_mu),
-        int(run.mesh.n_points_mu),
-    )
+    mu_group.createVariable("mu", "f8", ("dim_mu_grid",))[:] = velocity.mu
 
 
 def create_multigrid_level(mesh: Dataset, topo: dict[str, np.ndarray]) -> None:

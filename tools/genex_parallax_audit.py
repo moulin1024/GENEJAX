@@ -38,8 +38,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--spline-backend",
         choices=("scipy", "parallax-numpy"),
-        default="scipy",
-        help="Use SciPy RectBivariateSpline or a JAX evaluator matching bspline-fortran.",
+        default="parallax-numpy",
+        help="Use SciPy RectBivariateSpline or a NumPy evaluator matching bspline-fortran.",
     )
     parser.add_argument("--rk4-substeps", type=int, default=1)
     parser.add_argument("--atol", type=float, default=1.0e-9)

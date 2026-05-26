@@ -109,7 +109,7 @@ def main() -> int:
         params_path=args.params,
         mesh_path=args.mesh,
         equilibrium_path=args.equilibrium,
-        spline_backend="scipy",
+        spline_backend="parallax-numpy",
     )
     context_elapsed = time.perf_counter() - context_t0
     context_memory = _memory_snapshot()

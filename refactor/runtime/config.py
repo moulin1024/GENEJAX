@@ -232,7 +232,7 @@ def read_run_config(path: Path) -> RunConfig:
         initial_condition=InitialConditionConfig(
             initial_perturbation=str(_get(initial, "initial_perturbation", "none")),
             use_canonical_maxw=bool(_get(initial, "use_canonical_maxw", False)),
-            noise_level=float(_get(initial, "noise_level", 0.0)),
+            noise_level=float(_get(initial, "noise_level", 1.0e-3)),
             noise_seed=int(_get(initial, "noise_seed", 1)),
         ),
         field_solve=FieldSolveConfig(

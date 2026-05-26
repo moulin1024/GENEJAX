@@ -73,7 +73,7 @@ def generate_mesh_nc(
         resolved_b_ref = equilibrium_b_ref_fallback
 
     log(f"loading equilibrium reference from {equilibrium_path}")
-    default_spline_backend = "parallax-cupy" if resolved_geometry_backend == "cupy" else "scipy"
+    default_spline_backend = "parallax-cupy" if resolved_geometry_backend == "cupy" else "parallax-numpy"
     spline_backend = default_spline_backend if spline_backend_override is None else str(spline_backend_override)
     reference = read_equilibrium_reference_for_mesh(
         equilibrium_path,

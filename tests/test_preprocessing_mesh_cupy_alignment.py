@@ -15,24 +15,36 @@ if str(ROOT) not in sys.path:
 from refactor.preprocessing.mesh import generate_mesh_nc
 
 
-PARAMS = ROOT / "refactor/audit_ref/default/params_in.txt"
-EQUILIBRIUM = ROOT / "refactor/audit_ref/default/TCV-X21.nc"
+PARAMS_CANDIDATES = (
+    ROOT / "refactor/audit_ref/default/params_in.txt",
+    ROOT / "run_genex/params_in.txt",
+)
+EQUILIBRIUM_CANDIDATES = (
+    ROOT / "refactor/audit_ref/default/TCV-X21.nc",
+    ROOT / "run_genex/TCV-X21.nc",
+)
 
 
 def _require_cupy() -> None:
     cp = pytest.importorskip("cupy")
-    if int(cp.cuda.runtime.getDeviceCount()) < 1:
+    try:
+        device_count = int(cp.cuda.runtime.getDeviceCount())
+    except cp.cuda.runtime.CUDARuntimeError as exc:
+        pytest.skip(f"CuPy did not detect a CUDA device: {exc}")
+    if device_count < 1:
         pytest.skip("CuPy did not detect a CUDA device")
 
 
 def test_preprocessing_mesh_cupy_matches_numpy_compressed(tmp_path: Path) -> None:
     _require_cupy()
-    params = _small_params(tmp_path / "params_in.txt")
+    params_source = _existing_path(PARAMS_CANDIDATES)
+    equilibrium = _existing_path(EQUILIBRIUM_CANDIDATES)
+    params = _small_params(params_source, tmp_path / "params_in.txt")
     numpy_mesh = tmp_path / "mesh_numpy.nc"
     cupy_mesh = tmp_path / "mesh_cupy.nc"
 
     common = dict(
-        equilibrium_path=EQUILIBRIUM,
+        equilibrium_path=equilibrium,
         params_path=params,
         mesh_layout="compressed",
         audit_maps=True,
@@ -63,8 +75,15 @@ def test_preprocessing_mesh_cupy_matches_numpy_compressed(tmp_path: Path) -> Non
         _assert_map_matrices_match(expected["map_matrices"], actual["map_matrices"])
 
 
-def _small_params(path: Path) -> Path:
-    text = PARAMS.read_text()
+def _existing_path(candidates: tuple[Path, ...]) -> Path:
+    for path in candidates:
+        if path.exists():
+            return path
+    pytest.skip(f"missing preprocessing test fixture; tried: {', '.join(str(path) for path in candidates)}")
+
+
+def _small_params(source: Path, path: Path) -> Path:
+    text = source.read_text()
     replacements = {
         "spacing_RZ": "0.02",
         "n_points_phi": "4",

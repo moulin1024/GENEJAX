@@ -21,6 +21,7 @@ from refactor.runtime.state.distribution import (
     canonical_rho_for_species,
     maxwellian_distribution,
     profile_values,
+    uses_deterministic_initial_noise,
     velocity_area_weights_for_species,
 )
 from refactor.runtime.types import StaticContext
@@ -251,7 +252,7 @@ def build_initial_distribution_shard_host(context: StaticContext, spec: ShardSpe
     f_plane = np.stack(local_species, axis=0)
     n_phi = spec.phi.stop - spec.phi.start
     f = np.broadcast_to(f_plane[None, ...], (n_phi,) + f_plane.shape).copy()
-    if context.run.initial_condition.initial_perturbation == "deterministic_noise":
+    if uses_deterministic_initial_noise(context):
         _apply_sharded_deterministic_noise_inplace(f, context, spec)
     return f
 

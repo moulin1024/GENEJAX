@@ -26,6 +26,18 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--equilibrium-l-ref-fallback", type=float, default=1.0)
     parser.add_argument("--equilibrium-b-ref-fallback", type=float, default=1.0)
     parser.add_argument("--spline-degree", type=int, default=3)
+    parser.add_argument(
+        "--spline-backend",
+        choices=("auto", "scipy", "parallax-numpy", "parallax-cupy"),
+        default="auto",
+        help="Spline evaluator for mesh generation. auto uses PARALLAX semantics: parallax-numpy for NumPy and parallax-cupy for CuPy.",
+    )
+    parser.add_argument(
+        "--audit-spline-backend",
+        choices=("auto", "scipy", "parallax-numpy"),
+        default="auto",
+        help="Reference spline evaluator for --audit. auto uses the generation backend, except CuPy generation is checked against parallax-numpy.",
+    )
     parser.add_argument("--rk4-substeps", type=int, default=1)
     parser.add_argument("--backend", choices=("numpy", "cupy"), required=True)
     parser.add_argument("--mesh-layout", choices=("legacy", "compressed"), default="legacy")
@@ -58,8 +70,10 @@ def main() -> int:
         print(f"[preprocess] phi indices: {args.phi_index}", flush=True)
     else:
         print("[preprocess] phi indices: all", flush=True)
+    print(f"[preprocess] spline backend: {args.spline_backend}", flush=True)
 
     mesh_t0 = time.perf_counter()
+    spline_backend = None if args.spline_backend == "auto" else args.spline_backend
     mesh_report = generate_mesh_nc(
         template_mesh_path=args.template_mesh,
         output_mesh_path=args.output_mesh,
@@ -78,6 +92,7 @@ def main() -> int:
         zero_unmapped_fll=args.zero_unmapped_fll,
         geometry_backend=args.backend,
         mesh_layout=args.mesh_layout,
+        spline_backend_override=spline_backend,
         progress=lambda message: print(f"[preprocess] {message}", flush=True),
     )
     mesh_elapsed = time.perf_counter() - mesh_t0
@@ -88,6 +103,13 @@ def main() -> int:
 
         audit_t0 = time.perf_counter()
         print("[preprocess] running GENEX/PARALLAX mesh audit", flush=True)
+        generated_spline_backend = str(mesh_report.get("spline_backend", "parallax-numpy"))
+        if args.audit_spline_backend == "auto":
+            audit_spline_backend = (
+                "parallax-numpy" if generated_spline_backend == "parallax-cupy" else generated_spline_backend
+            )
+        else:
+            audit_spline_backend = args.audit_spline_backend
         audit = parallax_mesh_audit(
             mesh_path=args.output_mesh,
             equilibrium_path=args.equilibrium,
@@ -99,6 +121,7 @@ def main() -> int:
             equilibrium_l_ref_fallback=args.equilibrium_l_ref_fallback,
             equilibrium_b_ref_fallback=args.equilibrium_b_ref_fallback,
             spline_degree=args.spline_degree,
+            spline_backend=audit_spline_backend,
             phi_index=args.phi_index[0] if args.phi_index else 0,
             audit_maps=args.audit_maps,
             trace_atol=args.trace_atol,

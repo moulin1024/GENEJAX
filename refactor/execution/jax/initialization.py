@@ -47,7 +47,7 @@ def build_initial_distribution(static: JaxStaticContext):
     f = jax.vmap(species_body)(jnp.arange(n_sp))
     f = _quasineutrality_correction(f, static)
     f = jnp.broadcast_to(f[None, ...], (static.n_phi,) + f.shape)
-    if static.config.initial_perturbation == "deterministic_noise":
+    if _uses_deterministic_initial_noise(static):
         f = _deterministic_noise_perturbation(f, static)
     return f
 
@@ -77,6 +77,11 @@ def _profile_rho_for_species(index, static: JaxStaticContext):
     rho2 = (psi_c - init["psi_lo"]) / (init["psi_up"] - init["psi_lo"])
     rho = jnp.sqrt(jnp.maximum(rho2, 0.0))
     return jnp.where(init["is_core"][:, None, None] == 0.0, 1.0, rho)
+
+
+def _uses_deterministic_initial_noise(static: JaxStaticContext) -> bool:
+    perturbation = str(static.config.initial_perturbation).strip().lower()
+    return perturbation in {"deterministic_noise", "noise"}
 
 
 def _profile_values(params, rho):

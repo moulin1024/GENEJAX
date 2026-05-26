@@ -14,3 +14,6 @@ build-*
 run_genex
 legacy
 refactor/audit_ref
+audit/build/
+audit/install/
+.jax_compile_cache

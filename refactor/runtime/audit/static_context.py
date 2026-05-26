@@ -595,6 +595,9 @@ def audit_static_context_against_ref(
         and all(stats["shape_match"] for stats in rk4_one_step_report.values())
         and all(stats["shape_match"] for stats in rk4_checkpoint_report.values())
         and all(stats["shape_match"] for stats in toroidal_checkpoint_report.values())
+        and all(stats["allclose"] for stats in rk4_one_step_report.values())
+        and all(stats["allclose"] for stats in rk4_checkpoint_report.values())
+        and all(stats["allclose"] for stats in toroidal_checkpoint_report.values())
     )
 
     passed = bool(
