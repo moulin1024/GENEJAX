@@ -17,7 +17,6 @@ from .mms import (
     read_final_mms_row,
     read_mms_table,
     relative_error,
-    single_process_grid_mms_cases,
     slab_mms_solution_distribution,
     slab_mms_solution_fields,
 )
@@ -48,7 +47,6 @@ __all__ = [
     "read_final_mms_row",
     "read_mms_table",
     "relative_error",
-    "single_process_grid_mms_cases",
     "slab_mms_solution_distribution",
     "slab_mms_solution_fields",
 ]

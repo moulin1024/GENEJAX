@@ -2,18 +2,16 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import jax.numpy as jnp
 
-from refactor.runtime.audit.mms import (
-    GENEX_MMS_SOURCE_ROOT,
-    MMSParameters,
-    eval_genex_mms_solution,
-    eval_genex_mms_source,
-)
-
 from .types import JaxFieldInputs, JaxStaticContext
+
+if TYPE_CHECKING:
+    from refactor.runtime.audit.mms import MMSParameters
 
 
 def exact_distribution(static: JaxStaticContext, t):
@@ -22,15 +20,11 @@ def exact_distribution(static: JaxStaticContext, t):
     arrays = static.mms_arrays
     params = _parameters(arrays)
     variables = _kinetic_variables(arrays, params, t)
+    geometry = _geometry(arrays)
+    root = _source_root(arrays)
     species_sources = {
-        "ions": eval_genex_mms_solution(_geometry(arrays), "ions", variables, root=_source_root(arrays), array_module=jnp),
-        "electrons": eval_genex_mms_solution(
-            _geometry(arrays),
-            "electrons",
-            variables,
-            root=_source_root(arrays),
-            array_module=jnp,
-        ),
+        "ions": _eval_solution(geometry, "ions", variables, root),
+        "electrons": _eval_solution(geometry, "electrons", variables, root),
     }
     return jnp.stack([species_sources[name] for name in static.species_names], axis=1)
 
@@ -59,10 +53,10 @@ def exact_fields(static: JaxStaticContext, t) -> dict[str, object]:
     geometry = _geometry(arrays)
     root = _source_root(arrays)
     return {
-        "phi": eval_genex_mms_solution(geometry, "phi", variables, root=root, array_module=jnp),
-        "apar": eval_genex_mms_solution(geometry, "apar", variables, root=root, array_module=jnp),
-        "bpar": eval_genex_mms_solution(geometry, "bpar", variables, root=root, array_module=jnp),
-        "epar": eval_genex_mms_solution(geometry, "epar", variables, root=root, array_module=jnp),
+        "phi": _eval_solution(geometry, "phi", variables, root),
+        "apar": _eval_solution(geometry, "apar", variables, root),
+        "bpar": _eval_solution(geometry, "bpar", variables, root),
+        "epar": _eval_solution(geometry, "epar", variables, root),
     }
 
 
@@ -75,8 +69,8 @@ def add_vlasov_sources(rhs, static: JaxStaticContext, t):
     geometry = _geometry(arrays)
     root = _source_root(arrays)
     by_species = {
-        "ions": eval_genex_mms_source(geometry, "ions", variables, root=root, array_module=jnp),
-        "electrons": eval_genex_mms_source(geometry, "electrons", variables, root=root, array_module=jnp),
+        "ions": _eval_source(geometry, "ions", variables, root),
+        "electrons": _eval_source(geometry, "electrons", variables, root),
     }
     source = jnp.stack([by_species[name] for name in static.species_names], axis=1)
     return rhs + source * arrays["is_compute"][None, None, :, None, None]
@@ -92,9 +86,9 @@ def add_maxwell_sources(inputs: JaxFieldInputs, static: JaxStaticContext, t) -> 
     root = _source_root(arrays)
     mask = arrays["is_compute"][None, :]
     sources = {
-        "phi": eval_genex_mms_source(geometry, "phi", variables, root=root, array_module=jnp) * mask,
-        "apar": eval_genex_mms_source(geometry, "apar", variables, root=root, array_module=jnp) * mask,
-        "bpar": eval_genex_mms_source(geometry, "bpar", variables, root=root, array_module=jnp) * mask,
+        "phi": _eval_source(geometry, "phi", variables, root) * mask,
+        "apar": _eval_source(geometry, "apar", variables, root) * mask,
+        "bpar": _eval_source(geometry, "bpar", variables, root) * mask,
     }
     exact = exact_fields(static, t)
     target = arrays["not_in_target"][None, :] != 1.0
@@ -113,7 +107,7 @@ def add_ohm_source(b_ohm, static: JaxStaticContext, t):
     variables = _field_variables(arrays, params, t)
     geometry = _geometry(arrays)
     root = _source_root(arrays)
-    source = eval_genex_mms_source(geometry, "epar", variables, root=root, array_module=jnp)
+    source = _eval_source(geometry, "epar", variables, root)
     exact = exact_fields(static, t)["epar"]
     target = arrays["not_in_target"][None, :] != 1.0
     return jnp.where(target, exact, b_ohm + source * arrays["is_compute"][None, :])
@@ -201,8 +195,8 @@ def _distribution_for_vp(arrays: dict[str, object], params: MMSParameters, t, vp
     geometry = _geometry(arrays)
     root = _source_root(arrays)
     by_species = {
-        "ions": eval_genex_mms_solution(geometry, "ions", variables, root=root, array_module=jnp),
-        "electrons": eval_genex_mms_solution(geometry, "electrons", variables, root=root, array_module=jnp),
+        "ions": _eval_solution(geometry, "ions", variables, root),
+        "electrons": _eval_solution(geometry, "electrons", variables, root),
     }
     return jnp.stack([by_species[name] for name in species_names], axis=1)
 
@@ -256,8 +250,9 @@ def _variable_dict(
 
 
 def _parameters(arrays: dict[str, object]) -> MMSParameters:
+    mms_reference = _mms_reference()
     values = arrays["params"]
-    return MMSParameters(
+    return mms_reference.MMSParameters(
         omega=float(values["omega"]),
         npol=int(values["npol"]),
         ntor=int(values["ntor"]),
@@ -273,11 +268,26 @@ def _parameters(arrays: dict[str, object]) -> MMSParameters:
 
 
 def _geometry(arrays: dict[str, object]) -> str:
-    geometry = str(arrays.get("geometry", ""))
+    geometry = str(arrays["geometry"])
     if not geometry:
         raise ValueError("MMS is enabled, but the current equilibrium type has no GENEX MMS geometry")
     return geometry
 
 
 def _source_root(arrays: dict[str, object]) -> Path:
-    return Path(arrays.get("source_root", GENEX_MMS_SOURCE_ROOT))
+    return Path(arrays["source_root"])
+
+
+def _eval_solution(geometry: str, quantity: str, variables: dict[str, object], root: Path):
+    return _mms_reference().eval_genex_mms_solution(geometry, quantity, variables, root=root, array_module=jnp)
+
+
+def _eval_source(geometry: str, quantity: str, variables: dict[str, object], root: Path):
+    return _mms_reference().eval_genex_mms_source(geometry, quantity, variables, root=root, array_module=jnp)
+
+
+@lru_cache(maxsize=1)
+def _mms_reference():
+    from refactor.runtime.audit import mms as mms_reference
+
+    return mms_reference

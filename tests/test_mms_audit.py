@@ -12,9 +12,8 @@ jax.config.update("jax_enable_x64", True)
 import jax.numpy as jnp
 
 ROOT = Path(__file__).resolve().parents[1]
-for import_root in (ROOT, ROOT / "legacy"):
-    if str(import_root) not in sys.path:
-        sys.path.insert(0, str(import_root))
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
 from refactor.runtime.audit.mms import (
     MMS_COLUMNS,
@@ -321,6 +320,7 @@ def _small_jax_mms_static() -> SimpleNamespace:
             "Lref": 1.0,
             "rhoref": 1.0,
             "betaref": 1.0,
+            "source_root": str(GENEX_MMS_SOURCE_ROOT),
         },
     )
 

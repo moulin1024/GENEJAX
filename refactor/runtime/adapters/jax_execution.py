@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
-
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -25,6 +23,9 @@ from refactor.numerics.field_linear_solves.csr_assembly import BND_TYPE_DIRICHLE
 from refactor.numerics.field_linear_solves.template import assembly_template
 from refactor.runtime.state.distribution import build_initial_distribution_host
 from refactor.runtime.types import FieldState, SimulationState, SpeciesState, StaticContext
+
+
+GENEX_MMS_SOURCE_ROOT = "audit/genex-public/src/mms"
 
 
 def configure_jax() -> None:
@@ -138,6 +139,7 @@ def build_jax_static_context(host_context: StaticContext, *, n_phi: int | None =
         n_phi = int(host_context.run.mesh.n_points_phi)
     field_solver_arrays = _build_jax_field_solver_arrays(host_context, jnp)
     field_solver_arrays.update(_build_host_static_gmg_caches(host_context, field_solver_arrays, jnp))
+    mms_arrays = _build_jax_mms_arrays(host_context, n_phi=int(n_phi), jnp=jnp) if config.run_mms else {}
     static_context = JaxStaticContext(
         n_phi=int(n_phi),
         species_names=species_names,
@@ -157,7 +159,7 @@ def build_jax_static_context(host_context: StaticContext, *, n_phi: int | None =
         initialization_arrays=_build_jax_initialization_arrays(host_context, jnp),
         ohms_arrays=ohms_arrays,
         ohms_kernel=jax.jit(ohms_inputs_kernel),
-        mms_arrays=_build_jax_mms_arrays(host_context, n_phi=int(n_phi), jnp=jnp),
+        mms_arrays=mms_arrays,
         config=config,
     )
     return static_context
@@ -174,8 +176,14 @@ def _build_jax_mms_arrays(host_context: StaticContext, *, n_phi: int, jnp) -> di
     }
     mms = host_context.run.mms
     norm = host_context.run.normalization
+    geometry = geometry_by_type.get(int(host_context.run.mesh.equilibrium_type), "")
+    if not geometry:
+        raise ValueError(
+            "MMS is enabled, but the current equilibrium type has no GENEX MMS geometry"
+        )
     return {
-        "geometry": geometry_by_type.get(int(host_context.run.mesh.equilibrium_type), ""),
+        "geometry": geometry,
+        "source_root": GENEX_MMS_SOURCE_ROOT,
         "r": jnp.asarray(host_context.equilibrium.mesh_plane.r, dtype=jnp.float64),
         "z": jnp.asarray(host_context.equilibrium.mesh_plane.z, dtype=jnp.float64),
         "phi": jnp.linspace(

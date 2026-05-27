@@ -33,7 +33,6 @@ MMS_COLUMNS = (
 )
 
 GRID_GEOMETRIES = ("slab", "circular", "salpha", "dommaschk")
-SINGLE_PROCESS_GRID_GEOMETRIES = ("slab", "circular", "salpha")
 GRID_N_PROCS_CPU = {
     "slab": (1, 1, 16, 128),
     "circular": (1, 4, 64, 256),
@@ -85,29 +84,6 @@ class RelativeError:
     linf_abs: float
     l2_norm: float
     linf_norm: float
-
-
-def single_process_grid_mms_cases(reference_root: Path | None = None) -> tuple[MMSCase, ...]:
-    """Return GENEX grid MMS cases whose configured CPU run uses one MPI rank."""
-
-    cases: list[MMSCase] = []
-    for geometry in SINGLE_PROCESS_GRID_GEOMETRIES:
-        for resolution, n_procs in enumerate(GRID_N_PROCS_CPU[geometry], start=1):
-            if n_procs != 1:
-                continue
-            reference_path = None
-            if reference_root is not None:
-                reference_path = reference_root / f"ref_grid_{geometry}_resolution{resolution}.out"
-            cases.append(
-                MMSCase(
-                    geometry=geometry,
-                    resolution=resolution,
-                    n_procs=n_procs,
-                    params=grid_mms_params(geometry, resolution),
-                    reference_path=reference_path,
-                )
-            )
-    return tuple(cases)
 
 
 def grid_mms_params(geometry: str, resolution: int) -> dict[str, dict[str, Any]]:
