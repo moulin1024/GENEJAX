@@ -1,3 +1,8 @@
-[submodule "genex"]
-	path = genex
-	url = git@gitlab.mpcdf.mpg.de:limo/genex.git
+[submodule "audit/genex-public"]
+	path = audit/genex-public
+	url = git@gitlab.mpcdf.mpg.de:phoenix-public/genex.git
+	branch = release
+[submodule "audit/confix"]
+	path = audit/confix
+	url = git@gitlab.mpcdf.mpg.de:phoenix-public/confix.git
+	branch = main

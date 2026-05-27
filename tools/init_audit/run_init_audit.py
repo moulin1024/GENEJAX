@@ -12,7 +12,10 @@ from typing import Any
 
 import numpy as np
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+REPO_ROOT = Path(__file__).resolve().parents[2]
+for import_root in (REPO_ROOT, REPO_ROOT / "legacy"):
+    if str(import_root) not in sys.path:
+        sys.path.insert(0, str(import_root))
 
 from vlasov.initialization.config import load_config
 from vlasov.initialization.grids import build_phi_grid, build_velocity_grid

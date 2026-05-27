@@ -9,23 +9,26 @@ from typing import Any
 import numpy as np
 
 from ..state.boundary_conditions import apply_boundary_conditions
-from ..operators.collisions import (
+from ..context import build_static_context_from_ref
+from ..restart import read_restart_h5
+from .operators.collisions import (
     compute_bgk_collision_rhs,
     compute_collision_moments,
     compute_coulomb_logarithm,
 )
-from ..fields.inputs import compute_field_equation_inputs
-from ..fields.solve import solve_fields_direct
-from ..fields.ohms_law import compute_ohms_law_inputs, solve_ohms_law_direct
-from ..integrators.pipeline import initialize_simulation
+from .fields.inputs import compute_field_equation_inputs
+from .fields.solve import solve_fields_direct
+from .fields.ohms_law import compute_ohms_law_inputs, solve_ohms_law_direct
 from ..grids.toroidal import (
     slice_context_phi,
     slice_state_phi,
     stack_plane_states,
-    to_toroidal_state,
 )
 from ..types import FieldState, SimulationState, SpeciesState, StateDerivative, StaticContext
-from ..operators.vlasov_rhs import compute_vlasov_dynamic_rhs, compute_vlasov_static_rhs
+from .operators.vlasov_rhs import (
+    compute_vlasov_dynamic_rhs,
+    compute_vlasov_static_rhs_toroidal,
+)
 
 
 GENEX_STAGE_AUDIT_MAGIC = 1195661889
@@ -86,22 +89,24 @@ def audit_genex_stage_dumps(
     params_path: Path = Path("run_genex/params_in.txt"),
     mesh_path: Path = Path("run_genex/mesh.nc"),
     equilibrium_path: Path = Path("run_genex/TCV-X21.nc"),
-    spline_backend: str = "parallax-jax",
+    restart_path: Path,
+    spline_backend: str = "parallax-numpy",
     rk4_substeps: int = 1,
+    initial_perturbation_override: str | None = None,
     atol: float = 1.0e-9,
     rtol: float = 0.0,
 ) -> dict[str, Any]:
     """Replay one JAX RK4 step and compare each audited GENEX stage dump."""
 
-    context, initial_plane = initialize_simulation(
+    context, state = _initialize_toroidal_stage_audit_state(
         params_path=params_path,
         mesh_path=mesh_path,
         equilibrium_path=equilibrium_path,
         spline_backend=spline_backend,
         rk4_substeps=rk4_substeps,
-        field_solver="direct",
+        restart_path=restart_path,
+        initial_perturbation_override=initial_perturbation_override,
     )
-    state = to_toroidal_state(initial_plane, context)
     dt = float(context.run.time_loop.dt)
     nodes = (0.0, 0.5, 0.5, 1.0)
     weights = (1.0 / 6.0, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 6.0)
@@ -171,6 +176,7 @@ def audit_genex_stage_dumps(
     )
     return {
         "schema": "genejax.refactor.runtime.stage_audit.v1",
+        "initial_perturbation_override": initial_perturbation_override,
         "passed": bool(
             all(_label_report_passed(report) for stage in stage_reports.values() for report in stage.values())
             and _label_report_passed(final_report)
@@ -181,6 +187,30 @@ def audit_genex_stage_dumps(
     }
 
 
+def _initialize_toroidal_stage_audit_state(
+    *,
+    params_path: Path,
+    mesh_path: Path,
+    equilibrium_path: Path,
+    spline_backend: str,
+    rk4_substeps: int,
+    restart_path: Path,
+    initial_perturbation_override: str | None,
+) -> tuple[StaticContext, SimulationState]:
+    """Load the explicit toroidal initial state used by stage-dump replay."""
+
+    context = build_static_context_from_ref(
+        params_path=params_path,
+        mesh_path=mesh_path,
+        equilibrium_path=equilibrium_path,
+        spline_backend=spline_backend,
+        rk4_substeps=rk4_substeps,
+    )
+    if initial_perturbation_override is not None:
+        raise ValueError("--initial-perturbation is not compatible with explicit --restart initialization")
+    return context, read_restart_h5(restart_path)
+
+
 def _evolve_toroidal_stage(
     state: SimulationState,
     context: StaticContext,
@@ -189,14 +219,34 @@ def _evolve_toroidal_stage(
     solve_fields_before_rhs: bool,
     collogs: list[np.ndarray | None],
 ) -> tuple[StateDerivative, dict[str, dict[str, Any]]]:
+    stage_planes: list[SimulationState] = []
+    field_inputs_by_phi = []
+    for phi_index in range(int(context.equilibrium.phi.size)):
+        plane_context = slice_context_phi(context, phi_index)
+        plane_state = slice_state_phi(state, phi_index)
+        stage_plane = apply_boundary_conditions(plane_state, plane_context) if solve_fields_before_rhs else plane_state
+        field_inputs = compute_field_equation_inputs(stage_plane, plane_context)
+        solved_fields, _ = solve_fields_direct(stage_plane, plane_context, field_inputs)
+        if solve_fields_before_rhs:
+            stage_plane = replace(stage_plane, fields=solved_fields)
+        stage_planes.append(stage_plane)
+        field_inputs_by_phi.append(field_inputs)
+
+    exchanged_stage_state = stack_plane_states(stage_planes, context)
+    static_full = compute_vlasov_static_rhs_toroidal(exchanged_stage_state, context)
+
     plane_derivatives: list[StateDerivative] = []
     plane_artifacts: list[dict[str, dict[str, Any]]] = []
     for phi_index in range(int(context.equilibrium.phi.size)):
         derivative, artifacts = _evolve_plane_stage(
-            slice_state_phi(state, phi_index),
+            slice_state_phi(exchanged_stage_state, phi_index),
             slice_context_phi(context, phi_index),
             stage_index=stage_index,
-            solve_fields_before_rhs=solve_fields_before_rhs,
+            field_inputs=field_inputs_by_phi[phi_index],
+            static_species=tuple(
+                SpeciesState(name=item.name, distribution=np.asarray(item.distribution[phi_index], dtype=np.float64))
+                for item in static_full
+            ),
             collog=collogs[phi_index],
         )
         plane_derivatives.append(derivative)
@@ -212,16 +262,11 @@ def _evolve_plane_stage(
     context: StaticContext,
     *,
     stage_index: int,
-    solve_fields_before_rhs: bool,
+    field_inputs,
+    static_species: tuple[SpeciesState, ...],
     collog: np.ndarray | None,
 ) -> tuple[StateDerivative, dict[str, dict[str, Any]]]:
-    stage_state = apply_boundary_conditions(state, context) if solve_fields_before_rhs else state
-    field_inputs = compute_field_equation_inputs(stage_state, context)
-    solved_fields, _ = solve_fields_direct(stage_state, context, field_inputs)
-    if solve_fields_before_rhs:
-        stage_state = replace(stage_state, fields=solved_fields)
-
-    static_species = compute_vlasov_static_rhs(stage_state, context)
+    stage_state = state
     collision_species = compute_bgk_collision_rhs(stage_state, context, collog=collog)
     pre_dynamic_species = tuple(
         replace(

@@ -12,7 +12,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from refactor.equilibria.audit import parallax_mesh_audit, write_parallax_mesh_audit  # noqa: E402
+from refactor.geometry.audit import parallax_mesh_audit, write_parallax_mesh_audit  # noqa: E402
 
 
 def parse_args() -> argparse.Namespace:
@@ -37,9 +37,9 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--spline-backend",
-        choices=("scipy", "parallax-jax"),
-        default="scipy",
-        help="Use SciPy RectBivariateSpline or a JAX evaluator matching bspline-fortran.",
+        choices=("scipy", "parallax-numpy"),
+        default="parallax-numpy",
+        help="Use SciPy RectBivariateSpline or a NumPy evaluator matching bspline-fortran.",
     )
     parser.add_argument("--rk4-substeps", type=int, default=1)
     parser.add_argument("--atol", type=float, default=1.0e-9)

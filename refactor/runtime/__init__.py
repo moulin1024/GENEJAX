@@ -7,8 +7,12 @@ from .audit import (
 )
 from .config import read_namelist_subset, read_run_config
 from .context import build_static_context_from_ref, initialize_empty_state
+from .restart import read_restart_h5, write_restart_h5
 from .state.distribution import (
     apply_quasineutrality_correction,
+    build_initial_distribution,
+    build_initial_distribution_cupy,
+    build_initial_distribution_host,
     build_initial_species_states,
     canonical_rho_for_species,
     maxwellian_distribution,
@@ -17,25 +21,15 @@ from .state.distribution import (
     velocity_area_weights_for_species,
     with_initial_distribution,
 )
-from .fields.inputs import compute_field_equation_inputs
-from .fields.solve import (
-    solve_fields,
-    solve_fields_direct,
-    with_solved_fields,
-    with_solved_fields_direct,
-)
 from .state.moments import compute_moments, velocity_weight_2d
 from .integrators.pipeline import initialize_simulation, rhs, rk4_step, step
 from .audit.stage import audit_genex_stage_dumps, load_genex_stage_dump
 from .grids.toroidal import (
     exchange_toroidal_state,
     load_genex_checkpoint_distribution_toroidal,
-    rk4_step_toroidal,
     slice_context_phi,
     slice_state_phi,
-    solve_fields_direct_toroidal,
     stack_plane_states,
-    to_toroidal_state,
 )
 from .types import (
     CollisionConfig,
@@ -58,25 +52,34 @@ from .types import (
     TimeLoopConfig,
     VelocityGrid,
 )
-from .operators.vlasov_rhs import (
-    centered_vp_derivative,
-    compute_vlasov_dynamic_rhs,
-    compute_vlasov_rhs,
-    compute_vlasov_static_rhs,
-    compute_vlasov_static_rhs_jax,
-)
-from .operators.collisions import compute_bgk_collision_rhs, compute_bgk_collision_rhs_jax
-from .fields.ohms_law import solve_ohms_law, solve_ohms_law_direct, solve_ohms_law_iterative
-from .jax_backend import (
+from refactor.execution.jax import (
     JaxFieldInputs,
+    JaxRuntimeConfig,
+    JaxSolveDiagnostics,
     JaxSolverState,
+    JaxStageDiagnostics,
     JaxState,
+    JaxStepDiagnostics,
     JaxStaticContext,
+    collision_rhs,
+    dynamic_rhs,
+    field_inputs,
+    make_solver_state,
+    ohms_inputs,
+    run_production,
+    run_steps,
+    solve_assembled_direct,
+    solve_assembled_direct_arrays,
+    solve_fields_for_state,
+    static_rhs,
+)
+from .adapters.jax_execution import (
     build_jax_static_context,
     from_jax_state,
-    make_solver_state,
-    rk4_step_jax,
-    run_steps_jax,
+    initialize_jax_state,
+    scan_diagnostics_to_dict_list,
+    solve_diagnostics_to_dict,
+    step_diagnostics_to_dict,
     step_jax_first,
     to_jax_state,
 )
@@ -92,8 +95,12 @@ from .grids.velocity import (
 __all__ = [
     "FieldState",
     "JaxFieldInputs",
+    "JaxRuntimeConfig",
+    "JaxSolveDiagnostics",
     "JaxSolverState",
+    "JaxStageDiagnostics",
     "JaxState",
+    "JaxStepDiagnostics",
     "JaxStaticContext",
     "CollisionConfig",
     "FieldEquationInputs",
@@ -120,27 +127,24 @@ __all__ = [
     "build_jax_static_context",
     "compute_moments",
     "compute_genex_mom_2d",
-    "compute_field_equation_inputs",
-    "compute_vlasov_dynamic_rhs",
-    "compute_vlasov_rhs",
-    "compute_vlasov_static_rhs",
-    "compute_vlasov_static_rhs_jax",
-    "centered_vp_derivative",
-    "compute_bgk_collision_rhs",
-    "compute_bgk_collision_rhs_jax",
+    "collision_rhs",
+    "dynamic_rhs",
+    "field_inputs",
     "from_jax_state",
-    "solve_ohms_law",
-    "solve_ohms_law_direct",
-    "solve_ohms_law_iterative",
-    "solve_fields",
-    "solve_fields_direct",
-    "with_solved_fields",
-    "with_solved_fields_direct",
+    "ohms_inputs",
+    "solve_assembled_direct",
+    "solve_assembled_direct_arrays",
+    "solve_fields_for_state",
+    "static_rhs",
     "gauss_laguerre_grid",
     "build_static_context_from_ref",
     "build_initial_species_states",
+    "build_initial_distribution",
+    "build_initial_distribution_cupy",
+    "build_initial_distribution_host",
     "canonical_rho_for_species",
     "initialize_empty_state",
+    "initialize_jax_state",
     "initialize_simulation",
     "load_genex_checkpoint_distribution",
     "load_genex_checkpoint_distribution_toroidal",
@@ -151,17 +155,18 @@ __all__ = [
     "midpoint_weights",
     "read_namelist_subset",
     "read_run_config",
+    "read_restart_h5",
     "rhs",
     "rk4_step",
-    "rk4_step_jax",
-    "rk4_step_toroidal",
-    "run_steps_jax",
+    "run_production",
+    "run_steps",
+    "scan_diagnostics_to_dict_list",
     "exchange_toroidal_state",
     "slice_context_phi",
     "slice_state_phi",
-    "solve_fields_direct_toroidal",
+    "solve_diagnostics_to_dict",
     "stack_plane_states",
-    "to_toroidal_state",
+    "step_diagnostics_to_dict",
     "to_jax_state",
     "sine_profile_values",
     "simpson_weights",
@@ -172,4 +177,5 @@ __all__ = [
     "velocity_area_weights_for_species",
     "velocity_weight_2d",
     "with_initial_distribution",
+    "write_restart_h5",
 ]

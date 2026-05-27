@@ -21,6 +21,11 @@ def _json_value(value: Any) -> Any:
         return {str(k): _json_value(v) for k, v in sorted(value.items(), key=lambda item: str(item[0]))}
     if isinstance(value, (list, tuple)):
         return [_json_value(v) for v in value]
+    if hasattr(value, "shape"):
+        arr = np.asarray(value)
+        if arr.shape == ():
+            return arr.item()
+        return arr.tolist()
     return value
 
 
@@ -35,7 +40,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--em-fields", type=Path, default=Path("refactor/audit_ref/diagnostic/part_1/em_fields.nc"))
     parser.add_argument("--output", type=Path, default=Path("refactor/audit_ref/reports/runtime_static_context_audit.json"))
     parser.add_argument("--phi-index", type=int, default=0)
-    parser.add_argument("--spline-backend", choices=("scipy", "parallax-jax"), default="parallax-jax")
+    parser.add_argument("--spline-backend", choices=("scipy", "parallax-numpy"), default="parallax-numpy")
     parser.add_argument("--rk4-substeps", type=int, default=1)
     parser.add_argument("--diagnostic", action="store_true", help="also compare GENEX em_fields and mom_2d diagnostics")
     return parser.parse_args()

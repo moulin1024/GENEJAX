@@ -1,8 +1,8 @@
 # Refactor Runtime
 
-This package defines the JAX-native functional solver skeleton.  GENEX/PARALLAX
-reference data is used only through audit adapters; it does not own the runtime
-architecture.
+This package defines the runtime boundary for the math-first JAX solver.
+GENEX/PARALLAX reference data is used only through audit adapters; it does not
+own the runtime architecture.
 
 The intended data flow is:
 
@@ -13,23 +13,35 @@ RunConfig + EquilibriumMeshProducts
 StaticContext
         |
         v
-SimulationState
+GyrokineticSystem
         |
         v
-rhs(state, context)
+PlasmaState
         |
         v
-step(state, context)
+gyrokinetic_rhs(state, system)
+        |
+        v
+rk4_step(state, system)
 ```
 
-The normal one-step entry now defaults to the parallel JAX-first backend:
+The normal one-step entry is still exposed as a runtime adapter:
 
 ```python
 next_state, diagnostics = step(state, context)
 ```
 
-The previous host pipeline remains available for audit and debugging with
-`step(..., backend="host")` or `rk4_step(..., backend="host")`.
+There is no NumPy/host runtime backend.  Host-side code is kept only at audit
+and file-I/O boundaries where GENEX references are loaded or compared.
+
+The mathematical public layer lives under `refactor/physics`:
+
+```python
+system = system_from_static(static)
+fields = solve_field_equations(plasma_state, system)
+df_dt, rhs_info = gyrokinetic_rhs(plasma_state, system, solve_fields_before_rhs=False)
+next_plasma, step_info = rk4_step(plasma_state, system)
+```
 
 Current scope:
 
@@ -39,8 +51,9 @@ Current scope:
 - `context.py`: builds `StaticContext` from `refactor/audit_ref`.
 - `grids/velocity.py`: GENEX-compatible `vp`/`mu` velocity-space grids and
   quadrature weights.
-- `grids/toroidal.py`: full 8-plane toroidal state wrappers, periodic exchange
-  metadata, per-plane field solves, and toroidal RK4 checkpoint audit adapters.
+- `grids/toroidal.py`: full toroidal state slicing/stacking helpers used at
+  audit and field-solve boundaries. Runtime states are always initialized as
+  full toroidal states.
 - `state/distribution.py`: profile-based isotropic Maxwellian initialization
   for species distributions, including canonical Maxwellian rho coordinates
   and electron quasineutrality correction.
@@ -48,35 +61,66 @@ Current scope:
   parallel-flow, energy-like, and charge-density moments.
 - `state/boundary_conditions.py`: GENEX-compatible runtime boundary-condition
   application.
-- `fields/inputs.py`: GENEX-compatible Maxwell-equation input buffers
-  (`co_qn`, `b_qn`, `b_amps_law`, `b_bpar`) computed as a pure function of
-  state and context.
-- `fields/solve.py`: field solver entry points for `phi` and `A_par`. The
-  runtime default is the PyAMG/FGMRES iterative path over the same CSR assembly
-  used by the field-equation refactor. The deterministic SciPy sparse direct
-  solve remains available as `solve_fields_direct()` for audits.
-- `fields/ohms_law.py`: deterministic direct-solver surrogate for
-  `E_parallel`, using GENEX Ohm-law moments from the current state and
-  pre-dynamic RHS.
-- `operators/collisions.py`: BGK collision moment and RHS layer for the current
-  audit case, including fixed first-call Coulomb-log semantics inside RK4.
-- `operators/vlasov_rhs.py`: Vlasov RHS boundary.  It implements the
-  structured-grid static operator aligned with `op_rhs_vlasov_eq_static_cpu_s`
-  plus the dynamic induction kernel interface.
-- `jax_backend/`: JAX-first runtime layer. It stacks planes and species into
-  hot-path arrays, builds a `JaxStaticContext` once from the host context, and
-  exposes array-in/array-out kernels for static RHS, collisions, Maxwell input
+- `audit/fields/`: host audit helpers for comparing assembled field equations
+  against GENEX references.
+- `../physics/state.py`: math-first `PlasmaState` and `ElectromagneticFields`
+  pytrees. `PlasmaState` is composed of `KineticDistribution` and
+  `PlasmaFields`, exposing `distribution.values`,
+  `fields.electrostatic_potential`, `fields.parallel_vector_potential`, and
+  `fields.parallel_magnetic_perturbation` instead of execution implementation
+  names.
+- `../physics/diagnostics.py`: typed equation/RHS/RK4 diagnostics. The physics
+  layer returns these dataclasses; runtime and audit adapters convert them to
+  dictionaries only at the reporting boundary.
+- `../physics/fields.py`: physics-layer `MaxwellSources` names for
+  quasineutrality, Ampere, and B_parallel source moments. Execution source buffer
+  names are translated at this boundary.
+- `../physics/system.py`: reader-facing `GyrokineticSystem` wrapper around the
+  executable `JaxStaticContext`, grouped as geometry, velocity space, species,
+  and numerics. `VelocitySpace` and `Numerics` expose named fields such as
+  `parallel_velocity`, `magnetic_moment`, `timestep`, and `collision_model`
+  instead of execution dictionaries. `Geometry.fields` exposes stable field
+  factors such as `jacobian`, `magnetic_field_strength`, `curl_unit_b_y`, and
+  `compute_mask`.
+- `../physics/equations/fields.py`: quasineutrality, Ampere, B_parallel, and
+  Ohm-law solves as mathematical field equations.
+- `../physics/equations/gyrokinetic.py`: the discrete GENEX-compatible
+  gyrokinetic equation as a composition of field equations, static+collision
+  pre-dynamic RHS, Ohm-law, and inductive dynamic RHS.
+- `../physics/operators/kinetic_rhs.py`: pre-inductive kinetic RHS
+  composition before Ohm-law coupling.
+- `../physics/operators/`: math-first operator facades for Maxwell source
+  moments, quasineutrality/Ampere/Ohm-law field systems, static phase-space
+  advection, BGK collision parameters/RHS, pre-inductive gyrokinetic RHS
+  composition, Ohm-law source buffers, and inductive parallel acceleration.
+- `../numerics/time_integration/`: Diffrax-like fixed-step IVP integrators,
+  including `ButcherTableau`, `ExplicitRungeKutta.step(term, y0, ...)`,
+  `StepResult`, and classical RK4 coefficients.
+- `../numerics/velocity_space.py`: functional velocity-space quadrature and
+  moment reductions.
+- `../physics/dynamics/gyrokinetic.py`: GENEX-compatible gyrokinetic stage
+  protocol and `rk4_step`, including the field/Ohm-law stage ordering.
+- `audit/operators/`: host audit reproductions of GENEX collision moments,
+  static Vlasov RHS, and dynamic Vlasov RHS. These are not runtime execution
+  paths.
+- `../execution/jax/`: JAX-first executable layer. It stacks planes and species into
+  hot-path arrays and exposes array-in/array-out kernels for static RHS,
+  collisions, Maxwell input
   moments, Ohm-law input moments, canonical kinetic moments, dynamic RHS,
   field-equation CSR assembly and matvec, JAX-native Maxwellian initialization,
   and an RK4 pipeline.  The `jax_direct` solver mode uses
   `jax.experimental.sparse.linalg.spsolve` as a sparse direct surrogate for
   field and Ohm-law solves, keeping assembly, solve, and RHS evaluation on the
   JAX side while a production JAX-native iterative solver is still pending.
-- `integrators/pipeline.py`: pure-function initialization, RHS evaluation, and
-  GENEX-style RK4 stage flow with boundary condition, Maxwell solve,
-  collision, Ohm-law, and dynamic induction calls. The default `rk4_step`
-  delegates to `jax_backend`; the host implementation is selected explicitly
-  with `backend="host"`.
+- `adapters/jax_execution.py`: host/JAX bridge. It builds `JaxStaticContext`
+  from `StaticContext`, converts `SimulationState` to/from `JaxState`, and
+  keeps these runtime concerns out of `execution/jax`.
+- `../physics/solvers/`: numerical linear-algebra boundary for field
+  equations. The current facade routes quasineutrality, Ampere, and Ohm-law
+  systems to the JAX direct sparse surrogate, so future solver replacement does
+  not change the equation layer.
+- `integrators/pipeline.py`: a thin adapter between host `SimulationState`
+  objects used by audit/I/O and the math-first `refactor.physics` layer.
 - `audit/static_context.py`: checks the runtime boundary against fixed GENEX
   references: default checkpoint inputs under `refactor/audit_ref/default`.
   Optional field/moment diagnostics can be supplied with the CLI
@@ -92,13 +136,22 @@ python -m refactor.runtime
 
 This verifies that the runtime can build a `StaticContext`, create the GENEX
 initial Maxwellian state to machine precision, fill `SimulationState.fields`
-with audit-mode direct-solved fields, reproduce the equilibrium-derived
+with JAX sparse-solved fields, reproduce the equilibrium-derived
 products and velocity grid nodes in `refactor/audit_ref/default/mesh.nc`, apply
 quasineutrality correction, build finite field-equation input buffers with
 GENEX mask semantics, produce a finite nonzero Vlasov RHS, execute a full RK4
-one-step runtime update, compare both single-plane and 8-plane toroidal updates
+one-step runtime update, compare the full toroidal update
 with `default/checkpoints/part_2/checkpoint_1.nc`, and satisfy the first clean
 JAX-native moment-layer contracts for zero and unit distributions.
+
+Run the facade audit:
+
+```bash
+python tools/physics_facade_audit.py
+```
+
+This compares the math-first `refactor.physics` facade against the executable
+JAX execution path for initial fields and one complete RK4 step.
 
 ## GENEX audit pitfalls
 
@@ -132,8 +185,7 @@ that are easy to miss when writing cleaner functional code:
   sparse solves as a surrogate. This removes iterative tolerance and reduction
   ordering from the comparison, while preserving the assembled operator and RHS
   semantics being audited.
-- The first production JAX-first backend still uses the host iterative solver
-  for field and Ohm-law sparse solves. Use `field_solver="jax_direct"` and
-  `ohms_law_backend="jax_direct"` when the goal is to isolate field-solver
-  porting and run the complete RK4 sparse-solve path through JAX arrays. A
-  fully JAX-native iterative field solver remains a separate follow-up.
+- Runtime field and Ohm-law solves use `jax_direct`, a sparse direct surrogate
+  built on `jax.experimental.sparse.linalg.spsolve`. This keeps assembly,
+  solve, and RHS evaluation in the JAX runtime while a production JAX-native
+  iterative field solver remains a separate follow-up.

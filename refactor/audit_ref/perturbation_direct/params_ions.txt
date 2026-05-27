@@ -1,0 +1,19 @@
+&params_species_config
+    dist_initial_type = "maxw"
+    is_isotropic      = .true.
+    profile_type_dens = "sine"
+    profile_type_temp = "sine"
+/
+&params_profile_sine_dens
+    rho_min           = 0.86
+    rho_max           = 0.94
+    amp_min           = 0.40
+    amp_max           = 2.00
+/
+&params_profile_sine_temp
+    rho_min           = 0.80
+    rho_max           = 0.98
+    amp_min           = 1.00
+    amp_max           = 9.50
+/
+

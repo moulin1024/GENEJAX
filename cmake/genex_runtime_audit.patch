@@ -1,0 +1,451 @@
+diff --git a/src/operators/op_rhs_vlasov_eq_static_cpu_s.f90 b/src/operators/op_rhs_vlasov_eq_static_cpu_s.f90
+index a2ef8ec..7b2d007 100644
+--- a/src/operators/op_rhs_vlasov_eq_static_cpu_s.f90
++++ b/src/operators/op_rhs_vlasov_eq_static_cpu_s.f90
+@@ -119,6 +119,13 @@ contains
+         ! Terms collecting hyperdiffusion and diffusion
+         real(kind=GP) :: bs_adv, bx_adv, vp_adv
+         ! Right hand side terms
++        logical :: audit_enabled
++        character(len=16) :: audit_env
++        integer :: audit_env_len, audit_unit
++        integer, save :: audit_apply_count = 0
++        character(len=32) :: audit_count_str
++        real(kind=GP), allocatable, dimension(:,:,:,:,:) :: audit_bs, audit_bx, &
++            audit_vp, audit_hyp_xz, audit_hyp_vp, audit_hyp_y, audit_dif_xz
+ 
+         real(kind=GP), contiguous, pointer, dimension(:,:,:,:,:):: f_in, f_out
+         real(kind=GP), contiguous, pointer, dimension(:,:) :: phi_in, &
+@@ -180,13 +187,37 @@ contains
+             allocate(this%H2(lb(1):ub(1), lb(2):ub(2)))
+         endif
+ 
++        call get_environment_variable("GENEX_STATIC_AUDIT", audit_env, &
++                                      length=audit_env_len)
++        audit_enabled = audit_env_len > 0 .and. &
++            (trim(audit_env) == "1" .or. trim(audit_env) == "true" .or. &
++             trim(audit_env) == "TRUE")
++        if(audit_enabled) then
++            allocate(audit_bs(lb_stripped(1):ub_stripped(1), &
++                              lb_stripped(2):ub_stripped(2), &
++                              lb_stripped(3):ub_stripped(3), &
++                              lb_stripped(4):ub_stripped(4), &
++                              lb_stripped(5):ub_stripped(5)))
++            allocate(audit_bx, audit_vp, audit_hyp_xz, audit_hyp_vp, &
++                     audit_hyp_y, audit_dif_xz, mold=audit_bs)
++            audit_bs = 0.0_GP
++            audit_bx = 0.0_GP
++            audit_vp = 0.0_GP
++            audit_hyp_xz = 0.0_GP
++            audit_hyp_vp = 0.0_GP
++            audit_hyp_y = 0.0_GP
++            audit_dif_xz = 0.0_GP
++        endif
++
+         !$omp parallel default(none) &
+         !$omp firstprivate(lb, ub, lb_stripped, ub_stripped) &
+         !$omp shared(this, f_in, phi_in, f_out, absB, curl_normb_y, vp, mu, &
+         !$omp        neighbors, dgyzdy_over_g, dgyxdy_over_g, dgyzdx_over_g, &
+         !$omp        dgyxdz_over_g, dabsBdy, dabsBdx, dabsBdz, gyx, gyz, &
+         !$omp        inv_g, map_p, map_m, map_pp, map_mm, &
+-        !$omp        is_compute, A_par_in, B_par_in) &
++        !$omp        is_compute, A_par_in, B_par_in, audit_enabled, &
++        !$omp        audit_bs, audit_bx, audit_vp, audit_hyp_xz, &
++        !$omp        audit_hyp_vp, audit_hyp_y, audit_dif_xz) &
+         !$omp private(i, k, l, m, n, itotal, ni, nn, nm, nl, nk, ntotal, &
+         !$omp         size_phi, k_periodic, ox, oz, psi, zeta, bps, pb, &
+         !$omp         ngb_mm, ngb_m, ngb_p, ngb_pp, ngb_pm, ngb_mp,&
+@@ -198,7 +229,8 @@ contains
+         !$omp         B_par_mm, B_par_m, B_par_p, B_par_pp, &
+         !$omp         hyp_xz, hyp_y, hyp_vp, dif_xz, &
+         !$omp         grad_H_x, grad_H_y, grad_H_z, bs_adv, bx_adv, vp_adv, &
+-        !$omp         dH2dx, dH2dy, dH2dz, H2_mm, H2_m, H2_p, H2_pp)
++        !$omp         dH2dx, dH2dy, dH2dz, H2_mm, H2_m, H2_p, H2_pp, &
++        !$omp         audit_unit)
+ 
+         ni = ub(1) - lb(1) + 1
+         nk = ub(2) - lb(2) + 1
+@@ -624,9 +656,67 @@ contains
+                                  + hyp_xz + hyp_vp + hyp_y + dif_xz
+ 
+             f_out(i, k, l, m, n) = f_out(i, k, l, m, n) * is_compute(i, k)
++            if(audit_enabled) then
++                audit_bs(i, k, l, m, n) = bs_adv / bps * is_compute(i, k)
++                audit_bx(i, k, l, m, n) = bx_adv / bps * is_compute(i, k)
++                audit_vp(i, k, l, m, n) = vp_adv / bps * is_compute(i, k)
++                audit_hyp_xz(i, k, l, m, n) = hyp_xz * is_compute(i, k)
++                audit_hyp_vp(i, k, l, m, n) = hyp_vp * is_compute(i, k)
++                audit_hyp_y(i, k, l, m, n) = hyp_y * is_compute(i, k)
++                audit_dif_xz(i, k, l, m, n) = dif_xz * is_compute(i, k)
++                if(i == lb_stripped(1) + 2135 .and. &
++                   k == lb_stripped(2) + 4 .and. &
++                   l == lb_stripped(3) + 11 .and. &
++                   m == lb_stripped(4) .and. &
++                   n == lb_stripped(5)) then
++                    !$omp critical(static_point_audit)
++                    open(newunit=audit_unit, file="static_point_audit.txt", &
++                         status="unknown", position="append", action="write")
++                    write(audit_unit, "(I0,1X,I0,1X,I0,1X,I0,1X,I0,18(1X,ES24.16))") &
++                        i, k, l, m, n, f_in(i, k, l - 2, m, n), &
++                        f_in(i, k, l - 1, m, n), f_in(i, k, l, m, n), &
++                        f_in(i, k, l + 1, m, n), f_in(i, k, l + 2, m, n), &
++                        dfdvp, grad_H_x, grad_H_y, grad_H_z, dAdx, dAdy, &
++                        dAdz, vp_adv / bps, &
++                        this%prefac_par(n) * absB(i, k) * grad_H_y * dfdvp / bps, &
++                        -this%prefac_orth(n) * vp(l) &
++                            * (                      - dgyzdy_over_g(i, k)  * grad_H_x &
++                              + (dgyzdx_over_g(i, k) - dgyxdz_over_g(i, k)) * grad_H_y &
++                              +  dgyxdy_over_g(i, k)                        * grad_H_z) &
++                            * dfdvp / bps, &
++                        -this%prefac_flutter_vp(n) * inv_g(i, k) &
++                            * ( grad_H_x * (            dAdz - gyz(i, k) * dAdy) &
++                              + grad_H_z * (gyx(i, k) * dAdy -             dAdx) &
++                              + grad_H_y * (gyz(i, k) * dAdx - gyx(i, k) * dAdz)) &
++                            * dfdvp / bps, bps
++                    close(audit_unit)
++                    !$omp end critical(static_point_audit)
++                endif
++            endif
+         enddo
+         !$omp end do nowait
+         !$omp end parallel
++        if(audit_enabled) then
++            audit_apply_count = audit_apply_count + 1
++            write(audit_count_str, "(I0.3)") audit_apply_count
++            open(newunit=audit_unit, &
++                 file="static_term_audit_apply"//trim(audit_count_str)//".bin", &
++                 access="stream", form="unformatted", status="replace", &
++                 action="write")
++            write(audit_unit) int(1398030675, INT32)
++            write(audit_unit) int(audit_apply_count, INT32)
++            write(audit_unit) int(7, INT32)
++            write(audit_unit) int(5, INT32)
++            write(audit_unit) int(shape(audit_bs), INT64)
++            write(audit_unit) audit_bs
++            write(audit_unit) audit_bx
++            write(audit_unit) audit_vp
++            write(audit_unit) audit_hyp_xz
++            write(audit_unit) audit_hyp_vp
++            write(audit_unit) audit_hyp_y
++            write(audit_unit) audit_dif_xz
++            close(audit_unit)
++        endif
+         call this%perf_counter%end_measurement()
+     end subroutine
+ 
+diff --git a/src/operators/op_set_initial_condition_cpu_s.f90 b/src/operators/op_set_initial_condition_cpu_s.f90
+index 1fc4445..bdc8153 100644
+--- a/src/operators/op_set_initial_condition_cpu_s.f90
++++ b/src/operators/op_set_initial_condition_cpu_s.f90
+@@ -361,6 +361,8 @@ contains
+         select case(get_initial_perturbation())
+             case("noise")
+                 call this%set_noise_perturbation(da_f_inout)
++            case("deterministic_noise")
++                call this%set_noise_perturbation(da_f_inout)
+             case("blob")
+                 call this%set_blob_perturbation(da_f_inout)
+             case("mode")
+diff --git a/src/operators/op_set_initial_condition_s.f90 b/src/operators/op_set_initial_condition_s.f90
+index 3d8b118..076e4ea 100644
+--- a/src/operators/op_set_initial_condition_s.f90
++++ b/src/operators/op_set_initial_condition_s.f90
+@@ -1,4 +1,6 @@
+ submodule (op_set_initial_condition_m) op_set_initial_condition_s
++    use params_initial_condition_m, only: get_initial_perturbation, &
++                                          get_noise_level, get_noise_seed
+ 
+     implicit none
+ 
+@@ -21,7 +23,25 @@ contains
+         f_inout => da_f_inout%get_pointer()
+         is_compute => this%mesh%get_is_compute_pointer()
+ 
+-        noise_level = 1e-3_GP
++        noise_level = get_noise_level()
++
++        if(trim(get_initial_perturbation()) == "deterministic_noise") then
++            do n = lb_stripped(5), ub_stripped(5)
++            do m = lb_stripped(4), ub_stripped(4)
++            do l = lb_stripped(3), ub_stripped(3)
++            do k = lb_stripped(2), ub_stripped(2)
++            do i = lb_stripped(1), ub_stripped(1)
++                f_inout(i, k, l, m, n) = f_inout(i, k, l, m, n) &
++                                       * (1.0_GP + noise_level &
++                                       * deterministic_noise(n, k, i, l, m) &
++                                       * is_compute(i, k))
++            enddo
++            enddo
++            enddo
++            enddo
++            enddo
++            return
++        endif
+ 
+         ! initialize random number generator
+         call random_seed(size = seed_size)
+@@ -48,4 +68,17 @@ contains
+         enddo
+     end subroutine
+ 
++    pure real(kind=GP) function deterministic_noise(s, k, p, l, m)
++        integer, intent(in) :: s, k, p, l, m
++        integer(kind=8) :: key, random_int
++        key = int(get_noise_seed(), kind=8) &
++            + int(s, kind=8) * 1000003_8 &
++            + int(k, kind=8) * 10007_8 &
++            + int(p, kind=8) * 101_8 &
++            + int(l, kind=8) * 17_8 &
++            + int(m, kind=8)
++        random_int = modulo(key * 1103515245_8 + 12345_8, 2147483648_8)
++        deterministic_noise = real(random_int, GP) / 2147483648.0_GP
++    end function
++
+ end submodule
+diff --git a/src/parameters/params_initial_condition_m.f90 b/src/parameters/params_initial_condition_m.f90
+index 1b8e8eb..e301cc1 100644
+--- a/src/parameters/params_initial_condition_m.f90
++++ b/src/parameters/params_initial_condition_m.f90
+@@ -1,30 +1,37 @@
+ module params_initial_condition_m
+     !! Module handling the parameters for the initial condition
++    use genex_fortran_env_m, only: GP
+     use error_params_m, only: handle_open_error, handle_read_error, &
+                               handle_write_error
+ 
+     implicit none
+     private
+ 
+-    character(len=16) :: initial_perturbation = "none"
++    character(len=24) :: initial_perturbation = "none"
+     !! Name of the initial perturbation of the simulation. Current options are
+-    !! "noise", "blob", "mode", or "none"
++    !! "noise", "deterministic_noise", "blob", "mode", or "none"
+     logical :: use_canonical_maxw = .false.
+     !! .true. if a canonical maxwellian is initialized, .false. if a standard
+     !! maxwellian is initialized
++    real(kind=GP) :: noise_level = 1.0e-3_GP
++    !! Perturbation amplitude for deterministic_noise.
++    integer :: noise_seed = 1
++    !! Integer seed for deterministic_noise.
+ 
+     namelist / params_initial_condition / &
+-        initial_perturbation, use_canonical_maxw
++        initial_perturbation, use_canonical_maxw, noise_level, noise_seed
+ 
+     public :: read_params_initial_condition
+     public :: write_params_initial_condition
+ 
+     public :: get_initial_perturbation
+     public :: get_use_canonical_maxw
++    public :: get_noise_level
++    public :: get_noise_seed
+ 
+ contains
+ 
+-    pure character(len=16) function get_initial_perturbation()
++    pure character(len=24) function get_initial_perturbation()
+         !! Returns the name of the initial condition of the simulation
+         get_initial_perturbation = initial_perturbation
+     end function
+@@ -35,6 +42,16 @@ contains
+         get_use_canonical_maxw = use_canonical_maxw
+     end function
+ 
++    pure real(kind=GP) function get_noise_level()
++        !! Returns the deterministic perturbation amplitude.
++        get_noise_level = noise_level
++    end function
++
++    pure integer function get_noise_seed()
++        !! Returns the deterministic perturbation seed.
++        get_noise_seed = noise_seed
++    end function
++
+     subroutine write_params_initial_condition(filename)
+         !! Writes the initial condition namelist to the given filename
+         character(len=*), intent(in) :: filename
+diff --git a/src/state_vector/state_vector_m.f90 b/src/state_vector/state_vector_m.f90
+index a45c9ef..7bac8f4 100644
+--- a/src/state_vector/state_vector_m.f90
++++ b/src/state_vector/state_vector_m.f90
+@@ -135,6 +135,7 @@ module state_vector_m
+         procedure, public :: finish_exchange_vp
+         procedure, public :: finish_exchange_mu
+         procedure, public :: save_em_fields
++        procedure, public :: dump_runtime_audit
+         procedure, public :: save_neutrals
+         procedure, public :: save_checkpoint
+         procedure, public :: save_checkpoint_neut
+@@ -394,6 +395,15 @@ module state_vector_m
+             !! Current simulation time
+         end subroutine
+ 
++        module subroutine dump_runtime_audit(this, out_dir, label, stage, t)
++            !! Writes a raw binary runtime audit dump for one RK stage.
++            class(state_vector_t), target, intent(inout) :: this
++            character(len=*), intent(in) :: out_dir
++            character(len=*), intent(in) :: label
++            integer, intent(in) :: stage
++            real(kind=GP), intent(in) :: t
++        end subroutine
++
+         module subroutine read_checkpoint(this, diag_file, t)
+             !! Reads the distribution function in the given diagnostic file
+             class(state_vector_t), target, intent(inout) :: this
+diff --git a/src/state_vector/state_vector_s.f90 b/src/state_vector/state_vector_s.f90
+index 6ab87d5..59a3e65 100644
+--- a/src/state_vector/state_vector_s.f90
++++ b/src/state_vector/state_vector_s.f90
+@@ -1,5 +1,6 @@
+ submodule (state_vector_m) state_vector_s
+     use MPI
++    use, intrinsic :: iso_fortran_env, only: INT32, INT64
+     use genex_fortran_env_m, only: MPI_GP
+     use dimensions_m, only: DIM_RZ, DIM_PHI, DIM_SP, DIM_MU, DIM_VP
+     use params_collisions_m, only: get_coll_type
+@@ -487,6 +488,98 @@ contains
+         call diag_file%write(t, this_data)
+     end subroutine
+ 
++    module subroutine dump_runtime_audit(this, out_dir, label, stage, t)
++        class(state_vector_t), target, intent(inout) :: this
++        character(len=*), intent(in) :: out_dir
++        character(len=*), intent(in) :: label
++        integer, intent(in) :: stage
++        real(kind=GP), intent(in) :: t
++
++        character(len=16) :: enabled
++        integer :: enabled_len, rank, unit
++        character(len=16) :: stage_str, rank_str
++        character(len=1024) :: filename
++        real(kind=GP), pointer, dimension(:,:,:,:,:) :: dist
++        real(kind=GP), pointer, dimension(:,:) :: phi, apar, bpar, epar, &
++                                                  co_qn, b_qn, b_amp, &
++                                                  b_bpar, b_ohm, lambda_ohm
++        real(kind=GP), pointer, dimension(:,:,:,:) :: mom_coll
++
++        call get_environment_variable("GENEX_STAGE_AUDIT", enabled, length=enabled_len)
++        if(enabled_len == 0) return
++        if(trim(enabled) /= "1" .and. trim(enabled) /= "true" .and. &
++           trim(enabled) /= "TRUE") return
++
++        call this%update_host_dist_func()
++        call this%update_host_em_fields()
++        call this%update_host_E_par()
++        call this%update_host_maxwells_buffers()
++        call this%update_host_ohms_buffers()
++
++        dist => this%dist_func%get_pointer_stripped()
++        phi => this%es_pot%get_pointer_stripped()
++        apar => this%A_par%get_pointer_stripped()
++        bpar => this%B_par%get_pointer_stripped()
++        epar => this%E_par%get_pointer_stripped()
++        co_qn => this%co_qn_eq%get_pointer()
++        b_qn => this%b_qn_eq%get_pointer()
++        b_amp => this%b_amps_law%get_pointer()
++        b_bpar => this%b_bpar_eq%get_pointer()
++        b_ohm => this%b_ohms_law%get_pointer()
++        lambda_ohm => this%lambda_ohms_law%get_pointer()
++        mom_coll => this%mom_coll%get_pointer()
++
++        rank = this%dcomm_handler%get_rank()
++        write(stage_str, "(I0)") stage
++        write(rank_str, "(I0)") rank
++        filename = trim(out_dir)//"/stage_audit_"//trim(label)//"_s"// &
++                   trim(stage_str)//"_r"//trim(rank_str)//".bin"
++
++        open(newunit=unit, file=trim(filename), access="stream", &
++             form="unformatted", status="replace", action="write")
++        write(unit) int(1195661889, INT32)
++        write(unit) int(stage, INT32)
++        write(unit) int(rank, INT32)
++        write(unit) real(t, kind=GP)
++        call write_array_5d(unit, dist)
++        call write_array_2d(unit, phi)
++        call write_array_2d(unit, apar)
++        call write_array_2d(unit, bpar)
++        call write_array_2d(unit, epar)
++        call write_array_2d(unit, co_qn)
++        call write_array_2d(unit, b_qn)
++        call write_array_2d(unit, b_amp)
++        call write_array_2d(unit, b_bpar)
++        call write_array_2d(unit, b_ohm)
++        call write_array_2d(unit, lambda_ohm)
++        call write_array_4d(unit, mom_coll)
++        close(unit)
++    contains
++        subroutine write_array_2d(unit, array)
++            integer, intent(in) :: unit
++            real(kind=GP), intent(in) :: array(:,:)
++            write(unit) int(2, INT32)
++            write(unit) int(shape(array), INT64)
++            write(unit) array
++        end subroutine
++
++        subroutine write_array_4d(unit, array)
++            integer, intent(in) :: unit
++            real(kind=GP), intent(in) :: array(:,:,:,:)
++            write(unit) int(4, INT32)
++            write(unit) int(shape(array), INT64)
++            write(unit) array
++        end subroutine
++
++        subroutine write_array_5d(unit, array)
++            integer, intent(in) :: unit
++            real(kind=GP), intent(in) :: array(:,:,:,:,:)
++            write(unit) int(5, INT32)
++            write(unit) int(shape(array), INT64)
++            write(unit) array
++        end subroutine
++    end subroutine
++
+     module subroutine read_checkpoint(this, diag_file, t)
+         class(state_vector_t), target, intent(inout) :: this
+         type(checkpoint_file_t), intent(inout) :: diag_file
+diff --git a/src/timestep/timestep_s.f90 b/src/timestep/timestep_s.f90
+index c871c55..03869b0 100644
+--- a/src/timestep/timestep_s.f90
++++ b/src/timestep/timestep_s.f90
+@@ -694,7 +694,11 @@ contains
+             endif
+             if(ierr /= GENEX_SUCCESS) return
+             call this%exchange(s_in)
++            call s_in%dump_runtime_audit(this%diag_dir, "stage_state", &
++                                         this%current_stage, this%t)
+             call this%calc_rhs_static(s_in, s_out)
++            call s_out%dump_runtime_audit(this%diag_dir, "static_rhs", &
++                                          this%current_stage, this%t)
+         else
+             ! NOTE: Collisions only require vp_mu exchange only in the case
+             !       without the full exchange.
+@@ -703,6 +707,8 @@ contains
+ 
+         if(this%apply_collisions) then
+             call this%calc_collisions(s_in, s_out)
++            call s_out%dump_runtime_audit(this%diag_dir, "pre_dynamic_rhs", &
++                                          this%current_stage, this%t)
+         end if
+ 
+         if(this%apply_neutrals) then
+@@ -713,7 +719,11 @@ contains
+         if(this%apply_plasma) then
+             call this%solve_ohms_law(s_out, s_in, ierr)
+             if(ierr /= GENEX_SUCCESS) return
++            call s_in%dump_runtime_audit(this%diag_dir, "ohms_state", &
++                                         this%current_stage, this%t)
+             call this%calc_rhs_dynamic(s_in, s_out)
++            call s_out%dump_runtime_audit(this%diag_dir, "combined_rhs", &
++                                          this%current_stage, this%t)
+         end if
+     end subroutine
+ 
+@@ -730,6 +740,8 @@ contains
+         call this%apply_bnd_cond(s_inout)
+         call this%solve_maxwells_eq(s_inout, ierr)
+         if(ierr /= GENEX_SUCCESS) return
++        call s_inout%dump_runtime_audit(this%diag_dir, "final_state", &
++                                        this%current_stage, this%t)
+ 
+         ! NOTE: For MMS test we need to run rhs_static and Ohm's law once
+         !       after the simulation to get the correct E_par for the last

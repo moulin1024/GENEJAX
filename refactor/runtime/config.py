@@ -10,6 +10,7 @@ import numpy as np
 
 from .types import (
     CollisionConfig,
+    FieldSolveConfig,
     GyrokineticSystemConfig,
     InitialConditionConfig,
     MeshConfig,
@@ -157,6 +158,7 @@ def read_run_config(path: Path) -> RunConfig:
     numerical_scheme = groups.get("params_numerical_scheme", {})
     collisions = groups.get("params_collisions", {})
     initial = groups.get("params_initial_condition", {})
+    field_solve = groups.get("params_field_solve", {})
 
     masses = tuple(float(v) for v in _as_tuple(_get(species, "masses", ())))
     charges = tuple(float(v) for v in _as_tuple(_get(species, "charges", ())))
@@ -230,6 +232,12 @@ def read_run_config(path: Path) -> RunConfig:
         initial_condition=InitialConditionConfig(
             initial_perturbation=str(_get(initial, "initial_perturbation", "none")),
             use_canonical_maxw=bool(_get(initial, "use_canonical_maxw", False)),
+            noise_level=float(_get(initial, "noise_level", 1.0e-3)),
+            noise_seed=int(_get(initial, "noise_seed", 1)),
+        ),
+        field_solve=FieldSolveConfig(
+            smoother=str(_get(field_solve, "smoother", "GSRB")),
+            maxiter=int(_get(field_solve, "maxiter", 15)),
         ),
         metadata={
             "schema": "genejax.refactor.runtime.run_config.v1",

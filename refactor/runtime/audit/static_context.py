@@ -9,21 +9,20 @@ from typing import Any
 import numpy as np
 from netCDF4 import Dataset
 
-from refactor.equilibria import parallax_mesh_audit
+from refactor.geometry import parallax_mesh_audit
 
 from ..state.distribution import velocity_area_weights_for_species
-from ..fields.inputs import compute_field_equation_inputs
-from ..fields.solve import solve_fields_direct
+from .fields.inputs import compute_field_equation_inputs
+from .fields.solve import solve_fields_direct
 from ..state.moments import compute_moments, velocity_weight_2d
 from ..context import initialize_empty_state
-from ..integrators.pipeline import initialize_simulation, rk4_step
+from ..integrators.pipeline import initialize_simulation, rhs as runtime_rhs, rk4_step
 from ..grids.toroidal import (
     load_genex_checkpoint_distribution_toroidal,
-    rk4_step_toroidal,
-    to_toroidal_state,
+    slice_context_phi,
+    slice_state_phi,
 )
 from ..types import SimulationState, SpeciesState, StaticContext
-from ..operators.vlasov_rhs import compute_vlasov_rhs
 
 
 def _comparison_stats(actual: np.ndarray, expected: np.ndarray, *, atol: float, rtol: float) -> dict[str, Any]:
@@ -185,7 +184,7 @@ def audit_static_context_against_ref(
     mom_2d_path: Path = Path("refactor/audit_ref/diagnostic/part_1/mom_2d.nc"),
     em_fields_path: Path = Path("refactor/audit_ref/diagnostic/part_1/em_fields.nc"),
     phi_index: int = 0,
-    spline_backend: str = "parallax-jax",
+    spline_backend: str = "parallax-numpy",
     rk4_substeps: int = 1,
     include_diagnostics: bool = False,
 ) -> dict[str, Any]:
@@ -198,7 +197,7 @@ def audit_static_context_against_ref(
         phi_index=phi_index,
         spline_backend=spline_backend,
         rk4_substeps=rk4_substeps,
-        field_solver="direct",
+        field_solver="jax_direct",
     )
     equilibrium_report = parallax_mesh_audit(
         mesh_path=mesh_path,
@@ -229,6 +228,7 @@ def audit_static_context_against_ref(
     velocity_ok = all(bool(stats["allclose"]) for stats in velocity_report.values())
 
     n_mesh = int(context.equilibrium.mesh_plane.r.size)
+    n_phi = int(context.run.mesh.n_points_phi)
     state_shape_checks = {
         "field_phi": list(state.fields.phi.shape),
         "field_apar": list(state.fields.apar.shape),
@@ -239,14 +239,15 @@ def audit_static_context_against_ref(
         },
     }
     expected_species_shape = [
+        n_phi,
         n_mesh,
         int(context.run.mesh.n_points_vp),
         int(context.run.mesh.n_points_mu),
     ]
     shape_ok = (
-        state_shape_checks["field_phi"] == [n_mesh]
-        and state_shape_checks["field_apar"] == [n_mesh]
-        and state_shape_checks["field_bpar"] == [n_mesh]
+        state_shape_checks["field_phi"] == [n_phi, n_mesh]
+        and state_shape_checks["field_apar"] == [n_phi, n_mesh]
+        and state_shape_checks["field_bpar"] == [n_phi, n_mesh]
         and all(shape == expected_species_shape for shape in state_shape_checks["species_distribution"].values())
     )
     zero_state = initialize_empty_state(context)
@@ -334,7 +335,7 @@ def audit_static_context_against_ref(
     )
     checkpoint_report = {
         item.name: _comparison_stats(
-            item.distribution,
+            item.distribution[phi_index],
             checkpoint_reference[item.name],
             atol=1.0e-9,
             rtol=0.0,
@@ -374,7 +375,10 @@ def audit_static_context_against_ref(
     for item in state.species:
         species = species_by_name[item.name]
         area = velocity_area_weights_for_species(context, item.name)
-        charge_moment = np.sum(item.distribution * area, axis=(1, 2)) * abs(float(species.charge))
+        distribution = np.asarray(item.distribution, dtype=np.float64)
+        if distribution.ndim != 4:
+            raise ValueError("runtime audit requires full toroidal distributions")
+        charge_moment = np.sum(distribution[phi_index] * area, axis=(1, 2)) * abs(float(species.charge))
         if float(species.charge) == -1.0:
             electron_charge_density += charge_moment
         else:
@@ -385,10 +389,20 @@ def audit_static_context_against_ref(
         atol=1.0e-9,
         rtol=0.0,
     )
-    quasineutrality_ok = bool(quasineutrality_stats["allclose"])
-    field_inputs = compute_field_equation_inputs(state, context)
+    initial_perturbation = str(context.run.initial_condition.initial_perturbation).strip()
+    expect_quasineutral_initial_state = initial_perturbation == "none"
+    quasineutrality_stats["expected_zero_after_initialization"] = expect_quasineutral_initial_state
+    quasineutrality_stats["initial_perturbation"] = initial_perturbation
+    quasineutrality_ok = (
+        bool(quasineutrality_stats["allclose"])
+        if expect_quasineutral_initial_state
+        else True
+    )
+    plane_state = slice_state_phi(state, phi_index)
+    plane_context = slice_context_phi(context, phi_index)
+    field_inputs = compute_field_equation_inputs(plane_state, plane_context)
     is_compute = np.asarray(
-        context.metadata.get("mesh_masks", {}).get("is_compute", np.ones(n_mesh)),
+        plane_context.metadata.get("mesh_masks", {}).get("is_compute", np.ones(n_mesh)),
         dtype=np.float64,
     )
     noncompute = is_compute != 1.0
@@ -426,7 +440,11 @@ def audit_static_context_against_ref(
         and field_input_report["b_amps_law"]["finite"]
         and field_input_report["b_amps_law"]["zero_noncompute"]
         and field_input_report["b_bpar"]["finite"]
-        and field_input_report["b_qn"]["max_abs_compute"] < 1.0e-9
+        and (
+            field_input_report["b_qn"]["max_abs_compute"] < 1.0e-9
+            if expect_quasineutral_initial_state
+            else True
+        )
     )
     solved_fields, field_solve_info = solve_fields_direct(state, context, field_inputs)
     field_solve_report = {
@@ -479,7 +497,7 @@ def audit_static_context_against_ref(
         and field_solve_info["quasineutrality"]["relative_residual"] < 1.0e-9
         and field_solve_info["ampere"]["relative_residual"] < 1.0e-9
     )
-    vlasov_derivative = compute_vlasov_rhs(state, context)
+    vlasov_derivative = runtime_rhs(state, context)
     vlasov_report = {
         "metadata": vlasov_derivative.metadata,
         "species": {
@@ -514,8 +532,8 @@ def audit_static_context_against_ref(
     rk4_next_state, rk4_diagnostics = rk4_step(
         state,
         context,
-        field_solver="direct",
-        ohms_law_backend="direct",
+        field_solver="jax_direct",
+        ohms_law_backend="jax_direct",
     )
     next_checkpoint_reference = load_genex_checkpoint_distribution(
         next_checkpoint_path,
@@ -524,7 +542,11 @@ def audit_static_context_against_ref(
     )
     rk4_one_step_report = {
         item.name: _comparison_stats(
-            (item.distribution - state.species[index].distribution) / context.run.time_loop.dt,
+            (
+                item.distribution[phi_index]
+                - state.species[index].distribution[phi_index]
+            )
+            / context.run.time_loop.dt,
             genex_one_step[item.name],
             atol=1.0e-9,
             rtol=0.0,
@@ -533,7 +555,7 @@ def audit_static_context_against_ref(
     }
     rk4_checkpoint_report = {
         item.name: _comparison_stats(
-            item.distribution,
+            item.distribution[phi_index],
             next_checkpoint_reference[item.name],
             atol=1.0e-9,
             rtol=0.0,
@@ -545,8 +567,6 @@ def audit_static_context_against_ref(
         "one_step_derivative_vs_genex": rk4_one_step_report,
         "checkpoint_vs_genex": rk4_checkpoint_report,
     }
-    toroidal_state = to_toroidal_state(state, context)
-    toroidal_next_state, toroidal_diagnostics = rk4_step_toroidal(toroidal_state, context)
     toroidal_next_reference = load_genex_checkpoint_distribution_toroidal(
         next_checkpoint_path,
         species_names=species_names,
@@ -558,15 +578,14 @@ def audit_static_context_against_ref(
             atol=1.0e-9,
             rtol=0.0,
         )
-        for item in toroidal_next_state.species
+        for item in rk4_next_state.species
     }
-    vlasov_report["rk4_toroidal_one_step"] = {
-        "diagnostics_schema": toroidal_diagnostics["schema"],
-        "n_phi": toroidal_diagnostics["n_phi"],
+    vlasov_report["rk4_full_toroidal_one_step"] = {
+        "n_phi": int(context.run.mesh.n_points_phi),
         "checkpoint_vs_genex": toroidal_checkpoint_report,
         "phi_variation_max_abs": {
             item.name: float(np.max(np.abs(item.distribution - item.distribution[0:1])))
-            for item in toroidal_next_state.species
+            for item in rk4_next_state.species
         },
     }
     vlasov_ok = (
@@ -576,6 +595,9 @@ def audit_static_context_against_ref(
         and all(stats["shape_match"] for stats in rk4_one_step_report.values())
         and all(stats["shape_match"] for stats in rk4_checkpoint_report.values())
         and all(stats["shape_match"] for stats in toroidal_checkpoint_report.values())
+        and all(stats["allclose"] for stats in rk4_one_step_report.values())
+        and all(stats["allclose"] for stats in rk4_checkpoint_report.values())
+        and all(stats["allclose"] for stats in toroidal_checkpoint_report.values())
     )
 
     passed = bool(

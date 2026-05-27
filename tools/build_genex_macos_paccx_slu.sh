@@ -4,6 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SOURCE_DIR="${SOURCE_DIR:-${ROOT_DIR}/genex}"
 BUILD_DIR="${BUILD_DIR:-${ROOT_DIR}/build-genex-macos-paccx-slu-gcc}"
+PACCX_SOURCE_DIR="${PACCX_SOURCE_DIR:-${SOURCE_DIR}/parallax/paccx}"
 JOBS="${JOBS:-4}"
 
 OPENBLAS_LIB="${OPENBLAS_LIB:-/opt/homebrew/opt/openblas/lib/libopenblas.dylib}"
@@ -49,6 +50,14 @@ fi
 
 require_file "${OPENBLAS_LIB}"
 require_file "${SOURCE_DIR}/CMakeLists.txt"
+require_file "${PACCX_SOURCE_DIR}/CMakeLists.txt"
+
+PACCX_SOURCE_DIR="$(cd "${PACCX_SOURCE_DIR}" && pwd -P)"
+if [[ "${PACCX_SOURCE_DIR}" == *"/_deps/paccx-src"* ]]; then
+  echo "error: refusing to use CMake-fetched PAccX source: ${PACCX_SOURCE_DIR}" >&2
+  echo "       use the checked-out source under genex/parallax/paccx" >&2
+  exit 1
+fi
 
 export OMPI_CC="${OMPI_CC:-gcc-15}"
 export OMPI_CXX="${OMPI_CXX:-g++-15}"
@@ -66,7 +75,11 @@ patch_confix_sed_i_for_macos "${SOURCE_DIR}/reax/confix/cmake/ImportBuildInfoToS
 patch_confix_sed_i_for_macos "${SOURCE_DIR}/reax/parallax/confix/cmake/ImportBuildInfoToSource.cmake"
 
 echo "==> Configuring GENEX CPU build with PAccX + SuperLU direct solver"
+echo "==> Using checked-out PAccX source: ${PACCX_SOURCE_DIR}"
 cmake -U REAX_SET_FLAGS_FUNCTION \
+  -U FETCHCONTENT_FULLY_DISCONNECTED \
+  -U FETCHCONTENT_SOURCE_DIR_PACCX \
+  -U FETCHCONTENT_UPDATES_DISCONNECTED_PACCX \
   -S "${SOURCE_DIR}" \
   -B "${BUILD_DIR}" \
   -G "${CMAKE_GENERATOR}" \
@@ -81,6 +94,9 @@ cmake -U REAX_SET_FLAGS_FUNCTION \
   -DREAX_ENABLE_MKL=OFF \
   -DPARALLAX_ENABLE_MKL=OFF \
   -DPARALLAX_ENABLE_PACCX=ON \
+  -DFETCHCONTENT_FULLY_DISCONNECTED:BOOL=ON \
+  -DFETCHCONTENT_SOURCE_DIR_PACCX:PATH="${PACCX_SOURCE_DIR}" \
+  -DFETCHCONTENT_UPDATES_DISCONNECTED_PACCX:BOOL=ON \
   -DPACCX_ENABLE_CODE=ON \
   -DPACCX_ENABLE_OPENMP=ON \
   -DPACCX_ENABLE_CUDA=OFF \
@@ -96,6 +112,20 @@ cmake -U REAX_SET_FLAGS_FUNCTION \
   -DBLAS_LIBRARIES="${OPENBLAS_LIB}" \
   -DLAPACK_LIBRARIES="${OPENBLAS_LIB}" \
   -DCMAKE_SHARED_LINKER_FLAGS="${OPENBLAS_LIB}"
+
+if [[ -f "${BUILD_DIR}/CMakeCache.txt" ]]; then
+  cache_paccx_source="$(
+    awk -F= '/^(FETCHCONTENT_SOURCE_DIR_PACCX|PAccX_SOURCE_DIR):/ {print $2}' "${BUILD_DIR}/CMakeCache.txt" \
+      | sort -u
+  )"
+  if [[ "${cache_paccx_source}" != "${PACCX_SOURCE_DIR}" ]]; then
+    echo "error: CMake cache is not using the checked-out PAccX source" >&2
+    echo "expected: ${PACCX_SOURCE_DIR}" >&2
+    echo "actual:" >&2
+    echo "${cache_paccx_source}" >&2
+    exit 1
+  fi
+fi
 
 echo "==> Building GENEX"
 cmake --build "${BUILD_DIR}" --target genex -j "${JOBS}"
