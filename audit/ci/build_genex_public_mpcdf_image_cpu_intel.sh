@@ -101,6 +101,8 @@ cmake_args=(
   -DCMAKE_Fortran_COMPILER="${fc}"
   -DCMAKE_PROJECT_TOP_LEVEL_INCLUDES="${audit_dir}/cmake/use_audit_repositories.cmake"
   -DConfiX_DIR="${audit_dir}/genex-public/confix/cmake"
+  -UREAX_SET_FLAGS_FUNCTION
+  -UPARALLAX_SET_FLAGS_FUNCTION
   -DCHIP="${portable_cpu_chip}"
   -DENABLE_GPU=OFF
   -DENABLE_PARALLAX_GPU=ON
