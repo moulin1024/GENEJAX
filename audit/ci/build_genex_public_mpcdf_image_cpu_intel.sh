@@ -60,20 +60,8 @@ ensure_module_command() {
 
 cd "${repo_root}"
 
-if [[ "${GENEJAX_CI_SKIP_MODULE_LOAD:-0}" != "1" ]]; then
-  ensure_module_command || {
-    echo "The environment module command is not available." >&2
-    exit 1
-  }
-  # shellcheck source=/dev/null
-  source "${audit_dir}/genex-public/confix/load_modules.sh" "${toolchain}"
-fi
-
-require_cmd cmake
-require_cmd git
-require_cmd sha256sum
-
 for required_dir in \
+  "${audit_dir}/confix" \
   "${audit_dir}/genex-public"; do
   if [[ ! -d "${required_dir}" ]]; then
     echo "Missing audit checkout: ${required_dir}" >&2
@@ -81,6 +69,19 @@ for required_dir in \
     exit 1
   fi
 done
+
+if [[ "${GENEJAX_CI_SKIP_MODULE_LOAD:-0}" != "1" ]]; then
+  ensure_module_command || {
+    echo "The environment module command is not available." >&2
+    exit 1
+  }
+  # shellcheck source=/dev/null
+  source "${audit_dir}/confix/load_modules.sh" "${toolchain}"
+fi
+
+require_cmd cmake
+require_cmd git
+require_cmd sha256sum
 
 cc="$(first_available "${GENEJAX_C_COMPILER:-}" mpiicx mpiicc mpicc icx || true)"
 cxx="$(first_available "${GENEJAX_CXX_COMPILER:-}" mpiicpx mpiicpc mpicxx icpx || true)"
@@ -100,7 +101,7 @@ cmake_args=(
   -DCMAKE_CXX_COMPILER="${cxx}"
   -DCMAKE_Fortran_COMPILER="${fc}"
   -DCMAKE_PROJECT_TOP_LEVEL_INCLUDES="${audit_dir}/cmake/use_audit_repositories.cmake"
-  -DConfiX_DIR="${audit_dir}/genex-public/confix/cmake"
+  -DConfiX_DIR="${audit_dir}/confix/cmake"
   -UREAX_SET_FLAGS_FUNCTION
   -UPARALLAX_SET_FLAGS_FUNCTION
   -DCHIP="${portable_cpu_chip}"
@@ -149,7 +150,7 @@ reference_output_signature="$(
     printf 'trace_integrator=%s\n' "${GENEJAX_CI_PARALLAX_TRACE_INTEGRATOR:-rk4}"
     printf 'trace_rk4_substeps=%s\n' "${GENEJAX_CI_PARALLAX_TRACE_RK4_SUBSTEPS:-1}"
     printf 'genex-public=%s\n' "$(git_revision "${audit_dir}/genex-public")"
-    printf 'genex-public/confix=%s\n' "$(git_revision "${audit_dir}/genex-public/confix")"
+    printf 'audit/confix=%s\n' "$(git_revision "${audit_dir}/confix")"
     printf 'genex-public/parallax=%s\n' "$(git_revision "${audit_dir}/genex-public/parallax")"
     printf 'genex-public/reax=%s\n' "$(git_revision "${audit_dir}/genex-public/reax")"
     printf 'paccx=%s\n' "disabled"
@@ -267,7 +268,7 @@ build_signature="$(
     printf 'cxx=%s\n' "${cxx}"
     printf 'fc=%s\n' "${fc}"
     printf 'genex-public=%s\n' "$(git_revision "${audit_dir}/genex-public")"
-    printf 'genex-public/confix=%s\n' "$(git_revision "${audit_dir}/genex-public/confix")"
+    printf 'audit/confix=%s\n' "$(git_revision "${audit_dir}/confix")"
     printf 'genex-public/parallax=%s\n' "$(git_revision "${audit_dir}/genex-public/parallax")"
     printf 'genex-public/reax=%s\n' "$(git_revision "${audit_dir}/genex-public/reax")"
     printf 'paccx=%s\n' "disabled"

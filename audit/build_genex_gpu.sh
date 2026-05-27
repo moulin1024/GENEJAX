@@ -6,7 +6,7 @@ AUDIT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${AUDIT_DIR}/.." && pwd)"
 
 GENEX_SRC="${GENEX_SRC:-${AUDIT_DIR}/genex-public}"
-CONFIX_SRC="${CONFIX_SRC:-${GENEX_SRC}/confix}"
+CONFIX_SRC="${CONFIX_SRC:-${AUDIT_DIR}/confix}"
 
 BUILD_ROOT="${BUILD_ROOT:-${AUDIT_DIR}/build}"
 INSTALL_ROOT="${INSTALL_ROOT:-${AUDIT_DIR}/install}"

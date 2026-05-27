@@ -9,6 +9,8 @@ toolchain="${GENEJAX_CI_TOOLCHAIN:-mpcdf_image-cpu-intel}"
 audit_output_dir="${GENEJAX_CI_AUDIT_OUTPUT_DIR:-audit/output/genex-public-audit-config}"
 venv_dir="${GENEJAX_CI_PYTHON_VENV:-audit/build/audit-python-venv}"
 pip_packages="${GENEJAX_CI_PIP_PACKAGES:-jax}"
+jax_platforms="${GENEJAX_CI_JAX_PLATFORMS:-cpu}"
+jax_enable_x64="${GENEJAX_CI_JAX_ENABLE_X64:-1}"
 
 if [[ "${venv_dir}" != /* ]]; then
   venv_dir="${repo_root}/${venv_dir}"
@@ -39,7 +41,7 @@ if [[ "${GENEJAX_CI_SKIP_MODULE_LOAD:-0}" != "1" ]]; then
     exit 1
   }
   # shellcheck source=/dev/null
-  source "${audit_dir}/genex-public/confix/load_modules.sh" "${toolchain}"
+  source "${audit_dir}/confix/load_modules.sh" "${toolchain}"
 fi
 
 if ! command -v python >/dev/null 2>&1; then
@@ -57,10 +59,44 @@ source "${venv_dir}/bin/activate"
 read -r -a pip_package_args <<< "${pip_packages}"
 python -m pip install -U "${pip_package_args[@]}"
 
+if [[ -n "${GENEJAX_CI_REQUIRE_JAX_PLATFORM:-}" ]]; then
+  JAX_PLATFORMS="${jax_platforms}" \
+  JAX_ENABLE_X64="${jax_enable_x64}" \
+  python - <<'PY'
+import os
+import sys
+
+import jax
+
+required = {
+    item.strip()
+    for item in os.environ["GENEJAX_CI_REQUIRE_JAX_PLATFORM"].split(",")
+    if item.strip()
+}
+backend = jax.default_backend()
+devices = jax.devices()
+observed = {backend, *(getattr(device, "platform", "") for device in devices)}
+print(f"JAX backend: {backend}")
+print("JAX devices: " + ", ".join(str(device) for device in devices))
+print("JAX observed platforms: " + ", ".join(sorted(item for item in observed if item)))
+if required.isdisjoint(observed):
+    raise SystemExit(f"expected one of {sorted(required)!r}, got {sorted(observed)!r}")
+PY
+fi
+
 GENEJAX_AUDIT_OUTPUT_DIR="${audit_output_dir}" \
-JAX_PLATFORMS=cpu \
+JAX_PLATFORMS="${jax_platforms}" \
+JAX_ENABLE_X64="${jax_enable_x64}" \
 python -m pytest \
   tests/test_audit_suite.py::test_mesh_audit \
   tests/test_audit_suite.py::test_initial_checkpoint_audit \
   tests/test_audit_suite.py::test_rk4_checkpoint_audit \
   -q
+
+if [[ "${GENEJAX_CI_RUN_PERFORMANCE_AUDIT:-0}" == "1" ]]; then
+  GENEJAX_AUDIT_OUTPUT_DIR="${audit_output_dir}" \
+  JAX_ENABLE_X64="${jax_enable_x64}" \
+  GENEJAX_RUN_PERFORMANCE_AUDIT=1 \
+  GENEJAX_PERFORMANCE_AUDIT_GPU_PLATFORM="${jax_platforms}" \
+  python -m pytest tests/test_performance_audit.py::test_jax_gmg_cpu_gpu_performance_audit -q
+fi

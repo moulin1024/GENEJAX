@@ -9,12 +9,19 @@ get_filename_component(_GENEJAX_AUDIT_DIR "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUT
 get_filename_component(_GENEJAX_REPO_ROOT "${_GENEJAX_AUDIT_DIR}/.." ABSOLUTE)
 set(_GENEJAX_AUDIT_DIR "${_GENEJAX_AUDIT_DIR}" CACHE INTERNAL "genejax audit checkout root")
 
+set(_GENEJAX_AUDIT_CONFIX_CMAKE_DIR "${_GENEJAX_AUDIT_DIR}/confix/cmake" CACHE INTERNAL "")
 set(_GENEJAX_AUDIT_PARALLAX_SOURCE_DIR "${_GENEJAX_AUDIT_DIR}/genex-public/parallax" CACHE INTERNAL "")
 set(_GENEJAX_AUDIT_PARALLAX_PATCH "${_GENEJAX_REPO_ROOT}/cmake/parallax_rk4_trace.patch" CACHE INTERNAL "")
 set(_GENEJAX_AUDIT_PARALLAX_OVERLAY_DIR "${CMAKE_BINARY_DIR}/_genejax_audit_overlays/parallax-rk4" CACHE INTERNAL "")
 set(_GENEJAX_AUDIT_PACCX_TAG "10.2.6" CACHE STRING "PAccX tag used by the audit PARALLAX overlay")
 set(_GENEJAX_AUDIT_GENEX_DIRECT_SOLVER_PATCH "${_GENEJAX_REPO_ROOT}/cmake/genex_parallax_direct_solver.patch" CACHE INTERNAL "")
 set(_GENEJAX_AUDIT_FETCHCONTENT_SOURCE_DIR_REAX "${_GENEJAX_AUDIT_DIR}/genex-public/reax" CACHE INTERNAL "")
+
+if(EXISTS "${_GENEJAX_AUDIT_CONFIX_CMAKE_DIR}")
+  set(ConfiX_DIR "${_GENEJAX_AUDIT_CONFIX_CMAKE_DIR}" CACHE PATH "ConfiX CMake directory" FORCE)
+else()
+  message(FATAL_ERROR "Missing sibling ConfiX checkout: ${_GENEJAX_AUDIT_CONFIX_CMAKE_DIR}")
+endif()
 
 function(_genejax_prepare_parallax_rk4_overlay)
   set(_stamp "${_GENEJAX_AUDIT_PARALLAX_OVERLAY_DIR}/.genejax_rk4_overlay_applied")
