@@ -8,6 +8,7 @@ repo_root="$(cd "${audit_dir}/.." && pwd)"
 toolchain="${GENEJAX_CI_TOOLCHAIN:-mpcdf_image-cpu-intel}"
 audit_output_dir="${GENEJAX_CI_AUDIT_OUTPUT_DIR:-audit/output/genex-public-audit-config}"
 venv_dir="${GENEJAX_CI_PYTHON_VENV:-audit/build/audit-python-venv}"
+pip_packages="${GENEJAX_CI_PIP_PACKAGES:-jax}"
 
 if [[ "${venv_dir}" != /* ]]; then
   venv_dir="${repo_root}/${venv_dir}"
@@ -53,7 +54,8 @@ fi
 # shellcheck source=/dev/null
 source "${venv_dir}/bin/activate"
 
-python -m pip install -U jax
+read -r -a pip_package_args <<< "${pip_packages}"
+python -m pip install -U "${pip_package_args[@]}"
 
 GENEJAX_AUDIT_OUTPUT_DIR="${audit_output_dir}" \
 JAX_PLATFORMS=cpu \
