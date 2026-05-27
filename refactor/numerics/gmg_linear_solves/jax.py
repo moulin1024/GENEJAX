@@ -174,9 +174,13 @@ def solve_field_operator_gmg(
     residual = matvec(solution) - rhs
     residual_norm = jnp.linalg.norm(residual)
     rhs_norm = jnp.linalg.norm(rhs)
+    # Near-zero RHS systems are common in MMS symmetry planes.  Use the solver
+    # absolute tolerance as the diagnostic scale floor; otherwise roundoff
+    # residuals around 1e-32 can misleadingly report relative residual 1.0.
+    residual_scale = jnp.maximum(rhs_norm, jnp.asarray(float(atol), dtype=jnp.float64))
     return solution, {
         "max_residual_norm": residual_norm,
-        "max_relative_residual": residual_norm / jnp.maximum(rhs_norm, jnp.asarray(1.0e-300, dtype=jnp.float64)),
+        "max_relative_residual": residual_norm / residual_scale,
     }
 
 

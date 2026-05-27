@@ -29,9 +29,14 @@ from refactor.runtime.audit.mms import (
     mms_rows_close,
     read_mms_table,
     relative_error,
-    single_process_grid_mms_cases,
     slab_mms_solution_distribution,
     slab_mms_solution_fields,
+)
+from audit.mms.setup import (
+    GENEX_MMS_REFERENCE_ROOT,
+    GENEX_MMS_SOURCE_ROOT,
+    grid_mms_cases,
+    single_process_grid_mms_cases,
 )
 from refactor.execution.jax.mms import (
     add_maxwell_sources,
@@ -45,11 +50,25 @@ from refactor.execution.jax.mms import (
 from refactor.execution.jax.types import JaxFieldInputs
 
 
-GENEX_MMS_REFERENCE_ROOT = ROOT / "audit/genex-public/cicd/mms-testing/references"
+def test_grid_mms_setup_lists_complete_in_scope_suite() -> None:
+    cases = grid_mms_cases()
+    assert len(cases) == 16
+    assert [case.case_id for case in cases[:4]] == [
+        "grid/slab/resolution_1",
+        "grid/slab/resolution_2",
+        "grid/slab/resolution_3",
+        "grid/slab/resolution_4",
+    ]
+    assert [case.case_id for case in cases[-4:]] == [
+        "grid/dommaschk/resolution_1",
+        "grid/dommaschk/resolution_2",
+        "grid/dommaschk/resolution_3",
+        "grid/dommaschk/resolution_4",
+    ]
 
 
 def test_single_process_grid_mms_cases_follow_genex_config(request: pytest.FixtureRequest) -> None:
-    cases = single_process_grid_mms_cases(GENEX_MMS_REFERENCE_ROOT)
+    cases = single_process_grid_mms_cases()
     assert [case.case_id for case in cases] == [
         "grid/slab/resolution_1",
         "grid/slab/resolution_2",
@@ -88,7 +107,7 @@ def test_single_process_grid_mms_cases_follow_genex_config(request: pytest.Fixtu
 def test_genex_mms_reference_tables_are_readable(request: pytest.FixtureRequest) -> None:
     _require_genex_mms_references()
     lines: list[str] = []
-    for case in single_process_grid_mms_cases(GENEX_MMS_REFERENCE_ROOT):
+    for case in single_process_grid_mms_cases():
         assert case.reference_path is not None
         table = read_mms_table(case.reference_path)
         assert table.shape == (3, len(MMS_COLUMNS))
@@ -242,9 +261,8 @@ def _require_genex_mms_references() -> None:
 
 
 def _require_genex_mms_sources() -> None:
-    source_root = ROOT / "audit/genex-public/src/mms"
-    if not source_root.exists():
-        pytest.skip(f"GENEX MMS generated source files are not available: {source_root}")
+    if not GENEX_MMS_SOURCE_ROOT.exists():
+        pytest.skip(f"GENEX MMS generated source files are not available: {GENEX_MMS_SOURCE_ROOT}")
 
 
 def _mms_variables(params: MMSParameters, *, R: float, Z: float, phi: float, vp: float, mu: float, t: float) -> dict[str, float]:

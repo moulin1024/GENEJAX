@@ -215,9 +215,13 @@ def solve_assembled_direct_arrays(data, rhs, static: JaxStaticContext):
     residual = field_matvec(data, solution, static) - rhs
     residual_norm = jnp.linalg.norm(residual)
     rhs_norm = jnp.linalg.norm(rhs)
+    # MMS can produce toroidal planes with an analytically near-zero RHS.
+    # Scale diagnostics by the solver tolerance floor so roundoff-level
+    # absolute residuals do not report as O(1) relative residuals.
+    atol = jnp.asarray(1.0e-12, dtype=jnp.float64)
     return solution, JaxSolveDiagnostics(
         max_residual_norm=residual_norm,
-        max_relative_residual=residual_norm / jnp.maximum(rhs_norm, jnp.asarray(1.0e-300, dtype=jnp.float64)),
+        max_relative_residual=residual_norm / jnp.maximum(rhs_norm, atol),
     )
 
 

@@ -300,6 +300,33 @@ build_signature="$(
   } | sha256sum | awk '{print $1}'
 )"
 
+drop_stale_cmake_cache() {
+  if [[ ! -f "${build_dir}/CMakeCache.txt" ]]; then
+    return 0
+  fi
+
+  local cached_source
+  local canonical_source
+  cached_source="$(sed -n 's/^CMAKE_HOME_DIRECTORY:INTERNAL=//p' "${build_dir}/CMakeCache.txt")"
+  canonical_source="$(cd "${genex_src}" && pwd -P)"
+
+  if [[ -n "${cached_source}" && "${cached_source}" != "${canonical_source}" ]]; then
+    echo "Removing stale GENEX CMake cache due to changed source directory."
+    echo "  cached source: ${cached_source}"
+    echo "  current source: ${canonical_source}"
+    cmake -E rm -rf \
+      "${build_dir}/CMakeCache.txt" \
+      "${build_dir}/CMakeFiles" \
+      "${build_dir}/Makefile" \
+      "${build_dir}/cmake_install.cmake" \
+      "${build_dir}/install_manifest.txt" \
+      "${build_signature_file}" \
+      "${build_dir}/_deps"
+  fi
+}
+
+drop_stale_cmake_cache
+
 if [[ "${GENEJAX_CI_REBUILD_REFERENCE:-0}" != "1" ]] &&
    [[ -x "${genex_bin}" ]] &&
    [[ -f "${build_signature_file}" ]] &&
