@@ -6,7 +6,7 @@ audit_dir="$(cd "${script_dir}/.." && pwd)"
 repo_root="$(cd "${audit_dir}/.." && pwd)"
 
 toolchain="${GENEJAX_CI_TOOLCHAIN:-mpcdf_image-cpu-intel}"
-build_type="${GENEJAX_CI_BUILD_TYPE:-Release}"
+build_type="${GENEJAX_CI_BUILD_TYPE:-RelWithDebInfo}"
 build_dir="${GENEJAX_CI_BUILD_DIR:-audit/build/genex-public-mpcdf_image-cpu-intel}"
 jobs="${GENEJAX_CI_JOBS:-${CONFIX_PARALLEL_BUILD_PROCESSES:-4}}"
 
