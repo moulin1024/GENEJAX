@@ -59,6 +59,43 @@ source "${venv_dir}/bin/activate"
 read -r -a pip_package_args <<< "${pip_packages}"
 python -m pip install -U "${pip_package_args[@]}"
 
+if [[ ",${jax_platforms}," == *",cuda,"* ]]; then
+  cuda_wheel_libs="$(
+    python - <<'PY'
+from pathlib import Path
+import site
+
+names = (
+    "cublas",
+    "cuda_cccl",
+    "cuda_cupti",
+    "cuda_nvcc",
+    "cuda_nvrtc",
+    "cuda_runtime",
+    "cudnn",
+    "cufft",
+    "cusolver",
+    "cusparse",
+    "nccl",
+    "nvjitlink",
+    "nvshmem",
+)
+paths = []
+for root in site.getsitepackages():
+    nvidia = Path(root) / "nvidia"
+    for name in names:
+        lib_dir = nvidia / name / "lib"
+        if lib_dir.is_dir():
+            paths.append(str(lib_dir))
+print(":".join(paths))
+PY
+  )"
+  if [[ -n "${cuda_wheel_libs}" ]]; then
+    export LD_LIBRARY_PATH="${cuda_wheel_libs}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+    echo "Prepended CUDA wheel libraries to LD_LIBRARY_PATH"
+  fi
+fi
+
 if [[ -n "${GENEJAX_CI_REQUIRE_JAX_PLATFORM:-}" ]]; then
   JAX_PLATFORMS="${jax_platforms}" \
   JAX_ENABLE_X64="${jax_enable_x64}" \
