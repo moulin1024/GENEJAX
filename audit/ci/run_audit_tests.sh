@@ -7,6 +7,11 @@ repo_root="$(cd "${audit_dir}/.." && pwd)"
 
 toolchain="${GENEJAX_CI_TOOLCHAIN:-mpcdf_image-cpu-intel}"
 audit_output_dir="${GENEJAX_CI_AUDIT_OUTPUT_DIR:-audit/output/genex-public-audit-config}"
+venv_dir="${GENEJAX_CI_PYTHON_VENV:-audit/build/audit-python-venv}"
+
+if [[ "${venv_dir}" != /* ]]; then
+  venv_dir="${repo_root}/${venv_dir}"
+fi
 
 ensure_module_command() {
   if type module >/dev/null 2>&1; then
@@ -40,6 +45,13 @@ if ! command -v python >/dev/null 2>&1; then
   echo "python was not found after loading ${toolchain}" >&2
   exit 1
 fi
+
+if [[ ! -f "${venv_dir}/pyvenv.cfg" ]]; then
+  python -m venv --system-site-packages "${venv_dir}"
+fi
+
+# shellcheck source=/dev/null
+source "${venv_dir}/bin/activate"
 
 python -m pip install -U jax
 
