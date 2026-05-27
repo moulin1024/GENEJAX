@@ -74,8 +74,7 @@ require_cmd git
 require_cmd sha256sum
 
 for required_dir in \
-  "${audit_dir}/genex-public" \
-  "${audit_dir}/paccx"; do
+  "${audit_dir}/genex-public"; do
   if [[ ! -d "${required_dir}" ]]; then
     echo "Missing audit checkout: ${required_dir}" >&2
     echo "Ensure GitLab initialized the top-level audit submodules." >&2
@@ -111,25 +110,11 @@ cmake_args=(
   -DENABLE_SHARED_GENEX_LIB=ON
   -DPREBUILDER_REQUIRED=OFF
   -DPROFILER_TOOL=native
-  -DPARALLAX_ENABLE_PACCX=ON
+  -DPARALLAX_ENABLE_PACCX=OFF
   -DPARALLAX_ENABLE_MKL=ON
   -DPARALLAX_ENABLE_UTESTS=OFF
   -DENABLE_SHARED_PIM_LIB=ON
   -DREAX_ENABLE_MKL=ON
-  -DPACCX_ENABLE_CODE=ON
-  -DPACCX_ENABLE_OPENMP=ON
-  -DPACCX_ENABLE_CUDA=OFF
-  -DPACCX_ENABLE_HIP=OFF
-  -DPACCX_ENABLE_MKL_DIRECT=ON
-  -DPACCX_ENABLE_CUSPARSE_DIRECT=OFF
-  -DPACCX_ENABLE_SLU_DIRECT=OFF
-  -DPACCX_ENABLE_SLU_MT_DIRECT=OFF
-  -DPACCX_ENABLE_AMGX=OFF
-  -DPACCX_ENABLE_ROCALUTION=OFF
-  -DPACCX_ENABLE_HYPRE=OFF
-  -DPACCX_ENABLE_TESTING=OFF
-  -DPACCX_ENABLE_DOC=OFF
-  -DPACCX_ENABLE_DEBUG_MESSAGES=OFF
   -DMKL_THREADING=tbb_thread
 )
 
@@ -166,7 +151,7 @@ reference_output_signature="$(
     printf 'genex-public/confix=%s\n' "$(git_revision "${audit_dir}/genex-public/confix")"
     printf 'genex-public/parallax=%s\n' "$(git_revision "${audit_dir}/genex-public/parallax")"
     printf 'genex-public/reax=%s\n' "$(git_revision "${audit_dir}/genex-public/reax")"
-    printf 'paccx=%s\n' "$(git_revision "${audit_dir}/paccx")"
+    printf 'paccx=%s\n' "disabled"
     printf 'build-script=%s\n' "$(file_digest "${BASH_SOURCE[0]}")"
     printf 'run-script=%s\n' "$(file_digest "${audit_dir}/ci/run_genex_public_audit_config.sh")"
     printf 'audit-cmake-hook=%s\n' "$(file_digest "${audit_dir}/cmake/use_audit_repositories.cmake")"
@@ -283,7 +268,7 @@ build_signature="$(
     printf 'genex-public/confix=%s\n' "$(git_revision "${audit_dir}/genex-public/confix")"
     printf 'genex-public/parallax=%s\n' "$(git_revision "${audit_dir}/genex-public/parallax")"
     printf 'genex-public/reax=%s\n' "$(git_revision "${audit_dir}/genex-public/reax")"
-    printf 'paccx=%s\n' "$(git_revision "${audit_dir}/paccx")"
+    printf 'paccx=%s\n' "disabled"
     printf 'build-script=%s\n' "$(file_digest "${BASH_SOURCE[0]}")"
     printf 'audit-cmake-hook=%s\n' "$(file_digest "${audit_dir}/cmake/use_audit_repositories.cmake")"
     printf 'parallax-rk4-patch=%s\n' "$(file_digest "${repo_root}/cmake/parallax_rk4_trace.patch")"

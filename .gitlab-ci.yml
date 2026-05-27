@@ -12,7 +12,7 @@ variables:
   GIT_SUBMODULE_STRATEGY: recursive
   GIT_SUBMODULE_DEPTH: "1"
   GIT_SUBMODULE_FORCE_HTTPS: "true"
-  GIT_SUBMODULE_PATHS: "audit/genex-public audit/paccx"
+  GIT_SUBMODULE_PATHS: "audit/genex-public"
   GIT_LFS_SKIP_SMUDGE: "1"
 
 build-genex-public-cpu-intel:

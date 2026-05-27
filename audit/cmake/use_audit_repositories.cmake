@@ -1,4 +1,4 @@
-# Route GENEX FetchContent dependencies to the sibling audit checkouts.
+# Route GENEX FetchContent dependencies to the audited nested checkouts.
 #
 # Some audited projects still set FetchContent source directories to their
 # historical in-tree submodule paths. This file is included at configure time
@@ -12,8 +12,8 @@ set(_GENEJAX_AUDIT_DIR "${_GENEJAX_AUDIT_DIR}" CACHE INTERNAL "genejax audit che
 set(_GENEJAX_AUDIT_PARALLAX_SOURCE_DIR "${_GENEJAX_AUDIT_DIR}/genex-public/parallax" CACHE INTERNAL "")
 set(_GENEJAX_AUDIT_PARALLAX_PATCH "${_GENEJAX_REPO_ROOT}/cmake/parallax_rk4_trace.patch" CACHE INTERNAL "")
 set(_GENEJAX_AUDIT_PARALLAX_OVERLAY_DIR "${CMAKE_BINARY_DIR}/_genejax_audit_overlays/parallax-rk4" CACHE INTERNAL "")
+set(_GENEJAX_AUDIT_PACCX_TAG "10.2.6" CACHE STRING "PAccX tag used by the audit PARALLAX overlay")
 set(_GENEJAX_AUDIT_FETCHCONTENT_SOURCE_DIR_REAX "${_GENEJAX_AUDIT_DIR}/genex-public/reax" CACHE INTERNAL "")
-set(_GENEJAX_AUDIT_FETCHCONTENT_SOURCE_DIR_PACCX "${_GENEJAX_AUDIT_DIR}/paccx" CACHE INTERNAL "")
 
 function(_genejax_prepare_parallax_rk4_overlay)
   set(_stamp "${_GENEJAX_AUDIT_PARALLAX_OVERLAY_DIR}/.genejax_rk4_overlay_applied")
@@ -44,7 +44,20 @@ function(_genejax_prepare_parallax_rk4_overlay)
     )
   endif()
 
-  file(WRITE "${_stamp}" "${_GENEJAX_AUDIT_PARALLAX_PATCH}\n")
+  set(_paccx_cmake "${_GENEJAX_AUDIT_PARALLAX_OVERLAY_DIR}/external/upstream/PAccX/CMakeLists.txt")
+  if(NOT EXISTS "${_paccx_cmake}")
+    message(FATAL_ERROR "Missing PARALLAX PAccX FetchContent file: ${_paccx_cmake}")
+  endif()
+  file(READ "${_paccx_cmake}" _paccx_fetchcontent)
+  string(REGEX REPLACE
+    "GIT_TAG[ \t\r\n]+[^ \t\r\n)]+"
+    "GIT_TAG ${_GENEJAX_AUDIT_PACCX_TAG}"
+    _paccx_fetchcontent
+    "${_paccx_fetchcontent}"
+  )
+  file(WRITE "${_paccx_cmake}" "${_paccx_fetchcontent}")
+
+  file(WRITE "${_stamp}" "${_GENEJAX_AUDIT_PARALLAX_PATCH}\nPAccX ${_GENEJAX_AUDIT_PACCX_TAG}\n")
 endfunction()
 
 _genejax_prepare_parallax_rk4_overlay()
@@ -60,15 +73,11 @@ function(_genejax_force_audit_fetchcontent_path variable access value current_li
     set(${variable} "${_GENEJAX_AUDIT_FETCHCONTENT_SOURCE_DIR_PARALLAX}" PARENT_SCOPE)
   elseif(variable STREQUAL "FETCHCONTENT_SOURCE_DIR_REAX")
     set(${variable} "${_GENEJAX_AUDIT_FETCHCONTENT_SOURCE_DIR_REAX}" PARENT_SCOPE)
-  elseif(variable STREQUAL "FETCHCONTENT_SOURCE_DIR_PACCX")
-    set(${variable} "${_GENEJAX_AUDIT_FETCHCONTENT_SOURCE_DIR_PACCX}" PARENT_SCOPE)
   endif()
 endfunction()
 
 set(FETCHCONTENT_SOURCE_DIR_PARALLAX "${_GENEJAX_AUDIT_FETCHCONTENT_SOURCE_DIR_PARALLAX}")
 set(FETCHCONTENT_SOURCE_DIR_REAX "${_GENEJAX_AUDIT_FETCHCONTENT_SOURCE_DIR_REAX}")
-set(FETCHCONTENT_SOURCE_DIR_PACCX "${_GENEJAX_AUDIT_FETCHCONTENT_SOURCE_DIR_PACCX}")
 
 variable_watch(FETCHCONTENT_SOURCE_DIR_PARALLAX _genejax_force_audit_fetchcontent_path)
 variable_watch(FETCHCONTENT_SOURCE_DIR_REAX _genejax_force_audit_fetchcontent_path)
-variable_watch(FETCHCONTENT_SOURCE_DIR_PACCX _genejax_force_audit_fetchcontent_path)

@@ -5,7 +5,6 @@ set -euo pipefail
 AUDIT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${AUDIT_DIR}/.." && pwd)"
 
-PACCX_SRC="${PACCX_SRC:-${AUDIT_DIR}/paccx}"
 GENEX_SRC="${GENEX_SRC:-${AUDIT_DIR}/genex-public}"
 CONFIX_SRC="${CONFIX_SRC:-${GENEX_SRC}/confix}"
 
@@ -88,7 +87,7 @@ if [[ ! -f "${CONFIX_CMAKE_DIR}/AllConfiXMacros.cmake" ]]; then
     exit 1
 fi
 
-for source_dir in "${PACCX_SRC}" "${GENEX_SRC}"; do
+for source_dir in "${GENEX_SRC}"; do
     if [[ ! -d "${source_dir}" ]]; then
         echo "Missing source directory: ${source_dir}"
         exit 1
@@ -131,7 +130,6 @@ cmake_args=(
     -DAMGX_INCLUDE_DIR="${AMGX_INCLUDE_DIR}"
     -DAMGX_LIBRARY="${AMGX_LIBRARY}"
     -DCMAKE_PROJECT_TOP_LEVEL_INCLUDES="${AUDIT_DIR}/cmake/use_audit_repositories.cmake"
-    -DFETCHCONTENT_SOURCE_DIR_PACCX="${PACCX_SRC}"
     -UREAX_SET_FLAGS_FUNCTION
     -UPARALLAX_SET_FLAGS_FUNCTION
     -DENABLE_GPU=ON

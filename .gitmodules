@@ -2,7 +2,3 @@
 	path = audit/genex-public
 	url = git@gitlab.mpcdf.mpg.de:phoenix-public/genex.git
 	branch = release
-[submodule "audit/paccx"]
-	path = audit/paccx
-	url = git@gitlab.mpcdf.mpg.de:phoenix/paccx.git
-	branch = main
