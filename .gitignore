@@ -21,3 +21,6 @@ audit/build/
 audit/install/
 audit/output/
 .jax_compile_cache
+CMakeVars.txt
+REAXCMakeVars.txt
+toolchain.sh
