@@ -76,11 +76,11 @@ def test_initial_checkpoint_audit(request: pytest.FixtureRequest) -> None:
         spline_backend="parallax-numpy",
         rk4_substeps=1,
     )
-    solved_state = _solve_toroidal_fields(state, context)
+    solved_state, field_report = _solve_toroidal_fields_with_diagnostics(state, context)
     _emit_audit_summary(
         request,
         "initial checkpoint audit",
-        _initial_checkpoint_summary(ref, context, solved_state),
+        _initial_checkpoint_summary(ref, context, solved_state, field_report),
     )
 
     n_phi = int(context.run.mesh.n_points_phi)
@@ -91,6 +91,7 @@ def test_initial_checkpoint_audit(request: pytest.FixtureRequest) -> None:
     assert np.asarray(solved_state.fields.apar).shape == (n_phi, n_mesh)
     assert np.all(np.isfinite(solved_state.fields.phi))
     assert np.all(np.isfinite(solved_state.fields.apar))
+    assert field_report["max_relative_residual"] < 1.0e-9, _initial_failure_summary(field_report)
     for item in solved_state.species:
         values = np.asarray(item.distribution)
         assert values.shape == (n_phi, n_mesh, n_vp, n_mu), item.name
@@ -174,7 +175,12 @@ def _flatten_comparison_section(section: dict[str, Any]) -> list[tuple[str, dict
     return rows
 
 
-def _initial_checkpoint_summary(ref: Path, context: Any, state: SimulationState) -> list[str]:
+def _initial_checkpoint_summary(
+    ref: Path,
+    context: Any,
+    state: SimulationState,
+    field_report: dict[str, Any],
+) -> list[str]:
     n_phi = int(context.run.mesh.n_points_phi)
     n_mesh = int(context.equilibrium.mesh_plane.r.size)
     n_vp = int(context.run.mesh.n_points_vp)
@@ -182,9 +188,10 @@ def _initial_checkpoint_summary(ref: Path, context: Any, state: SimulationState)
     lines = [
         f"reference={ref}",
         f"loaded checkpoint and solved fields for shape=(phi={n_phi}, mesh={n_mesh}, vp={n_vp}, mu={n_mu})",
-        f"phi max_abs={_fmt(np.max(np.abs(state.fields.phi)))}",
-        f"apar max_abs={_fmt(np.max(np.abs(state.fields.apar)))}",
-        f"bpar max_abs={_fmt(np.max(np.abs(state.fields.bpar)))}",
+        f"field_solve_planes={field_report['planes']} max_relative_residual={_fmt(field_report['max_relative_residual'])}",
+        f"phi magnitude max_abs={_fmt(np.max(np.abs(state.fields.phi)))}",
+        f"apar magnitude max_abs={_fmt(np.max(np.abs(state.fields.apar)))}",
+        f"bpar magnitude max_abs={_fmt(np.max(np.abs(state.fields.bpar)))}",
     ]
     for item in state.species:
         values = np.asarray(item.distribution)
@@ -252,14 +259,12 @@ def _mesh_failure_summary(report: dict) -> str:
     return "mesh audit failed: " + ", ".join(failed[:20])
 
 
-def _initial_failure_summary(failures: dict[str, dict]) -> str:
-    parts = []
-    for name, stats in sorted(failures.items()):
-        parts.append(
-            f"{name}: linf={stats['linf_abs']:.3e}, "
-            f"l2_rel={stats['l2_rel']:.3e}, worst={stats['worst_index']}"
-        )
-    return "initial audit failed:\n" + "\n".join(parts[:20])
+def _initial_failure_summary(field_report: dict[str, Any]) -> str:
+    return (
+        "initial field solve residual too large: "
+        f"max_relative_residual={field_report['max_relative_residual']:.3e}, "
+        f"worst={field_report['worst_equation']}@phi={field_report['worst_phi_index']}"
+    )
 
 
 def _checkpoint_native_rk4_audit(
@@ -360,13 +365,36 @@ def _load_genex_checkpoint_state(
 
 
 def _solve_toroidal_fields(state: SimulationState, context) -> SimulationState:
+    solved, _ = _solve_toroidal_fields_with_diagnostics(state, context)
+    return solved
+
+
+def _solve_toroidal_fields_with_diagnostics(
+    state: SimulationState,
+    context,
+) -> tuple[SimulationState, dict[str, Any]]:
     planes = []
+    residuals: list[tuple[float, int, str]] = []
     for phi_index in range(int(context.run.mesh.n_points_phi)):
         plane_context = slice_context_phi(context, phi_index)
         plane_state = slice_state_phi(state, phi_index)
-        fields, _ = solve_fields_direct(plane_state, plane_context)
+        fields, diagnostics = solve_fields_direct(plane_state, plane_context)
         planes.append(replace(plane_state, fields=fields))
-    return stack_plane_states(planes, context)
+        for equation in ("quasineutrality", "ampere"):
+            residuals.append(
+                (
+                    float(diagnostics[equation]["relative_residual"]),
+                    phi_index,
+                    equation,
+                )
+            )
+    worst_residual, worst_phi_index, worst_equation = max(residuals)
+    return stack_plane_states(planes, context), {
+        "planes": int(context.run.mesh.n_points_phi),
+        "max_relative_residual": worst_residual,
+        "worst_phi_index": worst_phi_index,
+        "worst_equation": worst_equation,
+    }
 
 
 def _array_comparison(actual: np.ndarray, expected: np.ndarray, *, atol: float) -> dict:
