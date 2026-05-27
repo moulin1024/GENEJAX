@@ -4,6 +4,7 @@ import sys
 import os
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -32,7 +33,7 @@ CI_AUDIT_OUTPUT = ROOT / "audit/output/genex-public-audit-config"
 EXTERNAL_AUDIT_OUTPUT = Path(os.environ["GENEJAX_AUDIT_OUTPUT_DIR"]) if "GENEJAX_AUDIT_OUTPUT_DIR" in os.environ else None
 
 
-def test_mesh_audit() -> None:
+def test_mesh_audit(request: pytest.FixtureRequest) -> None:
     ref = _first_complete_ref(
         *([EXTERNAL_AUDIT_OUTPUT] if EXTERNAL_AUDIT_OUTPUT is not None else []),
         CI_AUDIT_OUTPUT,
@@ -56,11 +57,12 @@ def test_mesh_audit() -> None:
         derived_atol=1.0e-9,
         map_atol=1.0e-9,
     )
+    _emit_audit_summary(request, "mesh audit", _mesh_audit_summary(report, ref))
 
     assert report["passed"], _mesh_failure_summary(report)
 
 
-def test_initial_checkpoint_audit() -> None:
+def test_initial_checkpoint_audit(request: pytest.FixtureRequest) -> None:
     ref = _first_complete_ref(
         *([EXTERNAL_AUDIT_OUTPUT] if EXTERNAL_AUDIT_OUTPUT is not None else []),
         CI_AUDIT_OUTPUT,
@@ -75,6 +77,11 @@ def test_initial_checkpoint_audit() -> None:
         rk4_substeps=1,
     )
     solved_state = _solve_toroidal_fields(state, context)
+    _emit_audit_summary(
+        request,
+        "initial checkpoint audit",
+        _initial_checkpoint_summary(ref, context, solved_state),
+    )
 
     n_phi = int(context.run.mesh.n_points_phi)
     n_mesh = int(context.equilibrium.mesh_plane.r.size)
@@ -91,7 +98,7 @@ def test_initial_checkpoint_audit() -> None:
         assert np.count_nonzero(values) > 0, item.name
 
 
-def test_rk4_checkpoint_audit() -> None:
+def test_rk4_checkpoint_audit(request: pytest.FixtureRequest) -> None:
     ref = _first_complete_ref(
         *([EXTERNAL_AUDIT_OUTPUT] if EXTERNAL_AUDIT_OUTPUT is not None else []),
         CI_AUDIT_OUTPUT,
@@ -115,8 +122,99 @@ def test_rk4_checkpoint_audit() -> None:
         rk4_substeps=1,
         atol=1.0e-9,
     )
+    _emit_audit_summary(request, "RK4 checkpoint audit", _checkpoint_audit_summary(report))
 
     assert report["passed"], _checkpoint_failure_summary(report)
+
+
+def _emit_audit_summary(request: pytest.FixtureRequest, title: str, lines: list[str]) -> None:
+    request.config._genejax_audit_summaries.append((title, lines))
+
+
+def _mesh_audit_summary(report: dict[str, Any], ref: Path) -> list[str]:
+    lines = [
+        f"reference={ref}",
+        f"passed={report['passed']}",
+    ]
+    for section in (
+        "field_comparisons",
+        "derived_comparisons",
+        "trace_comparisons",
+        "map_comparisons",
+        "parcon_comparisons",
+    ):
+        rows = _flatten_comparison_section(report.get(section, {}))
+        if not rows:
+            continue
+        failed = [name for name, stats in rows if not bool(stats.get("allclose", False))]
+        worst_name, worst_stats = max(rows, key=lambda item: float(item[1].get("max_abs", 0.0)))
+        lines.append(
+            f"{section}: {len(rows)} comparisons, failed={len(failed)}, "
+            f"worst={worst_name} max_abs={_fmt(worst_stats.get('max_abs'))} "
+            f"max_rel={_fmt(worst_stats.get('max_rel'))} "
+            f"mismatch_count={worst_stats.get('mismatch_count', 0)}"
+        )
+    return lines
+
+
+def _flatten_comparison_section(section: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+    rows: list[tuple[str, dict[str, Any]]] = []
+    for name, stats in section.items():
+        if "all_points" in stats:
+            rows.append((f"{name}/all_points", stats["all_points"]))
+            rows.append((f"{name}/fortran_nonzero", stats["fortran_nonzero"]))
+            if "maps_on_mesh" in stats:
+                rows.append((f"{name}/maps_on_mesh", stats["maps_on_mesh"]))
+        elif "val" in stats:
+            val_stats = dict(stats["val"])
+            val_stats["allclose"] = stats.get("allclose", False)
+            rows.append((f"{name}/val", val_stats))
+        else:
+            rows.append((name, stats))
+    return rows
+
+
+def _initial_checkpoint_summary(ref: Path, context: Any, state: SimulationState) -> list[str]:
+    n_phi = int(context.run.mesh.n_points_phi)
+    n_mesh = int(context.equilibrium.mesh_plane.r.size)
+    n_vp = int(context.run.mesh.n_points_vp)
+    n_mu = int(context.run.mesh.n_points_mu)
+    lines = [
+        f"reference={ref}",
+        f"loaded checkpoint and solved fields for shape=(phi={n_phi}, mesh={n_mesh}, vp={n_vp}, mu={n_mu})",
+        f"phi max_abs={_fmt(np.max(np.abs(state.fields.phi)))}",
+        f"apar max_abs={_fmt(np.max(np.abs(state.fields.apar)))}",
+        f"bpar max_abs={_fmt(np.max(np.abs(state.fields.bpar)))}",
+    ]
+    for item in state.species:
+        values = np.asarray(item.distribution)
+        lines.append(
+            f"{item.name}: shape={values.shape}, max_abs={_fmt(np.max(np.abs(values)))}, "
+            f"nonzero={np.count_nonzero(values)}"
+        )
+    return lines
+
+
+def _checkpoint_audit_summary(report: dict[str, Any]) -> list[str]:
+    lines = [
+        f"checkpoint={report['checkpoint_path']}",
+        f"next_checkpoint={report['next_checkpoint_path']}",
+        f"passed={report['passed']}",
+        f"diagnostics={', '.join(report['diagnostics_keys'])}",
+    ]
+    for name, stats in sorted(report["comparisons"].items()):
+        lines.append(
+            f"{name}: shape={tuple(stats.get('shape', ()))}, "
+            f"allclose={stats.get('allclose')}, max_abs={_fmt(stats.get('max_abs'))}, "
+            f"max_rel={_fmt(stats.get('max_rel'))}, atol={_fmt(stats.get('atol'))}"
+        )
+    return lines
+
+
+def _fmt(value: Any) -> str:
+    if value is None:
+        return "n/a"
+    return f"{float(value):.3e}"
 
 
 def _require_files(*paths: Path) -> None:
