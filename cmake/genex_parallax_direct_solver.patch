@@ -1,0 +1,89 @@
+diff --git a/src/mesh/mesh_5d_s.f90 b/src/mesh/mesh_5d_s.f90
+--- a/src/mesh/mesh_5d_s.f90
++++ b/src/mesh/mesh_5d_s.f90
+@@ -38,6 +38,8 @@ submodule(mesh_5d_m) mesh_5d_s
+     use descriptors_m, only: DISTRICT_PRIVFLUX, DISTRICT_SOL, DISTRICT_WALL, &
+                              DISTRICT_DOME, DISTRICT_OUT, &
+                              BND_TYPE_DIRICHLET_ZERO
++    ! GENEJAX audit: force the CPU PARALLAX path through the direct solver.
++    use helmholtz_solver_m, only: helmholtz_solver_direct_t
+     use helmholtz_solver_m, only: helmholtz_solver_mgmres_cpu_t
+     use helmholtz_solver_factory_m, only: helmholtz_solver_factory, &
+                                           parameters_helmholtz_solver_factory
+@@ -954,6 +956,17 @@ submodule(mesh_5d_m) mesh_5d_s
+             end if
+ 
+             select type(solvers)
++                type is(helmholtz_solver_direct_t)
++                    call helmholtz_solver_factory(this%multigrid_3d(k), &
++                            bnd_type_core=BND_TYPE_DIRICHLET_ZERO, &
++                            bnd_type_wall=BND_TYPE_DIRICHLET_ZERO, &
++                            bnd_type_dome=BND_TYPE_DIRICHLET_ZERO, &
++                            bnd_type_out =BND_TYPE_DIRICHLET_ZERO, &
++                            co=co(1:np, k), &
++                            lambda=lambda(1:np_inner, k), &
++                            xi=xi(1:np_inner, k), &
++                            par=helm_params, &
++                            hsolver=solvers(k))
+                 type is(helmholtz_solver_mgmres_cpu_t)
+                     call helmholtz_solver_factory(this%multigrid_3d(k), &
+                             bnd_type_core=BND_TYPE_DIRICHLET_ZERO, &
+diff --git a/src/operators/field_solve_operators/op_solve_amps_law_s.f90 b/src/operators/field_solve_operators/op_solve_amps_law_s.f90
+--- a/src/operators/field_solve_operators/op_solve_amps_law_s.f90
++++ b/src/operators/field_solve_operators/op_solve_amps_law_s.f90
+@@ -9,6 +9,8 @@ submodule(op_solve_amps_law_m) op_solve_amps_law_s
+     use params_gpu_offload_m, only: get_use_parallax_gpu_offload, &
+                                     get_use_parallax_gpu_data_explicit
+     ! From PARALLAX
++    ! GENEJAX audit: force the CPU PARALLAX path through the direct solver.
++    use helmholtz_solver_m, only: helmholtz_solver_direct_t
+     use helmholtz_solver_m, only: helmholtz_solver_mgmres_cpu_t
+ #ifdef ENABLE_PARALLAX_GPU
+     use helmholtz_solver_m, only: helmholtz_solver_mgmres_cxx_t
+@@ -95,6 +97,6 @@ submodule(op_solve_amps_law_m) op_solve_amps_law_s
+ #endif
+         else
+-            allocate(helmholtz_solver_mgmres_cpu_t :: &
++            allocate(helmholtz_solver_direct_t :: &
+                      this%solvers(lb_stripped(2):ub_stripped(2)))
+         endif
+ 
+diff --git a/src/operators/field_solve_operators/op_solve_ohms_law_s.f90 b/src/operators/field_solve_operators/op_solve_ohms_law_s.f90
+--- a/src/operators/field_solve_operators/op_solve_ohms_law_s.f90
++++ b/src/operators/field_solve_operators/op_solve_ohms_law_s.f90
+@@ -9,6 +9,8 @@ submodule(op_solve_ohms_law_m) op_solve_ohms_law_s
+     use params_gpu_offload_m, only: get_use_parallax_gpu_offload, &
+                                     get_use_parallax_gpu_data_explicit
+     ! From PARALLAX
++    ! GENEJAX audit: force the CPU PARALLAX path through the direct solver.
++    use helmholtz_solver_m, only: helmholtz_solver_direct_t
+     use helmholtz_solver_m, only: helmholtz_solver_mgmres_cpu_t
+ #ifdef ENABLE_PARALLAX_GPU
+     use helmholtz_solver_m, only: helmholtz_solver_mgmres_cxx_t
+@@ -97,6 +99,6 @@ submodule(op_solve_ohms_law_m) op_solve_ohms_law_s
+ #endif
+         else
+-            allocate(helmholtz_solver_mgmres_cpu_t :: &
++            allocate(helmholtz_solver_direct_t :: &
+                      this%solvers(lb_stripped(2):ub_stripped(2)))
+         endif
+ 
+diff --git a/src/operators/field_solve_operators/op_solve_qn_eq_s.f90 b/src/operators/field_solve_operators/op_solve_qn_eq_s.f90
+--- a/src/operators/field_solve_operators/op_solve_qn_eq_s.f90
++++ b/src/operators/field_solve_operators/op_solve_qn_eq_s.f90
+@@ -12,6 +12,8 @@ submodule(op_solve_qn_eq_m) op_solve_qn_eq_s
+                                     get_use_parallax_gpu_data_explicit
+     use op_copy_m, only: op_copy_cpu_t
+     ! From PARALLAX
++    ! GENEJAX audit: force the CPU PARALLAX path through the direct solver.
++    use helmholtz_solver_m, only: helmholtz_solver_direct_t
+     use helmholtz_solver_m, only: helmholtz_solver_mgmres_cpu_t
+ #ifdef ENABLE_PARALLAX_GPU
+     use helmholtz_solver_m, only: helmholtz_solver_mgmres_cxx_t
+@@ -100,6 +102,6 @@ submodule(op_solve_qn_eq_m) op_solve_qn_eq_s
+ #endif
+         else
+-            allocate(helmholtz_solver_mgmres_cpu_t :: &
++            allocate(helmholtz_solver_direct_t :: &
+                      this%solvers(lb_stripped(2):ub_stripped(2)))
+         endif

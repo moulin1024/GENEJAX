@@ -13,6 +13,7 @@ set(_GENEJAX_AUDIT_PARALLAX_SOURCE_DIR "${_GENEJAX_AUDIT_DIR}/genex-public/paral
 set(_GENEJAX_AUDIT_PARALLAX_PATCH "${_GENEJAX_REPO_ROOT}/cmake/parallax_rk4_trace.patch" CACHE INTERNAL "")
 set(_GENEJAX_AUDIT_PARALLAX_OVERLAY_DIR "${CMAKE_BINARY_DIR}/_genejax_audit_overlays/parallax-rk4" CACHE INTERNAL "")
 set(_GENEJAX_AUDIT_PACCX_TAG "10.2.6" CACHE STRING "PAccX tag used by the audit PARALLAX overlay")
+set(_GENEJAX_AUDIT_GENEX_DIRECT_SOLVER_PATCH "${_GENEJAX_REPO_ROOT}/cmake/genex_parallax_direct_solver.patch" CACHE INTERNAL "")
 set(_GENEJAX_AUDIT_FETCHCONTENT_SOURCE_DIR_REAX "${_GENEJAX_AUDIT_DIR}/genex-public/reax" CACHE INTERNAL "")
 
 function(_genejax_prepare_parallax_rk4_overlay)
@@ -60,6 +61,35 @@ function(_genejax_prepare_parallax_rk4_overlay)
   file(WRITE "${_stamp}" "${_GENEJAX_AUDIT_PARALLAX_PATCH}\nPAccX ${_GENEJAX_AUDIT_PACCX_TAG}\n")
 endfunction()
 
+function(_genejax_patch_genex_direct_solver)
+  set(_marker "GENEJAX audit: force the CPU PARALLAX path through the direct solver")
+  set(_source_file "${_GENEJAX_AUDIT_DIR}/genex-public/src/mesh/mesh_5d_s.f90")
+  file(READ "${_source_file}" _genex_mesh_source)
+  string(FIND "${_genex_mesh_source}" "${_marker}" _marker_index)
+  if(NOT _marker_index EQUAL -1)
+    return()
+  endif()
+
+  if(NOT EXISTS "${_GENEJAX_AUDIT_GENEX_DIRECT_SOLVER_PATCH}")
+    message(FATAL_ERROR "Missing GENEX direct solver patch: ${_GENEJAX_AUDIT_GENEX_DIRECT_SOLVER_PATCH}")
+  endif()
+
+  execute_process(
+    COMMAND patch --no-backup-if-mismatch -p1 -i "${_GENEJAX_AUDIT_GENEX_DIRECT_SOLVER_PATCH}"
+    WORKING_DIRECTORY "${_GENEJAX_AUDIT_DIR}/genex-public"
+    RESULT_VARIABLE _apply_result
+    OUTPUT_VARIABLE _apply_output
+    ERROR_VARIABLE _apply_error
+  )
+  if(NOT _apply_result EQUAL 0)
+    message(FATAL_ERROR
+      "Failed to apply ${_GENEJAX_AUDIT_GENEX_DIRECT_SOLVER_PATCH}\n"
+      "${_apply_output}\n${_apply_error}"
+    )
+  endif()
+endfunction()
+
+_genejax_patch_genex_direct_solver()
 _genejax_prepare_parallax_rk4_overlay()
 
 set(_GENEJAX_AUDIT_FETCHCONTENT_SOURCE_DIR_PARALLAX "${_GENEJAX_AUDIT_PARALLAX_OVERLAY_DIR}" CACHE INTERNAL "")
