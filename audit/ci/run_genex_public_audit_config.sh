@@ -95,6 +95,10 @@ cp "${config_dir}/TCV-X21.nc" "${output_dir}/TCV-X21.nc"
 # checkpoint during the short audit run.
 perl -0pi -e 's/steps_checkpoint\s*=\s*\d+/steps_checkpoint        = 1/' \
   "${output_dir}/params_in.txt"
+perl -0pi -e 's/use_parallax_gpu_offload\s*=\s*\.\w+\./use_parallax_gpu_offload       = .false./' \
+  "${output_dir}/params_in.txt"
+perl -0pi -e 's/use_parallax_gpu_data_explicit\s*=\s*\.\w+\./use_parallax_gpu_data_explicit = .false./' \
+  "${output_dir}/params_in.txt"
 
 if command -v python >/dev/null 2>&1; then
   python - <<'PY' "${output_dir}/params_in.txt"
@@ -106,6 +110,8 @@ path = pathlib.Path(sys.argv[1])
 text = path.read_text()
 if not re.search(r'time_stepping_scheme\s*=\s*"rk4"', text):
     raise SystemExit(f"{path} does not configure GENEX time_stepping_scheme = \"rk4\"")
+if not re.search(r'use_parallax_gpu_offload\s*=\s*\.false\.', text):
+    raise SystemExit(f"{path} does not disable PARALLAX GPU offload for the CPU audit")
 PY
 fi
 

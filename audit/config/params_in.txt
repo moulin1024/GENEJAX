@@ -16,7 +16,7 @@
 &params_gpu_offload
     use_gpu_offload                = .false.
     gpu_offload_backend            = 0
-    use_parallax_gpu_offload       = .true.
+    use_parallax_gpu_offload       = .false.
     parallax_gpu_offload_backend   = 0
     use_parallax_gpu_data_explicit = .false.
 /
