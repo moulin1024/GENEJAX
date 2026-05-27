@@ -22,9 +22,10 @@ build-genex-public-cpu-intel:
     - mpcdf-shared
   variables:
     GENEJAX_CI_TOOLCHAIN: "mpcdf_image-cpu-intel"
-    GENEJAX_CI_BUILD_TYPE: "RelWithDebInfo"
+    GENEJAX_CI_BUILD_TYPE: "Release"
     GENEJAX_CI_BUILD_DIR: "audit/build/genex-public-mpcdf_image-cpu-intel"
     GENEJAX_CI_JOBS: "4"
+    GENEJAX_CI_PORTABLE_CPU_CHIP: "Genoa"
   script:
     - bash audit/ci/build_genex_public_mpcdf_image_cpu_intel.sh
   artifacts:

@@ -6,9 +6,10 @@ audit_dir="$(cd "${script_dir}/.." && pwd)"
 repo_root="$(cd "${audit_dir}/.." && pwd)"
 
 toolchain="${GENEJAX_CI_TOOLCHAIN:-mpcdf_image-cpu-intel}"
-build_type="${GENEJAX_CI_BUILD_TYPE:-RelWithDebInfo}"
+build_type="${GENEJAX_CI_BUILD_TYPE:-Release}"
 build_dir="${GENEJAX_CI_BUILD_DIR:-audit/build/genex-public-mpcdf_image-cpu-intel}"
 jobs="${GENEJAX_CI_JOBS:-${CONFIX_PARALLEL_BUILD_PROCESSES:-4}}"
+portable_cpu_chip="${GENEJAX_CI_PORTABLE_CPU_CHIP:-Genoa}"
 
 if [[ "${build_dir}" != /* ]]; then
   build_dir="${repo_root}/${build_dir}"
@@ -96,6 +97,7 @@ cmake_args=(
   -DCMAKE_Fortran_COMPILER="${fc}"
   -DCMAKE_PROJECT_TOP_LEVEL_INCLUDES="${audit_dir}/cmake/use_audit_repositories.cmake"
   -DConfiX_DIR="${audit_dir}/confix/cmake"
+  -DCHIP="${portable_cpu_chip}"
   -DENABLE_GPU=OFF
   -DENABLE_PARALLAX_GPU=ON
   -DPARALLAX_OFFLOAD_BACKEND=multicore
@@ -136,6 +138,7 @@ echo "  build dir: ${build_dir}"
 echo "  C compiler: ${cc}"
 echo "  CXX compiler: ${cxx}"
 echo "  Fortran compiler: ${fc}"
+echo "  portable CPU chip: ${portable_cpu_chip}"
 
 cmake "${cmake_args[@]}"
 cmake --build "${build_dir}" --parallel "${jobs}"
