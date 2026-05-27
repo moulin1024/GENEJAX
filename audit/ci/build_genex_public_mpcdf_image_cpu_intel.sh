@@ -22,6 +22,7 @@ fi
 if [[ "${output_dir}" != /* ]]; then
   output_dir="${repo_root}/${output_dir}"
 fi
+genex_src="${GENEJAX_CI_GENEX_SRC:-${build_dir}/_genejax_audit_overlays/genex-public}"
 
 require_cmd() {
   if ! command -v "$1" >/dev/null 2>&1; then
@@ -70,6 +71,19 @@ for required_dir in \
   fi
 done
 
+require_cmd cmake
+if [[ "${genex_src}" == "${build_dir}/_genejax_audit_overlays/genex-public" ]]; then
+  cmake \
+    -DGENEJAX_AUDIT_DIR="${audit_dir}" \
+    -DGENEJAX_REPO_ROOT="${repo_root}" \
+    -DGENEJAX_BUILD_DIR="${build_dir}" \
+    -P "${audit_dir}/cmake/prepare_genex_overlay.cmake"
+fi
+if [[ ! -d "${genex_src}" ]]; then
+  echo "GENEX source directory not found: ${genex_src}" >&2
+  exit 1
+fi
+
 if [[ "${GENEJAX_CI_SKIP_MODULE_LOAD:-0}" != "1" ]]; then
   ensure_module_command || {
     echo "The environment module command is not available." >&2
@@ -79,7 +93,6 @@ if [[ "${GENEJAX_CI_SKIP_MODULE_LOAD:-0}" != "1" ]]; then
   source "${audit_dir}/confix/load_modules.sh" "${toolchain}"
 fi
 
-require_cmd cmake
 require_cmd git
 require_cmd sha256sum
 
@@ -93,7 +106,7 @@ if [[ -z "${cc}" || -z "${cxx}" || -z "${fc}" ]]; then
 fi
 
 cmake_args=(
-  -S "${audit_dir}/genex-public"
+  -S "${genex_src}"
   -B "${build_dir}"
   -G "${GENEJAX_CI_CMAKE_GENERATOR:-Unix Makefiles}"
   -DCMAKE_BUILD_TYPE="${build_type}"
@@ -157,7 +170,10 @@ reference_output_signature="$(
     printf 'build-script=%s\n' "$(file_digest "${BASH_SOURCE[0]}")"
     printf 'run-script=%s\n' "$(file_digest "${audit_dir}/ci/run_genex_public_audit_config.sh")"
     printf 'audit-cmake-hook=%s\n' "$(file_digest "${audit_dir}/cmake/use_audit_repositories.cmake")"
+    printf 'genex-overlay-script=%s\n' "$(file_digest "${audit_dir}/cmake/prepare_genex_overlay.cmake")"
     printf 'genex-direct-solver-patch=%s\n' "$(file_digest "${repo_root}/cmake/genex_parallax_direct_solver.patch")"
+    printf 'genex-mms-rk4-trace-patch=%s\n' "$(file_digest "${repo_root}/cmake/genex_mms_rk4_trace_env.patch")"
+    printf 'genex-reax-flags-include-patch=%s\n' "$(file_digest "${repo_root}/cmake/genex_reax_flags_include.patch")"
     printf 'parallax-rk4-patch=%s\n' "$(file_digest "${repo_root}/cmake/parallax_rk4_trace.patch")"
     printf 'params_in=%s\n' "$(optional_file_digest "${config_dir}/params_in.txt")"
     printf 'params_ions=%s\n' "$(optional_file_digest "${config_dir}/params_ions.txt")"
@@ -274,7 +290,10 @@ build_signature="$(
     printf 'paccx=%s\n' "disabled"
     printf 'build-script=%s\n' "$(file_digest "${BASH_SOURCE[0]}")"
     printf 'audit-cmake-hook=%s\n' "$(file_digest "${audit_dir}/cmake/use_audit_repositories.cmake")"
+    printf 'genex-overlay-script=%s\n' "$(file_digest "${audit_dir}/cmake/prepare_genex_overlay.cmake")"
     printf 'genex-direct-solver-patch=%s\n' "$(file_digest "${repo_root}/cmake/genex_parallax_direct_solver.patch")"
+    printf 'genex-mms-rk4-trace-patch=%s\n' "$(file_digest "${repo_root}/cmake/genex_mms_rk4_trace_env.patch")"
+    printf 'genex-reax-flags-include-patch=%s\n' "$(file_digest "${repo_root}/cmake/genex_reax_flags_include.patch")"
     printf 'parallax-rk4-patch=%s\n' "$(file_digest "${repo_root}/cmake/parallax_rk4_trace.patch")"
     printf 'cmake-args:\n'
     printf '%s\n' "${cmake_args[@]}"

@@ -5,7 +5,7 @@ set -euo pipefail
 AUDIT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${AUDIT_DIR}/.." && pwd)"
 
-GENEX_SRC="${GENEX_SRC:-${AUDIT_DIR}/genex-public}"
+GENEX_SRC="${GENEX_SRC:-}"
 CONFIX_SRC="${CONFIX_SRC:-${AUDIT_DIR}/confix}"
 
 BUILD_ROOT="${BUILD_ROOT:-${AUDIT_DIR}/build}"
@@ -87,12 +87,18 @@ if [[ ! -f "${CONFIX_CMAKE_DIR}/AllConfiXMacros.cmake" ]]; then
     exit 1
 fi
 
-for source_dir in "${GENEX_SRC}"; do
-    if [[ ! -d "${source_dir}" ]]; then
-        echo "Missing source directory: ${source_dir}"
-        exit 1
-    fi
-done
+if [[ -z "${GENEX_SRC}" ]]; then
+    GENEX_SRC="${BUILD_DIR}/_genejax_audit_overlays/genex-public"
+    cmake \
+        -DGENEJAX_AUDIT_DIR="${AUDIT_DIR}" \
+        -DGENEJAX_REPO_ROOT="${ROOT_DIR}" \
+        -DGENEJAX_BUILD_DIR="${BUILD_DIR}" \
+        -P "${AUDIT_DIR}/cmake/prepare_genex_overlay.cmake"
+fi
+if [[ ! -d "${GENEX_SRC}" ]]; then
+    echo "Missing source directory: ${GENEX_SRC}"
+    exit 1
+fi
 
 export CONFIX_TOOLCHAIN_PATH="${CONFIX_TOOLCHAIN_PATH:-${CONFIX_CMAKE_DIR}/toolchains/mpcdf_raven}"
 export PIP_NO_BUILD_ISOLATION="${PIP_NO_BUILD_ISOLATION:-1}"

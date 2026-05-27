@@ -30,7 +30,7 @@ EOF
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 audit_dir="$(cd "${script_dir}" && pwd)"
 repo_root="$(cd "${audit_dir}/.." && pwd)"
-genex_src="${audit_dir}/genex-public"
+genex_src="${GENEX_SRC:-}"
 
 build_dir="${audit_dir}/build/genex-public-macos-superlu"
 install_dir="${audit_dir}/install/genex-public-macos-superlu"
@@ -93,11 +93,6 @@ require_cmd cmake
 require_cmd git
 require_cmd make
 
-if [[ ! -d "${genex_src}" ]]; then
-  echo "GENEX source directory not found: ${genex_src}" >&2
-  exit 1
-fi
-
 if ! command -v mpif90 >/dev/null 2>&1; then
   echo "mpif90 was not found. Install/load MPI with Fortran support first." >&2
   echo "For Homebrew this is typically: brew install open-mpi gcc" >&2
@@ -126,6 +121,19 @@ if [[ "${clean}" -eq 1 ]]; then
 fi
 
 mkdir -p "${build_dir}" "${install_dir}"
+
+if [[ -z "${genex_src}" ]]; then
+  genex_src="${build_dir}/_genejax_audit_overlays/genex-public"
+  cmake \
+    -DGENEJAX_AUDIT_DIR="${audit_dir}" \
+    -DGENEJAX_REPO_ROOT="${repo_root}" \
+    -DGENEJAX_BUILD_DIR="${build_dir}" \
+    -P "${audit_dir}/cmake/prepare_genex_overlay.cmake"
+fi
+if [[ ! -d "${genex_src}" ]]; then
+  echo "GENEX source directory not found: ${genex_src}" >&2
+  exit 1
+fi
 
 cmake_args=(
   -S "${genex_src}"
