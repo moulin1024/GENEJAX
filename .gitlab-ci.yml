@@ -20,6 +20,11 @@ build-genex-public-cpu-intel:
   image: gitlab-registry.mpcdf.mpg.de/mpcdf/ci-module-image/intel-impi:latest
   tags:
     - mpcdf-shared
+  cache:
+    key: "genex-public-cpu-intel-${CI_COMMIT_REF_SLUG}"
+    paths:
+      - audit/build/genex-public-mpcdf_image-cpu-intel/
+    policy: pull-push
   variables:
     GENEJAX_CI_TOOLCHAIN: "mpcdf_image-cpu-intel"
     GENEJAX_CI_BUILD_TYPE: "Release"
@@ -60,6 +65,11 @@ test-genejax-audit-cpu:
     GENEJAX_CI_AUDIT_OUTPUT_DIR: "audit/output/genex-public-audit-config"
     GENEJAX_CI_PYTHON_VENV: "audit/build/genejax-audit-python-venv"
     GENEJAX_CI_PIP_PACKAGES: "jax"
+  cache:
+    key: "genejax-audit-python-${CI_COMMIT_REF_SLUG}"
+    paths:
+      - audit/build/genejax-audit-python-venv/
+    policy: pull-push
   script:
     - bash audit/ci/run_audit_tests.sh
   rules:

@@ -46,6 +46,22 @@ require_file() {
   fi
 }
 
+signature_file="${build_dir}/.genejax_reference_output_signature_expected"
+reused_file="${build_dir}/.genejax_reference_output_reused"
+if [[ -f "${reused_file}" ]] &&
+   [[ -f "${signature_file}" ]] &&
+   [[ -f "${output_dir}/.genejax_reference_output_signature" ]] &&
+   [[ "$(cat "${reused_file}")" == "$(cat "${signature_file}")" ]] &&
+   [[ "$(cat "${output_dir}/.genejax_reference_output_signature")" == "$(cat "${signature_file}")" ]] &&
+   [[ -f "${output_dir}/mesh.nc" ]] &&
+   find "${output_dir}" -path '*/part_*/*' -name 'checkpoint_*.nc' -type f | grep -q .; then
+  echo "Reusing restored GENEX reference output"
+  echo "  output dir: ${output_dir}"
+  echo "  signature: $(cat "${signature_file}")"
+  find "${output_dir}" -maxdepth 3 -type f | sort
+  exit 0
+fi
+
 cd "${repo_root}"
 
 if [[ "${GENEJAX_CI_SKIP_MODULE_LOAD:-0}" != "1" ]]; then
@@ -128,3 +144,6 @@ if ! find "${output_dir}" -path '*/part_*/*' -name 'checkpoint_*.nc' -type f | g
 fi
 
 find "${output_dir}" -maxdepth 3 -type f | sort
+if [[ -f "${signature_file}" ]]; then
+  cp "${signature_file}" "${output_dir}/.genejax_reference_output_signature"
+fi
