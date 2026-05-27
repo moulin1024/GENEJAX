@@ -96,6 +96,22 @@ class TimeLoopConfig:
     steps_checkpoint: int
     time_stepping_scheme: str
     start_from_checkpoint: bool
+    run_mms: bool
+
+
+@dataclass(frozen=True)
+class MMSConfig:
+    omega: float
+    npol: int
+    ntor: int
+    nrad: int
+    q: float
+    minor_r: float
+    shear: float
+    ell_ax1: float
+    ell_ax2: float
+    rho_min: float
+    rho_max: float
 
 
 @dataclass(frozen=True)
@@ -153,6 +169,7 @@ class RunConfig:
     normalization: NormalizationConfig
     mesh: MeshConfig
     numerical_equilibrium: NumericalEquilibriumConfig
+    mms: MMSConfig
     species: tuple[SpeciesConfig, ...]
     time_loop: TimeLoopConfig
     gyrokinetic_system: GyrokineticSystemConfig

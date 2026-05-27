@@ -1,0 +1,52 @@
+diff --git a/cmake/python/genex_prebuilder/create_slurm_script.py b/cmake/python/genex_prebuilder/create_slurm_script.py
+index 9d617d5..cfe1d41 100644
+--- a/cmake/python/genex_prebuilder/create_slurm_script.py
++++ b/cmake/python/genex_prebuilder/create_slurm_script.py
+@@ -88,6 +88,8 @@ def create_slurm_script(build_dir, job_config, job_info, runtime_modes, mode):
+     if "environment_commands" in job_config[mode]:
+         for line in job_config[mode]["environment_commands"]:
+             script.append(line)
++    script.append('export PARALLAX_TRACE_INTEGRATOR="${PARALLAX_TRACE_INTEGRATOR:-rk4}"')
++    script.append('export PARALLAX_TRACE_RK4_SUBSTEPS="${PARALLAX_TRACE_RK4_SUBSTEPS:-1}"')
+     script.append('')
+ 
+     for line in job_config["general"]["execution_commands"]:
+diff --git a/cmake/python/genex_prebuilder/create_slurm_script_broad.py b/cmake/python/genex_prebuilder/create_slurm_script_broad.py
+index ea6a25a..ffac0ee 100644
+--- a/cmake/python/genex_prebuilder/create_slurm_script_broad.py
++++ b/cmake/python/genex_prebuilder/create_slurm_script_broad.py
+@@ -99,6 +99,8 @@ def create_slurm_script_broad(build_dir, job_config, broad_job_info, \
+             if "environment_commands" in job_config[mode]:
+                 for line in job_config[mode]["environment_commands"]:
+                     script.append(line)
++    script.append('export PARALLAX_TRACE_INTEGRATOR="${PARALLAX_TRACE_INTEGRATOR:-rk4}"')
++    script.append('export PARALLAX_TRACE_RK4_SUBSTEPS="${PARALLAX_TRACE_RK4_SUBSTEPS:-1}"')
+     script.append('')
+ 
+     for geom in geometries:
+diff --git a/cmake/python/genex_prebuilder/create_slurm_script_deep.py b/cmake/python/genex_prebuilder/create_slurm_script_deep.py
+index 1d09ffa..1e22be8 100644
+--- a/cmake/python/genex_prebuilder/create_slurm_script_deep.py
++++ b/cmake/python/genex_prebuilder/create_slurm_script_deep.py
+@@ -91,6 +91,8 @@ def create_slurm_script_deep(build_dir, job_config, deep_job_info, \
+         if "environment_commands" in job_config[mode]:
+             for line in job_config[mode]["environment_commands"]:
+                 script.append(line)
++    script.append('export PARALLAX_TRACE_INTEGRATOR="${PARALLAX_TRACE_INTEGRATOR:-rk4}"')
++    script.append('export PARALLAX_TRACE_RK4_SUBSTEPS="${PARALLAX_TRACE_RK4_SUBSTEPS:-1}"')
+     script.append('')
+ 
+     for res in resolutions:
+diff --git a/cmake/python/genex_prebuilder/create_slurm_script_gpu.py b/cmake/python/genex_prebuilder/create_slurm_script_gpu.py
+index 80a5b64..091f66a 100644
+--- a/cmake/python/genex_prebuilder/create_slurm_script_gpu.py
++++ b/cmake/python/genex_prebuilder/create_slurm_script_gpu.py
+@@ -85,6 +85,8 @@ def create_slurm_script_gpu(build_dir, job_config, gpu_job_info, runtime_modes,
+         if "environment_commands" in job_config[mode]:
+             for line in job_config[mode]["environment_commands"]:
+                 script.append(line)
++    script.append('export PARALLAX_TRACE_INTEGRATOR="${PARALLAX_TRACE_INTEGRATOR:-rk4}"')
++    script.append('export PARALLAX_TRACE_RK4_SUBSTEPS="${PARALLAX_TRACE_RK4_SUBSTEPS:-1}"')
+     script.append('')
+ 
+     for mode in gpu_modes:

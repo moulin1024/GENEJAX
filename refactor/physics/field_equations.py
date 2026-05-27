@@ -19,6 +19,8 @@ class FieldEquationRequest(NamedTuple):
     xi: Any
     lambda_: Any
     source: Any
+    boundary_rhs: Any = None
+    ghost_rhs: Any = None
 
 
 class MaxwellFieldEquationRequests(NamedTuple):

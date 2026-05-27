@@ -66,6 +66,7 @@ class JaxRuntimeConfig(NamedTuple):
     noise_seed: int
     use_canonical_maxw: bool
     equilibrium_type: int
+    run_mms: bool
 
 
 class JaxMomentProducts(NamedTuple):
@@ -98,6 +99,7 @@ class JaxStaticContext(NamedTuple):
     initialization_arrays: dict[str, Any]
     ohms_arrays: dict[str, Any]
     ohms_kernel: Any
+    mms_arrays: dict[str, Any]
     config: JaxRuntimeConfig
 
 

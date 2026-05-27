@@ -65,6 +65,8 @@ def assemble_csr_field_system(
         field_equation.lambda_,
         field_equation.source,
         static,
+        boundary_rhs=field_equation.boundary_rhs,
+        ghost_rhs=field_equation.ghost_rhs,
     )
     return CsrFieldSystem(data=data, rhs=rhs)
 
@@ -85,6 +87,8 @@ def assemble_matrix_free_field_system(
             field_equation.lambda_,
             field_equation.source,
             static,
+            boundary_rhs=field_equation.boundary_rhs,
+            ghost_rhs=field_equation.ghost_rhs,
         )
         return MatrixFreeFieldSystem(coeffs=coeffs, rhs=rhs, diag=diag, level_operators=levels)
     coeffs, rhs, diag = assemble_field_operator(
@@ -93,6 +97,8 @@ def assemble_matrix_free_field_system(
         field_equation.lambda_,
         field_equation.source,
         static,
+        boundary_rhs=field_equation.boundary_rhs,
+        ghost_rhs=field_equation.ghost_rhs,
     )
     return MatrixFreeFieldSystem(coeffs=coeffs, rhs=rhs, diag=diag, level_operators=None)
 

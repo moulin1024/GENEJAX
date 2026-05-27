@@ -9,6 +9,7 @@ prebuilder machinery.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import re
 from pathlib import Path
 from typing import Any
 
@@ -40,6 +41,9 @@ GRID_N_PROCS_CPU = {
     "dommaschk": (2, 8, 64, 256),
 }
 GRID_N_LEVELS = (1, 2, 3, 4)
+GENEX_MMS_SOURCE_ROOT = Path("audit/genex-public/src/mms")
+
+_FORTRAN_FLOAT_RE = re.compile(r"(?P<number>(?:\d+\.\d*|\.\d+|\d+)(?:[dD][+-]?\d+))")
 
 
 @dataclass(frozen=True)
@@ -55,6 +59,9 @@ class MMSParameters:
     ell_ax2: float = 7.208e-2
     rho_min: float = 0.1
     rho_max: float = 0.5
+
+
+DEFAULT_MMS_PARAMETERS = MMSParameters()
 
 
 @dataclass(frozen=True)
@@ -116,6 +123,36 @@ def grid_mms_params(geometry: str, resolution: int) -> dict[str, dict[str, Any]]
         _scale_grid_resolution_inplace(params)
     params.setdefault("params_mesh", {})["n_levels"] = GRID_N_LEVELS[resolution - 1]
     return params
+
+
+def genex_mms_effective_spacing_rz(params: dict[str, dict[str, Any]]) -> float:
+    """Return the RZ spacing used by GENEX after mesh construction.
+
+    GENEX/Parallax treats ``spacing_RZ`` as a requested spacing.  For slab MMS it
+    is rounded to a ``2**n + 1`` Cartesian grid so multigrid coarsening is exact.
+    Field assembly must use the generated mesh spacing, not the raw namelist
+    value.
+    """
+
+    mesh = params.get("params_mesh", {})
+    requested = float(mesh["spacing_RZ"])
+    if int(mesh.get("equilibrium_type", -1)) != 4:
+        return requested
+    slab = params.get("equi_slab_params", {})
+    return genex_slab_effective_spacing_rz(requested, boxsize=float(slab.get("boxsize", 1.0)))
+
+
+def genex_slab_effective_spacing_rz(requested_spacing: float, *, boxsize: float = 1.0) -> float:
+    """Mirror Parallax's slab mesh spacing adaptation for GENEX MMS cases."""
+
+    if requested_spacing <= 0.0:
+        raise ValueError("requested_spacing must be positive")
+    if boxsize <= 0.0:
+        raise ValueError("boxsize must be positive")
+    nxf_requested = int(np.rint(boxsize / requested_spacing + 1.0))
+    power = int(np.rint(np.log(float(nxf_requested - 1)) / np.log(2.0)))
+    nx_f = 2**power + 1
+    return float(boxsize / float(nx_f - 1))
 
 
 def read_mms_table(path: Path) -> np.ndarray:
@@ -229,6 +266,180 @@ def slab_mms_solution_distribution(
     return 8.979356106258328e-3 * maxwell + 1.7060776601890824e-1 * maxwell * perturbation
 
 
+def eval_genex_mms_file(
+    geometry: str,
+    filename: str,
+    variables: dict[str, Any],
+    *,
+    root: Path = GENEX_MMS_SOURCE_ROOT,
+    array_module: Any = np,
+) -> dict[str, Any]:
+    """Evaluate one generated GENEX MMS Fortran include file.
+
+    The GENEX MMS source files are straight-line Fortran assignments generated
+    by Wolfram scripts.  Evaluating those files directly keeps GeneJAX aligned
+    with the checked-in GENEX expressions and avoids manual transcription of
+    long circular/s-alpha/source formulas.
+    """
+
+    path = Path(root) / geometry / filename
+    statements = _fortran_assignment_statements(path)
+    namespace = _mms_eval_namespace(array_module)
+    namespace.update(variables)
+    out: dict[str, Any] = {}
+    for lhs, rhs in statements:
+        value = eval(_translate_fortran_expr(rhs), {"__builtins__": {}}, namespace)
+        namespace[lhs] = value
+        out[lhs] = value
+    return out
+
+
+def eval_genex_mms_solution(
+    geometry: str,
+    quantity: str,
+    variables: dict[str, Any],
+    *,
+    root: Path = GENEX_MMS_SOURCE_ROOT,
+    array_module: Any = np,
+) -> Any:
+    """Evaluate a GENEX MMS solution quantity from the generated include files."""
+
+    files = {
+        "ions": ("mms_solution_f_ions.txt", "mms_solution_f_ions"),
+        "electrons": ("mms_solution_f_electrons.txt", "mms_solution_f_electrons"),
+        "phi": ("mms_solution_es_pot.txt", "mms_solution_es_pot"),
+        "apar": ("mms_solution_a_par.txt", "mms_solution_a_par"),
+        "bpar": ("mms_solution_b_par.txt", "mms_solution_b_par"),
+        "epar": ("mms_solution_e_par.txt", "mms_solution_e_par"),
+    }
+    if quantity not in files:
+        raise ValueError(f"unknown GENEX MMS solution quantity: {quantity!r}")
+    filename, name = files[quantity]
+    return eval_genex_mms_file(geometry, filename, variables, root=root, array_module=array_module)[name]
+
+
+def eval_genex_mms_sources(
+    geometry: str,
+    variables: dict[str, Any],
+    *,
+    root: Path = GENEX_MMS_SOURCE_ROOT,
+    array_module: Any = np,
+) -> dict[str, Any]:
+    """Evaluate GENEX MMS source terms for Vlasov, Maxwell, and Ohm equations."""
+
+    namespace = dict(variables)
+    namespace.update(eval_genex_mms_file(geometry, "mms_magfield.txt", namespace, root=root, array_module=array_module))
+    source_files = {
+        "ions": ("mms_source_ions.txt", "mms_source_ions"),
+        "electrons": ("mms_source_electrons.txt", "mms_source_electrons"),
+        "phi": ("mms_source_es_pot.txt", "mms_source_es_pot"),
+        "apar": ("mms_source_a_par.txt", "mms_source_a_par"),
+        "bpar": ("mms_source_b_par.txt", "mms_source_b_par"),
+        "epar": ("mms_source_e_par.txt", "mms_source_e_par"),
+    }
+    out: dict[str, Any] = {}
+    for key, (filename, name) in source_files.items():
+        values = eval_genex_mms_file(geometry, filename, namespace, root=root, array_module=array_module)
+        namespace.update(values)
+        out[key] = values[name]
+    return out
+
+
+def eval_genex_mms_source(
+    geometry: str,
+    quantity: str,
+    variables: dict[str, Any],
+    *,
+    root: Path = GENEX_MMS_SOURCE_ROOT,
+    array_module: Any = np,
+) -> Any:
+    """Evaluate one GENEX MMS source term from the generated include files."""
+
+    source_files = {
+        "ions": ("mms_source_ions.txt", "mms_source_ions"),
+        "electrons": ("mms_source_electrons.txt", "mms_source_electrons"),
+        "phi": ("mms_source_es_pot.txt", "mms_source_es_pot"),
+        "apar": ("mms_source_a_par.txt", "mms_source_a_par"),
+        "bpar": ("mms_source_b_par.txt", "mms_source_b_par"),
+        "epar": ("mms_source_e_par.txt", "mms_source_e_par"),
+    }
+    if quantity not in source_files:
+        raise ValueError(f"unknown GENEX MMS source quantity: {quantity!r}")
+    namespace = dict(variables)
+    namespace.update(eval_genex_mms_file(geometry, "mms_magfield.txt", namespace, root=root, array_module=array_module))
+    filename, name = source_files[quantity]
+    return eval_genex_mms_file(geometry, filename, namespace, root=root, array_module=array_module)[name]
+
+
+def genex_mms_exact_arrays(
+    geometry: str,
+    *,
+    r: np.ndarray,
+    z: np.ndarray,
+    phi: np.ndarray,
+    vp: np.ndarray,
+    mu: np.ndarray,
+    t: float,
+    params: MMSParameters,
+    root: Path = GENEX_MMS_SOURCE_ROOT,
+    array_module: Any = np,
+) -> dict[str, Any]:
+    """Build exact GENEX MMS arrays with GeneJAX's toroidal array layout."""
+
+    r_arr = array_module.asarray(r, dtype=array_module.float64)
+    z_arr = array_module.asarray(z, dtype=array_module.float64)
+    phi_arr = array_module.asarray(phi, dtype=array_module.float64)
+    vp_arr = array_module.asarray(vp, dtype=array_module.float64)
+    mu_arr = array_module.asarray(mu, dtype=array_module.float64)
+
+    field_vars = _mms_variable_dict(
+        params,
+        R=r_arr[None, :],
+        Z=z_arr[None, :],
+        phi=phi_arr[:, None],
+        vp=0.0,
+        mu=0.0,
+        t=t,
+    )
+    kinetic_vars = _mms_variable_dict(
+        params,
+        R=r_arr[None, :, None, None],
+        Z=z_arr[None, :, None, None],
+        phi=phi_arr[:, None, None, None],
+        vp=vp_arr[None, None, :, None],
+        mu=mu_arr[None, None, None, :],
+        t=t,
+    )
+    ions = eval_genex_mms_solution(geometry, "ions", kinetic_vars, root=root, array_module=array_module)
+    electrons = eval_genex_mms_solution(geometry, "electrons", kinetic_vars, root=root, array_module=array_module)
+    return {
+        "f": array_module.stack([ions, electrons], axis=1),
+        "phi": eval_genex_mms_solution(geometry, "phi", field_vars, root=root, array_module=array_module),
+        "apar": eval_genex_mms_solution(geometry, "apar", field_vars, root=root, array_module=array_module),
+        "bpar": eval_genex_mms_solution(geometry, "bpar", field_vars, root=root, array_module=array_module),
+        "epar": eval_genex_mms_solution(geometry, "epar", field_vars, root=root, array_module=array_module),
+    }
+
+
+def genex_mms_error_report(
+    actual: dict[str, np.ndarray],
+    exact: dict[str, np.ndarray],
+    *,
+    kinetic_weights: np.ndarray | None = None,
+    field_weights: np.ndarray | None = None,
+) -> dict[str, RelativeError]:
+    """Return GENEX-style relative errors for exact/manufactured arrays."""
+
+    return {
+        "ions": relative_error(actual["f"][:, 0], exact["f"][:, 0], kinetic_weights),
+        "electrons": relative_error(actual["f"][:, 1], exact["f"][:, 1], kinetic_weights),
+        "phi": relative_error(actual["phi"], exact["phi"], field_weights),
+        "apar": relative_error(actual["apar"], exact["apar"], field_weights),
+        "bpar": relative_error(actual["bpar"], exact["bpar"], field_weights),
+        "epar": relative_error(actual["epar"], exact["epar"], field_weights),
+    }
+
+
 def relative_error(actual: np.ndarray, exact: np.ndarray, weights: np.ndarray | None = None) -> RelativeError:
     """Compute the relative L2 and Linf errors used by GENEX MMS diagnostics."""
 
@@ -257,6 +468,23 @@ def relative_error(actual: np.ndarray, exact: np.ndarray, weights: np.ndarray | 
     )
 
 
+def mms_parameters_for_case(case: MMSCase) -> MMSParameters:
+    params = case.params.get("params_mms", {})
+    return MMSParameters(
+        omega=float(params.get("omega", DEFAULT_MMS_PARAMETERS.omega)),
+        npol=int(params.get("npol", DEFAULT_MMS_PARAMETERS.npol)),
+        ntor=int(params.get("ntor", DEFAULT_MMS_PARAMETERS.ntor)),
+        nrad=int(params.get("nrad", DEFAULT_MMS_PARAMETERS.nrad)),
+        q=float(params.get("q", DEFAULT_MMS_PARAMETERS.q)),
+        minor_r=float(params.get("minor_r", DEFAULT_MMS_PARAMETERS.minor_r)),
+        shear=float(params.get("shear", DEFAULT_MMS_PARAMETERS.shear)),
+        ell_ax1=float(params.get("ell_ax1", DEFAULT_MMS_PARAMETERS.ell_ax1)),
+        ell_ax2=float(params.get("ell_ax2", DEFAULT_MMS_PARAMETERS.ell_ax2)),
+        rho_min=float(params.get("rho_min", DEFAULT_MMS_PARAMETERS.rho_min)),
+        rho_max=float(params.get("rho_max", DEFAULT_MMS_PARAMETERS.rho_max)),
+    )
+
+
 def _slab_field_phase(
     r: np.ndarray,
     z: np.ndarray,
@@ -270,6 +498,90 @@ def _slab_field_phase(
         * np.sin((2.0 * params.nrad * np.pi * (r - params.rho_min)) / (params.rho_max - params.rho_min))
         * np.sin(2.0 * params.npol * np.pi * z)
     )
+
+
+def _fortran_assignment_statements(path: Path) -> list[tuple[str, str]]:
+    text = Path(path).read_text(encoding="utf-8")
+    text = re.sub(r"&\s*\n\s*", "", text)
+    statements: list[tuple[str, str]] = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("!"):
+            continue
+        lhs, sep, rhs = line.partition("=")
+        if not sep:
+            raise ValueError(f"expected assignment in {path}: {raw!r}")
+        statements.append((lhs.strip(), rhs.strip()))
+    return statements
+
+
+def _translate_fortran_expr(expr: str) -> str:
+    expr = _FORTRAN_FLOAT_RE.sub(lambda match: match.group("number").replace("D", "E").replace("d", "e"), expr)
+    expr = re.sub(r"(?P<number>(?:\d+\.\d*|\.\d+|\d+)(?:[eE][+-]?\d+)?)_GP\b", r"\g<number>", expr)
+    expr = re.sub(r"\bCos\s*\(", "cos(", expr)
+    expr = re.sub(r"\bSin\s*\(", "sin(", expr)
+    expr = re.sub(r"\bTan\s*\(", "tan(", expr)
+    expr = re.sub(r"\bExp\s*\(", "exp(", expr)
+    expr = re.sub(r"\bSqrt\s*\(", "sqrt(", expr)
+    expr = re.sub(r"\bATan\s*\(", "atan(", expr)
+    return expr
+
+
+def _mms_eval_namespace(array_module: Any) -> dict[str, Any]:
+    def atan_fortran(y, x=None):
+        if x is None:
+            return array_module.arctan(y)
+        return array_module.arctan2(y, x)
+
+    return {
+        "Pi": array_module.pi,
+        "pi": array_module.pi,
+        "cos": array_module.cos,
+        "sin": array_module.sin,
+        "tan": array_module.tan,
+        "exp": array_module.exp,
+        "sqrt": array_module.sqrt,
+        "atan": atan_fortran,
+        "arctan": array_module.arctan,
+        "arctan2": array_module.arctan2,
+    }
+
+
+def _mms_variable_dict(
+    params: MMSParameters,
+    *,
+    R: Any,
+    Z: Any,
+    phi: Any,
+    vp: Any,
+    mu: Any,
+    t: float,
+    Lref: float = 1.0,
+    rhoref: float = 1.0,
+    betaref: float = 1.0,
+) -> dict[str, Any]:
+    return {
+        "R": R,
+        "Z": Z,
+        "phi": phi,
+        "vp": vp,
+        "mu": mu,
+        "t": t,
+        "omega": float(params.omega),
+        "npol": int(params.npol),
+        "ntor": int(params.ntor),
+        "nrad": int(params.nrad),
+        "q": float(params.q),
+        "minorr": float(params.minor_r),
+        "shear": float(params.shear),
+        "ellax1": float(params.ell_ax1),
+        "ellax2": float(params.ell_ax2),
+        "rhomin": float(params.rho_min),
+        "rhomax": float(params.rho_max),
+        "Lref": float(Lref),
+        "rhoref": float(rhoref),
+        "betaref": float(betaref),
+    }
 
 
 def _common_grid_params() -> dict[str, dict[str, Any]]:
@@ -306,7 +618,14 @@ def _common_grid_params() -> dict[str, dict[str, Any]]:
             "run_mms": True,
             "wrap_up_time": 0,
         },
-        "params_gyrokinetic_system": {"with_bpar": True},
+        # GENEX defaults both flutter and nonlinear polarization to enabled.
+        # Keep them explicit so the generated MMS sources and GeneJAX runtime
+        # cannot drift if parser defaults change.
+        "params_gyrokinetic_system": {
+            "with_bpar": True,
+            "with_em_flutter": True,
+            "with_nlin_polarization": True,
+        },
     }
 
 

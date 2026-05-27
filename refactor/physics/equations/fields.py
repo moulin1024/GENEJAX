@@ -29,7 +29,7 @@ def solve_field_equations(
     n_phi = int(state.distribution.values.shape[0])
 
     def per_plane(phi_index):
-        requests = field_equation_requests(field_sources, system, phi_index)
+        requests = field_equation_requests(field_sources, system, phi_index, time=state.time)
         phi, qn_info = solve_quasineutrality(requests.quasineutrality, system)
         apar, amp_info = solve_ampere(requests.ampere, system)
         bpar, bpar_info = parallel_magnetic_perturbation(field_sources, system, phi_index)
@@ -64,7 +64,7 @@ def solve_parallel_electric_field(
     n_phi = int(state.distribution.values.shape[0])
 
     def per_plane(phi_index):
-        request = ohms_law_request(lambda_ohm, b_ohm, system, phi_index)
+        request = ohms_law_request(lambda_ohm, b_ohm, system, phi_index, time=state.time)
         epar, solver_info = solve_ohms_law(request, system)
         return epar, solver_info
 

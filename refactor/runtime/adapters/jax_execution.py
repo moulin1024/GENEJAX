@@ -10,6 +10,7 @@ import numpy as np
 from jax.experimental import sparse as jsparse
 
 from refactor.execution.jax.integrator import make_solver_state, rk4_step
+from refactor.execution.jax.mms import exact_distribution, exact_fields
 from refactor.execution.jax.operators import field_inputs_kernel, ohms_inputs_kernel
 from refactor.execution.jax.collision_operator import collision_cache
 from refactor.execution.jax.static_operator import static_operator_cache
@@ -131,6 +132,7 @@ def build_jax_static_context(host_context: StaticContext, *, n_phi: int | None =
         noise_seed=int(host_context.run.initial_condition.noise_seed),
         use_canonical_maxw=bool(host_context.run.initial_condition.use_canonical_maxw),
         equilibrium_type=int(host_context.run.mesh.equilibrium_type),
+        run_mms=bool(host_context.run.time_loop.run_mms),
     )
     if n_phi is None:
         n_phi = int(host_context.run.mesh.n_points_phi)
@@ -155,9 +157,74 @@ def build_jax_static_context(host_context: StaticContext, *, n_phi: int | None =
         initialization_arrays=_build_jax_initialization_arrays(host_context, jnp),
         ohms_arrays=ohms_arrays,
         ohms_kernel=jax.jit(ohms_inputs_kernel),
+        mms_arrays=_build_jax_mms_arrays(host_context, n_phi=int(n_phi), jnp=jnp),
         config=config,
     )
     return static_context
+
+
+def _build_jax_mms_arrays(host_context: StaticContext, *, n_phi: int, jnp) -> dict[str, object]:
+    """Build static coordinates and parameters needed by generated MMS formulas."""
+
+    geometry_by_type = {
+        2: "circular",
+        4: "slab",
+        5: "salpha",
+        6: "dommaschk",
+    }
+    mms = host_context.run.mms
+    norm = host_context.run.normalization
+    return {
+        "geometry": geometry_by_type.get(int(host_context.run.mesh.equilibrium_type), ""),
+        "r": jnp.asarray(host_context.equilibrium.mesh_plane.r, dtype=jnp.float64),
+        "z": jnp.asarray(host_context.equilibrium.mesh_plane.z, dtype=jnp.float64),
+        "phi": jnp.linspace(
+            jnp.asarray(0.0, dtype=jnp.float64),
+            jnp.asarray(2.0 * np.pi, dtype=jnp.float64),
+            int(n_phi),
+            endpoint=False,
+            dtype=jnp.float64,
+        ),
+        "vp": jnp.asarray(host_context.velocity.vp, dtype=jnp.float64),
+        "mu": jnp.asarray(host_context.velocity.mu, dtype=jnp.float64),
+        "is_compute": jnp.asarray(
+            host_context.metadata.get("mesh_masks", {}).get(
+                "is_compute",
+                np.ones(host_context.equilibrium.mesh_plane.r.size),
+            ),
+            dtype=jnp.float64,
+        ),
+        "not_ghost": jnp.asarray(
+            host_context.metadata.get("mesh_masks", {}).get(
+                "not_ghost",
+                np.ones(host_context.equilibrium.mesh_plane.r.size),
+            ),
+            dtype=jnp.float64,
+        ),
+        "not_in_target": jnp.asarray(
+            host_context.metadata.get("mesh_masks", {}).get(
+                "not_in_target",
+                np.ones(host_context.equilibrium.mesh_plane.r.size),
+            ),
+            dtype=jnp.float64,
+        ),
+        "params": {
+            "omega": float(mms.omega),
+            "npol": int(mms.npol),
+            "ntor": int(mms.ntor),
+            "nrad": int(mms.nrad),
+            "q": float(mms.q),
+            "minor_r": float(mms.minor_r),
+            "shear": float(mms.shear),
+            "ell_ax1": float(mms.ell_ax1),
+            "ell_ax2": float(mms.ell_ax2),
+            "rho_min": float(mms.rho_min),
+            "rho_max": float(mms.rho_max),
+        },
+        "Lref": float(norm.l_ref),
+        "rhoref": float(norm.rho_ref),
+        "betaref": float(norm.beta_ref),
+    }
 
 
 def _build_host_static_gmg_caches(host_context: StaticContext, field_solver_arrays: dict[str, object], jnp) -> dict[str, object]:
@@ -414,6 +481,7 @@ def _build_jax_field_solver_arrays(host_context: StaticContext, jnp) -> dict[str
         "boundary_positions": jnp.asarray(boundary_positions_valid, dtype=jnp.int32),
         "boundary_values": jnp.asarray(boundary_values_valid, dtype=jnp.float64),
         "boundary_rhs": jnp.asarray(template["boundary_values"], dtype=jnp.float64),
+        "ghost0": jnp.asarray(ghost0, dtype=jnp.int32),
         "ghost_positions": jnp.asarray(ghost_positions, dtype=jnp.int32),
         "gmg_n_levels": int(host_context.run.mesh.n_levels),
         "gmg_presweeps": 5,
@@ -718,6 +786,17 @@ def initialize_jax_state(host_context: StaticContext, static: JaxStaticContext) 
     configure_jax()
 
     n_mesh = int(host_context.equilibrium.mesh_plane.r.size)
+    if static.config.run_mms:
+        zero_time = jnp.asarray(0.0, dtype=jnp.float64)
+        fields = exact_fields(static, zero_time)
+        return JaxState(
+            time=zero_time,
+            step_index=jnp.asarray(0, dtype=jnp.int32),
+            phi=fields["phi"],
+            apar=fields["apar"],
+            bpar=fields["bpar"],
+            f=exact_distribution(static, zero_time),
+        )
     f = jnp.asarray(build_initial_distribution_host(host_context), dtype=jnp.float64)
     return JaxState(
         time=jnp.asarray(0.0, dtype=jnp.float64),

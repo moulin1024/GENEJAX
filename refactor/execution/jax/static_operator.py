@@ -102,12 +102,13 @@ def static_operator_cache(
         "mu": jnp.asarray(context.velocity.mu, dtype=jnp.float64),
         "prefac_buffer": jnp.asarray(prefac_buffer, dtype=jnp.float64),
     }
+    spacing_rz = float(getattr(context.equilibrium.mesh_plane, "spacing", context.run.mesh.spacing_rz))
     prefactors = {
         "prefac_arakawa": jnp.asarray(
-            1.0 / (12.0 * float(context.run.mesh.spacing_rz) * float(context.run.mesh.spacing_rz)),
+            1.0 / (12.0 * spacing_rz * spacing_rz),
             dtype=jnp.float64,
         ),
-        "prefac_cd_xz": jnp.asarray(1.0 / float(context.run.mesh.spacing_rz), dtype=jnp.float64),
+        "prefac_cd_xz": jnp.asarray(1.0 / spacing_rz, dtype=jnp.float64),
         "prefac_cd_vp": jnp.asarray(
             1.0 / float(context.velocity.vp[1] - context.velocity.vp[0]),
             dtype=jnp.float64,

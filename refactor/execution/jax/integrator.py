@@ -11,6 +11,13 @@ from .field_assembly import (
     solve_field_operator_gmg,
     solve_assembled_direct_arrays,
 )
+from .mms import (
+    add_maxwell_sources,
+    apply_exact_distribution_boundaries,
+    exact_distribution,
+    exact_fields,
+    vp_terms_with_exact_ghosts,
+)
 from .operators import collision_moments, coulomb_logarithm, field_inputs
 from .stage import (
     compute_ohm_buffers,
@@ -105,7 +112,9 @@ def rk4_step(
         time=initial.time + dt,
         step_index=initial.step_index + 1,
     )
-    final_inputs = field_inputs(finished_input.f, static)
+    if static.config.run_mms:
+        finished_input = _replace_with_mms_boundary_distribution(finished_input, static)
+    final_inputs = _field_inputs_for_solve(finished_input, static)
     phi, apar, bpar, final_info = _solve_fields(
         finished_input,
         static,
@@ -186,7 +195,7 @@ def solve_fields_for_state(
     """Return ``state`` with Maxwell fields solved through JAX sparse solve."""
 
     _require_supported_solver(solver_state.field_solver, name="field_solver")
-    inputs = field_inputs(state.f, static)
+    inputs = _field_inputs_for_solve(state, static)
     phi, apar, bpar, info = _solve_fields(state, static, inputs, solver_state)
     return replace_jax_fields(state, phi=phi, apar=apar, bpar=bpar), info
 
@@ -199,21 +208,34 @@ def _evolve_stage(
     collog,
     solver_state: JaxSolverState,
 ):
-    inputs = field_inputs(stage_state.f, static)
+    inputs = _field_inputs_for_solve(stage_state, static)
     phi, apar, bpar, field_info = _solve_fields(stage_state, static, inputs, solver_state)
-    if solve_fields_before_rhs:
+    if static.config.run_mms:
+        stage_state = _replace_with_mms_boundary_distribution(stage_state, static)
+        stage_state = _replace_with_mms_exact_fields(stage_state, static)
+    elif solve_fields_before_rhs:
         stage_state = replace_jax_fields(stage_state, phi=phi, apar=apar, bpar=bpar)
+
+    mms_dfdvp = None
+    mms_hyp_vp = None
+    if static.config.run_mms:
+        mms_dfdvp, mms_hyp_vp = vp_terms_with_exact_ghosts(stage_state.f, static, stage_state.time)
 
     pre_dynamic_df, _pre_dynamic_metrics = compute_pre_dynamic_rhs(
         stage_state,
         static,
         collog,
+        dfdvp=mms_dfdvp,
+        hyp_vp=mms_hyp_vp,
         collect_metrics=False,
     )
+    ohm_state = _replace_with_mms_exact_distribution(stage_state, static) if static.config.run_mms else stage_state
+    ohm_dfdvp = vp_terms_with_exact_ghosts(ohm_state.f, static, stage_state.time)[0] if static.config.run_mms else mms_dfdvp
     lambda_ohm, b_ohm, dfdvp = compute_ohm_buffers(
-        stage_state,
+        ohm_state,
         pre_dynamic_df,
         static,
+        dfdvp=ohm_dfdvp,
     )
     e_parallel, ohms_info = _solve_ohms(
         stage_state,
@@ -222,12 +244,13 @@ def _evolve_stage(
         b_ohm,
         solver_state,
     )
+    dynamic_e_parallel = exact_fields(static, stage_state.time)["epar"] if static.config.run_mms else e_parallel
     rhs, _finish_metrics = finish_rhs_with_epar(
         stage_state,
         pre_dynamic_df,
-        e_parallel,
+        dynamic_e_parallel,
         static,
-        dfdvp=dfdvp,
+        dfdvp=mms_dfdvp,
         collect_metrics=False,
     )
     return rhs, JaxStageDiagnostics(
@@ -243,6 +266,26 @@ def replace_jax_fields(state: JaxState, *, phi, apar, bpar) -> JaxState:
     return state._replace(phi=phi, apar=apar, bpar=bpar)
 
 
+def _field_inputs_for_solve(state: JaxState, static: JaxStaticContext) -> JaxFieldInputs:
+    if not static.config.run_mms:
+        return field_inputs(state.f, static)
+    inputs = field_inputs(exact_distribution(static, state.time), static)
+    return add_maxwell_sources(inputs, static, state.time)
+
+
+def _replace_with_mms_exact_fields(state: JaxState, static: JaxStaticContext) -> JaxState:
+    fields = exact_fields(static, state.time)
+    return replace_jax_fields(state, phi=fields["phi"], apar=fields["apar"], bpar=fields["bpar"])
+
+
+def _replace_with_mms_exact_distribution(state: JaxState, static: JaxStaticContext) -> JaxState:
+    return state._replace(f=exact_distribution(static, state.time))
+
+
+def _replace_with_mms_boundary_distribution(state: JaxState, static: JaxStaticContext) -> JaxState:
+    return state._replace(f=apply_exact_distribution_boundaries(state.f, static, state.time))
+
+
 def _solve_fields(
     state: JaxState,
     static: JaxStaticContext,
@@ -254,7 +297,7 @@ def _solve_fields(
     if _uses_matrix_free_solver(solver_state.field_solver, static):
         def assemble_plane_iterative(phi_index):
             qn_coeffs, qn_rhs, qn_diag, qn_levels, amp_coeffs, amp_rhs, amp_diag, amp_levels = (
-                field_operator_hierarchies_for_stage(field_inputs, static, phi_index)
+                field_operator_hierarchies_for_stage(field_inputs, static, phi_index, time=state.time)
             )
             if static.config.with_bpar:
                 bpar = field_inputs.b_bpar[phi_index]
@@ -285,6 +328,7 @@ def _solve_fields(
             field_inputs,
             static,
             phi_index,
+            time=state.time,
         )
         if static.config.with_bpar:
             bpar = field_inputs.b_bpar[phi_index]
@@ -316,7 +360,7 @@ def _solve_ohms(
     n_phi = int(state.f.shape[0])
     if _uses_matrix_free_solver(solver_state.ohms_law_backend, static):
         coeffs, rhs, diag, levels = jax.vmap(
-            lambda phi_index: ohm_operator_hierarchy_for_stage(lambda_ohm, b_ohm, static, phi_index)
+            lambda phi_index: ohm_operator_hierarchy_for_stage(lambda_ohm, b_ohm, static, phi_index, time=state.time)
         )(jnp.arange(n_phi, dtype=jnp.int32))
         epar_planes, solver_info = _map_matrix_free_solves(
             coeffs,
@@ -332,7 +376,7 @@ def _solve_ohms(
             solver_info.max_relative_residual,
         )
 
-    data, rhs = jax.vmap(lambda phi_index: ohm_system_for_stage(lambda_ohm, b_ohm, static, phi_index))(
+    data, rhs = jax.vmap(lambda phi_index: ohm_system_for_stage(lambda_ohm, b_ohm, static, phi_index, time=state.time))(
         jnp.arange(n_phi, dtype=jnp.int32)
     )
     epar_planes, solver_info = _map_direct_solves(data, rhs, static)

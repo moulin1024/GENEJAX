@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from refactor.execution.jax.moments import moments
+from refactor.execution.jax.mms import add_maxwell_sources, exact_distribution
 from refactor.execution.jax.operators import field_inputs
 from refactor.execution.jax.types import JaxStaticContext
 
@@ -30,9 +31,14 @@ def kinetic_moments(state: PlasmaState, system: SystemLike) -> KineticMoments:
 def maxwell_moments(state: PlasmaState, system: SystemLike) -> MaxwellMoments:
     """Return Maxwell source moments from the kinetic distribution."""
 
-    return maxwell_moments_from_backend(
-        field_inputs(state.distribution.values, execution_static(system))
-    )
+    static = execution_static(system)
+    distribution = state.distribution.values
+    if static.config.run_mms:
+        distribution = exact_distribution(static, state.time)
+    inputs = field_inputs(distribution, static)
+    if static.config.run_mms:
+        inputs = add_maxwell_sources(inputs, static, state.time)
+    return maxwell_moments_from_backend(inputs)
 
 
 def maxwell_sources(state: PlasmaState, system: SystemLike) -> MaxwellSources:

@@ -114,7 +114,7 @@ def compute_vlasov_static_rhs(
 
     run = context.run
     scheme = run.numerical_scheme
-    delta_rz = float(run.mesh.spacing_rz)
+    delta_rz = float(getattr(context.equilibrium.mesh_plane, "spacing", run.mesh.spacing_rz))
     prefac_arakawa = 1.0 / (12.0 * delta_rz * delta_rz)
     prefac_cd_xz = 1.0 / delta_rz
     prefac_cd_vp = 1.0 / float(context.velocity.vp[1] - context.velocity.vp[0])

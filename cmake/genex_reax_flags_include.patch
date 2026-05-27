@@ -1,0 +1,13 @@
+diff --git a/reax/CMakeLists.txt b/reax/CMakeLists.txt
+index 8c970c9..f2cf049 100644
+--- a/reax/CMakeLists.txt
++++ b/reax/CMakeLists.txt
+@@ -146,6 +146,8 @@ if(NOT DEFINED REAX_SET_FLAGS_FUNCTION)
+        "set_reax_fortran_compiler_flags"
+        CACHE STRING
+        "Function used to set compiler flags in REAX")
++endif()
++if(NOT COMMAND ${REAX_SET_FLAGS_FUNCTION})
+    include(SetREAXFortranCompilerFlags)
+ endif()
+ # Setup compiler flags:

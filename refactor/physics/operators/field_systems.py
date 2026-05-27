@@ -6,6 +6,7 @@ from typing import Any
 
 import jax.numpy as jnp
 
+from refactor.execution.jax.mms import exact_boundary_rhs, exact_ghost_rhs
 from refactor.execution.jax.types import JaxSolveDiagnostics, JaxStaticContext
 
 from ..field_equations import FieldEquationRequest, MaxwellFieldEquationRequests
@@ -20,12 +21,23 @@ def field_equation_requests(
     sources: MaxwellSources,
     system: SystemLike,
     phi_index: int,
+    *,
+    time=None,
 ) -> MaxwellFieldEquationRequests:
     """Return quasineutrality and Ampere requests for one toroidal plane."""
 
     static = execution_static(system)
     qn_xi, qn_lambda = _field_xi_lambda(static, equation="quasineutrality")
     amp_xi, amp_lambda = _field_xi_lambda(static, equation="ampere")
+    qn_boundary_rhs = None
+    amp_boundary_rhs = None
+    qn_ghost_rhs = None
+    amp_ghost_rhs = None
+    if static.config.run_mms:
+        qn_boundary_rhs = exact_boundary_rhs(static, time, "phi")[phi_index]
+        amp_boundary_rhs = exact_boundary_rhs(static, time, "apar")[phi_index]
+        qn_ghost_rhs = exact_ghost_rhs(static, time, "phi")[phi_index]
+        amp_ghost_rhs = exact_ghost_rhs(static, time, "apar")[phi_index]
     return MaxwellFieldEquationRequests(
         quasineutrality=FieldEquationRequest(
             equation="quasineutrality",
@@ -34,6 +46,8 @@ def field_equation_requests(
             xi=qn_xi,
             lambda_=qn_lambda,
             source=sources.quasineutrality_rhs[phi_index],
+            boundary_rhs=qn_boundary_rhs,
+            ghost_rhs=qn_ghost_rhs,
         ),
         ampere=FieldEquationRequest(
             equation="ampere",
@@ -42,6 +56,8 @@ def field_equation_requests(
             xi=amp_xi,
             lambda_=amp_lambda,
             source=sources.ampere_rhs[phi_index],
+            boundary_rhs=amp_boundary_rhs,
+            ghost_rhs=amp_ghost_rhs,
         ),
     )
 
@@ -117,11 +133,18 @@ def ohms_law_request(
     b_ohm,
     system: SystemLike,
     phi_index: int,
+    *,
+    time=None,
 ) -> FieldEquationRequest:
     """Return the discrete Ohm-law request for one toroidal plane."""
 
     static = execution_static(system)
     inner0 = static.field_solver_arrays["inner0"]
+    boundary_rhs = None
+    ghost_rhs = None
+    if static.config.run_mms:
+        boundary_rhs = exact_boundary_rhs(static, time, "epar")[phi_index]
+        ghost_rhs = exact_ghost_rhs(static, time, "epar")[phi_index]
     return FieldEquationRequest(
         equation="ohms_law",
         unknown="epar",
@@ -129,6 +152,8 @@ def ohms_law_request(
         xi=_ohms_xi(static),
         lambda_=lambda_ohm[phi_index][inner0],
         source=b_ohm[phi_index],
+        boundary_rhs=boundary_rhs,
+        ghost_rhs=ghost_rhs,
     )
 
 

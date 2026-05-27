@@ -15,7 +15,7 @@ from refactor.numerics.gmg_linear_solves import (
 )
 
 
-def assemble_field_system(co, xi, lambda_, source, static: JaxStaticContext):
+def assemble_field_system(co, xi, lambda_, source, static: JaxStaticContext, *, boundary_rhs=None, ghost_rhs=None):
     """Assemble CSR data and RHS for one field equation in JAX.
 
     The CSR ``indptr``/``indices`` structure is fixed in
@@ -53,11 +53,15 @@ def assemble_field_system(co, xi, lambda_, source, static: JaxStaticContext):
 
     rhs = jnp.zeros((arrays["n_points"],), dtype=jnp.float64)
     rhs = rhs.at[arrays["inner0"]].set(source[arrays["inner0"]])
-    rhs = rhs.at[arrays["boundary0"]].set(arrays["boundary_rhs"])
+    if boundary_rhs is None:
+        boundary_rhs = arrays["boundary_rhs"]
+    rhs = rhs.at[arrays["boundary0"]].set(boundary_rhs)
+    if ghost_rhs is not None:
+        rhs = rhs.at[arrays["ghost0"]].set(ghost_rhs)
     return data, rhs
 
 
-def assemble_field_operator(co, xi, lambda_, source, static: JaxStaticContext):
+def assemble_field_operator(co, xi, lambda_, source, static: JaxStaticContext, *, boundary_rhs=None, ghost_rhs=None):
     """Assemble matrix-free operator coefficients, RHS, and Jacobi diagonal.
 
     The returned ``coeffs`` are aligned with ``field_solver_arrays["fes"]``:
@@ -88,36 +92,71 @@ def assemble_field_operator(co, xi, lambda_, source, static: JaxStaticContext):
 
     rhs = jnp.zeros((arrays["n_points"],), dtype=jnp.float64)
     rhs = rhs.at[arrays["inner0"]].set(source[arrays["inner0"]])
-    rhs = rhs.at[arrays["boundary0"]].set(arrays["boundary_rhs"])
+    if boundary_rhs is None:
+        boundary_rhs = arrays["boundary_rhs"]
+    rhs = rhs.at[arrays["boundary0"]].set(boundary_rhs)
+    if ghost_rhs is not None:
+        rhs = rhs.at[arrays["ghost0"]].set(ghost_rhs)
 
     diag = jnp.ones((arrays["n_points"],), dtype=jnp.float64)
     diag = diag.at[arrays["inner0"]].set(coeffs[:, 4])
     return coeffs, rhs, diag
 
 
-def assemble_field_rhs(source, static: JaxStaticContext):
+def assemble_field_rhs(source, static: JaxStaticContext, *, boundary_rhs=None, ghost_rhs=None):
     """Assemble only the RHS for a field equation with the fixed boundary rows."""
 
     arrays = static.field_solver_arrays
     rhs = jnp.zeros((arrays["n_points"],), dtype=jnp.float64)
     rhs = rhs.at[arrays["inner0"]].set(source[arrays["inner0"]])
-    return rhs.at[arrays["boundary0"]].set(arrays["boundary_rhs"])
+    if boundary_rhs is None:
+        boundary_rhs = arrays["boundary_rhs"]
+    rhs = rhs.at[arrays["boundary0"]].set(boundary_rhs)
+    if ghost_rhs is not None:
+        rhs = rhs.at[arrays["ghost0"]].set(ghost_rhs)
+    return rhs
 
 
-def assemble_field_operator_hierarchy(co, xi, lambda_, source, static: JaxStaticContext):
+def assemble_field_operator_hierarchy(
+    co,
+    xi,
+    lambda_,
+    source,
+    static: JaxStaticContext,
+    *,
+    boundary_rhs=None,
+    ghost_rhs=None,
+):
     """Assemble finest operator plus rediscretized matrix-free GMG levels."""
 
-    coeffs, rhs, diag = assemble_field_operator(co, xi, lambda_, source, static)
+    coeffs, rhs, diag = assemble_field_operator(
+        co,
+        xi,
+        lambda_,
+        source,
+        static,
+        boundary_rhs=boundary_rhs,
+        ghost_rhs=ghost_rhs,
+    )
     return coeffs, rhs, diag, build_field_operator_hierarchy(co, xi, lambda_, static)
 
 
-def assemble_field_operator_hierarchy_from_components(co_levels, xi_levels, lambda_levels, source, static: JaxStaticContext):
+def assemble_field_operator_hierarchy_from_components(
+    co_levels,
+    xi_levels,
+    lambda_levels,
+    source,
+    static: JaxStaticContext,
+    *,
+    boundary_rhs=None,
+    ghost_rhs=None,
+):
     """Assemble finest operator/RHS plus GMG levels from restricted components."""
 
     levels = build_operator_hierarchy_from_components(co_levels, xi_levels, lambda_levels, static)
     coeffs = levels[0]["coeffs"]
     diag = levels[0]["diag"]
-    rhs = assemble_field_rhs(source, static)
+    rhs = assemble_field_rhs(source, static, boundary_rhs=boundary_rhs, ghost_rhs=ghost_rhs)
     return coeffs, rhs, diag, levels
 
 

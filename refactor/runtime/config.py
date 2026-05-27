@@ -13,6 +13,7 @@ from .types import (
     FieldSolveConfig,
     GyrokineticSystemConfig,
     InitialConditionConfig,
+    MMSConfig,
     MeshConfig,
     NormalizationConfig,
     NumericalSchemeConfig,
@@ -154,6 +155,7 @@ def read_run_config(path: Path) -> RunConfig:
     numerical = groups.get("equi_numerical_params", {})
     species = groups.get("params_species", {})
     time_loop = groups.get("params_time_loop", {})
+    mms = groups.get("params_mms", {})
     gyro = groups.get("params_gyrokinetic_system", {})
     numerical_scheme = groups.get("params_numerical_scheme", {})
     collisions = groups.get("params_collisions", {})
@@ -198,7 +200,20 @@ def read_run_config(path: Path) -> RunConfig:
             if bool(_get(numerical, "set_rhomin", False))
             else None,
             set_rhomin=bool(_get(numerical, "set_rhomin", False)),
-            set_exclusion_polygon=bool(_get(numerical, "set_exclusion_polygon", False)),
+                set_exclusion_polygon=bool(_get(numerical, "set_exclusion_polygon", False)),
+        ),
+        mms=MMSConfig(
+            omega=float(_get(mms, "omega", 2.0 * np.pi)),
+            npol=int(_get(mms, "npol", 1)),
+            ntor=int(_get(mms, "ntor", 1)),
+            nrad=int(_get(mms, "nrad", 1)),
+            q=float(_get(mms, "q", 0.854)),
+            minor_r=float(_get(mms, "minor_r", 0.365)),
+            shear=float(_get(mms, "shear", 2.184)),
+            ell_ax1=float(_get(mms, "ell_ax1", 1.397e-1)),
+            ell_ax2=float(_get(mms, "ell_ax2", 7.208e-2)),
+            rho_min=float(_get(mms, "rho_min", 0.1)),
+            rho_max=float(_get(mms, "rho_max", 0.5)),
         ),
         species=species_configs,
         time_loop=TimeLoopConfig(
@@ -208,9 +223,13 @@ def read_run_config(path: Path) -> RunConfig:
             steps_checkpoint=int(_get(time_loop, "steps_checkpoint", 0)),
             time_stepping_scheme=str(_get(time_loop, "time_stepping_scheme", "")),
             start_from_checkpoint=bool(_get(time_loop, "start_from_checkpoint", False)),
+            run_mms=bool(_get(time_loop, "run_mms", False)),
         ),
         gyrokinetic_system=GyrokineticSystemConfig(
-            with_em_flutter=bool(_get(gyro, "with_em_flutter", False)),
+            # GENEX defaults electromagnetic flutter to enabled; MMS source
+            # terms are generated for that default unless the namelist says
+            # otherwise.
+            with_em_flutter=bool(_get(gyro, "with_em_flutter", True)),
             with_nlin_polarization=bool(_get(gyro, "with_nlin_polarization", True)),
             with_bpar=bool(_get(gyro, "with_bpar", False)),
         ),

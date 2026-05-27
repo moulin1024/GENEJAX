@@ -15,6 +15,8 @@ set(_GENEJAX_AUDIT_PARALLAX_PATCH "${_GENEJAX_REPO_ROOT}/cmake/parallax_rk4_trac
 set(_GENEJAX_AUDIT_PARALLAX_OVERLAY_DIR "${CMAKE_BINARY_DIR}/_genejax_audit_overlays/parallax-rk4" CACHE INTERNAL "")
 set(_GENEJAX_AUDIT_PACCX_TAG "10.2.6" CACHE STRING "PAccX tag used by the audit PARALLAX overlay")
 set(_GENEJAX_AUDIT_GENEX_DIRECT_SOLVER_PATCH "${_GENEJAX_REPO_ROOT}/cmake/genex_parallax_direct_solver.patch" CACHE INTERNAL "")
+set(_GENEJAX_AUDIT_GENEX_MMS_RK4_TRACE_PATCH "${_GENEJAX_REPO_ROOT}/cmake/genex_mms_rk4_trace_env.patch" CACHE INTERNAL "")
+set(_GENEJAX_AUDIT_REAX_FLAGS_INCLUDE_PATCH "${_GENEJAX_REPO_ROOT}/cmake/genex_reax_flags_include.patch" CACHE INTERNAL "")
 set(_GENEJAX_AUDIT_FETCHCONTENT_SOURCE_DIR_REAX "${_GENEJAX_AUDIT_DIR}/genex-public/reax" CACHE INTERNAL "")
 
 if(EXISTS "${_GENEJAX_AUDIT_CONFIX_CMAKE_DIR}")
@@ -96,7 +98,64 @@ function(_genejax_patch_genex_direct_solver)
   endif()
 endfunction()
 
+function(_genejax_patch_genex_mms_rk4_trace_env)
+  set(_marker "PARALLAX_TRACE_INTEGRATOR")
+  set(_source_file "${_GENEJAX_AUDIT_DIR}/genex-public/cmake/python/genex_prebuilder/create_slurm_script.py")
+  file(READ "${_source_file}" _genex_slurm_source)
+  string(FIND "${_genex_slurm_source}" "${_marker}" _marker_index)
+  if(NOT _marker_index EQUAL -1)
+    return()
+  endif()
+
+  if(NOT EXISTS "${_GENEJAX_AUDIT_GENEX_MMS_RK4_TRACE_PATCH}")
+    message(FATAL_ERROR "Missing GENEX MMS RK4 trace env patch: ${_GENEJAX_AUDIT_GENEX_MMS_RK4_TRACE_PATCH}")
+  endif()
+
+  execute_process(
+    COMMAND patch --no-backup-if-mismatch -p1 -i "${_GENEJAX_AUDIT_GENEX_MMS_RK4_TRACE_PATCH}"
+    WORKING_DIRECTORY "${_GENEJAX_AUDIT_DIR}/genex-public"
+    RESULT_VARIABLE _apply_result
+    OUTPUT_VARIABLE _apply_output
+    ERROR_VARIABLE _apply_error
+  )
+  if(NOT _apply_result EQUAL 0)
+    message(FATAL_ERROR
+      "Failed to apply ${_GENEJAX_AUDIT_GENEX_MMS_RK4_TRACE_PATCH}\n"
+      "${_apply_output}\n${_apply_error}"
+    )
+  endif()
+endfunction()
+
+function(_genejax_patch_reax_flags_include)
+  set(_source_file "${_GENEJAX_AUDIT_DIR}/genex-public/reax/CMakeLists.txt")
+  file(READ "${_source_file}" _reax_source)
+  string(FIND "${_reax_source}" [=[if(NOT COMMAND ${REAX_SET_FLAGS_FUNCTION})]=] _marker_index)
+  if(NOT _marker_index EQUAL -1)
+    return()
+  endif()
+
+  if(NOT EXISTS "${_GENEJAX_AUDIT_REAX_FLAGS_INCLUDE_PATCH}")
+    message(FATAL_ERROR "Missing REAX flags include patch: ${_GENEJAX_AUDIT_REAX_FLAGS_INCLUDE_PATCH}")
+  endif()
+
+  execute_process(
+    COMMAND patch --no-backup-if-mismatch -p1 -i "${_GENEJAX_AUDIT_REAX_FLAGS_INCLUDE_PATCH}"
+    WORKING_DIRECTORY "${_GENEJAX_AUDIT_DIR}/genex-public"
+    RESULT_VARIABLE _apply_result
+    OUTPUT_VARIABLE _apply_output
+    ERROR_VARIABLE _apply_error
+  )
+  if(NOT _apply_result EQUAL 0)
+    message(FATAL_ERROR
+      "Failed to apply ${_GENEJAX_AUDIT_REAX_FLAGS_INCLUDE_PATCH}\n"
+      "${_apply_output}\n${_apply_error}"
+    )
+  endif()
+endfunction()
+
 _genejax_patch_genex_direct_solver()
+_genejax_patch_reax_flags_include()
+_genejax_patch_genex_mms_rk4_trace_env()
 _genejax_prepare_parallax_rk4_overlay()
 
 set(_GENEJAX_AUDIT_FETCHCONTENT_SOURCE_DIR_PARALLAX "${_GENEJAX_AUDIT_PARALLAX_OVERLAY_DIR}" CACHE INTERNAL "")

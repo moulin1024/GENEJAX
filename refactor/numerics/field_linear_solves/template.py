@@ -27,7 +27,8 @@ def runtime_field_mesh(context: Any) -> FieldEquationMesh:
         return cache["mesh"]
     data = context.metadata["field_mesh"]
     n_points = int(data["cart_i"].size)
-    spacing = float(context.run.mesh.spacing_rz)
+    mesh_plane = getattr(getattr(context, "equilibrium", None), "mesh_plane", None)
+    spacing = float(getattr(mesh_plane, "spacing", context.run.mesh.spacing_rz))
     mesh = FieldEquationMesh(
         lvl=1,
         lvst=1,
@@ -80,4 +81,3 @@ def assembly_template(context: Any) -> dict[str, Any]:
     cache["assembly_template"] = template
     cache.setdefault("preconditioners", {})
     return template
-

@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import jax.numpy as jnp
 
+from refactor.execution.jax.mms import add_vlasov_sources
 from refactor.execution.jax.types import JaxStaticContext
 
 from ..state import PlasmaState
-from ..system import GyrokineticSystem
+from ..system import GyrokineticSystem, execution_static
 from .advection import static_phase_space_advection
 from .collisions import collision_rhs
 
@@ -43,4 +44,8 @@ def pre_inductive_gyrokinetic_rhs(
             "static_max_abs": jnp.max(jnp.abs(static_df)),
             "collision_max_abs": jnp.max(jnp.abs(collision_df)),
         }
-    return static_df + collision_df, metrics
+    rhs = static_df + collision_df
+    static = execution_static(system)
+    if static.config.run_mms:
+        rhs = add_vlasov_sources(rhs, static, state.time)
+    return rhs, metrics
