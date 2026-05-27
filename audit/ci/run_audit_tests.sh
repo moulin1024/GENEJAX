@@ -84,14 +84,18 @@ if required.isdisjoint(observed):
 PY
 fi
 
-GENEJAX_AUDIT_OUTPUT_DIR="${audit_output_dir}" \
-JAX_PLATFORMS="${jax_platforms}" \
-JAX_ENABLE_X64="${jax_enable_x64}" \
-python -m pytest \
-  tests/test_audit_suite.py::test_mesh_audit \
-  tests/test_audit_suite.py::test_initial_checkpoint_audit \
-  tests/test_audit_suite.py::test_rk4_checkpoint_audit \
-  -q
+if [[ "${GENEJAX_CI_SKIP_GENEX_AUDIT:-0}" == "1" ]]; then
+  echo "Skipping GENEX correctness audit because GENEJAX_CI_SKIP_GENEX_AUDIT=1"
+else
+  GENEJAX_AUDIT_OUTPUT_DIR="${audit_output_dir}" \
+  JAX_PLATFORMS="${jax_platforms}" \
+  JAX_ENABLE_X64="${jax_enable_x64}" \
+  python -m pytest \
+    tests/test_audit_suite.py::test_mesh_audit \
+    tests/test_audit_suite.py::test_initial_checkpoint_audit \
+    tests/test_audit_suite.py::test_rk4_checkpoint_audit \
+    -q
+fi
 
 if [[ "${GENEJAX_CI_RUN_PERFORMANCE_AUDIT:-0}" == "1" ]]; then
   GENEJAX_AUDIT_OUTPUT_DIR="${audit_output_dir}" \

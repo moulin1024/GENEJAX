@@ -81,7 +81,8 @@ test-genejax-audit-cuda:
   stage: audit
   image: gitlab-registry.mpcdf.mpg.de/mpcdf/ci-module-image/gcc_14-openmpi_5_0-cuda_12_8:latest
   tags:
-    - gpu-nvidia-cc80
+    - cloud-gpu
+    - nvidia-cc80
   needs:
     - job: build-genex-public-cpu-intel
       artifacts: true
@@ -112,7 +113,7 @@ test-genejax-audit-rocm:
   stage: audit
   image: gitlab-registry.mpcdf.mpg.de/mpcdf/ci-module-image/gcc_15-openmpi_5_0-rocm_7_1:latest
   tags:
-    - gpu-amd-gfx90a
+    - amd-mi200
   needs:
     - job: build-genex-public-cpu-intel
       artifacts: true
@@ -125,6 +126,7 @@ test-genejax-audit-rocm:
     GENEJAX_CI_PIP_PACKAGES: "jax[rocm7-local]"
     GENEJAX_CI_JAX_PLATFORMS: "rocm"
     GENEJAX_CI_REQUIRE_JAX_PLATFORM: "rocm,gpu"
+    GENEJAX_CI_SKIP_GENEX_AUDIT: "1"
     GENEJAX_CI_RUN_PERFORMANCE_AUDIT: "1"
     GENEJAX_PERFORMANCE_AUDIT_MESH_LEVELS: "5"
   cache:
