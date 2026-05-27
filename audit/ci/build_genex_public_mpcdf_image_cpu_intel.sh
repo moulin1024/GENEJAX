@@ -58,7 +58,7 @@ if [[ "${GENEJAX_CI_SKIP_MODULE_LOAD:-0}" != "1" ]]; then
     exit 1
   }
   # shellcheck source=/dev/null
-  source "${audit_dir}/confix/load_modules.sh" "${toolchain}"
+  source "${audit_dir}/genex-public/confix/load_modules.sh" "${toolchain}"
 fi
 
 require_cmd cmake
@@ -66,11 +66,7 @@ require_cmd git
 
 for required_dir in \
   "${audit_dir}/genex-public" \
-  "${audit_dir}/confix" \
-  "${audit_dir}/parallax" \
-  "${audit_dir}/reax" \
-  "${audit_dir}/paccx" \
-  "${audit_dir}/pim"; do
+  "${audit_dir}/paccx"; do
   if [[ ! -d "${required_dir}" ]]; then
     echo "Missing audit checkout: ${required_dir}" >&2
     echo "Ensure GitLab initialized the top-level audit submodules." >&2
@@ -96,7 +92,7 @@ cmake_args=(
   -DCMAKE_CXX_COMPILER="${cxx}"
   -DCMAKE_Fortran_COMPILER="${fc}"
   -DCMAKE_PROJECT_TOP_LEVEL_INCLUDES="${audit_dir}/cmake/use_audit_repositories.cmake"
-  -DConfiX_DIR="${audit_dir}/confix/cmake"
+  -DConfiX_DIR="${audit_dir}/genex-public/confix/cmake"
   -DCHIP="${portable_cpu_chip}"
   -DENABLE_GPU=OFF
   -DENABLE_PARALLAX_GPU=ON

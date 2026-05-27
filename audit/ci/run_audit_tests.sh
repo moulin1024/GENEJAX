@@ -39,7 +39,7 @@ if [[ "${GENEJAX_CI_SKIP_MODULE_LOAD:-0}" != "1" ]]; then
     exit 1
   }
   # shellcheck source=/dev/null
-  source "${audit_dir}/confix/load_modules.sh" "${toolchain}"
+  source "${audit_dir}/genex-public/confix/load_modules.sh" "${toolchain}"
 fi
 
 if ! command -v python >/dev/null 2>&1; then

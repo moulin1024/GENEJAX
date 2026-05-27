@@ -9,10 +9,10 @@ workflow:
     - if: $CI_COMMIT_BRANCH
 
 variables:
-  GIT_SUBMODULE_STRATEGY: normal
+  GIT_SUBMODULE_STRATEGY: recursive
   GIT_SUBMODULE_DEPTH: "1"
   GIT_SUBMODULE_FORCE_HTTPS: "true"
-  GIT_SUBMODULE_PATHS: "audit/confix audit/genex-public audit/paccx audit/parallax audit/pim audit/reax"
+  GIT_SUBMODULE_PATHS: "audit/genex-public audit/paccx"
   GIT_LFS_SKIP_SMUDGE: "1"
 
 build-genex-public-cpu-intel:
@@ -54,8 +54,8 @@ test-genejax-audit-cpu:
     - job: build-genex-public-cpu-intel
       artifacts: true
   variables:
-    GIT_SUBMODULE_STRATEGY: normal
-    GIT_SUBMODULE_PATHS: "audit/confix"
+    GIT_SUBMODULE_STRATEGY: recursive
+    GIT_SUBMODULE_PATHS: "audit/genex-public"
     GENEJAX_CI_TOOLCHAIN: "mpcdf_image-cpu-intel"
     GENEJAX_CI_AUDIT_OUTPUT_DIR: "audit/output/genex-public-audit-config"
     GENEJAX_CI_PYTHON_VENV: "audit/build/genejax-audit-python-venv"
