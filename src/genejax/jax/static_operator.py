@@ -744,12 +744,11 @@ def static_species_kernel(
 
 
 def _static_lax_map_axes() -> frozenset[str]:
-    # Default to lower peak memory. Single-device vmap over phi/species/mu can
-    # materialize large RHS temporaries; multi-GPU parallelism should use
-    # explicit sharding rather than these local vmaps.
+    # Keep phi sequential by default to preserve the future phi-sharded execution
+    # shape, but batch species and mu locally for GPU throughput.
     raw = os.environ.get("GENEJAX_STATIC_LAX_MAP_AXES", "")
     if not raw.strip():
-        return frozenset({"phi", "species", "mu"})
+        return frozenset({"phi"})
     values = {item.strip().lower() for item in raw.replace(";", ",").split(",") if item.strip()}
     if "all" in values:
         return frozenset({"phi", "species", "mu"})

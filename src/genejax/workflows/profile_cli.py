@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import os
 import sys
 from pathlib import Path
 from time import perf_counter
@@ -114,11 +115,30 @@ def parse_args() -> argparse.Namespace:
             "TraceAnnotation durations include device execution instead of only dispatch."
         ),
     )
+    parser.add_argument(
+        "--xla-dump",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Emit XLA HLO/thunk dump files for command-buffer semantic attribution. "
+            "Defaults to enabled when --xprof-trace-dir is set."
+        ),
+    )
+    parser.add_argument(
+        "--xla-dump-dir",
+        type=Path,
+        default=None,
+        help=(
+            "XLA dump directory. Defaults to <xprof-trace-dir>/xla_dump when XProf tracing "
+            "is enabled, otherwise <output>.xla_dump if --output is set."
+        ),
+    )
     return parser.parse_args()
 
 
 def main() -> int:
     args = parse_args()
+    xla_dump_report = _configure_xla_dump(args)
     params_path = _resolve_params_path(args)
     mesh_path = _resolve_mesh_path(args, params_path)
     equilibrium_path = _resolve_equilibrium_path(args, params_path)
@@ -156,6 +176,8 @@ def main() -> int:
     print(f"[profile] total production steps: {total_steps}", flush=True)
     print(f"[profile] warmup steps excluded: {warmup_steps}", flush=True)
     print(f"[profile] measured steps: {measured_steps}", flush=True)
+    if xla_dump_report.get("enabled"):
+        print(f"[profile] XLA dump: {xla_dump_report['dump_dir']}", flush=True)
 
     setup_t0 = perf_counter()
     context, host_state = _initial_context_and_state(
@@ -273,6 +295,7 @@ def main() -> int:
         "step_times_s": step_times,
         "step_iteration_reports": step_iteration_reports,
         "xprof": xprof_report,
+        "xla_dump": xla_dump_report,
         "full_step_profile": full_profile,
     }
     _print_summary(report)
@@ -327,8 +350,70 @@ def _print_summary(report: dict[str, object]) -> None:
     xprof = report.get("xprof")
     if isinstance(xprof, dict) and xprof.get("enabled"):
         print(f"xprof trace: {xprof['trace_dir']}")
+    xla_dump = report.get("xla_dump")
+    if isinstance(xla_dump, dict) and xla_dump.get("enabled"):
+        print(f"xla dump: {xla_dump['dump_dir']}")
     if report.get("full_step_profile") is not None:
         _profile_tools()._print_full_step_profile(report["full_step_profile"])
+
+
+def _configure_xla_dump(args: argparse.Namespace) -> dict[str, object]:
+    enabled = bool(args.xla_dump) if args.xla_dump is not None else args.xprof_trace_dir is not None
+    if not enabled:
+        return {"enabled": False}
+
+    dump_dir = _resolve_xla_dump_dir(args)
+    dump_dir.mkdir(parents=True, exist_ok=True)
+    if "jax" in sys.modules:
+        print(
+            "[profile] warning: JAX was already imported before XLA dump flags were configured; "
+            "XLA dump flags may not take effect.",
+            flush=True,
+        )
+
+    existing = os.environ.get("XLA_FLAGS", "")
+    requested_dump_flag = f"--xla_dump_to={dump_dir}"
+    if "--xla_dump_to=" in existing:
+        dump_to = _extract_xla_dump_to(existing)
+        if dump_to and Path(dump_to) != dump_dir:
+            raise SystemExit(
+                "XLA_FLAGS already contains "
+                f"--xla_dump_to={dump_to!r}, but --xla-dump-dir requested {str(dump_dir)!r}. "
+                "Unset XLA_FLAGS or pass the same --xla-dump-dir."
+            )
+        flags_added: list[str] = []
+    else:
+        flags_added = [requested_dump_flag]
+
+    for flag in ("--xla_dump_hlo_as_text", "--xla_dump_include_timestamp"):
+        if flag not in existing and flag not in flags_added:
+            flags_added.append(flag)
+    if flags_added:
+        os.environ["XLA_FLAGS"] = (existing + " " + " ".join(flags_added)).strip()
+
+    return {
+        "enabled": True,
+        "dump_dir": str(dump_dir),
+        "flags_added": flags_added,
+        "xla_flags": os.environ.get("XLA_FLAGS", ""),
+    }
+
+
+def _resolve_xla_dump_dir(args: argparse.Namespace) -> Path:
+    if args.xla_dump_dir is not None:
+        return Path(args.xla_dump_dir)
+    if args.xprof_trace_dir is not None:
+        return Path(args.xprof_trace_dir) / "xla_dump"
+    if args.output is not None:
+        return Path(f"{args.output}.xla_dump")
+    return Path("xla_dump")
+
+
+def _extract_xla_dump_to(flags: str) -> str | None:
+    for token in flags.split():
+        if token.startswith("--xla_dump_to="):
+            return token.split("=", 1)[1]
+    return None
 
 
 def _start_xprof_trace(args: argparse.Namespace) -> dict[str, object]:

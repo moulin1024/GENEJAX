@@ -39,6 +39,18 @@ python tools/xprof_agent/run_workflow.py /path/to/profile_session_or_host.xplane
 The input can be either a single trace file or a profiler session directory.
 Session directories are searched for `*.xplane.pb` first.
 
+When `genejax.profile` is run with `--xprof-trace-dir`, it also emits XLA dumps
+under `<trace-dir>/xla_dump` by default. Pass that directory to the workflow to
+map GPU `command_buffer_*` events back to HLO/source metadata:
+
+```bash
+python tools/xprof_agent/run_workflow.py /path/to/profile_session \
+  --hints /tmp/genejax_profile_hints.json \
+  --out-dir /tmp/genejax_agent_report \
+  --xla-dump-dir /path/to/profile_session/xla_dump \
+  --top 50
+```
+
 ## Agent Reading Order
 
 1. `00_agent_brief.md` for ranked optimization hypotheses.
