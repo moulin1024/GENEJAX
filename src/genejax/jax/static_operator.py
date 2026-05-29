@@ -744,11 +744,11 @@ def static_species_kernel(
 
 
 def _static_lax_map_axes() -> frozenset[str]:
-    # Keep phi/species sequential by default to control memory and preserve the
-    # future phi-sharded execution shape, but batch mu locally for GPU throughput.
+    # Keep phi sequential by default to preserve the future phi-sharded execution
+    # shape, but batch species and mu locally for GPU throughput.
     raw = os.environ.get("GENEJAX_STATIC_LAX_MAP_AXES", "")
     if not raw.strip():
-        return frozenset({"phi", "species"})
+        return frozenset({"phi"})
     values = {item.strip().lower() for item in raw.replace(";", ",").split(",") if item.strip()}
     if "all" in values:
         return frozenset({"phi", "species", "mu"})

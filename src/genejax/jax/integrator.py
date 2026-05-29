@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from math import prod
+
 import jax
 import jax.numpy as jnp
 
@@ -1151,16 +1153,15 @@ def _solve_fields(
             )(jnp.arange(n_phi, dtype=jnp.int32))
         with jax.named_scope("qn_ampere_batch_solve"):
             field_solution_batch, field_info = _map_matrix_free_solves(
-                _stack_field_solve_batches(qn_coeffs, amp_coeffs),
-                _stack_field_solve_batches(qn_rhs, amp_rhs),
-                _stack_field_solve_batches(qn_diag, amp_diag),
+                _stack_field_solve_system_axis(qn_coeffs, amp_coeffs),
+                _stack_field_solve_system_axis(qn_rhs, amp_rhs),
+                _stack_field_solve_system_axis(qn_diag, amp_diag),
                 static,
                 solver_state,
                 backend=solver_state.field_solver,
-                level_operators=_stack_level_operator_batches(qn_levels, amp_levels),
-                x0=_stack_field_solve_batches(phi_x0, apar_x0),
+                level_operators=_stack_level_operator_system_axis(qn_levels, amp_levels),
+                x0=_stack_field_solve_system_axis(phi_x0, apar_x0),
             )
-        field_solution_batch = field_solution_batch.reshape((2, n_phi) + field_solution_batch.shape[1:])
         phi_planes = field_solution_batch[0]
         apar_planes = field_solution_batch[1]
         return (
@@ -1272,13 +1273,14 @@ def _map_matrix_free_solves(
     gmg_coarsest_sweeps: int | None = None,
 ):
     if solver == "bicgstab":
-        return solve_field_operator_gmg_batched(
-            coeffs,
-            rhs,
-            diag,
+        batch_shape = rhs.shape[:-1]
+        solution, diagnostics = solve_field_operator_gmg_batched(
+            _flatten_field_solve_batch(coeffs, batch_shape),
+            _flatten_field_solve_batch(rhs, batch_shape),
+            _flatten_field_solve_batch(diag, batch_shape),
             static,
-            level_operators=level_operators,
-            x0=x0,
+            level_operators=_flatten_level_operator_batch(level_operators, batch_shape),
+            x0=None if x0 is None else _flatten_field_solve_batch(x0, batch_shape),
             tol=solver_state.iterative_tol,
             atol=solver_state.iterative_atol,
             maxiter=solver_state.iterative_maxiter,
@@ -1287,18 +1289,21 @@ def _map_matrix_free_solves(
             gmg_postsweeps=gmg_postsweeps,
             gmg_coarsest_sweeps=gmg_coarsest_sweeps,
         )
+        return _unflatten_field_solve_batch(solution, batch_shape), diagnostics
     if solver == "vcycle":
-        return solve_field_operator_gmg_vcycle_batched(
-            coeffs,
-            rhs,
-            diag,
+        batch_shape = rhs.shape[:-1]
+        solution, diagnostics = solve_field_operator_gmg_vcycle_batched(
+            _flatten_field_solve_batch(coeffs, batch_shape),
+            _flatten_field_solve_batch(rhs, batch_shape),
+            _flatten_field_solve_batch(diag, batch_shape),
             static,
-            level_operators=level_operators,
-            x0=x0,
+            level_operators=_flatten_level_operator_batch(level_operators, batch_shape),
+            x0=None if x0 is None else _flatten_field_solve_batch(x0, batch_shape),
             tol=solver_state.iterative_tol,
             atol=solver_state.iterative_atol,
             maxiter=solver_state.iterative_maxiter,
         )
+        return _unflatten_field_solve_batch(solution, batch_shape), diagnostics
 
     def solve_one(items):
         if level_operators is None and x0 is None:
@@ -1335,18 +1340,38 @@ def _map_matrix_free_solves(
     return map_solve((coeffs, rhs, diag, level_operators, x0))
 
 
-def _stack_field_solve_batches(first, second):
-    stacked = jnp.stack([first, second], axis=0)
-    return stacked.reshape((2 * first.shape[0],) + first.shape[1:])
+def _stack_field_solve_system_axis(first, second):
+    return jnp.stack([first, second], axis=0)
 
 
-def _stack_level_operator_batches(first_levels, second_levels):
+def _stack_level_operator_system_axis(first_levels, second_levels):
     return tuple(
         {
-            "coeffs": _stack_field_solve_batches(first_level["coeffs"], second_level["coeffs"]),
-            "diag": _stack_field_solve_batches(first_level["diag"], second_level["diag"]),
+            "coeffs": _stack_field_solve_system_axis(first_level["coeffs"], second_level["coeffs"]),
+            "diag": _stack_field_solve_system_axis(first_level["diag"], second_level["diag"]),
         }
         for first_level, second_level in zip(first_levels, second_levels, strict=True)
+    )
+
+
+def _flatten_field_solve_batch(value, batch_shape):
+    flat_batch = int(prod(batch_shape))
+    return value.reshape((flat_batch,) + value.shape[len(batch_shape):])
+
+
+def _unflatten_field_solve_batch(value, batch_shape):
+    return value.reshape(tuple(batch_shape) + value.shape[1:])
+
+
+def _flatten_level_operator_batch(level_operators, batch_shape):
+    if level_operators is None:
+        return None
+    return tuple(
+        {
+            "coeffs": _flatten_field_solve_batch(level["coeffs"], batch_shape),
+            "diag": _flatten_field_solve_batch(level["diag"], batch_shape),
+        }
+        for level in level_operators
     )
 
 
