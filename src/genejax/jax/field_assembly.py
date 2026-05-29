@@ -5,16 +5,23 @@ from __future__ import annotations
 import jax.numpy as jnp
 from jax.experimental.sparse.linalg import spsolve
 
-from .types import JaxSolveDiagnostics, JaxStaticContext
 from genejax.numerics.gmg_linear_solves import (
-    build_operator_hierarchy_from_components,
     build_field_operator_hierarchy,
+    build_operator_hierarchy_from_components,
     restrict_field_co_hierarchy,
     restrict_field_inner_hierarchy,
+)
+from genejax.numerics.gmg_linear_solves import (
     solve_field_operator_gmg as _solve_via_numerics,
+)
+from genejax.numerics.gmg_linear_solves import (
     solve_field_operator_gmg_batched as _solve_batched_via_numerics,
+)
+from genejax.numerics.gmg_linear_solves import (
     solve_field_operator_gmg_vcycle_batched as _solve_vcycle_batched_via_numerics,
 )
+
+from .types import JaxSolveDiagnostics, JaxStaticContext
 
 
 def assemble_field_system(co, xi, lambda_, source, static: JaxStaticContext):

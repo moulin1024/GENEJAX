@@ -6,10 +6,10 @@ import jax
 import jax.numpy as jnp
 
 from .field_assembly import (
+    solve_assembled_direct_arrays,
     solve_field_operator_gmg,
     solve_field_operator_gmg_batched,
     solve_field_operator_gmg_vcycle_batched,
-    solve_assembled_direct_arrays,
 )
 from .operators import collision_moments, coulomb_logarithm, field_inputs
 from .stage import (
@@ -1147,8 +1147,7 @@ def _solve_ohms(
             backend=solver_state.ohms_law_backend,
             level_operators=levels,
             x0=initial_guess,
-            gmg_presweeps=1,
-            gmg_postsweeps=1,
+            solver="vcycle",
         )
         return epar_planes, _compact_solver_arrays(
             solver_info.max_residual_norm,

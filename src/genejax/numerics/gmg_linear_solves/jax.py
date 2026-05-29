@@ -4,10 +4,9 @@ from __future__ import annotations
 
 import jax
 import jax.numpy as jnp
-from jax.experimental.sparse.linalg import spsolve
 
-_DEFAULT_GMG_PRESWEEPS = 5
-_DEFAULT_GMG_POSTSWEEPS = 5
+_DEFAULT_GMG_PRESWEEPS = 2
+_DEFAULT_GMG_POSTSWEEPS = 2
 _DEFAULT_GMG_COARSEST_SWEEPS = 10
 
 __all__ = [
@@ -768,13 +767,6 @@ def _gmg_vcycle_preconditioner(
     def vcycle(level_index: int, rhs_values, diag_values):
         x = jnp.zeros_like(rhs_values)
         if int(level_index) == n_levels - 1:
-            if level_operators is not None:
-                return _level_sparse_direct_solve(
-                    level_operators[int(level_index)]["coeffs"],
-                    rhs_values,
-                    static,
-                    int(level_index),
-                )
             return _level_weighted_jacobi_smoother(
                 coeffs,
                 rhs_values,
@@ -872,13 +864,6 @@ def _gmg_vcycle_preconditioner_batched(
     def vcycle(level_index: int, rhs_values, diag_values):
         x = jnp.zeros_like(rhs_values)
         if int(level_index) == n_levels - 1:
-            if level_operators is not None:
-                return _level_sparse_direct_solve_batched(
-                    level_operators[int(level_index)]["coeffs"],
-                    rhs_values,
-                    static,
-                    int(level_index),
-                )
             return _level_weighted_jacobi_smoother_batched(
                 coeffs,
                 rhs_values,
@@ -934,87 +919,6 @@ def _gmg_vcycle_preconditioner_batched(
         )
 
     return vcycle(0, rhs, diag)
-
-
-def _level_sparse_direct_solve(level_coeffs, rhs, static, level_index: int):
-    """Solve one explicit hierarchy-level operator with JAX sparse direct solve."""
-
-    data, indices, indptr = _level_csr_from_coeffs(level_coeffs, static, int(level_index))
-    return spsolve(data, indices, indptr, rhs, tol=1.0e-12, reorder=1)
-
-
-def _level_sparse_direct_solve_batched(level_coeffs, rhs, static, level_index: int):
-    """Batched JAX sparse direct solves for an explicit hierarchy-level operator."""
-
-    data, indices, indptr = _level_csr_from_coeffs_batched(level_coeffs, static, int(level_index))
-
-    def solve_one(items):
-        row_data, row_rhs = items
-        return spsolve(row_data, indices, indptr, row_rhs, tol=1.0e-12, reorder=1)
-
-    return jax.lax.map(solve_one, (data, rhs))
-
-
-def _level_csr_from_coeffs(level_coeffs, static, level_index: int):
-    """Assemble sorted CSR arrays for one rediscretized hierarchy-level operator."""
-
-    level = static.field_solver_arrays["gmg_hierarchy"][int(level_index)]
-    n_points = int(level["n_points"])
-    inner0 = level["inner0"]
-    boundary0 = level["boundary0"]
-    ghost0 = level["ghost0"]
-    inner_rows = jnp.broadcast_to(inner0[:, None], level_coeffs.shape).reshape(-1)
-    inner_cols = (level["fes"] - 1).reshape(-1)
-    rows = jnp.concatenate([inner_rows, boundary0, ghost0])
-    cols = jnp.concatenate([inner_cols, boundary0, ghost0])
-    data = jnp.concatenate(
-        [
-            level_coeffs.reshape(-1),
-            jnp.ones((boundary0.shape[0],), dtype=level_coeffs.dtype),
-            jnp.ones((ghost0.shape[0],), dtype=level_coeffs.dtype),
-        ]
-    )
-    order = jnp.argsort(rows.astype(jnp.int64) * jnp.asarray(n_points, dtype=jnp.int64) + cols.astype(jnp.int64))
-    sorted_rows = rows[order]
-    indptr = jnp.concatenate(
-        [
-            jnp.zeros((1,), dtype=jnp.int32),
-            jnp.cumsum(jnp.bincount(sorted_rows, length=n_points).astype(jnp.int32)),
-        ]
-    )
-    return data[order], cols[order].astype(jnp.int32), indptr
-
-
-def _level_csr_from_coeffs_batched(level_coeffs, static, level_index: int):
-    """Assemble sorted batched CSR data with shared indices/indptr."""
-
-    level = static.field_solver_arrays["gmg_hierarchy"][int(level_index)]
-    n_points = int(level["n_points"])
-    inner0 = level["inner0"]
-    boundary0 = level["boundary0"]
-    ghost0 = level["ghost0"]
-    batch_size = int(level_coeffs.shape[0])
-    inner_rows = jnp.broadcast_to(inner0[:, None], level_coeffs.shape[1:]).reshape(-1)
-    inner_cols = (level["fes"] - 1).reshape(-1)
-    rows = jnp.concatenate([inner_rows, boundary0, ghost0])
-    cols = jnp.concatenate([inner_cols, boundary0, ghost0])
-    data = jnp.concatenate(
-        [
-            level_coeffs.reshape((batch_size, -1)),
-            jnp.ones((batch_size, boundary0.shape[0]), dtype=level_coeffs.dtype),
-            jnp.ones((batch_size, ghost0.shape[0]), dtype=level_coeffs.dtype),
-        ],
-        axis=1,
-    )
-    order = jnp.argsort(rows.astype(jnp.int64) * jnp.asarray(n_points, dtype=jnp.int64) + cols.astype(jnp.int64))
-    sorted_rows = rows[order]
-    indptr = jnp.concatenate(
-        [
-            jnp.zeros((1,), dtype=jnp.int32),
-            jnp.cumsum(jnp.bincount(sorted_rows, length=n_points).astype(jnp.int32)),
-        ]
-    )
-    return data[:, order], cols[order].astype(jnp.int32), indptr
 
 
 def _hierarchy_matvec(coeffs, static, level_index: int, x, *, level_operators=None):
