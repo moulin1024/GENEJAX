@@ -84,7 +84,7 @@ def analyze_trace(path: Path, *, top_n: int, name_regexes: list[str]) -> dict[st
     ]
     hlo_events = _hlo_events(duration_events)
     run_summaries = _summarize_runs(duration_events)
-    hlo_by_physics = _aggregate_hlo_by_enclosing_physics(hlo_events, physics_events)
+    hlo_by_physics = _aggregate_hlo_by_enclosing_physics(hlo_events, physics_events, top_n=top_n)
 
     regex_groups = {}
     for pattern in name_regexes:
@@ -394,6 +394,8 @@ def _summarize_runs(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
 def _aggregate_hlo_by_enclosing_physics(
     hlo_events: list[dict[str, Any]],
     physics_events: list[dict[str, Any]],
+    *,
+    top_n: int,
 ) -> list[dict[str, Any]]:
     intervals = []
     for event in physics_events:
@@ -434,8 +436,8 @@ def _aggregate_hlo_by_enclosing_physics(
                 "duration_ms": _ms(float(item["duration_us"])),
                 "hlo_event_count": len(events),
                 "hlo_total_ms": _ms(sum(_duration_us(event) or 0.0 for event in events)),
-                "hlo_by_module": _aggregate_hlo_args(events, "hlo_module", top_n=8),
-                "hlo_by_op": _aggregate_hlo_args(events, "hlo_op", top_n=8),
+                "hlo_by_module": _aggregate_hlo_args(events, "hlo_module", top_n=top_n),
+                "hlo_by_op": _aggregate_hlo_args(events, "hlo_op", top_n=top_n),
             }
         )
     records.sort(key=lambda item: item["duration_ms"], reverse=True)
