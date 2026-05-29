@@ -193,7 +193,7 @@ def _run_lane(
         [
             sys.executable,
             "-m",
-            "refactor.preprocessing",
+            "genejax.workflows",
             "--backend",
             lane.mesh_backend,
             "--params",
@@ -228,7 +228,7 @@ def _run_lane(
         [
             sys.executable,
             "-m",
-            "refactor.preprocessing.initial_restart",
+            "genejax.workflows.build_restart",
             "--implementation",
             lane.restart_implementation,
             "--mesh",
@@ -292,7 +292,7 @@ def _run_lane(
             [
                 sys.executable,
                 "-m",
-                "refactor.runtime",
+                "genejax.workflows",
                 "--params",
                 str(params),
                 "--mesh",

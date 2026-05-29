@@ -14,34 +14,36 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from refactor.physics import (  # noqa: E402
+from genejax.jax.model_adapter import (  # noqa: E402
     plasma_from_jax_state,
     plasma_to_jax_state,
+    system_from_static,
+)
+from genejax.gyrokinetics.state import with_fields  # noqa: E402
+from genejax.gyrokinetics import (  # noqa: E402
     rk4_step as physics_rk4_step,
     solve_field_equations,
-    system_from_static,
-    with_fields,
 )
-from refactor.execution.jax import (  # noqa: E402
+from genejax.jax import (  # noqa: E402
     make_solver_state,
     rk4_step as execution_rk4_step,
     solve_fields_for_state,
 )
-from refactor.runtime.adapters.jax_execution import (  # noqa: E402
+from genejax.workflows.jax_runtime import (  # noqa: E402
     build_jax_static_context,
     initialize_jax_state,
     solve_diagnostics_to_dict,
     step_diagnostics_to_dict,
 )
-from refactor.runtime.context import build_static_context_from_ref  # noqa: E402
+from genejax.workflows.context import build_static_context_from_ref  # noqa: E402
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--params", type=Path, default=Path("refactor/audit_ref/default/params_in.txt"))
-    parser.add_argument("--mesh", type=Path, default=Path("refactor/audit_ref/default/mesh.nc"))
-    parser.add_argument("--equilibrium", type=Path, default=Path("refactor/audit_ref/default/TCV-X21.nc"))
-    parser.add_argument("--output", type=Path, default=Path("refactor/audit_ref/reports/physics_facade_audit.json"))
+    parser.add_argument("--params", type=Path, default=Path("data/audit_ref/default/params_in.txt"))
+    parser.add_argument("--mesh", type=Path, default=Path("data/audit_ref/default/mesh.nc"))
+    parser.add_argument("--equilibrium", type=Path, default=Path("data/audit_ref/default/TCV-X21.nc"))
+    parser.add_argument("--output", type=Path, default=Path("data/audit_ref/reports/physics_facade_audit.json"))
     parser.add_argument("--phi-index", type=int, default=0)
     parser.add_argument("--spline-backend", choices=("scipy", "parallax-numpy"), default="parallax-numpy")
     parser.add_argument("--rk4-substeps", type=int, default=1)
@@ -88,7 +90,7 @@ def main() -> int:
     }
     passed = all(item["passed"] for item in comparisons.values())
     report = {
-        "schema": "genejax.physics.facade_audit.v1",
+        "schema": "genejax.gyrokinetics.facade_audit.v1",
         "passed": passed,
         "atol": args.atol,
         "shape": {

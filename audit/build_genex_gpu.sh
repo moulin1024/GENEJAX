@@ -15,6 +15,7 @@ INSTALL_DIR="${INSTALL_DIR:-${INSTALL_ROOT}/genex-gpu}"
 BUILD_JOBS="${BUILD_JOBS:-16}"
 FORCE_CONFIGURE="${FORCE_CONFIGURE:-0}"
 CONFIGURE_ONLY="${CONFIGURE_ONLY:-0}"
+ENABLE_LATEST_PARALLAX="${ENABLE_LATEST_PARALLAX:-OFF}"
 
 BUILD_TYPE="${BUILD_TYPE:-Release}"
 PRECISION="${PRECISION:-double}"
@@ -94,6 +95,14 @@ for source_dir in "${GENEX_SRC}"; do
     fi
 done
 
+if [[ "${ENABLE_LATEST_PARALLAX}" != "ON" && "${ENABLE_LATEST_PARALLAX}" != "1" && ! -f "${GENEX_SRC}/parallax/CMakeLists.txt" ]]; then
+    echo "Missing PARALLAX checkout: ${GENEX_SRC}/parallax"
+    echo "Initialize the GenEx submodule before building:"
+    echo "  git -C ${GENEX_SRC} submodule update --init parallax"
+    echo "Or set ENABLE_LATEST_PARALLAX=ON to let CMake fetch PARALLAX from GitLab."
+    exit 1
+fi
+
 export CONFIX_TOOLCHAIN_PATH="${CONFIX_TOOLCHAIN_PATH:-${CONFIX_CMAKE_DIR}/toolchains/mpcdf_raven}"
 export PIP_NO_BUILD_ISOLATION="${PIP_NO_BUILD_ISOLATION:-1}"
 
@@ -140,6 +149,7 @@ cmake_args=(
     -DENABLE_MKL=ON
     -DOFFLOAD_BACKEND="${OFFLOAD_BACKEND}"
     -DPARALLAX_OFFLOAD_BACKEND="${PARALLAX_OFFLOAD_BACKEND}"
+    -DENABLE_LATEST_PARALLAX="${ENABLE_LATEST_PARALLAX}"
     -DPARALLAX_ENABLE_UTESTS=OFF
     -DPARALLAX_ENABLE_SHARED_LIB=ON
     -DPARALLAX_ENABLE_PACCX=ON

@@ -75,7 +75,7 @@ def compare_mesh_topology(
             variables[key] = _compare_variable(ref, cand, group_path, variable, rtol=rtol, atol=atol)
     ok = bool(dimensions["ok"] and all(item["ok"] for item in variables.values()))
     return {
-        "schema": "genejax.refactor.preprocessing.topology_alignment.v1",
+        "schema": "genejax.workflows.topology_alignment.v1",
         "ok": ok,
         "reference": str(reference_path),
         "candidate": str(candidate_path),

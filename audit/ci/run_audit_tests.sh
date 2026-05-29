@@ -9,7 +9,7 @@ toolchain="${GENEJAX_CI_TOOLCHAIN:-mpcdf_image-cpu-intel}"
 audit_output_dir="${GENEJAX_CI_AUDIT_OUTPUT_DIR:-audit/output/genex-public-audit-config}"
 venv_dir="${GENEJAX_CI_PYTHON_VENV:-audit/build/audit-python-venv}"
 pip_packages="${GENEJAX_CI_PIP_PACKAGES:-jax}"
-jax_platforms="${GENEJAX_CI_JAX_PLATFORMS:-cpu}"
+genejax_use_gpu_offload="${GENEJAX_CI_USE_GPU_OFFLOAD:-0}"
 jax_enable_x64="${GENEJAX_CI_JAX_ENABLE_X64:-1}"
 
 if [[ "${venv_dir}" != /* ]]; then
@@ -56,10 +56,12 @@ fi
 # shellcheck source=/dev/null
 source "${venv_dir}/bin/activate"
 
+export PYTHONPATH="${repo_root}/src${PYTHONPATH:+:${PYTHONPATH}}"
+
 read -r -a pip_package_args <<< "${pip_packages}"
 python -m pip install -U "${pip_package_args[@]}"
 
-if [[ ",${jax_platforms}," == *",cuda,"* ]]; then
+if [[ "${genejax_use_gpu_offload}" == "1" ]]; then
   cuda_wheel_libs="$(
     python - <<'PY'
 from pathlib import Path
@@ -97,7 +99,7 @@ PY
 fi
 
 if [[ -n "${GENEJAX_CI_REQUIRE_JAX_PLATFORM:-}" ]]; then
-  JAX_PLATFORMS="${jax_platforms}" \
+  JAX_PLATFORMS="${JAX_PLATFORMS:-cuda}" \
   JAX_ENABLE_X64="${jax_enable_x64}" \
   python - <<'PY'
 import os
@@ -124,20 +126,55 @@ fi
 if [[ "${GENEJAX_CI_SKIP_GENEX_AUDIT:-0}" == "1" ]]; then
   echo "Skipping GENEX correctness audit because GENEJAX_CI_SKIP_GENEX_AUDIT=1"
 else
+  workflow_report_dir="${repo_root}/audit/output/genejax-workflows-audit"
+  mkdir -p "${workflow_report_dir}"
+  workflow_ref_dir="${audit_output_dir}"
+  if [[ "${workflow_ref_dir}" != /* ]]; then
+    workflow_ref_dir="${repo_root}/${workflow_ref_dir}"
+  fi
+  python - <<'PY' "${workflow_ref_dir}/params_in.txt" "${genejax_use_gpu_offload}"
+from pathlib import Path
+import re
+import sys
+
+path = Path(sys.argv[1])
+enabled = sys.argv[2] == "1"
+text = path.read_text()
+replacement = f"use_gpu_offload                = {'.true.' if enabled else '.false.'}"
+text, count = re.subn(r"use_gpu_offload\s*=\s*\.\w+\.", replacement, text, count=1)
+if count != 1:
+    raise SystemExit(f"could not update use_gpu_offload in {path}")
+if not re.search(r'initial_perturbation\s*=\s*"deterministic_noise"', text):
+    raise SystemExit(f"{path} is not a deterministic-noise audit reference")
+path.write_text(text)
+print(f"Configured GeneJAX audit use_gpu_offload={enabled} in {path}")
+print("Configured GeneJAX audit initial_perturbation=deterministic_noise")
+PY
+
   GENEJAX_AUDIT_OUTPUT_DIR="${audit_output_dir}" \
-  JAX_PLATFORMS="${jax_platforms}" \
+  GENEJAX_WORKFLOW_REPORT_DIR="${workflow_report_dir}" \
   JAX_ENABLE_X64="${jax_enable_x64}" \
   python -m pytest \
-    tests/test_audit_suite.py::test_mesh_audit \
-    tests/test_audit_suite.py::test_initial_checkpoint_audit \
-    tests/test_audit_suite.py::test_rk4_checkpoint_audit \
+    tests/test_dependency_boundaries.py \
+    tests/test_model_api.py \
+    tests/regression/test_audit_suite.py::test_mesh_audit \
+    tests/regression/test_audit_suite.py::test_initial_checkpoint_audit \
+    tests/regression/test_audit_suite.py::test_direct_ten_step_genex_genejax_checkpoint_audit \
     -q
 fi
 
-if [[ "${GENEJAX_CI_RUN_PERFORMANCE_AUDIT:-0}" == "1" ]]; then
+mms_platform="${GENEJAX_FIELD_SOLVER_MMS_PLATFORM:-cpu}"
+if [[ "${genejax_use_gpu_offload}" == "1" ]]; then
+  mms_platform="${GENEJAX_FIELD_SOLVER_MMS_PLATFORM:-${JAX_PLATFORMS:-cuda}}"
+fi
+
+if [[ "${GENEJAX_CI_RUN_FIELD_SOLVER_MMS_AUDIT:-1}" == "1" ]]; then
   GENEJAX_AUDIT_OUTPUT_DIR="${audit_output_dir}" \
   JAX_ENABLE_X64="${jax_enable_x64}" \
-  GENEJAX_RUN_PERFORMANCE_AUDIT=1 \
-  GENEJAX_PERFORMANCE_AUDIT_GPU_PLATFORM="${jax_platforms}" \
-  python -m pytest tests/test_performance_audit.py::test_jax_gmg_cpu_gpu_performance_audit -q
+  GENEJAX_RUN_FIELD_SOLVER_MMS_AUDIT=1 \
+  GENEJAX_FIELD_SOLVER_MMS_PLATFORM="${mms_platform}" \
+  python -m pytest \
+    -o addopts="" \
+    tests/regression/test_iterative_field_solver_mms.py::test_jax_gmg_field_solver_mms \
+    -q
 fi

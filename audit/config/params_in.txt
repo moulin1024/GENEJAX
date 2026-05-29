@@ -122,7 +122,7 @@
 !
 !-----------------------------------------------------------------------------
 &params_initial_condition
-    initial_perturbation = "noise"
+    initial_perturbation = "deterministic_noise"
     use_canonical_maxw   = .false.
 /
 
@@ -139,9 +139,9 @@
 !-----------------------------------------------------------------------------
 &params_time_loop
     dt                      = 0.0004
-    n_timesteps             = 1 !7000!27000 !14000
-    steps_diagnostics       = 1
-    steps_checkpoint        = 1000
+    n_timesteps             = 10 !7000!27000 !14000
+    steps_diagnostics       = 10
+    steps_checkpoint        = 10
     time_stepping_scheme    = "rk4"
     start_from_checkpoint   = .false.
     wrap_up_time            = 60

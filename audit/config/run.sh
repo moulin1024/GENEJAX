@@ -20,9 +20,9 @@ export OMP_PROC_BIND="${OMP_PROC_BIND:-false}"
 export OMP_STACKSIZE="${OMP_STACKSIZE:-256M}"
 
 #export PARALLAX_MAP_BACKEND=tracx
-#export PARALLAX_FIELDLINE_INTEGRATOR=rk8   # 或 rk45
+#export PARALLAX_TRACE_INTEGRATOR=rk8   # 或 rk45
 #export PARALLAX_TRACX_BACKEND=cuda
-#export PARALLAX_FIELDLINE_SUBSTEPS=1
+#export PARALLAX_TRACE_RK4_SUBSTEPS=1
 
 if [[ "${CHECK_ONLY}" == "1" ]]; then
     echo "Checking params_in.txt with ${GENEX_BIN}"
