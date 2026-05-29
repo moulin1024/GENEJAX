@@ -1,21 +1,21 @@
-# Route GENEX FetchContent dependencies to the audited nested checkouts.
+# Configure GENEX superbuild audit hooks.
 #
-# Some audited projects still set FetchContent source directories to their
-# historical in-tree submodule paths. This file is included at configure time
-# with CMAKE_PROJECT_TOP_LEVEL_INCLUDES and uses variable watches to keep those
-# paths pinned to the audit repositories without editing upstream sources.
+# GENEX owns FetchContent population in the current superbuild layout.  This
+# file intentionally does not override PARALLAX/REAX/PAccX/PIM source
+# directories: dependencies must be populated first, then project-specific
+# hooks patch the fetched source trees when those projects start configuring.
 
 get_filename_component(_GENEJAX_AUDIT_DIR "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
 get_filename_component(_GENEJAX_REPO_ROOT "${_GENEJAX_AUDIT_DIR}/.." ABSOLUTE)
 set(_GENEJAX_AUDIT_DIR "${_GENEJAX_AUDIT_DIR}" CACHE INTERNAL "genejax audit checkout root")
 
 set(_GENEJAX_AUDIT_CONFIX_CMAKE_DIR "${_GENEJAX_AUDIT_DIR}/confix/cmake" CACHE INTERNAL "")
-set(_GENEJAX_AUDIT_PARALLAX_SOURCE_DIR "${_GENEJAX_AUDIT_DIR}/genex-public/parallax" CACHE INTERNAL "")
 set(_GENEJAX_AUDIT_PARALLAX_PATCH "${_GENEJAX_REPO_ROOT}/cmake/parallax_rk4_trace.patch" CACHE INTERNAL "")
-set(_GENEJAX_AUDIT_PARALLAX_OVERLAY_DIR "${CMAKE_BINARY_DIR}/_genejax_audit_overlays/parallax-rk4" CACHE INTERNAL "")
-set(_GENEJAX_AUDIT_PACCX_TAG "10.2.6" CACHE STRING "PAccX tag used by the audit PARALLAX overlay")
+set(_GENEJAX_AUDIT_PARALLAX_PROJECT_HOOK "${_GENEJAX_AUDIT_DIR}/cmake/parallax_project_hook.cmake" CACHE INTERNAL "")
+set(_GENEJAX_AUDIT_PACCX_TAG "10.2.6" CACHE STRING "PAccX tag used by the audit PARALLAX configuration")
 set(_GENEJAX_AUDIT_GENEX_DIRECT_SOLVER_PATCH "${_GENEJAX_REPO_ROOT}/cmake/genex_parallax_direct_solver.patch" CACHE INTERNAL "")
-set(_GENEJAX_AUDIT_FETCHCONTENT_SOURCE_DIR_REAX "${_GENEJAX_AUDIT_DIR}/genex-public/reax" CACHE INTERNAL "")
+set(_GENEJAX_AUDIT_GENEX_RUNTIME_PATCH "${_GENEJAX_REPO_ROOT}/cmake/genex_runtime_audit.patch" CACHE INTERNAL "")
+set(_GENEJAX_GENEX_CMAKELISTS "${_GENEJAX_AUDIT_DIR}/genex-public/CMakeLists.txt" CACHE INTERNAL "")
 
 if(EXISTS "${_GENEJAX_AUDIT_CONFIX_CMAKE_DIR}")
   set(ConfiX_DIR "${_GENEJAX_AUDIT_CONFIX_CMAKE_DIR}" CACHE PATH "ConfiX CMake directory" FORCE)
@@ -23,49 +23,40 @@ else()
   message(FATAL_ERROR "Missing sibling ConfiX checkout: ${_GENEJAX_AUDIT_CONFIX_CMAKE_DIR}")
 endif()
 
-function(_genejax_prepare_parallax_rk4_overlay)
-  set(_stamp "${_GENEJAX_AUDIT_PARALLAX_OVERLAY_DIR}/.genejax_rk4_overlay_applied")
-  if(EXISTS "${_stamp}")
-    return()
-  endif()
+if(NOT EXISTS "${_GENEJAX_AUDIT_PARALLAX_PROJECT_HOOK}")
+  message(FATAL_ERROR "Missing PARALLAX audit project hook: ${_GENEJAX_AUDIT_PARALLAX_PROJECT_HOOK}")
+endif()
 
-  if(NOT EXISTS "${_GENEJAX_AUDIT_PARALLAX_PATCH}")
-    message(FATAL_ERROR "Missing PARALLAX RK4 trace patch: ${_GENEJAX_AUDIT_PARALLAX_PATCH}")
-  endif()
+unset(PARALLAX_SET_FLAGS_FUNCTION CACHE)
+unset(PARALLAX_SET_FLAGS_FUNCTION)
+unset(REAX_SET_FLAGS_FUNCTION CACHE)
+unset(REAX_SET_FLAGS_FUNCTION)
 
-  file(REMOVE_RECURSE "${_GENEJAX_AUDIT_PARALLAX_OVERLAY_DIR}")
-  file(MAKE_DIRECTORY "${_GENEJAX_AUDIT_PARALLAX_OVERLAY_DIR}")
-  file(COPY "${_GENEJAX_AUDIT_PARALLAX_SOURCE_DIR}/" DESTINATION "${_GENEJAX_AUDIT_PARALLAX_OVERLAY_DIR}")
-  file(REMOVE "${_GENEJAX_AUDIT_PARALLAX_OVERLAY_DIR}/.git")
+# CMake includes this file immediately after every project(PARALLAX) call.  At
+# that point FetchContent has already populated the source directory.
+set(CMAKE_PROJECT_PARALLAX_INCLUDE "${_GENEJAX_AUDIT_PARALLAX_PROJECT_HOOK}" CACHE FILEPATH "GeneJAX PARALLAX audit hook" FORCE)
 
-  execute_process(
-    COMMAND patch -p1 -i "${_GENEJAX_AUDIT_PARALLAX_PATCH}"
-    WORKING_DIRECTORY "${_GENEJAX_AUDIT_PARALLAX_OVERLAY_DIR}"
-    RESULT_VARIABLE _apply_result
-    OUTPUT_VARIABLE _apply_output
-    ERROR_VARIABLE _apply_error
-  )
-  if(NOT _apply_result EQUAL 0)
-    message(FATAL_ERROR
-      "Failed to apply ${_GENEJAX_AUDIT_PARALLAX_PATCH}\n"
-      "${_apply_output}\n${_apply_error}"
-    )
-  endif()
+function(_genejax_patch_genex_superbuild_fetches)
+  file(READ "${_GENEJAX_GENEX_CMAKELISTS}" _genex_cmake)
 
-  set(_paccx_cmake "${_GENEJAX_AUDIT_PARALLAX_OVERLAY_DIR}/external/upstream/PAccX/CMakeLists.txt")
-  if(NOT EXISTS "${_paccx_cmake}")
-    message(FATAL_ERROR "Missing PARALLAX PAccX FetchContent file: ${_paccx_cmake}")
-  endif()
-  file(READ "${_paccx_cmake}" _paccx_fetchcontent)
   string(REGEX REPLACE
-    "GIT_TAG[ \t\r\n]+[^ \t\r\n)]+"
-    "GIT_TAG ${_GENEJAX_AUDIT_PACCX_TAG}"
-    _paccx_fetchcontent
-    "${_paccx_fetchcontent}"
+    "FetchContent_Declare\\(PARALLAX[ \t\r\n]+GIT_REPOSITORY[ \t\r\n]+[^ \t\r\n)]+parallax\\.git[ \t\r\n]+GIT_TAG[ \t\r\n]+master[ \t\r\n]+\\)"
+    "FetchContent_Declare(PARALLAX\n      GIT_REPOSITORY https://gitlab.mpcdf.mpg.de/phoenix-public/parallax.git\n      GIT_TAG main\n      )"
+    _genex_cmake
+    "${_genex_cmake}"
   )
-  file(WRITE "${_paccx_cmake}" "${_paccx_fetchcontent}")
 
-  file(WRITE "${_stamp}" "${_GENEJAX_AUDIT_PARALLAX_PATCH}\nPAccX ${_GENEJAX_AUDIT_PACCX_TAG}\n")
+  string(REGEX REPLACE
+    "FetchContent_Declare\\(REAX[ \t\r\n]+GIT_REPOSITORY[ \t\r\n]+[^ \t\r\n)]+reax\\.git[ \t\r\n]+GIT_TAG[ \t\r\n]+[^ \t\r\n)]+[ \t\r\n]*\\)"
+    [=[FetchContent_Declare(REAX
+  URL ${GENEX-Superbuild-Project_SOURCE_DIR}/reax
+)
+set(FETCHCONTENT_SOURCE_DIR_REAX ${GENEX-Superbuild-Project_SOURCE_DIR}/reax)]=]
+    _genex_cmake
+    "${_genex_cmake}"
+  )
+
+  file(WRITE "${_GENEJAX_GENEX_CMAKELISTS}" "${_genex_cmake}")
 endfunction()
 
 function(_genejax_patch_genex_direct_solver)
@@ -93,28 +84,37 @@ function(_genejax_patch_genex_direct_solver)
       "Failed to apply ${_GENEJAX_AUDIT_GENEX_DIRECT_SOLVER_PATCH}\n"
       "${_apply_output}\n${_apply_error}"
     )
-  endif()
+endif()
 endfunction()
 
-_genejax_patch_genex_direct_solver()
-_genejax_prepare_parallax_rk4_overlay()
-
-set(_GENEJAX_AUDIT_FETCHCONTENT_SOURCE_DIR_PARALLAX "${_GENEJAX_AUDIT_PARALLAX_OVERLAY_DIR}" CACHE INTERNAL "")
-
-function(_genejax_force_audit_fetchcontent_path variable access value current_list_file stack)
-  if(NOT access STREQUAL "MODIFIED_ACCESS")
+function(_genejax_patch_genex_runtime_audit)
+  set(_marker "GENEX_STATIC_AUDIT")
+  set(_source_file "${_GENEJAX_AUDIT_DIR}/genex-public/src/operators/op_rhs_vlasov_eq_static_cpu_s.f90")
+  file(READ "${_source_file}" _genex_rhs_source)
+  string(FIND "${_genex_rhs_source}" "${_marker}" _marker_index)
+  if(NOT _marker_index EQUAL -1)
     return()
   endif()
 
-  if(variable STREQUAL "FETCHCONTENT_SOURCE_DIR_PARALLAX")
-    set(${variable} "${_GENEJAX_AUDIT_FETCHCONTENT_SOURCE_DIR_PARALLAX}" PARENT_SCOPE)
-  elseif(variable STREQUAL "FETCHCONTENT_SOURCE_DIR_REAX")
-    set(${variable} "${_GENEJAX_AUDIT_FETCHCONTENT_SOURCE_DIR_REAX}" PARENT_SCOPE)
+  if(NOT EXISTS "${_GENEJAX_AUDIT_GENEX_RUNTIME_PATCH}")
+    message(FATAL_ERROR "Missing GENEX runtime audit patch: ${_GENEJAX_AUDIT_GENEX_RUNTIME_PATCH}")
+  endif()
+
+  execute_process(
+    COMMAND patch --no-backup-if-mismatch -p1 -i "${_GENEJAX_AUDIT_GENEX_RUNTIME_PATCH}"
+    WORKING_DIRECTORY "${_GENEJAX_AUDIT_DIR}/genex-public"
+    RESULT_VARIABLE _apply_result
+    OUTPUT_VARIABLE _apply_output
+    ERROR_VARIABLE _apply_error
+  )
+  if(NOT _apply_result EQUAL 0)
+    message(FATAL_ERROR
+      "Failed to apply ${_GENEJAX_AUDIT_GENEX_RUNTIME_PATCH}\n"
+      "${_apply_output}\n${_apply_error}"
+    )
   endif()
 endfunction()
 
-set(FETCHCONTENT_SOURCE_DIR_PARALLAX "${_GENEJAX_AUDIT_FETCHCONTENT_SOURCE_DIR_PARALLAX}")
-set(FETCHCONTENT_SOURCE_DIR_REAX "${_GENEJAX_AUDIT_FETCHCONTENT_SOURCE_DIR_REAX}")
-
-variable_watch(FETCHCONTENT_SOURCE_DIR_PARALLAX _genejax_force_audit_fetchcontent_path)
-variable_watch(FETCHCONTENT_SOURCE_DIR_REAX _genejax_force_audit_fetchcontent_path)
+_genejax_patch_genex_superbuild_fetches()
+_genejax_patch_genex_direct_solver()
+_genejax_patch_genex_runtime_audit()

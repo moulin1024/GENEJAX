@@ -1,0 +1,67 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "genejax"
+version = "0.1.0"
+description = "JAX-first GENEX/PARALLAX solver components."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+  "h5py",
+  "netCDF4",
+  "numpy",
+  "scipy",
+]
+
+[project.optional-dependencies]
+cpu = [
+  "jax[cpu]",
+]
+dev = [
+  "pytest",
+  "pytest-cov",
+  "ruff",
+]
+profile = [
+  "matplotlib",
+]
+
+[project.scripts]
+genejax = "genejax.workflows.runtime_cli:main"
+"genejax.mesh" = "genejax.workflows.build_mesh.__main__:main"
+"genejax.init" = "genejax.workflows.build_restart.__main__:main"
+"genejax.run" = "genejax.workflows.run_cli:main"
+"genejax.plot" = "genejax.workflows.plot_cli:main"
+"genejax.profile" = "genejax.workflows.profile_cli:main"
+"genejax.memory" = "genejax.workflows.memory_profile_cli:main"
+genejax-mesh = "genejax.workflows.build_mesh.__main__:main"
+genejax-init = "genejax.workflows.build_restart.__main__:main"
+genejax-run = "genejax.workflows.run_cli:main"
+genejax-plot = "genejax.workflows.plot_cli:main"
+genejax-profile = "genejax.workflows.profile_cli:main"
+genejax-memory = "genejax.workflows.memory_profile_cli:main"
+genejax-preprocess = "genejax.workflows.__main__:main"
+
+[tool.setuptools.package-dir]
+"" = "src"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-m 'not performance'"
+markers = [
+  "performance: expensive CPU/GPU performance audits that are not part of the default test suite",
+]
+
+[tool.ruff]
+line-length = 100
+src = ["src", "tests", "tools"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = ["E501"]

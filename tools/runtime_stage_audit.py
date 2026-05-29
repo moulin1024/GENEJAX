@@ -13,7 +13,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from refactor.runtime.audit.stage import audit_genex_stage_dumps
+from genejax.genex.audit import audit_genex_stage_dumps
 
 
 def _json_value(value: Any) -> Any:
@@ -35,17 +35,17 @@ def _json_value(value: Any) -> Any:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--dump-dir", type=Path, default=Path("refactor/audit_ref/perturbation_direct/stage"))
-    parser.add_argument("--params", type=Path, default=Path("refactor/audit_ref/perturbation_direct/params_in.txt"))
-    parser.add_argument("--mesh", type=Path, default=Path("refactor/audit_ref/perturbation_direct/mesh.nc"))
-    parser.add_argument("--equilibrium", type=Path, default=Path("refactor/audit_ref/perturbation_direct/TCV-X21.nc"))
+    parser.add_argument("--dump-dir", type=Path, default=Path("data/audit_ref/perturbation_direct/stage"))
+    parser.add_argument("--params", type=Path, default=Path("data/audit_ref/perturbation_direct/params_in.txt"))
+    parser.add_argument("--mesh", type=Path, default=Path("data/audit_ref/perturbation_direct/mesh.nc"))
+    parser.add_argument("--equilibrium", type=Path, default=Path("data/audit_ref/perturbation_direct/TCV-X21.nc"))
     parser.add_argument(
         "--restart",
         type=Path,
         required=True,
         help="Initial full restart file. Stage audit never constructs an implicit initial state.",
     )
-    parser.add_argument("--output", type=Path, default=Path("refactor/audit_ref/perturbation_direct/reports/runtime_stage_audit.json"))
+    parser.add_argument("--output", type=Path, default=Path("data/audit_ref/perturbation_direct/reports/runtime_stage_audit.json"))
     parser.add_argument("--spline-backend", choices=("scipy", "parallax-numpy"), default="parallax-numpy")
     parser.add_argument("--rk4-substeps", type=int, default=1)
     parser.add_argument(

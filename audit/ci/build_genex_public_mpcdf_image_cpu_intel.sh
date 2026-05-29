@@ -158,6 +158,7 @@ reference_output_signature="$(
     printf 'run-script=%s\n' "$(file_digest "${audit_dir}/ci/run_genex_public_audit_config.sh")"
     printf 'audit-cmake-hook=%s\n' "$(file_digest "${audit_dir}/cmake/use_audit_repositories.cmake")"
     printf 'genex-direct-solver-patch=%s\n' "$(file_digest "${repo_root}/cmake/genex_parallax_direct_solver.patch")"
+    printf 'genex-runtime-audit-patch=%s\n' "$(file_digest "${repo_root}/cmake/genex_runtime_audit.patch")"
     printf 'parallax-rk4-patch=%s\n' "$(file_digest "${repo_root}/cmake/parallax_rk4_trace.patch")"
     printf 'params_in=%s\n' "$(optional_file_digest "${config_dir}/params_in.txt")"
     printf 'params_ions=%s\n' "$(optional_file_digest "${config_dir}/params_ions.txt")"
@@ -275,6 +276,7 @@ build_signature="$(
     printf 'build-script=%s\n' "$(file_digest "${BASH_SOURCE[0]}")"
     printf 'audit-cmake-hook=%s\n' "$(file_digest "${audit_dir}/cmake/use_audit_repositories.cmake")"
     printf 'genex-direct-solver-patch=%s\n' "$(file_digest "${repo_root}/cmake/genex_parallax_direct_solver.patch")"
+    printf 'genex-runtime-audit-patch=%s\n' "$(file_digest "${repo_root}/cmake/genex_runtime_audit.patch")"
     printf 'parallax-rk4-patch=%s\n' "$(file_digest "${repo_root}/cmake/parallax_rk4_trace.patch")"
     printf 'cmake-args:\n'
     printf '%s\n' "${cmake_args[@]}"

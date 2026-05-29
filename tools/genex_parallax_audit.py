@@ -12,15 +12,15 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from refactor.geometry.audit import parallax_mesh_audit, write_parallax_mesh_audit  # noqa: E402
+from genejax.genex.audit import parallax_mesh_audit, write_parallax_mesh_audit  # noqa: E402
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mesh", type=Path, default=Path("refactor/audit_ref/default/mesh.nc"))
-    parser.add_argument("--equilibrium", type=Path, default=Path("refactor/audit_ref/default/TCV-X21.nc"))
-    parser.add_argument("--params", type=Path, default=Path("refactor/audit_ref/default/params_in.txt"))
-    parser.add_argument("--output", type=Path, default=Path("refactor/audit_ref/reports/parallax_audit.json"))
+    parser.add_argument("--mesh", type=Path, default=Path("data/audit_ref/default/mesh.nc"))
+    parser.add_argument("--equilibrium", type=Path, default=Path("data/audit_ref/default/TCV-X21.nc"))
+    parser.add_argument("--params", type=Path, default=Path("data/audit_ref/default/params_in.txt"))
+    parser.add_argument("--output", type=Path, default=Path("data/audit_ref/reports/parallax_audit.json"))
     parser.add_argument("--phi-index", type=int, default=0)
     parser.add_argument("--flip-z", action="store_true", default=True)
     parser.add_argument("--no-flip-z", dest="flip_z", action="store_false")

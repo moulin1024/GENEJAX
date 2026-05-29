@@ -91,9 +91,15 @@ cp "${config_dir}/params_ions.txt" "${output_dir}/params_ions.txt"
 cp "${config_dir}/params_electrons.txt" "${output_dir}/params_electrons.txt"
 cp "${config_dir}/TCV-X21.nc" "${output_dir}/TCV-X21.nc"
 
-# Keep the repository config unchanged, but force the CI copy to emit a
-# checkpoint during the short audit run.
-perl -0pi -e 's/steps_checkpoint\s*=\s*\d+/steps_checkpoint        = 1/' \
+# Keep the repository config explicit for the CI copy: the correctness gate is
+# the final 10-step checkpoint, not per-step diagnostics.
+perl -0pi -e 's/n_timesteps\s*=\s*\d+/n_timesteps             = 10/' \
+  "${output_dir}/params_in.txt"
+perl -0pi -e 's/steps_diagnostics\s*=\s*\d+/steps_diagnostics       = 10/' \
+  "${output_dir}/params_in.txt"
+perl -0pi -e 's/steps_checkpoint\s*=\s*\d+/steps_checkpoint        = 10/' \
+  "${output_dir}/params_in.txt"
+perl -0pi -e 's/initial_perturbation\s*=\s*"[^"]*"/initial_perturbation = "deterministic_noise"/' \
   "${output_dir}/params_in.txt"
 perl -0pi -e 's/use_parallax_gpu_offload\s*=\s*\.\w+\./use_parallax_gpu_offload       = .false./' \
   "${output_dir}/params_in.txt"
@@ -110,8 +116,17 @@ path = pathlib.Path(sys.argv[1])
 text = path.read_text()
 if not re.search(r'time_stepping_scheme\s*=\s*"rk4"', text):
     raise SystemExit(f"{path} does not configure GENEX time_stepping_scheme = \"rk4\"")
+if not re.search(r'n_timesteps\s*=\s*10\b', text):
+    raise SystemExit(f"{path} does not configure the 10-step checkpoint audit")
+if not re.search(r'steps_diagnostics\s*=\s*10\b', text):
+    raise SystemExit(f"{path} does not restrict diagnostics to the final 10-step audit state")
+if not re.search(r'steps_checkpoint\s*=\s*10\b', text):
+    raise SystemExit(f"{path} does not checkpoint at the final 10-step audit state")
+if not re.search(r'initial_perturbation\s*=\s*"deterministic_noise"', text):
+    raise SystemExit(f"{path} does not use deterministic initial noise for the audit")
 if not re.search(r'use_parallax_gpu_offload\s*=\s*\.false\.', text):
     raise SystemExit(f"{path} does not disable PARALLAX GPU offload for the CPU audit")
+print("Configured GENEX audit initial_perturbation=deterministic_noise")
 PY
 fi
 

@@ -11,15 +11,15 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from refactor.preprocessing.equilibrium import read_normalization_from_params
-from refactor.preprocessing.mesh.fieldline import read_equilibrium_reference_for_mesh
-from refactor.numerics.bspline import _dbvalu_local_np, _local_knots_np, _local_start_np
+from genejax.equilibrium import read_normalization_from_params
+from genejax.mesh.mesh_products import read_equilibrium_reference_for_mesh
+from genejax.numerics.bspline import _dbvalu_local_np, _local_knots_np, _local_start_np
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--params", type=Path, default=Path("refactor/audit_ref/default/params_in.txt"))
-    parser.add_argument("--equilibrium", type=Path, default=Path("refactor/audit_ref/default/TCV-X21.nc"))
+    parser.add_argument("--params", type=Path, default=Path("data/audit_ref/default/params_in.txt"))
+    parser.add_argument("--equilibrium", type=Path, default=Path("data/audit_ref/default/TCV-X21.nc"))
     parser.add_argument("--mesh", type=Path, default=None, help="Optional mesh.nc whose R/Z points are tested.")
     parser.add_argument("--n-random", type=int, default=20000)
     parser.add_argument("--seed", type=int, default=1)

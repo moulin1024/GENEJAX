@@ -17,12 +17,12 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-import refactor.numerics.gmg_linear_solves.jax as gmg  # noqa: E402
-from refactor.execution.jax.field_assembly import solve_field_operator_gmg  # noqa: E402
-from refactor.execution.jax.operators import field_inputs  # noqa: E402
-from refactor.execution.jax.stage import field_operator_hierarchies_for_stage  # noqa: E402
-from refactor.runtime.adapters.jax_execution import build_jax_static_context, initialize_jax_state  # noqa: E402
-from refactor.runtime.context import build_static_context_from_ref  # noqa: E402
+import genejax.numerics.gmg_linear_solves.jax as gmg  # noqa: E402
+from genejax.jax.field_assembly import solve_field_operator_gmg  # noqa: E402
+from genejax.jax.operators import field_inputs  # noqa: E402
+from genejax.jax.stage import field_operator_hierarchies_for_stage  # noqa: E402
+from genejax.workflows.jax_runtime import build_jax_static_context, initialize_jax_state  # noqa: E402
+from genejax.workflows.context import build_static_context_from_ref  # noqa: E402
 
 
 def _block(value: Any) -> None:
@@ -57,9 +57,9 @@ def _time_call(fn, *, repeats: int) -> dict[str, Any]:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--params", type=Path, default=Path("refactor/audit_ref/default/params_in.txt"))
-    parser.add_argument("--mesh", type=Path, default=Path("refactor/audit_ref/default/mesh.nc"))
-    parser.add_argument("--equilibrium", type=Path, default=Path("refactor/audit_ref/default/TCV-X21.nc"))
+    parser.add_argument("--params", type=Path, default=Path("data/audit_ref/default/params_in.txt"))
+    parser.add_argument("--mesh", type=Path, default=Path("data/audit_ref/default/mesh.nc"))
+    parser.add_argument("--equilibrium", type=Path, default=Path("data/audit_ref/default/TCV-X21.nc"))
     parser.add_argument("--n-levels", type=int, default=4)
     parser.add_argument("--equation", choices=("quasineutrality", "ampere"), default="quasineutrality")
     parser.add_argument("--phi-index", type=int, default=0)

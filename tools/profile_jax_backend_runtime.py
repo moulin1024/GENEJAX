@@ -16,15 +16,17 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from refactor.runtime.context import build_static_context_from_ref
-from refactor.runtime.adapters.jax_execution import build_jax_static_context, to_jax_state
-from refactor.runtime.restart import read_restart_h5
-from refactor.execution.jax.integrator import compile_production_runner, make_solver_state, rk4_step
-from refactor.execution.jax.field_assembly import (
+from genejax.workflows.context import build_static_context_from_ref
+from genejax.workflows.jax_runtime import build_jax_static_context, to_jax_state
+from genejax.io.restart import read_restart_h5
+from genejax.jax.integrator import compile_production_runner, make_solver_state, rk4_step
+from genejax.jax.field_assembly import (
     solve_field_operator_gmg,
+    solve_field_operator_gmg_batched,
     solve_assembled_direct_arrays,
 )
-from refactor.execution.jax.operators import (
+import genejax.numerics.gmg_linear_solves.jax as gmg
+from genejax.jax.operators import (
     collision_moments,
     collision_rhs,
     coulomb_logarithm,
@@ -33,20 +35,20 @@ from refactor.execution.jax.operators import (
     ohms_inputs,
     static_rhs,
 )
-from refactor.execution.jax.stage import (
+from genejax.jax.stage import (
     field_operator_hierarchies_for_stage,
     field_systems_for_stage,
     ohm_operator_hierarchy_for_stage,
     ohm_system_for_stage,
 )
-from refactor.execution.jax._stencils import (
+from genejax.jax._stencils import (
     arakawa,
     vp_terms_all,
     xz_distribution_stencils,
     xz_distribution_stencils_and_arakawa,
     y_first_hyper,
 )
-from refactor.execution.jax.static_operator import prepare_field_terms
+from genejax.jax.static_operator import prepare_field_terms
 
 
 def _block(value: Any) -> None:
@@ -353,16 +355,55 @@ def _profile_static_subsystem(state, static, host_context, *, sample_planes: int
     return report
 
 
-def _profile_full_step(state, static, solver_state, *, warmup: int) -> tuple[Any, dict[str, Any]]:
+def _profile_full_step(
+    state,
+    static,
+    solver_state,
+    *,
+    warmup: int,
+    gmg_internal_profile: bool = False,
+    gmg_profile_repeats: int = 1,
+    gmg_profile_scope: str = "first",
+    bicgstab_internal_profile: bool = False,
+    bicgstab_profile_scope: str = "first",
+) -> tuple[Any, dict[str, Any]]:
     """Profile one complete RK4 step with nested synchronous timings."""
 
     profiled_state = state
     for _ in range(int(warmup)):
-        profiled_state, _ = _profile_full_step_once(profiled_state, static, solver_state, collect=False)
-    return _profile_full_step_once(profiled_state, static, solver_state, collect=True)
+        profiled_state, _ = _profile_full_step_once(
+            profiled_state,
+            static,
+            solver_state,
+            collect=False,
+            gmg_internal_profile=False,
+            gmg_profile_repeats=int(gmg_profile_repeats),
+        )
+    return _profile_full_step_once(
+        profiled_state,
+        static,
+        solver_state,
+        collect=True,
+        gmg_internal_profile=bool(gmg_internal_profile),
+        gmg_profile_repeats=int(gmg_profile_repeats),
+        gmg_profile_budget=_gmg_profile_budget(gmg_profile_scope),
+        bicgstab_internal_profile=bool(bicgstab_internal_profile),
+        bicgstab_profile_budget=_gmg_profile_budget(bicgstab_profile_scope),
+    )
 
 
-def _profile_full_step_once(state, static, solver_state, *, collect: bool) -> tuple[Any, dict[str, Any]]:
+def _profile_full_step_once(
+    state,
+    static,
+    solver_state,
+    *,
+    collect: bool,
+    gmg_internal_profile: bool = False,
+    gmg_profile_repeats: int = 1,
+    gmg_profile_budget: dict[str, int | None] | None = None,
+    bicgstab_internal_profile: bool = False,
+    bicgstab_profile_budget: dict[str, int | None] | None = None,
+) -> tuple[Any, dict[str, Any]]:
     import jax.numpy as jnp
 
     report: dict[str, Any] = {
@@ -416,7 +457,17 @@ def _profile_full_step_once(state, static, solver_state, *, collect: bool) -> tu
             )
 
         field_in = _profile_timed("field_inputs_s", lambda: field_inputs(stage_state.f, static), stage_report)
-        phi, apar, bpar, field_report = _profile_field_solve(stage_state, static, field_in, solver_state)
+        phi, apar, bpar, field_report = _profile_field_solve(
+            stage_state,
+            static,
+            field_in,
+            solver_state,
+            gmg_internal_profile=bool(gmg_internal_profile),
+            gmg_profile_repeats=int(gmg_profile_repeats),
+            gmg_profile_budget=gmg_profile_budget,
+            bicgstab_internal_profile=bool(bicgstab_internal_profile),
+            bicgstab_profile_budget=bicgstab_profile_budget,
+        )
         stage_report["field_solve"] = field_report
         if stage_index != 1:
             stage_state = _profile_timed(
@@ -441,7 +492,15 @@ def _profile_full_step_once(state, static, solver_state, *, collect: bool) -> tu
             lambda: ohms_inputs(stage_state.f, pre_dynamic_df, static),
             stage_report,
         )
-        e_parallel, ohm_report = _profile_ohm_solve(static, lambda_ohm, b_ohm, solver_state)
+        e_parallel, ohm_report = _profile_ohm_solve(
+            static,
+            lambda_ohm,
+            b_ohm,
+            solver_state,
+            gmg_internal_profile=bool(gmg_internal_profile),
+            gmg_profile_repeats=int(gmg_profile_repeats),
+            gmg_profile_budget=gmg_profile_budget,
+        )
         stage_report["ohms_solve"] = ohm_report
         dynamic_df = _profile_timed(
             "dynamic_rhs_s",
@@ -476,6 +535,11 @@ def _profile_full_step_once(state, static, solver_state, *, collect: bool) -> tu
         static,
         final_inputs,
         solver_state,
+        gmg_internal_profile=bool(gmg_internal_profile),
+        gmg_profile_repeats=int(gmg_profile_repeats),
+        gmg_profile_budget=gmg_profile_budget,
+        bicgstab_internal_profile=bool(bicgstab_internal_profile),
+        bicgstab_profile_budget=bicgstab_profile_budget,
     )
     report["final_field_solve"] = final_report
     finished = _profile_timed(
@@ -503,7 +567,18 @@ def _profile_full_step_once(state, static, solver_state, *, collect: bool) -> tu
     return finished, report
 
 
-def _profile_field_solve(state, static, field_inputs, solver_state) -> tuple[Any, Any, Any, dict[str, Any]]:
+def _profile_field_solve(
+    state,
+    static,
+    field_inputs,
+    solver_state,
+    *,
+    gmg_internal_profile: bool = False,
+    gmg_profile_repeats: int = 1,
+    gmg_profile_budget: dict[str, int | None] | None = None,
+    bicgstab_internal_profile: bool = False,
+    bicgstab_profile_budget: dict[str, int | None] | None = None,
+) -> tuple[Any, Any, Any, dict[str, Any]]:
     import jax
     import jax.numpy as jnp
 
@@ -556,6 +631,48 @@ def _profile_field_solve(state, static, field_inputs, solver_state) -> tuple[Any
         report["total_s"] = time.perf_counter() - total_t0
         report["quasineutrality_residual_norm"] = qn_diag_report.max_residual_norm
         report["ampere_residual_norm"] = amp_diag_report.max_residual_norm
+        report["quasineutrality_iterations"] = qn_diag_report.iterations
+        report["ampere_iterations"] = amp_diag_report.iterations
+        if bool(gmg_internal_profile) and _consume_gmg_profile_budget(gmg_profile_budget):
+            report["quasineutrality_gmg_vcycle"] = _profile_gmg_vcycle_breakdown_batched(
+                "quasineutrality",
+                qn_coeffs,
+                qn_rhs,
+                qn_diag,
+                static,
+                qn_levels,
+                solver_state,
+                repeats=int(gmg_profile_repeats),
+            )
+            report["ampere_gmg_vcycle"] = _profile_gmg_vcycle_breakdown_batched(
+                "ampere",
+                amp_coeffs,
+                amp_rhs,
+                amp_diag,
+                static,
+                amp_levels,
+                solver_state,
+                repeats=int(gmg_profile_repeats),
+            )
+        if bool(bicgstab_internal_profile) and _consume_gmg_profile_budget(bicgstab_profile_budget):
+            report["quasineutrality_bicgstab"] = _profile_bicgstab_breakdown_batched(
+                "quasineutrality",
+                qn_coeffs,
+                qn_rhs,
+                qn_diag,
+                static,
+                qn_levels,
+                solver_state,
+            )
+            report["ampere_bicgstab"] = _profile_bicgstab_breakdown_batched(
+                "ampere",
+                amp_coeffs,
+                amp_rhs,
+                amp_diag,
+                static,
+                amp_levels,
+                solver_state,
+            )
         return phi_planes, apar_planes, bpar_planes, report
 
     def assemble_plane(phi_index):
@@ -585,10 +702,21 @@ def _profile_field_solve(state, static, field_inputs, solver_state) -> tuple[Any
     report["total_s"] = time.perf_counter() - total_t0
     report["quasineutrality_residual_norm"] = qn_diag.max_residual_norm
     report["ampere_residual_norm"] = amp_diag.max_residual_norm
+    report["quasineutrality_iterations"] = qn_diag.iterations
+    report["ampere_iterations"] = amp_diag.iterations
     return phi_planes, apar_planes, bpar_planes, report
 
 
-def _profile_ohm_solve(static, lambda_ohm, b_ohm, solver_state) -> tuple[Any, dict[str, Any]]:
+def _profile_ohm_solve(
+    static,
+    lambda_ohm,
+    b_ohm,
+    solver_state,
+    *,
+    gmg_internal_profile: bool = False,
+    gmg_profile_repeats: int = 1,
+    gmg_profile_budget: dict[str, int | None] | None = None,
+) -> tuple[Any, dict[str, Any]]:
     import jax
     import jax.numpy as jnp
 
@@ -618,6 +746,18 @@ def _profile_ohm_solve(static, lambda_ohm, b_ohm, solver_state) -> tuple[Any, di
         )
         report["total_s"] = time.perf_counter() - total_t0
         report["residual_norm"] = diag_report.max_residual_norm
+        report["iterations"] = diag_report.iterations
+        if bool(gmg_internal_profile) and _consume_gmg_profile_budget(gmg_profile_budget):
+            report["gmg_vcycle"] = _profile_gmg_vcycle_breakdown_batched(
+                "ohms",
+                coeffs,
+                rhs,
+                diag,
+                static,
+                levels,
+                solver_state,
+                repeats=int(gmg_profile_repeats),
+            )
         return epar, report
 
     data, rhs = _profile_timed(
@@ -634,6 +774,7 @@ def _profile_ohm_solve(static, lambda_ohm, b_ohm, solver_state) -> tuple[Any, di
     )
     report["total_s"] = time.perf_counter() - total_t0
     report["residual_norm"] = diag.max_residual_norm
+    report["iterations"] = diag.iterations
     return epar, report
 
 
@@ -648,28 +789,429 @@ def _profile_map_direct_solves(data, rhs, static):
 
 
 def _profile_map_matrix_free_solves(coeffs, rhs, diag, static, solver_state, *, backend: str, level_operators=None):
-    import jax
+    return solve_field_operator_gmg_batched(
+        coeffs,
+        rhs,
+        diag,
+        static,
+        level_operators=level_operators,
+        tol=solver_state.iterative_tol,
+        atol=solver_state.iterative_atol,
+        maxiter=solver_state.iterative_maxiter,
+    )
 
-    def solve_one(items):
-        if level_operators is None:
-            plane_coeffs, plane_rhs, plane_diag = items
-            plane_levels = None
-        else:
-            plane_coeffs, plane_rhs, plane_diag, plane_levels = items
-        return solve_field_operator_gmg(
-            plane_coeffs,
-            plane_rhs,
-            plane_diag,
-            static,
-            level_operators=plane_levels,
-            tol=solver_state.iterative_tol,
-            atol=solver_state.iterative_atol,
-            maxiter=solver_state.iterative_maxiter,
+
+def _profile_gmg_vcycle_breakdown_batched(
+    label: str,
+    coeffs,
+    rhs,
+    diag,
+    static,
+    level_operators,
+    solver_state,
+    *,
+    repeats: int,
+) -> dict[str, Any]:
+    import jax
+    import jax.numpy as jnp
+
+    preconditioner_precision = str(getattr(solver_state, "gmg_preconditioner_precision", "fp32"))
+    dtype = jnp.float32 if preconditioner_precision == "fp32" else jnp.float64
+    coeffs = coeffs.astype(dtype)
+    rhs = rhs.astype(dtype)
+    diag = diag.astype(dtype)
+    if level_operators is not None:
+        level_operators = tuple(
+            {"coeffs": level["coeffs"].astype(dtype), "diag": level["diag"].astype(dtype)}
+            for level in level_operators
         )
 
-    if level_operators is None:
-        return jax.lax.map(solve_one, (coeffs, rhs, diag))
-    return jax.lax.map(solve_one, (coeffs, rhs, diag, level_operators))
+    levels = static.field_solver_arrays["gmg_hierarchy"]
+    n_levels = int(static.field_solver_arrays.get("gmg_n_levels", len(levels)))
+    repeats = max(1, int(repeats))
+
+    vcycle_kernel = jax.jit(
+        lambda: gmg._gmg_vcycle_preconditioner_batched(
+            coeffs,
+            rhs,
+            diag,
+            static,
+            level_operators=level_operators,
+        )
+    )
+    whole_vcycle = _time_call_warm(vcycle_kernel, repeats=repeats)
+
+    rhs_levels = _gmg_rhs_by_level_batched(rhs, static)
+    diag_levels = [diag] + [
+        level_operators[index]["diag"] if level_operators is not None else levels[index]["diag"].astype(dtype)
+        for index in range(1, n_levels)
+    ]
+    _block((rhs_levels, diag_levels))
+
+    level_reports = []
+    for level_index in range(n_levels):
+        level = levels[level_index]
+        n_points = int(level["n_points"])
+        x_level = jnp.zeros((rhs.shape[0], n_points), dtype=dtype)
+        if level_index == n_levels - 1:
+            n_sweeps = int(static.field_solver_arrays.get("gmg_coarsest_sweeps", 10))
+            smoother_kernel = jax.jit(
+                lambda level_index=level_index, n_sweeps=n_sweeps: gmg._level_weighted_jacobi_smoother_batched(
+                    coeffs,
+                    rhs_levels[level_index],
+                    diag_levels[level_index],
+                    x_level,
+                    static,
+                    level_index,
+                    n_sweeps=n_sweeps,
+                    level_operators=level_operators,
+                )
+            )
+            level_reports.append(
+                {
+                    "level": level_index + 1,
+                    "n_points": n_points,
+                    "role": "coarsest",
+                    "coarsest_sweeps": n_sweeps,
+                    "coarsest_smooth_s": _time_call_warm(smoother_kernel, repeats=repeats),
+                }
+            )
+            continue
+
+        presweeps = int(static.field_solver_arrays.get("gmg_presweeps", 2))
+        postsweeps = int(static.field_solver_arrays.get("gmg_postsweeps", 2))
+        presmooth_kernel = jax.jit(
+            lambda level_index=level_index: gmg._level_weighted_jacobi_smoother_batched(
+                coeffs,
+                rhs_levels[level_index],
+                diag_levels[level_index],
+                x_level,
+                static,
+                level_index,
+                n_sweeps=presweeps,
+                level_operators=level_operators,
+            )
+        )
+        postsmooth_kernel = jax.jit(
+            lambda level_index=level_index: gmg._level_weighted_jacobi_smoother_batched(
+                coeffs,
+                rhs_levels[level_index],
+                diag_levels[level_index],
+                x_level,
+                static,
+                level_index,
+                n_sweeps=postsweeps,
+                level_operators=level_operators,
+            )
+        )
+        matvec_kernel = jax.jit(
+            lambda level_index=level_index: gmg._hierarchy_matvec_batched(
+                coeffs,
+                static,
+                level_index,
+                x_level,
+                level_operators=level_operators,
+            )
+        )
+        restrict_kernel = jax.jit(
+            lambda level_index=level_index: gmg._restrict_to_coarse_batched(
+                rhs_levels[level_index],
+                levels[level_index],
+            )
+        )
+        prolongate_kernel = jax.jit(
+            lambda level_index=level_index: gmg._project_boundary_correction_batched(
+                gmg._prolongate_to_fine_batched(
+                    jnp.zeros_like(rhs_levels[level_index + 1]),
+                    levels[level_index],
+                ),
+                levels[level_index],
+            )
+        )
+        level_reports.append(
+            {
+                "level": level_index + 1,
+                "n_points": n_points,
+                "role": "intermediate",
+                "presweeps": presweeps,
+                "postsweeps": postsweeps,
+                "presmooth_s": _time_call_warm(presmooth_kernel, repeats=repeats),
+                "matvec_s": _time_call_warm(matvec_kernel, repeats=repeats),
+                "restrict_s": _time_call_warm(restrict_kernel, repeats=repeats),
+                "prolongate_project_s": _time_call_warm(prolongate_kernel, repeats=repeats),
+                "postsmooth_s": _time_call_warm(postsmooth_kernel, repeats=repeats),
+            }
+        )
+
+    return {
+        "schema": "genejax.profile.gmg_vcycle_breakdown.v1",
+        "label": str(label),
+        "precision": preconditioner_precision,
+        "repeats": repeats,
+        "whole_vcycle_s": whole_vcycle,
+        "levels": level_reports,
+    }
+
+
+def _profile_bicgstab_breakdown_batched(
+    label: str,
+    coeffs,
+    rhs,
+    diag,
+    static,
+    level_operators,
+    solver_state,
+) -> dict[str, Any]:
+    import jax
+    import jax.numpy as jnp
+
+    arrays = static.field_solver_arrays
+    inner0 = arrays["inner0"]
+    boundary_rhs = rhs[:, arrays["boundary0"]]
+    boundary_field = gmg._full_field_from_inner_batched(
+        jnp.zeros((rhs.shape[0], inner0.shape[0]), dtype=rhs.dtype),
+        static,
+        boundary_values=boundary_rhs,
+    )
+    boundary_contribution = gmg._field_matvec_matrix_free_batched(coeffs, boundary_field, static)[:, inner0]
+    rhs_inner = rhs[:, inner0] - boundary_contribution
+    _block((boundary_contribution, rhs_inner))
+
+    preconditioner_precision = str(getattr(solver_state, "gmg_preconditioner_precision", "fp32"))
+    precond_dtype = jnp.float32 if preconditioner_precision == "fp32" else jnp.float64
+    precond_levels = (
+        None
+        if level_operators is None
+        else tuple(
+            {"coeffs": level["coeffs"].astype(precond_dtype), "diag": level["diag"].astype(precond_dtype)}
+            for level in level_operators
+        )
+    )
+
+    matvec_kernel = jax.jit(
+        lambda x: gmg._field_matvec_matrix_free_batched(
+            coeffs,
+            gmg._full_field_from_inner_batched(x, static, boundary_values=None),
+            static,
+        )[:, inner0]
+    )
+    precondition_kernel = jax.jit(
+        lambda x: gmg._gmg_vcycle_preconditioner_batched(
+            coeffs.astype(precond_dtype),
+            gmg._full_field_from_inner_batched(x, static, boundary_values=None).astype(precond_dtype),
+            diag.astype(precond_dtype),
+            static,
+            level_operators=precond_levels,
+        )[:, inner0].astype(x.dtype)
+    )
+    initial_kernel = jax.jit(lambda x: (rhs_inner - matvec_kernel(x), gmg._batched_norm(rhs_inner)))
+    p_kernel = jax.jit(
+        lambda r, r_hat, rho_old, alpha_old, omega_old, v_old, p_old: _bicgstab_p_update(
+            r,
+            r_hat,
+            rho_old,
+            alpha_old,
+            omega_old,
+            v_old,
+            p_old,
+        )
+    )
+    alpha_kernel = jax.jit(
+        lambda r, r_hat, rho_new, p_hat, v: _bicgstab_alpha_update(r, r_hat, rho_new, p_hat, v)
+    )
+    omega_kernel = jax.jit(
+        lambda x, r, alpha, p_hat, s, s_hat, t: _bicgstab_omega_update(x, r, alpha, p_hat, s, s_hat, t)
+    )
+    norm_kernel = jax.jit(lambda x: gmg._batched_norm(x))
+
+    x = jnp.zeros_like(rhs_inner)
+    zeros = jnp.zeros_like(rhs_inner)
+    rho = jnp.ones((rhs_inner.shape[0],), dtype=rhs_inner.dtype)
+    alpha = jnp.ones((rhs_inner.shape[0],), dtype=rhs_inner.dtype)
+    omega = jnp.ones((rhs_inner.shape[0],), dtype=rhs_inner.dtype)
+    v = zeros
+    p = zeros
+
+    _block(initial_kernel(x))
+    _block(norm_kernel(rhs_inner))
+    _block(p_kernel(rhs_inner, rhs_inner, rho, alpha, omega, v, p))
+    _block(precondition_kernel(rhs_inner))
+    _block(matvec_kernel(rhs_inner))
+    _block(alpha_kernel(rhs_inner, rhs_inner, rho, rhs_inner, rhs_inner))
+    _block(omega_kernel(x, rhs_inner, alpha, rhs_inner, rhs_inner, rhs_inner, rhs_inner))
+
+    totals = _empty_bicgstab_totals()
+    t0 = time.perf_counter()
+    r, rhs_norm = initial_kernel(x)
+    _block((r, rhs_norm))
+    totals["matvec_s"] += time.perf_counter() - t0
+    totals["matvec_calls"] += 1
+    r_hat = r
+    residual_norm = _timed_batched_norm(norm_kernel, r, totals)
+    threshold = np.maximum(
+        float(getattr(solver_state, "iterative_atol", 1.0e-12)),
+        float(getattr(solver_state, "iterative_tol", 1.0e-10)) * np.asarray(rhs_norm),
+    )
+    counts = np.zeros((rhs_inner.shape[0],), dtype=np.int32)
+    residual_host = np.asarray(residual_norm)
+    omega_host = np.asarray(omega)
+
+    for _iteration in range(int(getattr(solver_state, "iterative_maxiter", 15))):
+        active = (residual_host > threshold) & (np.abs(omega_host) > 1.0e-300)
+        if not bool(np.any(active)):
+            break
+
+        t0 = time.perf_counter()
+        rho_new, beta, p_next = p_kernel(r, r_hat, rho, alpha, omega, v, p)
+        _block((rho_new, beta, p_next))
+        totals["dot_coeff_s"] += time.perf_counter() - t0
+        totals["dot_coeff_calls"] += 1
+
+        p_hat = _timed_precondition(precondition_kernel, p_next, totals)
+        v_next = _timed_matvec(matvec_kernel, p_hat, totals)
+
+        t0 = time.perf_counter()
+        alpha_new, s = alpha_kernel(r, r_hat, rho_new, p_hat, v_next)
+        _block((alpha_new, s))
+        totals["dot_coeff_s"] += time.perf_counter() - t0
+        totals["dot_coeff_calls"] += 1
+
+        s_hat = _timed_precondition(precondition_kernel, s, totals)
+        t = _timed_matvec(matvec_kernel, s_hat, totals)
+
+        t0 = time.perf_counter()
+        omega_new, x_next, r_next, residual_next = omega_kernel(x, r, alpha_new, p_hat, s, s_hat, t)
+        _block((omega_new, x_next, r_next, residual_next))
+        totals["update_norm_s"] += time.perf_counter() - t0
+        totals["update_norm_calls"] += 1
+
+        active_jax = jnp.asarray(active)
+        x = jnp.where(active_jax[:, None], x_next, x)
+        r = jnp.where(active_jax[:, None], r_next, r)
+        rho = jnp.where(active_jax, rho_new, rho)
+        alpha = jnp.where(active_jax, alpha_new, alpha)
+        omega = jnp.where(active_jax, omega_new, omega)
+        v = jnp.where(active_jax[:, None], v_next, v)
+        p = jnp.where(active_jax[:, None], p_next, p)
+        residual_norm = jnp.where(active_jax, residual_next, residual_norm)
+        _block((x, r, rho, alpha, omega, v, p, residual_norm))
+        counts += active.astype(np.int32)
+        residual_host = np.asarray(residual_norm)
+        omega_host = np.asarray(omega)
+
+    return {
+        "schema": "genejax.profile.bicgstab_breakdown.v1",
+        "label": str(label),
+        "precision": preconditioner_precision,
+        "iterations_max": int(counts.max()) if counts.size else 0,
+        "iterations_per_plane": counts.tolist(),
+        "final_residual_norm_per_plane": residual_host.tolist(),
+        "threshold_per_plane": np.asarray(threshold).tolist(),
+        "totals": totals,
+    }
+
+
+def _bicgstab_p_update(r, r_hat, rho_old, alpha_old, omega_old, v_old, p_old):
+    eps = np.float64(1.0e-300)
+    rho_new = gmg._batched_vdot(r_hat, r)
+    beta = gmg._safe_divide(rho_new, rho_old, eps) * gmg._safe_divide(alpha_old, omega_old, eps)
+    p = r + beta[:, None] * (p_old - omega_old[:, None] * v_old)
+    return rho_new, beta, p
+
+
+def _bicgstab_alpha_update(r, r_hat, rho_new, p_hat, v):
+    eps = np.float64(1.0e-300)
+    alpha = gmg._safe_divide(rho_new, gmg._batched_vdot(r_hat, v), eps)
+    s = r - alpha[:, None] * v
+    return alpha, s
+
+
+def _bicgstab_omega_update(x, r, alpha, p_hat, s, s_hat, t):
+    eps = np.float64(1.0e-300)
+    omega = gmg._safe_divide(gmg._batched_vdot(t, s), gmg._batched_vdot(t, t), eps)
+    x_next = x + alpha[:, None] * p_hat + omega[:, None] * s_hat
+    r_next = s - omega[:, None] * t
+    residual_norm = gmg._batched_norm(r_next)
+    return omega, x_next, r_next, residual_norm
+
+
+def _empty_bicgstab_totals() -> dict[str, float | int]:
+    return {
+        "matvec_s": 0.0,
+        "matvec_calls": 0,
+        "precondition_s": 0.0,
+        "precondition_calls": 0,
+        "dot_coeff_s": 0.0,
+        "dot_coeff_calls": 0,
+        "update_norm_s": 0.0,
+        "update_norm_calls": 0,
+        "norm_s": 0.0,
+        "norm_calls": 0,
+    }
+
+
+def _timed_matvec(kernel, value, totals):
+    t0 = time.perf_counter()
+    out = kernel(value)
+    _block(out)
+    totals["matvec_s"] += time.perf_counter() - t0
+    totals["matvec_calls"] += 1
+    return out
+
+
+def _timed_precondition(kernel, value, totals):
+    t0 = time.perf_counter()
+    out = kernel(value)
+    _block(out)
+    totals["precondition_s"] += time.perf_counter() - t0
+    totals["precondition_calls"] += 1
+    return out
+
+
+def _timed_batched_norm(kernel, value, totals):
+    t0 = time.perf_counter()
+    out = kernel(value)
+    _block(out)
+    totals["norm_s"] += time.perf_counter() - t0
+    totals["norm_calls"] += 1
+    return out
+
+
+def _gmg_rhs_by_level_batched(rhs, static):
+    values = [rhs]
+    level_rhs = rhs
+    levels = static.field_solver_arrays["gmg_hierarchy"]
+    n_levels = int(static.field_solver_arrays.get("gmg_n_levels", len(levels)))
+    for level_index in range(n_levels - 1):
+        level_rhs = gmg._restrict_to_coarse_batched(level_rhs, levels[level_index])
+        values.append(level_rhs)
+    return values
+
+
+def _time_call_warm(fn, *, repeats: int) -> dict[str, Any]:
+    _block(fn())
+    result = _time_call(fn, repeats=int(repeats))
+    return {key: value for key, value in result.items() if key != "last"}
+
+
+def _gmg_profile_budget(scope: str) -> dict[str, int | None]:
+    if scope == "all":
+        return {"remaining": None}
+    if scope == "first":
+        return {"remaining": 1}
+    raise ValueError(f"unknown GMG profile scope: {scope!r}")
+
+
+def _consume_gmg_profile_budget(budget: dict[str, int | None] | None) -> bool:
+    if budget is None:
+        return True
+    remaining = budget.get("remaining")
+    if remaining is None:
+        return True
+    if int(remaining) <= 0:
+        return False
+    budget["remaining"] = int(remaining) - 1
+    return True
 
 
 def _profile_uses_matrix_free_solver(backend: str, static) -> bool:
@@ -811,6 +1353,10 @@ def _print_full_step_profile(profile: dict[str, Any]) -> None:
             f"qn_solve={stage['field_solve']['quasineutrality_solve_s']:.6f}s "
             f"amp_solve={stage['field_solve']['ampere_solve_s']:.6f}s"
         )
+        _print_gmg_breakdown("    qn_gmg", stage["field_solve"].get("quasineutrality_gmg_vcycle"))
+        _print_gmg_breakdown("    amp_gmg", stage["field_solve"].get("ampere_gmg_vcycle"))
+        _print_bicgstab_breakdown("    qn_bicgstab", stage["field_solve"].get("quasineutrality_bicgstab"))
+        _print_bicgstab_breakdown("    amp_bicgstab", stage["field_solve"].get("ampere_bicgstab"))
         print(
             "  rhs: "
             f"static={stage['static_rhs_s']:.6f}s "
@@ -824,6 +1370,7 @@ def _print_full_step_profile(profile: dict[str, Any]) -> None:
             f"assembly={stage['ohms_solve']['assembly_s']:.6f}s "
             f"solve={stage['ohms_solve']['solve_s']:.6f}s"
         )
+        _print_gmg_breakdown("    ohm_gmg", stage["ohms_solve"].get("gmg_vcycle"))
     final = profile["final_field_solve"]
     print(
         "final field: "
@@ -832,13 +1379,63 @@ def _print_full_step_profile(profile: dict[str, Any]) -> None:
         f"qn_solve={final['quasineutrality_solve_s']:.6f}s "
         f"amp_solve={final['ampere_solve_s']:.6f}s"
     )
+    _print_gmg_breakdown("  final_qn_gmg", final.get("quasineutrality_gmg_vcycle"))
+    _print_gmg_breakdown("  final_amp_gmg", final.get("ampere_gmg_vcycle"))
+    _print_bicgstab_breakdown("  final_qn_bicgstab", final.get("quasineutrality_bicgstab"))
+    _print_bicgstab_breakdown("  final_amp_bicgstab", final.get("ampere_bicgstab"))
+
+
+def _print_gmg_breakdown(prefix: str, profile: dict[str, Any] | None) -> None:
+    if not profile:
+        return
+    whole = profile["whole_vcycle_s"]
+    print(
+        f"{prefix}: whole_vcycle={whole['mean_s']:.6f}s "
+        f"precision={profile['precision']} repeats={profile['repeats']}"
+    )
+    for level in profile["levels"]:
+        if level["role"] == "coarsest":
+            print(
+                f"{prefix} level {level['level']} n={level['n_points']} "
+                f"coarse_smooth={level['coarsest_smooth_s']['mean_s']:.6f}s"
+            )
+        else:
+            print(
+                f"{prefix} level {level['level']} n={level['n_points']} "
+                f"pre={level['presmooth_s']['mean_s']:.6f}s "
+                f"matvec={level['matvec_s']['mean_s']:.6f}s "
+                f"restrict={level['restrict_s']['mean_s']:.6f}s "
+                f"prolong={level['prolongate_project_s']['mean_s']:.6f}s "
+                f"post={level['postsmooth_s']['mean_s']:.6f}s"
+            )
+
+
+def _print_bicgstab_breakdown(prefix: str, profile: dict[str, Any] | None) -> None:
+    if not profile:
+        return
+    totals = profile["totals"]
+    total = (
+        float(totals["matvec_s"])
+        + float(totals["precondition_s"])
+        + float(totals["dot_coeff_s"])
+        + float(totals["update_norm_s"])
+        + float(totals["norm_s"])
+    )
+    print(
+        f"{prefix}: iter={profile['iterations_max']} total={total:.6f}s "
+        f"matvec={totals['matvec_s']:.6f}s/{totals['matvec_calls']} "
+        f"precond={totals['precondition_s']:.6f}s/{totals['precondition_calls']} "
+        f"dot_coeff={totals['dot_coeff_s']:.6f}s/{totals['dot_coeff_calls']} "
+        f"update_norm={totals['update_norm_s']:.6f}s/{totals['update_norm_calls']} "
+        f"norm={totals['norm_s']:.6f}s/{totals['norm_calls']}"
+    )
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--params", type=Path, default=Path("refactor/audit_ref/default/params_in.txt"))
-    parser.add_argument("--mesh", type=Path, default=Path("refactor/audit_ref/default/mesh.nc"))
-    parser.add_argument("--equilibrium", type=Path, default=Path("refactor/audit_ref/default/TCV-X21.nc"))
+    parser.add_argument("--params", type=Path, default=Path("data/audit_ref/default/params_in.txt"))
+    parser.add_argument("--mesh", type=Path, default=Path("data/audit_ref/default/mesh.nc"))
+    parser.add_argument("--equilibrium", type=Path, default=Path("data/audit_ref/default/TCV-X21.nc"))
     parser.add_argument(
         "--restart",
         type=Path,
@@ -876,8 +1473,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--static-sample-planes", type=int, default=2)
     parser.add_argument("--full-profile", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--full-profile-warmup", type=int, default=1)
+    parser.add_argument("--gmg-internal-profile", action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument("--gmg-profile-repeats", type=int, default=1)
+    parser.add_argument("--gmg-profile-scope", choices=("first", "all"), default="first")
+    parser.add_argument("--bicgstab-internal-profile", action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument("--bicgstab-profile-scope", choices=("first", "all"), default="first")
     parser.add_argument("--compile-cache", action=argparse.BooleanOptionalAction, default=True)
-    parser.add_argument("--compile-cache-dir", type=Path, default=Path("refactor/.jax_compile_cache"))
+    parser.add_argument("--compile-cache-dir", type=Path, default=Path(".jax_compile_cache"))
     parser.add_argument("--persistent-cache-min-compile-time-s", type=float, default=0.0)
     parser.add_argument("--persistent-cache-min-entry-size-bytes", type=int, default=0)
     parser.add_argument("--precompile-only", action="store_true")
@@ -1007,6 +1609,11 @@ def main() -> int:
             static,
             solver,
             warmup=int(args.full_profile_warmup),
+            gmg_internal_profile=bool(args.gmg_internal_profile),
+            gmg_profile_repeats=int(args.gmg_profile_repeats),
+            gmg_profile_scope=str(args.gmg_profile_scope),
+            bicgstab_internal_profile=bool(args.bicgstab_internal_profile),
+            bicgstab_profile_scope=str(args.bicgstab_profile_scope),
         )
         print(f"[full-profile] done in {full_step_profile['total_s']:.6f}s", flush=True)
 

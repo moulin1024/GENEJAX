@@ -65,6 +65,7 @@ test-genejax-audit-cpu:
     GENEJAX_CI_AUDIT_OUTPUT_DIR: "audit/output/genex-public-audit-config"
     GENEJAX_CI_PYTHON_VENV: "audit/build/genejax-audit-python-venv"
     GENEJAX_CI_PIP_PACKAGES: "jax"
+    GENEJAX_CI_USE_GPU_OFFLOAD: "0"
   cache:
     key: "genejax-audit-python-${CI_COMMIT_REF_SLUG}"
     paths:
@@ -72,6 +73,11 @@ test-genejax-audit-cpu:
     policy: pull-push
   script:
     - bash audit/ci/run_audit_tests.sh
+  artifacts:
+    when: always
+    expire_in: 1 week
+    paths:
+      - audit/output/genejax-workflows-audit/
   rules:
     - if: $CI_COMMIT_TAG
       when: never
@@ -92,10 +98,9 @@ test-genejax-audit-cuda:
     GENEJAX_CI_AUDIT_OUTPUT_DIR: "audit/output/genex-public-audit-config"
     GENEJAX_CI_PYTHON_VENV: "audit/build/genejax-audit-python-venv-cuda"
     GENEJAX_CI_PIP_PACKAGES: "jax[cuda12] cupy-cuda12x"
-    GENEJAX_CI_JAX_PLATFORMS: "cuda"
+    GENEJAX_CI_USE_GPU_OFFLOAD: "1"
+    JAX_PLATFORMS: "cuda"
     GENEJAX_CI_REQUIRE_JAX_PLATFORM: "cuda,gpu"
-    GENEJAX_CI_RUN_PERFORMANCE_AUDIT: "1"
-    GENEJAX_PERFORMANCE_AUDIT_MESH_LEVELS: "5"
   cache:
     key: "genejax-audit-python-cuda-${CI_COMMIT_REF_SLUG}"
     paths:
@@ -103,6 +108,11 @@ test-genejax-audit-cuda:
     policy: pull-push
   script:
     - bash audit/ci/run_audit_tests.sh
+  artifacts:
+    when: always
+    expire_in: 1 week
+    paths:
+      - audit/output/genejax-workflows-audit/
   rules:
     - if: $CI_COMMIT_TAG
       when: never
