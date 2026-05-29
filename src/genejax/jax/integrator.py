@@ -6,10 +6,10 @@ import jax
 import jax.numpy as jnp
 
 from .field_assembly import (
+    solve_assembled_direct_arrays,
     solve_field_operator_gmg,
     solve_field_operator_gmg_batched,
     solve_field_operator_gmg_vcycle_batched,
-    solve_assembled_direct_arrays,
 )
 from .operators import collision_moments, coulomb_logarithm, field_inputs
 from .stage import (
@@ -1067,34 +1067,24 @@ def _solve_fields(
         qn_coeffs, qn_rhs, qn_diag, qn_levels, amp_coeffs, amp_rhs, amp_diag, amp_levels, bpar_planes = jax.vmap(
             assemble_plane_iterative
         )(jnp.arange(n_phi, dtype=jnp.int32))
-        phi_planes, qn_info = _map_matrix_free_solves(
-            qn_coeffs,
-            qn_rhs,
-            qn_diag,
+        field_solution_batch, field_info = _map_matrix_free_solves(
+            _stack_field_solve_batches(qn_coeffs, amp_coeffs),
+            _stack_field_solve_batches(qn_rhs, amp_rhs),
+            _stack_field_solve_batches(qn_diag, amp_diag),
             static,
             solver_state,
             backend=solver_state.field_solver,
-            level_operators=qn_levels,
-            x0=phi_x0,
+            level_operators=_stack_level_operator_batches(qn_levels, amp_levels),
+            x0=_stack_field_solve_batches(phi_x0, apar_x0),
         )
-        apar_planes, amp_info = _map_matrix_free_solves(
-            amp_coeffs,
-            amp_rhs,
-            amp_diag,
-            static,
-            solver_state,
-            backend=solver_state.field_solver,
-            level_operators=amp_levels,
-            x0=apar_x0,
-        )
-        residual_norms = jnp.stack([qn_info.max_residual_norm, amp_info.max_residual_norm], axis=-1)
-        relative_residuals = jnp.stack([qn_info.max_relative_residual, amp_info.max_relative_residual], axis=-1)
-        iterations = jnp.stack([qn_info.iterations, amp_info.iterations], axis=-1)
+        field_solution_batch = field_solution_batch.reshape((2, n_phi) + field_solution_batch.shape[1:])
+        phi_planes = field_solution_batch[0]
+        apar_planes = field_solution_batch[1]
         return (
             phi_planes,
             apar_planes,
             bpar_planes,
-            _compact_solver_arrays(residual_norms, relative_residuals, iterations),
+            field_info,
         )
 
     def assemble_plane(phi_index):
@@ -1253,6 +1243,21 @@ def _map_matrix_free_solves(
     if x0 is None:
         return map_solve((coeffs, rhs, diag, level_operators))
     return map_solve((coeffs, rhs, diag, level_operators, x0))
+
+
+def _stack_field_solve_batches(first, second):
+    stacked = jnp.stack([first, second], axis=0)
+    return stacked.reshape((2 * first.shape[0],) + first.shape[1:])
+
+
+def _stack_level_operator_batches(first_levels, second_levels):
+    return tuple(
+        {
+            "coeffs": _stack_field_solve_batches(first_level["coeffs"], second_level["coeffs"]),
+            "diag": _stack_field_solve_batches(first_level["diag"], second_level["diag"]),
+        }
+        for first_level, second_level in zip(first_levels, second_levels, strict=True)
+    )
 
 
 def _uses_matrix_free_solver(backend: str, static: JaxStaticContext) -> bool:

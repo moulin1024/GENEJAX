@@ -75,6 +75,33 @@ Under Slurm, the process count and process id are inferred from `SLURM_NTASKS`
 and `SLURM_PROCID`; the coordinator host is inferred from `SLURM_JOB_NODELIST`.
 Each process writes only its addressable rank shards.
 
+Local CPU multi-process smoke test:
+
+```bash
+python tools/launch_jax_distributed_local.py -n 2 -- \
+  python tools/jax_distributed_sanity.py \
+    --mesh-shape 2,1,1,1 \
+    --global-shape 8,2,16,20,10
+```
+
+The local launcher runs multiple Python processes on localhost, sets
+`GENEJAX_JAX_NUM_PROCESSES`/`GENEJAX_JAX_PROCESS_ID`, and forces one synthetic
+CPU device per process by default.  This is the CPU analogue of one GPU per
+rank and is useful for validating `jax.distributed.initialize`, global meshes,
+addressable shards, and collectives before moving to a real multi-GPU launch.
+
+The same launcher can run the sharded initial restart path once the namelist
+`params_parallelization` product matches the process count, for example
+`n_procs_phi = 2, n_procs_sp = 1, n_procs_vp = 1, n_procs_mu = 1` for `-n 2`:
+
+```bash
+python tools/launch_jax_distributed_local.py -n 2 -- \
+  python -m genejax.init /path/to/params_in_with_nprocs_phi_2.txt \
+    --implementation jax-distributed \
+    --mesh /path/to/mesh.nc \
+    --output-dir /path/to/restart_initial_sharded_cpu_smoke
+```
+
 Strict topology alignment can be checked against a GENEX/PARALLAX reference
 mesh with:
 

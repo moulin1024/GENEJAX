@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import numpy as np
 
+from genejax.io.state import StaticContext
 from genejax.workflows.build_restart.sharded import (
     ParallelizationConfig,
     ShardSpec,
     shard_spec_for_rank,
 )
-from genejax.io.state import StaticContext
 
 
 def build_initial_distribution_shards_jax_collective(
@@ -25,9 +25,10 @@ def build_initial_distribution_shards_jax_collective(
 
     try:
         import jax
-        jax.config.update("jax_enable_x64", True)
         import jax.numpy as jnp
         from jax import lax
+
+        jax.config.update("jax_enable_x64", True)
     except Exception as exc:
         raise RuntimeError("JAX collective sharded initialization requires jax") from exc
 
@@ -69,12 +70,14 @@ def build_initial_distribution_shards_jax_collective(
     charge = np.asarray([item.charge for item in species], dtype=np.float64)
     mass = np.asarray([item.mass for item in species], dtype=np.float64)
     temp_scaling = np.asarray([item.temp_scaling for item in species], dtype=np.float64)
+    profile_params = np.asarray([_profile_row(item.profile) for item in species], dtype=np.float64)
     abs_b = np.asarray(context.equilibrium.fields["absB"], dtype=np.float64)
     curl_normb_y = np.asarray(context.equilibrium.derived_geometry["curl_normb_y"], dtype=np.float64)
     is_compute = np.asarray(
         context.metadata.get("mesh_masks", {}).get("is_compute", np.ones(n_mesh)),
         dtype=np.float64,
     )
+    profile_rho = _profile_rho(context, n_mesh)
     vp = np.asarray(context.velocity.vp, dtype=np.float64)
     mu = np.asarray(context.velocity.mu, dtype=np.float64)
     vp_weights = np.asarray(context.velocity.vp_weights, dtype=np.float64)
@@ -88,17 +91,22 @@ def build_initial_distribution_shards_jax_collective(
         local_charge = jnp.take(jnp.asarray(charge), sp_i)
         local_mass = jnp.take(jnp.asarray(mass), sp_i)
         local_temp_scaling = jnp.take(jnp.asarray(temp_scaling), sp_i)
+        local_profile_params = jnp.take(jnp.asarray(profile_params), sp_i, axis=0)
         local_vp = jnp.take(jnp.asarray(vp), vp_i)
         local_mu = jnp.take(jnp.asarray(mu), mu_i)
         local_vp_weights = jnp.take(jnp.asarray(vp_weights), vp_i)
         local_mu_weights = jnp.take(jnp.asarray(mu_weights), mu_i)
 
-        temp = 1.0 / local_temp_scaling[:, None, None, None]
+        density = _profile_values(local_profile_params[:, 0:6], jnp.asarray(profile_rho))
+        temperature = _profile_values(local_profile_params[:, 6:12], jnp.asarray(profile_rho))
+        temp = jnp.maximum(temperature / local_temp_scaling[:, None], 1.0e-300)
         kernel = (
             local_vp[None, None, :, None] * local_vp[None, None, :, None]
             + jnp.asarray(abs_b)[None, :, None, None] * local_mu[None, None, None, :]
         )
-        dist_plane = (jnp.pi * temp) ** -1.5 * jnp.exp(-kernel / temp)
+        dist_plane = density[:, :, None, None] * (jnp.pi * temp[:, :, None, None]) ** -1.5 * jnp.exp(
+            -kernel / temp[:, :, None, None]
+        )
 
         prefac_bps = (
             jnp.sqrt(2.0 * local_mass * local_temp_scaling)
@@ -158,10 +166,12 @@ def build_initial_distribution_addressable_shards_jax_global(
 
     try:
         import jax
-        jax.config.update("jax_enable_x64", True)
         import jax.numpy as jnp
         from jax import lax
-        from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+        from jax.sharding import Mesh, NamedSharding
+        from jax.sharding import PartitionSpec as P
+
+        jax.config.update("jax_enable_x64", True)
     except Exception as exc:
         raise RuntimeError("JAX global sharded initialization requires jax") from exc
 
@@ -197,12 +207,14 @@ def build_initial_distribution_addressable_shards_jax_global(
     charge = np.asarray([item.charge for item in species], dtype=np.float64)
     mass = np.asarray([item.mass for item in species], dtype=np.float64)
     temp_scaling = np.asarray([item.temp_scaling for item in species], dtype=np.float64)
+    profile_params = np.asarray([_profile_row(item.profile) for item in species], dtype=np.float64)
     abs_b = np.asarray(context.equilibrium.fields["absB"], dtype=np.float64)
     curl_normb_y = np.asarray(context.equilibrium.derived_geometry["curl_normb_y"], dtype=np.float64)
     is_compute = np.asarray(
         context.metadata.get("mesh_masks", {}).get("is_compute", np.ones(n_mesh)),
         dtype=np.float64,
     )
+    profile_rho = _profile_rho(context, n_mesh)
     vp = np.asarray(context.velocity.vp, dtype=np.float64)
     mu = np.asarray(context.velocity.mu, dtype=np.float64)
     vp_weights = np.asarray(context.velocity.vp_weights, dtype=np.float64)
@@ -222,17 +234,22 @@ def build_initial_distribution_addressable_shards_jax_global(
         local_charge = jnp.take(jnp.asarray(charge), sp_i)
         local_mass = jnp.take(jnp.asarray(mass), sp_i)
         local_temp_scaling = jnp.take(jnp.asarray(temp_scaling), sp_i)
+        local_profile_params = jnp.take(jnp.asarray(profile_params), sp_i, axis=0)
         local_vp = jnp.take(jnp.asarray(vp), vp_i)
         local_mu = jnp.take(jnp.asarray(mu), mu_i)
         local_vp_weights = jnp.take(jnp.asarray(vp_weights), vp_i)
         local_mu_weights = jnp.take(jnp.asarray(mu_weights), mu_i)
 
-        temp = 1.0 / local_temp_scaling[:, None, None, None]
+        density = _profile_values(local_profile_params[:, 0:6], jnp.asarray(profile_rho))
+        temperature = _profile_values(local_profile_params[:, 6:12], jnp.asarray(profile_rho))
+        temp = jnp.maximum(temperature / local_temp_scaling[:, None], 1.0e-300)
         kernel = (
             local_vp[None, None, :, None] * local_vp[None, None, :, None]
             + jnp.asarray(abs_b)[None, :, None, None] * local_mu[None, None, None, :]
         )
-        dist_plane = (jnp.pi * temp) ** -1.5 * jnp.exp(-kernel / temp)
+        dist_plane = density[:, :, None, None] * (jnp.pi * temp[:, :, None, None]) ** -1.5 * jnp.exp(
+            -kernel / temp[:, :, None, None]
+        )
 
         prefac_bps = (
             jnp.sqrt(2.0 * local_mass * local_temp_scaling)
@@ -299,12 +316,84 @@ def _validate_supported_context(context: StaticContext) -> None:
     if bool(context.run.initial_condition.use_canonical_maxw):
         raise ValueError("JAX collective sharded initialization does not yet support canonical Maxwellian")
     for item in context.run.species:
-        if item.profile is not None:
-            raise ValueError("JAX collective sharded initialization currently supports uniform profile species only")
         if item.dist_initial_type not in {"maxw", "maxwellian"}:
             raise ValueError(f"unsupported initial distribution type: {item.dist_initial_type!r}")
         if not item.is_isotropic:
             raise ValueError("JAX collective sharded initialization only supports isotropic Maxwellians")
+        _validate_supported_profile(item.profile)
+
+
+def _validate_supported_profile(profile) -> None:
+    if profile is None:
+        return
+    if profile.density_type not in {"uniform", "sine"}:
+        raise ValueError(f"unsupported density profile type: {profile.density_type!r}")
+    if profile.temperature_type not in {"uniform", "sine"}:
+        raise ValueError(f"unsupported temperature profile type: {profile.temperature_type!r}")
+
+
+def _profile_row(profile) -> list[float]:
+    if profile is None:
+        return [
+            0.0,
+            1.0,
+            0.0,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            1.0,
+            0.0,
+            0.0,
+        ]
+    _validate_supported_profile(profile)
+    return [
+        0.0 if profile.density_type == "uniform" else 1.0,
+        float(profile.density),
+        float(profile.density_sine.rho_min),
+        float(profile.density_sine.rho_max),
+        float(profile.density_sine.amp_min),
+        float(profile.density_sine.amp_max),
+        0.0 if profile.temperature_type == "uniform" else 1.0,
+        float(profile.temperature),
+        float(profile.temperature_sine.rho_min),
+        float(profile.temperature_sine.rho_max),
+        float(profile.temperature_sine.amp_min),
+        float(profile.temperature_sine.amp_max),
+    ]
+
+
+def _profile_rho(context: StaticContext, n_mesh: int) -> np.ndarray:
+    profile_rho = np.asarray(context.equilibrium.fields["rho"], dtype=np.float64)
+    mesh_masks = context.metadata.get("mesh_masks", {})
+    is_core = mesh_masks.get("is_core")
+    if is_core is not None and int(context.run.mesh.equilibrium_type) == 3:
+        return np.where(np.asarray(is_core, dtype=np.float64) == 0.0, 1.0, profile_rho)
+    if profile_rho.shape != (n_mesh,):
+        raise ValueError(f"profile rho shape {profile_rho.shape} does not match n_mesh={n_mesh}")
+    return profile_rho
+
+
+def _profile_values(params, rho):
+    import jax.numpy as jnp
+
+    profile_type = params[:, 0, None]
+    uniform = params[:, 1, None]
+    rho_min = params[:, 2, None]
+    rho_max = params[:, 3, None]
+    amp_min = params[:, 4, None]
+    amp_max = params[:, 5, None]
+    rho = rho[None, :]
+    midpoint = 0.5 * (amp_max + amp_min)
+    amplitude = amp_max - midpoint
+    phase_scale = jnp.pi / (rho_max - rho_min)
+    phase_shift = 0.5 * jnp.pi - phase_scale * rho_min
+    transition = amplitude * jnp.sin(phase_scale * rho + phase_shift) + midpoint
+    sine_values = jnp.where(rho >= rho_max, amp_min, jnp.where(rho <= rho_min, amp_max, transition))
+    uniform_values = jnp.full_like(sine_values, uniform)
+    return jnp.where(profile_type == 0.0, uniform_values, sine_values)
 
 
 def _require_even_shards(specs: list[ShardSpec]) -> None:
