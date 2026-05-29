@@ -19,7 +19,12 @@ if str(ROOT) not in sys.path:
 from genejax.workflows.context import build_static_context_from_ref
 from genejax.workflows.jax_runtime import build_jax_static_context, to_jax_state
 from genejax.io.restart import read_restart_h5
-from genejax.jax.integrator import compile_production_runner, make_solver_state, rk4_step
+from genejax.jax.integrator import (
+    compile_production_runner,
+    make_solver_state,
+    make_stage_fused_runner,
+    rk4_step,
+)
 from genejax.jax.field_assembly import (
     solve_field_operator_gmg,
     solve_field_operator_gmg_batched,
@@ -108,9 +113,18 @@ def _configure_jax_runtime(args: argparse.Namespace) -> dict[str, Any]:
     return cache_report
 
 
-def _precompile_production_step(state, static, solver_state, *, n_steps: int, run_once: bool) -> tuple[Any, dict[str, Any]]:
+def _precompile_production_step(
+    state,
+    static,
+    solver_state,
+    *,
+    jit_mode: str,
+    n_steps: int,
+    run_once: bool,
+) -> tuple[Any, dict[str, Any]]:
     report: dict[str, Any] = {
         "schema": "genejax.profile.jax_execution_precompile.v1",
+        "jit_mode": str(jit_mode),
         "n_steps": int(n_steps),
         "run_once": bool(run_once),
         "note": (
@@ -120,14 +134,19 @@ def _precompile_production_step(state, static, solver_state, *, n_steps: int, ru
         ),
     }
 
-    print(f"[precompile] building jitted production runner for n_steps={int(n_steps)}", flush=True)
+    print(
+        f"[precompile] building jitted production runner jit_mode={jit_mode} n_steps={int(n_steps)}",
+        flush=True,
+    )
     compile_t0 = time.perf_counter()
-    compiled = compile_production_runner(
+    compiled = _precompile_execution_runner(
         state,
         static,
-        solver_state=solver_state,
+        solver_state,
+        jit_mode=str(jit_mode),
         n_steps=int(n_steps),
         donate_state=True,
+        progress=_compile_progress_printer("[precompile]"),
     )
     report["lower_s"] = None
     report["compile_s"] = time.perf_counter() - compile_t0
@@ -136,13 +155,68 @@ def _precompile_production_step(state, static, solver_state, *, n_steps: int, ru
     if run_once:
         print("[precompile] running compiled executable once...", flush=True)
         run_t0 = time.perf_counter()
-        state, diagnostics = compiled(state)
+        diagnostics = None
+        for _ in range(int(n_steps)):
+            state, diagnostics = _run_execution_runner(compiled, state, jit_mode=str(jit_mode))
         _block((state, diagnostics))
         report["run_once_s"] = time.perf_counter() - run_t0
         print(f"[precompile] run_once done in {report['run_once_s']:.6f}s", flush=True)
     else:
         report["run_once_s"] = None
     return state, report
+
+
+def _precompile_execution_runner(
+    state,
+    static,
+    solver_state,
+    *,
+    jit_mode: str,
+    n_steps: int,
+    donate_state: bool,
+    progress=None,
+):
+    if str(jit_mode) == "fused":
+        return compile_production_runner(
+            state,
+            static,
+            solver_state=solver_state,
+            n_steps=int(n_steps),
+            donate_state=donate_state,
+        )
+    if str(jit_mode) in {"stage-fused", "stage-fused-lowmem"}:
+        runner = make_stage_fused_runner(
+            static,
+            solver_state=solver_state,
+            split_accumulate=str(jit_mode) == "stage-fused-lowmem",
+        )
+        runner.precompile(state, progress=progress)
+        return runner
+    raise ValueError(f"unsupported jit_mode={jit_mode!r}")
+
+
+def _compile_progress_printer(prefix: str = "[compile]"):
+    starts: dict[tuple[str, int, int], float] = {}
+
+    def progress(event: str, name: str, index: int, total: int) -> None:
+        key = (str(name), int(index), int(total))
+        label = f"{name} {index}/{total}" if total > 0 else str(name)
+        if event == "start":
+            starts[key] = time.perf_counter()
+            print(f"{prefix} {label}: compiling...", flush=True)
+        elif event == "done":
+            elapsed = time.perf_counter() - starts.pop(key, time.perf_counter())
+            print(f"{prefix} {label}: done in {elapsed:.3f}s", flush=True)
+
+    return progress
+
+
+def _run_execution_runner(runner, state, *, jit_mode: str):
+    if str(jit_mode) == "fused":
+        return runner(state)
+    if str(jit_mode) in {"stage-fused", "stage-fused-lowmem"}:
+        return runner(state, n_steps=1)
+    raise ValueError(f"unsupported jit_mode={jit_mode!r}")
 
 
 def _profile_static_subsystem(state, static, host_context, *, sample_planes: int, repeats: int) -> dict[str, Any]:
@@ -361,6 +435,7 @@ def _profile_full_step(
     solver_state,
     *,
     warmup: int,
+    samples: int,
     gmg_internal_profile: bool = False,
     gmg_profile_repeats: int = 1,
     gmg_profile_scope: str = "first",
@@ -379,17 +454,26 @@ def _profile_full_step(
             gmg_internal_profile=False,
             gmg_profile_repeats=int(gmg_profile_repeats),
         )
-    return _profile_full_step_once(
-        profiled_state,
-        static,
-        solver_state,
-        collect=True,
-        gmg_internal_profile=bool(gmg_internal_profile),
-        gmg_profile_repeats=int(gmg_profile_repeats),
-        gmg_profile_budget=_gmg_profile_budget(gmg_profile_scope),
-        bicgstab_internal_profile=bool(bicgstab_internal_profile),
-        bicgstab_profile_budget=_gmg_profile_budget(bicgstab_profile_scope),
-    )
+    samples = max(1, int(samples))
+    sample_reports = []
+    for _ in range(samples):
+        profiled_state, sample_report = _profile_full_step_once(
+            profiled_state,
+            static,
+            solver_state,
+            collect=True,
+            gmg_internal_profile=bool(gmg_internal_profile),
+            gmg_profile_repeats=int(gmg_profile_repeats),
+            gmg_profile_budget=_gmg_profile_budget(gmg_profile_scope),
+            bicgstab_internal_profile=bool(bicgstab_internal_profile),
+            bicgstab_profile_budget=_gmg_profile_budget(bicgstab_profile_scope),
+        )
+        sample_reports.append(sample_report)
+    best_report = min(sample_reports, key=lambda item: item["profiled_work_total_s"])
+    best_report["samples"] = samples
+    best_report["sample_profiled_work_times_s"] = [float(item["profiled_work_total_s"]) for item in sample_reports]
+    best_report["sample_wall_times_s"] = [float(item["wall_total_s"]) for item in sample_reports]
+    return profiled_state, best_report
 
 
 def _profile_full_step_once(
@@ -410,8 +494,10 @@ def _profile_full_step_once(
         "schema": "genejax.profile.full_step_nested.v1",
         "note": (
             "Synchronous diagnostic profile of one RK4 step. Timings are measured by "
-            "blocking after each section, so they expose runtime hotspots but are not "
-            "identical to fully fused/asynchronous production timing."
+            "blocking after each section. total/profiled_work fields exclude optional "
+            "internal breakdown overhead; wall fields include that diagnostic overhead. "
+            "These timings expose hotspots but are not identical to fully fused/asynchronous "
+            "production timing."
         ),
         "warm": bool(collect),
     }
@@ -520,7 +606,12 @@ def _profile_full_step_once(
             stage_report,
         )
         previous_df = rhs
-        stage_report["stage_total_s"] = time.perf_counter() - stage_t0
+        stage_report["wall_total_s"] = time.perf_counter() - stage_t0
+        stage_report["diagnostic_overhead_s"] = (
+            float(stage_report["field_solve"].get("diagnostic_overhead_s", 0.0))
+            + float(stage_report["ohms_solve"].get("diagnostic_overhead_s", 0.0))
+        )
+        stage_report["stage_total_s"] = _profile_stage_work_total(stage_report)
         stages.append(stage_report)
 
     report["stages"] = stages
@@ -547,8 +638,9 @@ def _profile_full_step_once(
         lambda: finished_input._replace(phi=final_phi, apar=final_apar, bpar=final_bpar),
         report,
     )
-    report["total_s"] = time.perf_counter() - total_t0
+    report["wall_total_s"] = time.perf_counter() - total_t0
     report["stage_total_sum_s"] = float(sum(stage["stage_total_s"] for stage in stages))
+    report["stage_wall_total_sum_s"] = float(sum(stage["wall_total_s"] for stage in stages))
     report["field_solve_total_s"] = float(
         sum(stage["field_solve"]["total_s"] for stage in stages) + final_report["total_s"]
     )
@@ -564,6 +656,19 @@ def _profile_full_step_once(
             for stage in stages
         )
     )
+    report["diagnostic_overhead_s"] = float(
+        sum(stage["diagnostic_overhead_s"] for stage in stages)
+        + float(final_report.get("diagnostic_overhead_s", 0.0))
+    )
+    report["profiled_work_total_s"] = float(
+        report["stage_total_sum_s"]
+        + report["finish_state_metadata_s"]
+        + report["final_field_inputs_s"]
+        + final_report["total_s"]
+        + report["final_replace_fields_s"]
+        + sum(setup_report.values())
+    )
+    report["total_s"] = report["profiled_work_total_s"]
     return finished, report
 
 
@@ -583,7 +688,11 @@ def _profile_field_solve(
     import jax.numpy as jnp
 
     n_phi = int(state.f.shape[0])
-    report: dict[str, Any] = {"n_phi": n_phi, "solver": solver_state.field_solver}
+    report: dict[str, Any] = {
+        "n_phi": n_phi,
+        "solver": solver_state.field_solver,
+        "diagnostic_overhead_s": 0.0,
+    }
     total_t0 = time.perf_counter()
     if _profile_uses_matrix_free_solver(solver_state.field_solver, static):
         def assemble_plane_iterative(phi_index):
@@ -633,6 +742,7 @@ def _profile_field_solve(
         report["ampere_residual_norm"] = amp_diag_report.max_residual_norm
         report["quasineutrality_iterations"] = qn_diag_report.iterations
         report["ampere_iterations"] = amp_diag_report.iterations
+        diagnostic_t0 = time.perf_counter()
         if bool(gmg_internal_profile) and _consume_gmg_profile_budget(gmg_profile_budget):
             report["quasineutrality_gmg_vcycle"] = _profile_gmg_vcycle_breakdown_batched(
                 "quasineutrality",
@@ -673,6 +783,7 @@ def _profile_field_solve(
                 amp_levels,
                 solver_state,
             )
+        report["diagnostic_overhead_s"] = time.perf_counter() - diagnostic_t0
         return phi_planes, apar_planes, bpar_planes, report
 
     def assemble_plane(phi_index):
@@ -721,7 +832,11 @@ def _profile_ohm_solve(
     import jax.numpy as jnp
 
     n_phi = int(lambda_ohm.shape[0])
-    report: dict[str, Any] = {"n_phi": n_phi, "solver": solver_state.ohms_law_backend}
+    report: dict[str, Any] = {
+        "n_phi": n_phi,
+        "solver": solver_state.ohms_law_backend,
+        "diagnostic_overhead_s": 0.0,
+    }
     total_t0 = time.perf_counter()
     if _profile_uses_matrix_free_solver(solver_state.ohms_law_backend, static):
         coeffs, rhs, diag, levels = _profile_timed(
@@ -747,6 +862,7 @@ def _profile_ohm_solve(
         report["total_s"] = time.perf_counter() - total_t0
         report["residual_norm"] = diag_report.max_residual_norm
         report["iterations"] = diag_report.iterations
+        diagnostic_t0 = time.perf_counter()
         if bool(gmg_internal_profile) and _consume_gmg_profile_budget(gmg_profile_budget):
             report["gmg_vcycle"] = _profile_gmg_vcycle_breakdown_batched(
                 "ohms",
@@ -758,6 +874,7 @@ def _profile_ohm_solve(
                 solver_state,
                 repeats=int(gmg_profile_repeats),
             )
+        report["diagnostic_overhead_s"] = time.perf_counter() - diagnostic_t0
         return epar, report
 
     data, rhs = _profile_timed(
@@ -1223,6 +1340,26 @@ def _profile_uses_matrix_free_solver(backend: str, static) -> bool:
     return False
 
 
+def _profile_stage_work_total(stage: dict[str, Any]) -> float:
+    keys = (
+        "state_build_s",
+        "field_inputs_s",
+        "replace_stage_fields_s",
+        "static_rhs_s",
+        "collision_rhs_s",
+        "pre_dynamic_add_s",
+        "ohms_inputs_s",
+        "dynamic_rhs_s",
+        "rhs_add_s",
+        "rk_accumulate_s",
+    )
+    return float(
+        sum(float(stage.get(key, 0.0)) for key in keys)
+        + float(stage["field_solve"]["total_s"])
+        + float(stage["ohms_solve"]["total_s"])
+    )
+
+
 def _profile_timed(label: str, fn, report: dict[str, Any]):
     t0 = time.perf_counter()
     value = fn()
@@ -1298,6 +1435,8 @@ def _print_report(report: dict[str, Any]) -> None:
             f"coarsest={solver_config['gmg_coarsest_solver']}:{solver_config['gmg_coarsest_sweeps']}"
         )
     print(f"execution: {report.get('execution_mode', 'eager')}")
+    if "jit_mode" in report:
+        print(f"jit mode: {report['jit_mode']}")
     if report.get("compile_s") is not None:
         print(f"compile: {report['compile_s']:.6f}s")
     print(f"setup: {report['setup_s']:.6f}s")
@@ -1333,8 +1472,16 @@ def _print_report(report: dict[str, Any]) -> None:
 def _print_full_step_profile(profile: dict[str, Any]) -> None:
     print("\nFull RK4 Step Profile")
     print(profile["note"])
+    if int(profile.get("samples", 1)) > 1:
+        print(
+            f"samples={profile['samples']} "
+            f"profiled_work_min={min(profile['sample_profiled_work_times_s']):.6f}s "
+            f"profiled_work_mean={np.mean(profile['sample_profiled_work_times_s']):.6f}s"
+        )
     print(
         f"total={profile['total_s']:.6f}s "
+        f"wall={profile.get('wall_total_s', profile['total_s']):.6f}s "
+        f"diagnostic_overhead={profile.get('diagnostic_overhead_s', 0.0):.6f}s "
         f"field_total={profile['field_solve_total_s']:.6f}s "
         f"ohms_total={profile['ohms_solve_total_s']:.6f}s "
         f"rhs_total={profile['rhs_total_s']:.6f}s"
@@ -1345,13 +1492,19 @@ def _print_full_step_profile(profile: dict[str, Any]) -> None:
         for key, value in pre.items():
             print(f"  {key}: {value:.6f}s")
     for stage in profile["stages"]:
-        print(f"stage {stage['stage']} node={stage['rk_node']} weight={stage['rk_weight']}: total={stage['stage_total_s']:.6f}s")
+        print(
+            f"stage {stage['stage']} node={stage['rk_node']} weight={stage['rk_weight']}: "
+            f"total={stage['stage_total_s']:.6f}s "
+            f"wall={stage.get('wall_total_s', stage['stage_total_s']):.6f}s "
+            f"diag_overhead={stage.get('diagnostic_overhead_s', 0.0):.6f}s"
+        )
         print(
             "  field: "
             f"total={stage['field_solve']['total_s']:.6f}s "
             f"assembly={stage['field_solve']['assembly_s']:.6f}s "
             f"qn_solve={stage['field_solve']['quasineutrality_solve_s']:.6f}s "
-            f"amp_solve={stage['field_solve']['ampere_solve_s']:.6f}s"
+            f"amp_solve={stage['field_solve']['ampere_solve_s']:.6f}s "
+            f"diag_overhead={stage['field_solve'].get('diagnostic_overhead_s', 0.0):.6f}s"
         )
         _print_gmg_breakdown("    qn_gmg", stage["field_solve"].get("quasineutrality_gmg_vcycle"))
         _print_gmg_breakdown("    amp_gmg", stage["field_solve"].get("ampere_gmg_vcycle"))
@@ -1368,7 +1521,8 @@ def _print_full_step_profile(profile: dict[str, Any]) -> None:
             "  ohms: "
             f"total={stage['ohms_solve']['total_s']:.6f}s "
             f"assembly={stage['ohms_solve']['assembly_s']:.6f}s "
-            f"solve={stage['ohms_solve']['solve_s']:.6f}s"
+            f"solve={stage['ohms_solve']['solve_s']:.6f}s "
+            f"diag_overhead={stage['ohms_solve'].get('diagnostic_overhead_s', 0.0):.6f}s"
         )
         _print_gmg_breakdown("    ohm_gmg", stage["ohms_solve"].get("gmg_vcycle"))
     final = profile["final_field_solve"]
@@ -1377,7 +1531,8 @@ def _print_full_step_profile(profile: dict[str, Any]) -> None:
         f"total={final['total_s']:.6f}s "
         f"assembly={final['assembly_s']:.6f}s "
         f"qn_solve={final['quasineutrality_solve_s']:.6f}s "
-        f"amp_solve={final['ampere_solve_s']:.6f}s"
+        f"amp_solve={final['ampere_solve_s']:.6f}s "
+        f"diag_overhead={final.get('diagnostic_overhead_s', 0.0):.6f}s"
     )
     _print_gmg_breakdown("  final_qn_gmg", final.get("quasineutrality_gmg_vcycle"))
     _print_gmg_breakdown("  final_amp_gmg", final.get("ampere_gmg_vcycle"))
@@ -1452,6 +1607,12 @@ def parse_args() -> argparse.Namespace:
         help="Use precompiled production execution by default. 'eager' is diagnostic-only.",
     )
     parser.add_argument(
+        "--jit-mode",
+        choices=("fused", "stage-fused", "stage-fused-lowmem"),
+        default="fused",
+        help="JIT decomposition for compiled execution. stage-fused-lowmem lowers peak live buffers.",
+    )
+    parser.add_argument(
         "--field-solver",
         choices=("jax_direct", "jax_gmg"),
         default="jax_direct",
@@ -1473,6 +1634,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--static-sample-planes", type=int, default=2)
     parser.add_argument("--full-profile", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--full-profile-warmup", type=int, default=1)
+    parser.add_argument(
+        "--full-profile-samples",
+        type=int,
+        default=1,
+        help="Number of post-warmup synchronous nested RK4 profiles to collect; the lowest profiled-work sample is printed.",
+    )
     parser.add_argument("--gmg-internal-profile", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--gmg-profile-repeats", type=int, default=1)
     parser.add_argument("--gmg-profile-scope", choices=("first", "all"), default="first")
@@ -1531,6 +1698,7 @@ def main() -> int:
             state,
             static,
             solver,
+            jit_mode=str(args.jit_mode),
             n_steps=int(args.precompile_steps),
             run_once=bool(args.precompile_run_once),
         )
@@ -1561,14 +1729,16 @@ def main() -> int:
         return 0
 
     if args.execution_mode == "compiled":
-        print("[compile] compiling one-step production runner...", flush=True)
+        print(f"[compile] compiling one-step production runner jit_mode={args.jit_mode}...", flush=True)
         compile_t0 = time.perf_counter()
-        compiled_step = compile_production_runner(
+        compiled_step = _precompile_execution_runner(
             state,
             static,
-            solver_state=solver,
+            solver,
+            jit_mode=str(args.jit_mode),
             n_steps=1,
             donate_state=True,
+            progress=_compile_progress_printer("[compile]"),
         )
         compile_s = time.perf_counter() - compile_t0
         print(f"[compile] done in {compile_s:.6f}s", flush=True)
@@ -1584,7 +1754,7 @@ def main() -> int:
         if compiled_step is None:
             state, _ = rk4_step(state, static, solver)
         else:
-            state, _ = compiled_step(state)
+            state, _ = _run_execution_runner(compiled_step, state, jit_mode=str(args.jit_mode))
         _block(state)
         warmup_times.append(time.perf_counter() - t0)
         print(f"[warmup] step {len(warmup_times)} done in {warmup_times[-1]:.6f}s", flush=True)
@@ -1596,7 +1766,7 @@ def main() -> int:
         if compiled_step is None:
             state, _ = rk4_step(state, static, solver)
         else:
-            state, _ = compiled_step(state)
+            state, _ = _run_execution_runner(compiled_step, state, jit_mode=str(args.jit_mode))
         _block(state)
         step_times.append(time.perf_counter() - t0)
         print(f"[measure] step {len(step_times)} done in {step_times[-1]:.6f}s", flush=True)
@@ -1609,13 +1779,18 @@ def main() -> int:
             static,
             solver,
             warmup=int(args.full_profile_warmup),
+            samples=int(args.full_profile_samples),
             gmg_internal_profile=bool(args.gmg_internal_profile),
             gmg_profile_repeats=int(args.gmg_profile_repeats),
             gmg_profile_scope=str(args.gmg_profile_scope),
             bicgstab_internal_profile=bool(args.bicgstab_internal_profile),
             bicgstab_profile_scope=str(args.bicgstab_profile_scope),
         )
-        print(f"[full-profile] done in {full_step_profile['total_s']:.6f}s", flush=True)
+        print(
+            f"[full-profile] done: profiled_work={full_step_profile['total_s']:.6f}s "
+            f"wall={full_step_profile['wall_total_s']:.6f}s",
+            flush=True,
+        )
 
     report = {
         "schema": "genejax.profile.jax_execution_runtime.v1",
@@ -1637,6 +1812,7 @@ def main() -> int:
         "shape": tuple(int(x) for x in state.f.shape),
         "setup_s": setup_s,
         "execution_mode": args.execution_mode,
+        "jit_mode": args.jit_mode,
         "compile_s": compile_s,
         "warmup_times_s": warmup_times,
         "step_times_s": step_times,

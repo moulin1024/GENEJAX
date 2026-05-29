@@ -6,10 +6,10 @@ import jax
 import jax.numpy as jnp
 
 from .field_assembly import (
+    solve_assembled_direct_arrays,
     solve_field_operator_gmg,
     solve_field_operator_gmg_batched,
     solve_field_operator_gmg_vcycle_batched,
-    solve_assembled_direct_arrays,
 )
 from .operators import collision_moments, coulomb_logarithm, field_inputs
 from .stage import (
@@ -80,7 +80,10 @@ def rk4_step(
     if static.config.coll_type_id == 1:
         collog = solver_state.cached_collog
         if collog is None:
-            collog = coulomb_logarithm(collision_moments(initial.f, static), static)
+            with jax.named_scope("collision_coulomb_logarithm"):
+                with jax.named_scope("collision_moments"):
+                    moments = collision_moments(initial.f, static)
+                collog = coulomb_logarithm(moments, static)
 
     nodes = (0.0, 0.5, 0.5, 1.0)
     weights = (1.0 / 6.0, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 6.0)
@@ -289,6 +292,11 @@ def compile_production_runner(
     return jax.jit(run, donate_argnums=donate_argnums).lower(state).compile()
 
 
+def _emit_precompile_progress(progress, event: str, name: str, index: int, total: int) -> None:
+    if progress is not None:
+        progress(event, name, int(index), int(total))
+
+
 class _StageFusedStepKernels:
     def __init__(
         self,
@@ -302,18 +310,24 @@ class _StageFusedStepKernels:
         self.solver_state = solver_state
         self.block_between_stages = bool(block_between_stages)
         self.split_accumulate = bool(split_accumulate)
-        self.collog_fn = jax.jit(
-            lambda state_arg: coulomb_logarithm(collision_moments(state_arg.f, static), static)
-        )
-        self.accumulate_fn = jax.jit(
-            lambda accumulated_arg, derivative_arg, scale_arg, time_arg, step_index_arg: _state_plus_df(
-                accumulated_arg,
-                derivative_arg,
-                scale=scale_arg,
-                time=time_arg,
-                step_index=step_index_arg,
-            )
-        )
+        def collog_fn(state_arg):
+            with jax.named_scope("collision_coulomb_logarithm"):
+                with jax.named_scope("collision_moments"):
+                    moments = collision_moments(state_arg.f, static)
+                return coulomb_logarithm(moments, static)
+
+        def accumulate_fn(accumulated_arg, derivative_arg, scale_arg, time_arg, step_index_arg):
+            with jax.named_scope("rk_accumulate"):
+                return _state_plus_df(
+                    accumulated_arg,
+                    derivative_arg,
+                    scale=scale_arg,
+                    time=time_arg,
+                    step_index=step_index_arg,
+                )
+
+        self.collog_fn = jax.jit(collog_fn)
+        self.accumulate_fn = jax.jit(accumulate_fn)
         self.stage_fns = tuple(
             self._make_stage_fn(stage_index, node, weight)
             for stage_index, (node, weight) in enumerate(
@@ -330,10 +344,12 @@ class _StageFusedStepKernels:
             )
         )
 
-    def precompile(self, state: JaxState):
+    def precompile(self, state: JaxState, progress=None):
         initial = state
         if int(self.static.config.coll_type_id) == 1 and self.solver_state.cached_collog is None:
+            _emit_precompile_progress(progress, "start", "collog", 0, 0)
             self.collog_fn = self.collog_fn.lower(initial).compile()
+            _emit_precompile_progress(progress, "done", "collog", 0, 0)
             collog = self.collog_fn(initial)
             _block_until_ready(collog)
         else:
@@ -349,8 +365,10 @@ class _StageFusedStepKernels:
 
         compiled_stage_fns = []
         for stage_index, stage_fn in enumerate(self.stage_fns):
+            stage_number = int(stage_index) + 1
             if self.split_accumulate:
                 if stage_index == 0:
+                    _emit_precompile_progress(progress, "start", "stage", stage_number, 4)
                     compiled_stage = stage_fn.lower(
                         initial,
                         phi_x0,
@@ -359,6 +377,7 @@ class _StageFusedStepKernels:
                         epar_x0,
                         collog,
                     ).compile()
+                    _emit_precompile_progress(progress, "done", "stage", stage_number, 4)
                     previous_df, diagnostics, phi_x0, apar_x0, bpar_x0, epar_x0 = compiled_stage(
                         initial,
                         phi_x0,
@@ -368,6 +387,7 @@ class _StageFusedStepKernels:
                         collog,
                     )
                 else:
+                    _emit_precompile_progress(progress, "start", "stage", stage_number, 4)
                     compiled_stage = stage_fn.lower(
                         initial,
                         previous_df,
@@ -377,6 +397,7 @@ class _StageFusedStepKernels:
                         epar_x0,
                         collog,
                     ).compile()
+                    _emit_precompile_progress(progress, "done", "stage", stage_number, 4)
                     previous_df, diagnostics, phi_x0, apar_x0, bpar_x0, epar_x0 = compiled_stage(
                         initial,
                         previous_df,
@@ -392,6 +413,7 @@ class _StageFusedStepKernels:
                     dtype=jnp.float64,
                 )
                 if stage_index == 0:
+                    _emit_precompile_progress(progress, "start", "accumulate", 0, 0)
                     self.accumulate_fn = self.accumulate_fn.lower(
                         accumulated,
                         previous_df,
@@ -399,9 +421,11 @@ class _StageFusedStepKernels:
                         initial.time,
                         initial.step_index,
                     ).compile()
+                    _emit_precompile_progress(progress, "done", "accumulate", 0, 0)
                 accumulated = self.accumulate_fn(accumulated, previous_df, scale, initial.time, initial.step_index)
             else:
                 if stage_index == 0:
+                    _emit_precompile_progress(progress, "start", "stage", stage_number, 4)
                     compiled_stage = stage_fn.lower(
                         initial,
                         accumulated,
@@ -411,6 +435,7 @@ class _StageFusedStepKernels:
                         epar_x0,
                         collog,
                     ).compile()
+                    _emit_precompile_progress(progress, "done", "stage", stage_number, 4)
                     accumulated, previous_df, diagnostics, phi_x0, apar_x0, bpar_x0, epar_x0 = compiled_stage(
                         initial,
                         accumulated,
@@ -421,6 +446,7 @@ class _StageFusedStepKernels:
                         collog,
                     )
                 else:
+                    _emit_precompile_progress(progress, "start", "stage", stage_number, 4)
                     compiled_stage = stage_fn.lower(
                         initial,
                         accumulated,
@@ -431,6 +457,7 @@ class _StageFusedStepKernels:
                         epar_x0,
                         collog,
                     ).compile()
+                    _emit_precompile_progress(progress, "done", "stage", stage_number, 4)
                     accumulated, previous_df, diagnostics, phi_x0, apar_x0, bpar_x0, epar_x0 = compiled_stage(
                         initial,
                         accumulated,
@@ -446,6 +473,7 @@ class _StageFusedStepKernels:
             compiled_stage_fns.append(compiled_stage)
 
         self.stage_fns = tuple(compiled_stage_fns)
+        _emit_precompile_progress(progress, "start", "final", 0, 0)
         self.final_fn = self.final_fn.lower(
             initial,
             accumulated,
@@ -454,6 +482,7 @@ class _StageFusedStepKernels:
             apar_x0,
             bpar_x0,
         ).compile()
+        _emit_precompile_progress(progress, "done", "final", 0, 0)
         return self
 
     def _make_stage_fn(self, stage_index: int, node: float, weight: float):
@@ -471,15 +500,16 @@ class _StageFusedStepKernels:
                     epar_x0,
                     collog,
                 ):
-                    derivative, diagnostics, stage_fields, e_parallel = _evolve_stage(
-                        initial,
-                        self.static,
-                        solve_fields_before_rhs=False,
-                        collog=collog,
-                        solver_state=self.solver_state,
-                        field_initial_guess=(phi_x0, apar_x0, bpar_x0),
-                        ohm_initial_guess=epar_x0,
-                    )
+                    with jax.named_scope("rk4_stage_1"):
+                        derivative, diagnostics, stage_fields, e_parallel = _evolve_stage(
+                            initial,
+                            self.static,
+                            solve_fields_before_rhs=False,
+                            collog=collog,
+                            solver_state=self.solver_state,
+                            field_initial_guess=(phi_x0, apar_x0, bpar_x0),
+                            ohm_initial_guess=epar_x0,
+                        )
                     return (
                         derivative,
                         diagnostics,
@@ -501,25 +531,27 @@ class _StageFusedStepKernels:
                 collog,
             ):
                 dt = self.static.config.dt
-                if stage_index == 1:
-                    stage_state = initial
-                else:
-                    stage_state = _state_plus_df(
-                        initial,
-                        previous_df,
-                        scale=node_value * dt,
-                        time=initial.time + node_value * dt,
-                        step_index=initial.step_index,
+                with jax.named_scope(f"rk4_stage_{stage_index}"):
+                    if stage_index == 1:
+                        stage_state = initial
+                    else:
+                        with jax.named_scope("build_stage_state"):
+                            stage_state = _state_plus_df(
+                                initial,
+                                previous_df,
+                                scale=node_value * dt,
+                                time=initial.time + node_value * dt,
+                                step_index=initial.step_index,
+                            )
+                    derivative, diagnostics, stage_fields, e_parallel = _evolve_stage(
+                        stage_state,
+                        self.static,
+                        solve_fields_before_rhs=solve_fields_before_rhs,
+                        collog=collog,
+                        solver_state=self.solver_state,
+                        field_initial_guess=(phi_x0, apar_x0, bpar_x0),
+                        ohm_initial_guess=epar_x0,
                     )
-                derivative, diagnostics, stage_fields, e_parallel = _evolve_stage(
-                    stage_state,
-                    self.static,
-                    solve_fields_before_rhs=solve_fields_before_rhs,
-                    collog=collog,
-                    solver_state=self.solver_state,
-                    field_initial_guess=(phi_x0, apar_x0, bpar_x0),
-                    ohm_initial_guess=epar_x0,
-                )
                 return (
                     derivative,
                     diagnostics,
@@ -541,22 +573,24 @@ class _StageFusedStepKernels:
                 epar_x0,
                 collog,
             ):
-                derivative, diagnostics, stage_fields, e_parallel = _evolve_stage(
-                    initial,
-                    self.static,
-                    solve_fields_before_rhs=False,
-                    collog=collog,
-                    solver_state=self.solver_state,
-                    field_initial_guess=(phi_x0, apar_x0, bpar_x0),
-                    ohm_initial_guess=epar_x0,
-                )
-                next_accumulated = _state_plus_df(
-                    accumulated,
-                    derivative,
-                    scale=weight_value * self.static.config.dt,
-                    time=initial.time,
-                    step_index=initial.step_index,
-                )
+                with jax.named_scope("rk4_stage_1"):
+                    derivative, diagnostics, stage_fields, e_parallel = _evolve_stage(
+                        initial,
+                        self.static,
+                        solve_fields_before_rhs=False,
+                        collog=collog,
+                        solver_state=self.solver_state,
+                        field_initial_guess=(phi_x0, apar_x0, bpar_x0),
+                        ohm_initial_guess=epar_x0,
+                    )
+                    with jax.named_scope("rk_accumulate"):
+                        next_accumulated = _state_plus_df(
+                            accumulated,
+                            derivative,
+                            scale=weight_value * self.static.config.dt,
+                            time=initial.time,
+                            step_index=initial.step_index,
+                        )
                 return (
                     next_accumulated,
                     derivative,
@@ -580,32 +614,35 @@ class _StageFusedStepKernels:
             collog,
         ):
             dt = self.static.config.dt
-            if stage_index == 1:
-                stage_state = initial
-            else:
-                stage_state = _state_plus_df(
-                    initial,
-                    previous_df,
-                    scale=node_value * dt,
-                    time=initial.time + node_value * dt,
-                    step_index=initial.step_index,
+            with jax.named_scope(f"rk4_stage_{stage_index}"):
+                if stage_index == 1:
+                    stage_state = initial
+                else:
+                    with jax.named_scope("build_stage_state"):
+                        stage_state = _state_plus_df(
+                            initial,
+                            previous_df,
+                            scale=node_value * dt,
+                            time=initial.time + node_value * dt,
+                            step_index=initial.step_index,
+                        )
+                derivative, diagnostics, stage_fields, e_parallel = _evolve_stage(
+                    stage_state,
+                    self.static,
+                    solve_fields_before_rhs=solve_fields_before_rhs,
+                    collog=collog,
+                    solver_state=self.solver_state,
+                    field_initial_guess=(phi_x0, apar_x0, bpar_x0),
+                    ohm_initial_guess=epar_x0,
                 )
-            derivative, diagnostics, stage_fields, e_parallel = _evolve_stage(
-                stage_state,
-                self.static,
-                solve_fields_before_rhs=solve_fields_before_rhs,
-                collog=collog,
-                solver_state=self.solver_state,
-                field_initial_guess=(phi_x0, apar_x0, bpar_x0),
-                ohm_initial_guess=epar_x0,
-            )
-            next_accumulated = _state_plus_df(
-                accumulated,
-                derivative,
-                scale=weight_value * dt,
-                time=initial.time,
-                step_index=initial.step_index,
-            )
+                with jax.named_scope("rk_accumulate"):
+                    next_accumulated = _state_plus_df(
+                        accumulated,
+                        derivative,
+                        scale=weight_value * dt,
+                        time=initial.time,
+                        step_index=initial.step_index,
+                    )
             return (
                 next_accumulated,
                 derivative,
@@ -622,8 +659,9 @@ class _StageFusedStepKernels:
         initial = state
         collog = self.solver_state.cached_collog
         if int(self.static.config.coll_type_id) == 1 and collog is None:
-            collog = self.collog_fn(initial)
-            self._block(collog)
+            with jax.profiler.TraceAnnotation("genejax.physics.collision_coulomb_logarithm"):
+                collog = self.collog_fn(initial)
+                self._block(collog)
 
         accumulated = initial
         previous_df = None
@@ -636,68 +674,78 @@ class _StageFusedStepKernels:
 
         weights = (1.0 / 6.0, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 6.0)
         for stage_index, stage_fn in enumerate(self.stage_fns):
-            if self.split_accumulate:
-                if stage_index == 0:
-                    previous_df, diagnostics, phi_x0, apar_x0, bpar_x0, epar_x0 = stage_fn(
-                        initial,
-                        phi_x0,
-                        apar_x0,
-                        bpar_x0,
-                        epar_x0,
-                        collog,
-                    )
+            stage_number = int(stage_index) + 1
+            with jax.profiler.TraceAnnotation(
+                "genejax.physics.rk4_stage",
+                stage=stage_number,
+            ):
+                if self.split_accumulate:
+                    if stage_index == 0:
+                        previous_df, diagnostics, phi_x0, apar_x0, bpar_x0, epar_x0 = stage_fn(
+                            initial,
+                            phi_x0,
+                            apar_x0,
+                            bpar_x0,
+                            epar_x0,
+                            collog,
+                        )
+                    else:
+                        previous_df, diagnostics, phi_x0, apar_x0, bpar_x0, epar_x0 = stage_fn(
+                            initial,
+                            previous_df,
+                            phi_x0,
+                            apar_x0,
+                            bpar_x0,
+                            epar_x0,
+                            collog,
+                        )
+                    with jax.profiler.TraceAnnotation(
+                        "genejax.physics.rk_accumulate",
+                        stage=stage_number,
+                    ):
+                        accumulated = self.accumulate_fn(
+                            accumulated,
+                            previous_df,
+                            jnp.asarray(weights[stage_index] * self.static.config.dt, dtype=jnp.float64),
+                            initial.time,
+                            initial.step_index,
+                        )
                 else:
-                    previous_df, diagnostics, phi_x0, apar_x0, bpar_x0, epar_x0 = stage_fn(
-                        initial,
-                        previous_df,
-                        phi_x0,
-                        apar_x0,
-                        bpar_x0,
-                        epar_x0,
-                        collog,
-                    )
-                accumulated = self.accumulate_fn(
-                    accumulated,
-                    previous_df,
-                    jnp.asarray(weights[stage_index] * self.static.config.dt, dtype=jnp.float64),
-                    initial.time,
-                    initial.step_index,
-                )
-            else:
-                if stage_index == 0:
-                    accumulated, previous_df, diagnostics, phi_x0, apar_x0, bpar_x0, epar_x0 = stage_fn(
-                        initial,
-                        accumulated,
-                        phi_x0,
-                        apar_x0,
-                        bpar_x0,
-                        epar_x0,
-                        collog,
-                    )
-                else:
-                    accumulated, previous_df, diagnostics, phi_x0, apar_x0, bpar_x0, epar_x0 = stage_fn(
-                        initial,
-                        accumulated,
-                        previous_df,
-                        phi_x0,
-                        apar_x0,
-                        bpar_x0,
-                        epar_x0,
-                        collog,
-                    )
+                    if stage_index == 0:
+                        accumulated, previous_df, diagnostics, phi_x0, apar_x0, bpar_x0, epar_x0 = stage_fn(
+                            initial,
+                            accumulated,
+                            phi_x0,
+                            apar_x0,
+                            bpar_x0,
+                            epar_x0,
+                            collog,
+                        )
+                    else:
+                        accumulated, previous_df, diagnostics, phi_x0, apar_x0, bpar_x0, epar_x0 = stage_fn(
+                            initial,
+                            accumulated,
+                            previous_df,
+                            phi_x0,
+                            apar_x0,
+                            bpar_x0,
+                            epar_x0,
+                            collog,
+                        )
+                self._block((accumulated, previous_df, diagnostics, phi_x0, apar_x0, bpar_x0, epar_x0))
             rhs_max_abs = diagnostics.rhs_max_abs
-            self._block((accumulated, previous_df, diagnostics, phi_x0, apar_x0, bpar_x0, epar_x0))
             stage_metrics.append(diagnostics)
 
-        finished, final_info, rhs_max_abs = self.final_fn(
-            initial,
-            accumulated,
-            rhs_max_abs,
-            phi_x0,
-            apar_x0,
-            bpar_x0,
-        )
-        self._block((finished, final_info, rhs_max_abs))
+        with jax.profiler.TraceAnnotation("genejax.physics.final_field_solve"):
+            finished, final_info, rhs_max_abs = self.final_fn(
+                initial,
+                accumulated,
+                rhs_max_abs,
+                phi_x0,
+                apar_x0,
+                bpar_x0,
+            )
+            self._block((finished, final_info, rhs_max_abs))
         return (
             finished,
             JaxStepDiagnostics(
@@ -709,19 +757,23 @@ class _StageFusedStepKernels:
         )
 
     def _finalize_step(self, initial, accumulated, rhs_max_abs, previous_stage_fields):
-        finished_input = accumulated._replace(
-            time=initial.time + self.static.config.dt,
-            step_index=initial.step_index + 1,
-        )
-        final_inputs = field_inputs(finished_input.f, self.static)
-        phi, apar, bpar, final_info = _solve_fields(
-            finished_input,
-            self.static,
-            final_inputs,
-            self.solver_state,
-            initial_guess=previous_stage_fields,
-        )
-        finished = replace_jax_fields(finished_input, phi=phi, apar=apar, bpar=bpar)
+        with jax.named_scope("rk4_final_field_solve"):
+            finished_input = accumulated._replace(
+                time=initial.time + self.static.config.dt,
+                step_index=initial.step_index + 1,
+            )
+            with jax.named_scope("field_inputs"):
+                final_inputs = field_inputs(finished_input.f, self.static)
+            with jax.named_scope("field_solve"):
+                phi, apar, bpar, final_info = _solve_fields(
+                    finished_input,
+                    self.static,
+                    final_inputs,
+                    self.solver_state,
+                    initial_guess=previous_stage_fields,
+                )
+            with jax.named_scope("replace_final_fields"):
+                finished = replace_jax_fields(finished_input, phi=phi, apar=apar, bpar=bpar)
         return finished, final_info, rhs_max_abs
 
     def _block(self, value) -> None:
@@ -740,9 +792,13 @@ class _SectionedStepKernels:
         self.static = static
         self.solver_state = solver_state
         self.block_between_sections = bool(block_between_sections)
-        self.collog_fn = jax.jit(
-            lambda state_arg: coulomb_logarithm(collision_moments(state_arg.f, static), static)
-        )
+        def collog_fn(state_arg):
+            with jax.named_scope("collision_coulomb_logarithm"):
+                with jax.named_scope("collision_moments"):
+                    moments = collision_moments(state_arg.f, static)
+                return coulomb_logarithm(moments, static)
+
+        self.collog_fn = jax.jit(collog_fn)
         self.field_inputs_fn = jax.jit(lambda state_arg: field_inputs(state_arg.f, static))
         self.field_solve_fn = jax.jit(
             lambda state_arg, inputs_arg, phi_x0, apar_x0, bpar_x0: _solve_fields(
@@ -819,8 +875,9 @@ class _SectionedStepKernels:
         initial = state
         collog = solver_state.cached_collog
         if int(static.config.coll_type_id) == 1 and collog is None:
-            collog = self.collog_fn(initial)
-            self._block(collog)
+            with jax.profiler.TraceAnnotation("genejax.physics.collision_coulomb_logarithm"):
+                collog = self.collog_fn(initial)
+                self._block(collog)
 
         nodes = (0.0, 0.5, 0.5, 1.0)
         weights = (1.0 / 6.0, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 6.0)
@@ -831,58 +888,73 @@ class _SectionedStepKernels:
         stage_metrics = []
 
         for stage_index, (node, weight) in enumerate(zip(nodes, weights, strict=True), start=1):
-            if stage_index == 1:
-                stage_state = initial
-            else:
-                stage_state = self.state_plus_df_fn(
-                    initial,
-                    previous_df,
-                    jnp.asarray(node * dt, dtype=jnp.float64),
-                    initial.time + node * dt,
-                    initial.step_index,
-                )
-                self._block(stage_state)
+            with jax.profiler.TraceAnnotation("genejax.physics.rk4_stage", stage=int(stage_index)):
+                if stage_index == 1:
+                    stage_state = initial
+                else:
+                    with jax.profiler.TraceAnnotation(
+                        "genejax.physics.build_stage_state",
+                        stage=int(stage_index),
+                    ):
+                        stage_state = self.state_plus_df_fn(
+                            initial,
+                            previous_df,
+                            jnp.asarray(node * dt, dtype=jnp.float64),
+                            initial.time + node * dt,
+                            initial.step_index,
+                        )
+                        self._block(stage_state)
 
-            derivative, diagnostics, stage_fields, e_parallel = self._evolve_stage(
-                stage_state,
-                solve_fields_before_rhs=stage_index != 1,
-                collog=collog,
-                field_initial_guess=previous_stage_fields,
-                ohm_initial_guess=previous_e_parallel,
-            )
-            accumulated = self.state_plus_df_fn(
-                accumulated,
-                derivative,
-                jnp.asarray(weight * dt, dtype=jnp.float64),
-                initial.time,
-                initial.step_index,
-            )
-            self._block(accumulated)
+                derivative, diagnostics, stage_fields, e_parallel = self._evolve_stage(
+                    stage_state,
+                    solve_fields_before_rhs=stage_index != 1,
+                    collog=collog,
+                    field_initial_guess=previous_stage_fields,
+                    ohm_initial_guess=previous_e_parallel,
+                    stage_index=int(stage_index),
+                )
+                with jax.profiler.TraceAnnotation(
+                    "genejax.physics.rk_accumulate",
+                    stage=int(stage_index),
+                ):
+                    accumulated = self.state_plus_df_fn(
+                        accumulated,
+                        derivative,
+                        jnp.asarray(weight * dt, dtype=jnp.float64),
+                        initial.time,
+                        initial.step_index,
+                    )
+                    self._block(accumulated)
             previous_df = derivative
             previous_stage_fields = stage_fields
             previous_e_parallel = e_parallel
             stage_metrics.append(diagnostics)
 
-        finished_input = self.finalize_input_fn(
-            accumulated,
-            initial.time + dt,
-            initial.step_index + 1,
-        )
-        self._block(finished_input)
-        final_inputs = self.field_inputs_fn(finished_input)
-        self._block(final_inputs)
-        phi, apar, bpar, final_info = self.field_solve_fn(
-            finished_input,
-            final_inputs,
-            previous_stage_fields[0],
-            previous_stage_fields[1],
-            previous_stage_fields[2],
-        )
-        self._block((phi, apar, bpar, final_info))
-        finished = self.replace_fields_fn(finished_input, phi, apar, bpar)
-        self._block(finished)
-        rhs_max_abs = self.max_abs_fn(previous_df)
-        self._block(rhs_max_abs)
+        with jax.profiler.TraceAnnotation("genejax.physics.finalize_step_metadata"):
+            finished_input = self.finalize_input_fn(
+                accumulated,
+                initial.time + dt,
+                initial.step_index + 1,
+            )
+            self._block(finished_input)
+        with jax.profiler.TraceAnnotation("genejax.physics.final_field_inputs"):
+            final_inputs = self.field_inputs_fn(finished_input)
+            self._block(final_inputs)
+        with jax.profiler.TraceAnnotation("genejax.physics.final_field_solve"):
+            phi, apar, bpar, final_info = self.field_solve_fn(
+                finished_input,
+                final_inputs,
+                previous_stage_fields[0],
+                previous_stage_fields[1],
+                previous_stage_fields[2],
+            )
+            self._block((phi, apar, bpar, final_info))
+        with jax.profiler.TraceAnnotation("genejax.physics.replace_final_fields"):
+            finished = self.replace_fields_fn(finished_input, phi, apar, bpar)
+            self._block(finished)
+        with jax.profiler.TraceAnnotation("genejax.physics.rhs_max_abs"):
+            rhs_max_abs = self.max_abs_fn(previous_df)
+            self._block(rhs_max_abs)
         return (
             finished,
             JaxStepDiagnostics(
@@ -901,36 +973,45 @@ class _SectionedStepKernels:
         collog,
         field_initial_guess,
         ohm_initial_guess,
+        stage_index: int,
     ):
-        inputs = self.field_inputs_fn(stage_state)
-        self._block(inputs)
-        phi, apar, bpar, field_info = self.field_solve_fn(
-            stage_state,
-            inputs,
-            field_initial_guess[0],
-            field_initial_guess[1],
-            field_initial_guess[2],
-        )
-        self._block((phi, apar, bpar, field_info))
+        with jax.profiler.TraceAnnotation("genejax.physics.field_inputs", stage=int(stage_index)):
+            inputs = self.field_inputs_fn(stage_state)
+            self._block(inputs)
+        with jax.profiler.TraceAnnotation("genejax.physics.field_solve_qn_ampere", stage=int(stage_index)):
+            phi, apar, bpar, field_info = self.field_solve_fn(
+                stage_state,
+                inputs,
+                field_initial_guess[0],
+                field_initial_guess[1],
+                field_initial_guess[2],
+            )
+            self._block((phi, apar, bpar, field_info))
         if solve_fields_before_rhs:
-            stage_state = self.replace_fields_fn(stage_state, phi, apar, bpar)
-            self._block(stage_state)
+            with jax.profiler.TraceAnnotation("genejax.physics.replace_stage_fields", stage=int(stage_index)):
+                stage_state = self.replace_fields_fn(stage_state, phi, apar, bpar)
+                self._block(stage_state)
 
-        pre_dynamic_df = self.pre_dynamic_fn(stage_state, collog)
-        self._block(pre_dynamic_df)
-        lambda_ohm, b_ohm, _dfdvp = self.ohm_buffers_fn(stage_state, pre_dynamic_df)
-        self._block((lambda_ohm, b_ohm))
-        e_parallel, ohms_info = self.ohm_solve_fn(
-            stage_state,
-            lambda_ohm,
-            b_ohm,
-            ohm_initial_guess,
-        )
-        self._block((e_parallel, ohms_info))
-        rhs = self.finish_rhs_fn(stage_state, pre_dynamic_df, e_parallel)
-        self._block(rhs)
-        rhs_max_abs = self.max_abs_fn(rhs)
-        self._block(rhs_max_abs)
+        with jax.profiler.TraceAnnotation("genejax.physics.static_collision_rhs", stage=int(stage_index)):
+            pre_dynamic_df = self.pre_dynamic_fn(stage_state, collog)
+            self._block(pre_dynamic_df)
+        with jax.profiler.TraceAnnotation("genejax.physics.ohms_inputs", stage=int(stage_index)):
+            lambda_ohm, b_ohm, _dfdvp = self.ohm_buffers_fn(stage_state, pre_dynamic_df)
+            self._block((lambda_ohm, b_ohm))
+        with jax.profiler.TraceAnnotation("genejax.physics.ohms_solve", stage=int(stage_index)):
+            e_parallel, ohms_info = self.ohm_solve_fn(
+                stage_state,
+                lambda_ohm,
+                b_ohm,
+                ohm_initial_guess,
+            )
+            self._block((e_parallel, ohms_info))
+        with jax.profiler.TraceAnnotation("genejax.physics.dynamic_rhs", stage=int(stage_index)):
+            rhs = self.finish_rhs_fn(stage_state, pre_dynamic_df, e_parallel)
+            self._block(rhs)
+        with jax.profiler.TraceAnnotation("genejax.physics.rhs_max_abs", stage=int(stage_index)):
+            rhs_max_abs = self.max_abs_fn(rhs)
+            self._block(rhs_max_abs)
         return (
             rhs,
             JaxStageDiagnostics(
@@ -1064,29 +1145,32 @@ def _solve_fields(
                 bpar = jnp.zeros_like(field_inputs.b_bpar[phi_index])
             return qn_coeffs, qn_rhs, qn_diag, qn_levels, amp_coeffs, amp_rhs, amp_diag, amp_levels, bpar
 
-        qn_coeffs, qn_rhs, qn_diag, qn_levels, amp_coeffs, amp_rhs, amp_diag, amp_levels, bpar_planes = jax.vmap(
-            assemble_plane_iterative
-        )(jnp.arange(n_phi, dtype=jnp.int32))
-        phi_planes, qn_info = _map_matrix_free_solves(
-            qn_coeffs,
-            qn_rhs,
-            qn_diag,
-            static,
-            solver_state,
-            backend=solver_state.field_solver,
-            level_operators=qn_levels,
-            x0=phi_x0,
-        )
-        apar_planes, amp_info = _map_matrix_free_solves(
-            amp_coeffs,
-            amp_rhs,
-            amp_diag,
-            static,
-            solver_state,
-            backend=solver_state.field_solver,
-            level_operators=amp_levels,
-            x0=apar_x0,
-        )
+        with jax.named_scope("field_assembly"):
+            qn_coeffs, qn_rhs, qn_diag, qn_levels, amp_coeffs, amp_rhs, amp_diag, amp_levels, bpar_planes = jax.vmap(
+                assemble_plane_iterative
+            )(jnp.arange(n_phi, dtype=jnp.int32))
+        with jax.named_scope("quasineutrality_solve"):
+            phi_planes, qn_info = _map_matrix_free_solves(
+                qn_coeffs,
+                qn_rhs,
+                qn_diag,
+                static,
+                solver_state,
+                backend=solver_state.field_solver,
+                level_operators=qn_levels,
+                x0=phi_x0,
+            )
+        with jax.named_scope("ampere_solve"):
+            apar_planes, amp_info = _map_matrix_free_solves(
+                amp_coeffs,
+                amp_rhs,
+                amp_diag,
+                static,
+                solver_state,
+                backend=solver_state.field_solver,
+                level_operators=amp_levels,
+                x0=apar_x0,
+            )
         residual_norms = jnp.stack([qn_info.max_residual_norm, amp_info.max_residual_norm], axis=-1)
         relative_residuals = jnp.stack([qn_info.max_relative_residual, amp_info.max_relative_residual], axis=-1)
         iterations = jnp.stack([qn_info.iterations, amp_info.iterations], axis=-1)
@@ -1109,9 +1193,14 @@ def _solve_fields(
             bpar = jnp.zeros_like(field_inputs.b_bpar[phi_index])
         return qn_data, qn_rhs, amp_data, amp_rhs, bpar
 
-    qn_data, qn_rhs, amp_data, amp_rhs, bpar_planes = jax.vmap(assemble_plane)(jnp.arange(n_phi, dtype=jnp.int32))
-    phi_planes, qn_info = _map_direct_solves(qn_data, qn_rhs, static)
-    apar_planes, amp_info = _map_direct_solves(amp_data, amp_rhs, static)
+    with jax.named_scope("field_assembly"):
+        qn_data, qn_rhs, amp_data, amp_rhs, bpar_planes = jax.vmap(assemble_plane)(
+            jnp.arange(n_phi, dtype=jnp.int32)
+        )
+    with jax.named_scope("quasineutrality_solve"):
+        phi_planes, qn_info = _map_direct_solves(qn_data, qn_rhs, static)
+    with jax.named_scope("ampere_solve"):
+        apar_planes, amp_info = _map_direct_solves(amp_data, amp_rhs, static)
     residual_norms = jnp.stack([qn_info.max_residual_norm, amp_info.max_residual_norm], axis=-1)
     relative_residuals = jnp.stack([qn_info.max_relative_residual, amp_info.max_relative_residual], axis=-1)
     iterations = jnp.stack([qn_info.iterations, amp_info.iterations], axis=-1)
@@ -1135,31 +1224,33 @@ def _solve_ohms(
 
     n_phi = int(state.f.shape[0])
     if _uses_matrix_free_solver(solver_state.ohms_law_backend, static):
-        coeffs, rhs, diag, levels = jax.vmap(
-            lambda phi_index: ohm_operator_hierarchy_for_stage(lambda_ohm, b_ohm, static, phi_index)
-        )(jnp.arange(n_phi, dtype=jnp.int32))
-        epar_planes, solver_info = _map_matrix_free_solves(
-            coeffs,
-            rhs,
-            diag,
-            static,
-            solver_state,
-            backend=solver_state.ohms_law_backend,
-            level_operators=levels,
-            x0=initial_guess,
-            gmg_presweeps=1,
-            gmg_postsweeps=1,
-        )
+        with jax.named_scope("ohms_assembly"):
+            coeffs, rhs, diag, levels = jax.vmap(
+                lambda phi_index: ohm_operator_hierarchy_for_stage(lambda_ohm, b_ohm, static, phi_index)
+            )(jnp.arange(n_phi, dtype=jnp.int32))
+        with jax.named_scope("ohms_linear_solve"):
+            epar_planes, solver_info = _map_matrix_free_solves(
+                coeffs,
+                rhs,
+                diag,
+                static,
+                solver_state,
+                backend=solver_state.ohms_law_backend,
+                level_operators=levels,
+                x0=initial_guess,
+            )
         return epar_planes, _compact_solver_arrays(
             solver_info.max_residual_norm,
             solver_info.max_relative_residual,
             solver_info.iterations,
         )
 
-    data, rhs = jax.vmap(lambda phi_index: ohm_system_for_stage(lambda_ohm, b_ohm, static, phi_index))(
-        jnp.arange(n_phi, dtype=jnp.int32)
-    )
-    epar_planes, solver_info = _map_direct_solves(data, rhs, static)
+    with jax.named_scope("ohms_assembly"):
+        data, rhs = jax.vmap(lambda phi_index: ohm_system_for_stage(lambda_ohm, b_ohm, static, phi_index))(
+            jnp.arange(n_phi, dtype=jnp.int32)
+        )
+    with jax.named_scope("ohms_linear_solve"):
+        epar_planes, solver_info = _map_direct_solves(data, rhs, static)
     return epar_planes, _compact_solver_arrays(
         solver_info.max_residual_norm,
         solver_info.max_relative_residual,
