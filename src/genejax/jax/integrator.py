@@ -1147,7 +1147,6 @@ def _solve_ohms(
             backend=solver_state.ohms_law_backend,
             level_operators=levels,
             x0=initial_guess,
-            solver="vcycle",
         )
         return epar_planes, _compact_solver_arrays(
             solver_info.max_residual_norm,
