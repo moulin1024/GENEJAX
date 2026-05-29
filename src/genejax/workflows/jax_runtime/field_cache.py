@@ -281,8 +281,8 @@ def build_jax_field_solver_arrays(host_context: StaticContext, jnp) -> dict[str,
         "boundary_rhs": jnp.asarray(template["boundary_values"], dtype=jnp.float64),
         "ghost_positions": jnp.asarray(ghost_positions, dtype=jnp.int32),
         "gmg_n_levels": int(host_context.run.mesh.n_levels),
-        "gmg_presweeps": 5,
-        "gmg_postsweeps": 5,
+        "gmg_presweeps": 2,
+        "gmg_postsweeps": 2,
         "gmg_coarsest_sweeps": 10,
     }
 

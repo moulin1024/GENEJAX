@@ -84,6 +84,36 @@ def parse_args() -> argparse.Namespace:
         help="Run the slow synchronous full RK4 section profile after production timing.",
     )
     parser.add_argument("--output", type=Path, default=None, help="Optional JSON profile output.")
+    parser.add_argument(
+        "--xprof-trace-dir",
+        type=Path,
+        default=None,
+        help=(
+            "Optional JAX/XProf trace output directory. When set, only measured production "
+            "steps are traced; setup, compile, warmup, and full-step diagnostics are excluded."
+        ),
+    )
+    parser.add_argument(
+        "--xprof-create-perfetto-trace",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Also emit a Perfetto trace file from JAX profiler data.",
+    )
+    parser.add_argument(
+        "--xprof-create-perfetto-link",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Ask JAX to create a Perfetto link when stopping the trace. Requires network access.",
+    )
+    parser.add_argument(
+        "--xprof-block-between-stages",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "When XProf tracing stage-fused modes, block after each RK stage so physics "
+            "TraceAnnotation durations include device execution instead of only dispatch."
+        ),
+    )
     return parser.parse_args()
 
 
@@ -158,6 +188,7 @@ def main() -> int:
         stage_fused_runner = make_stage_fused_runner(
             static,
             solver_state=solver,
+            block_between_stages=bool(args.xprof_trace_dir is not None and args.xprof_block_between_stages),
             split_accumulate=args.jit_mode == "stage-fused-lowmem",
         )
         compile_t0 = perf_counter()
@@ -185,22 +216,27 @@ def main() -> int:
         warmup_times.append(perf_counter() - t0)
         print(f"[profile] warmup step {index + 1}/{total_steps}: {warmup_times[-1]:.6f}s", flush=True)
 
+    xprof_report = _start_xprof_trace(args)
     step_times = []
     step_iteration_reports = []
-    for index in range(measured_steps):
-        production_step = warmup_steps + index + 1
-        t0 = perf_counter()
-        state, diagnostics = advance_one_step(state)
-        _profile_tools()._block((state, diagnostics))
-        elapsed = perf_counter() - t0
-        step_times.append(elapsed)
-        step_iteration_reports.append(_iteration_report(diagnostics))
-        print(
-            f"[profile] measured step {production_step}/{total_steps}: {elapsed:.6f}s "
-            f"field_iter={step_iteration_reports[-1]['field_max']} "
-            f"ohm_iter={step_iteration_reports[-1]['ohm_max']}",
-            flush=True,
-        )
+    try:
+        for index in range(measured_steps):
+            production_step = warmup_steps + index + 1
+            t0 = perf_counter()
+            with _xprof_step_annotation(index=index, production_step=production_step, total_steps=total_steps):
+                state, diagnostics = advance_one_step(state)
+                _profile_tools()._block((state, diagnostics))
+            elapsed = perf_counter() - t0
+            step_times.append(elapsed)
+            step_iteration_reports.append(_iteration_report(diagnostics))
+            print(
+                f"[profile] measured step {production_step}/{total_steps}: {elapsed:.6f}s "
+                f"field_iter={step_iteration_reports[-1]['field_max']} "
+                f"ohm_iter={step_iteration_reports[-1]['ohm_max']}",
+                flush=True,
+            )
+    finally:
+        _stop_xprof_trace(xprof_report)
 
     full_profile = None
     if bool(args.full_step_profile):
@@ -236,6 +272,7 @@ def main() -> int:
         "warmup_times_s": warmup_times,
         "step_times_s": step_times,
         "step_iteration_reports": step_iteration_reports,
+        "xprof": xprof_report,
         "full_step_profile": full_profile,
     }
     _print_summary(report)
@@ -287,8 +324,55 @@ def _print_summary(report: dict[str, object]) -> None:
     print(f"setup: {report['setup_s']:.6f}s")
     print(f"compile: {report['compile_s']:.6f}s")
     print(f"production step mean: {mean_step:.6f}s")
+    xprof = report.get("xprof")
+    if isinstance(xprof, dict) and xprof.get("enabled"):
+        print(f"xprof trace: {xprof['trace_dir']}")
     if report.get("full_step_profile") is not None:
         _profile_tools()._print_full_step_profile(report["full_step_profile"])
+
+
+def _start_xprof_trace(args: argparse.Namespace) -> dict[str, object]:
+    if args.xprof_trace_dir is None:
+        return {"enabled": False}
+    import jax
+
+    trace_dir = Path(args.xprof_trace_dir)
+    trace_dir.mkdir(parents=True, exist_ok=True)
+    print(f"[profile] starting JAX/XProf trace: {trace_dir}", flush=True)
+    jax.profiler.start_trace(
+        str(trace_dir),
+        create_perfetto_link=bool(args.xprof_create_perfetto_link),
+        create_perfetto_trace=bool(args.xprof_create_perfetto_trace),
+    )
+    return {
+        "enabled": True,
+        "trace_dir": str(trace_dir),
+        "scope": "measured_production_steps",
+        "create_perfetto_trace": bool(args.xprof_create_perfetto_trace),
+        "create_perfetto_link": bool(args.xprof_create_perfetto_link),
+        "stopped": False,
+    }
+
+
+def _stop_xprof_trace(report: dict[str, object]) -> None:
+    if not bool(report.get("enabled")) or bool(report.get("stopped")):
+        return
+    import jax
+
+    print("[profile] stopping JAX/XProf trace", flush=True)
+    jax.profiler.stop_trace()
+    report["stopped"] = True
+
+
+def _xprof_step_annotation(*, index: int, production_step: int, total_steps: int):
+    import jax
+
+    return jax.profiler.TraceAnnotation(
+        "genejax.profile.measured_step",
+        index=int(index),
+        production_step=int(production_step),
+        total_steps=int(total_steps),
+    )
 
 
 def _profile_tools():

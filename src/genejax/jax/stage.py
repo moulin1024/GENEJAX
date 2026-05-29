@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import jax
 import jax.numpy as jnp
 
 from .field_assembly import (
@@ -34,23 +35,27 @@ def compute_pre_dynamic_rhs(
 ):
     """Return static+collision RHS and component diagnostics."""
 
-    static_df = static_rhs(
-        stage_state.f,
-        stage_state.phi,
-        stage_state.apar,
-        stage_state.bpar,
-        static,
-        dfdvp=dfdvp,
-        hyp_vp=hyp_vp,
-    )
-    collision_df = collision_rhs(stage_state.f, collog, static)
+    with jax.named_scope("static_vlasov_rhs"):
+        static_df = static_rhs(
+            stage_state.f,
+            stage_state.phi,
+            stage_state.apar,
+            stage_state.bpar,
+            static,
+            dfdvp=dfdvp,
+            hyp_vp=hyp_vp,
+        )
+    with jax.named_scope("collision_rhs"):
+        collision_df = collision_rhs(stage_state.f, collog, static)
     metrics = {}
     if collect_metrics:
         metrics = {
             "static_max_abs": _max_abs(static_df),
             "collision_max_abs": _max_abs(collision_df),
         }
-    return static_df + collision_df, metrics
+    with jax.named_scope("pre_dynamic_rhs_add"):
+        pre_dynamic_df = static_df + collision_df
+    return pre_dynamic_df, metrics
 
 
 def compute_ohm_buffers(
@@ -62,7 +67,8 @@ def compute_ohm_buffers(
 ):
     """Return Ohm-law lambda/RHS buffers for the current stage."""
 
-    lambda_ohm, b_ohm = ohms_inputs(stage_state.f, pre_dynamic_df, static, dfdvp=dfdvp)
+    with jax.named_scope("ohms_inputs"):
+        lambda_ohm, b_ohm = ohms_inputs(stage_state.f, pre_dynamic_df, static, dfdvp=dfdvp)
     return lambda_ohm, b_ohm, dfdvp
 
 
@@ -77,8 +83,10 @@ def finish_rhs_with_epar(
 ):
     """Add dynamic induction RHS after Ohm-law solve."""
 
-    dynamic_df = dynamic_rhs(stage_state.f, e_parallel, static, dfdvp=dfdvp)
-    rhs = pre_dynamic_df + dynamic_df
+    with jax.named_scope("dynamic_induction_rhs"):
+        dynamic_df = dynamic_rhs(stage_state.f, e_parallel, static, dfdvp=dfdvp)
+    with jax.named_scope("rhs_add"):
+        rhs = pre_dynamic_df + dynamic_df
     metrics = {}
     if collect_metrics:
         metrics = {
