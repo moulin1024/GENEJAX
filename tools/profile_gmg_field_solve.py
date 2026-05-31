@@ -19,7 +19,8 @@ if str(ROOT) not in sys.path:
 
 from genejax.jax.field_assembly import (  # noqa: E402
     solve_assembled_direct_arrays,
-    solve_field_operator_gmg,
+    solve_field_operator_gmg_batched,
+    solve_field_operator_gmg_structured_batched,
 )
 from genejax.jax.operators import field_inputs  # noqa: E402
 from genejax.jax.stage import (  # noqa: E402
@@ -64,7 +65,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--params", type=Path, default=Path("data/audit_ref/default/params_in.txt"))
     parser.add_argument("--mesh", type=Path, default=Path("data/audit_ref/default/mesh.nc"))
     parser.add_argument("--equilibrium", type=Path, default=Path("data/audit_ref/default/TCV-X21.nc"))
-    parser.add_argument("--field-solver", choices=("jax_direct", "jax_gmg"), default="jax_gmg")
+    parser.add_argument(
+        "--field-solver",
+        choices=("jax_direct", "jax_gmg", "jax_gmg_structured"),
+        default="jax_gmg_structured",
+    )
     parser.add_argument("--n-levels", type=int, default=None)
     parser.add_argument("--warmup", type=int, default=1)
     parser.add_argument("--repeats", type=int, default=3)
@@ -114,10 +119,12 @@ def main() -> int:
 
     inputs, field_inputs_s = _timed(lambda: field_inputs(state.f, static))
 
-    if args.field_solver == "jax_gmg" and int(static.field_solver_arrays.get("gmg_n_levels", 1)) <= 1:
-        raise ValueError("jax_gmg field profile requires n_levels > 1")
+    if args.field_solver in {"jax_gmg", "jax_gmg_structured"} and int(
+        static.field_solver_arrays.get("gmg_n_levels", 1)
+    ) <= 1:
+        raise ValueError(f"{args.field_solver} field profile requires n_levels > 1")
 
-    if args.field_solver == "jax_gmg":
+    if args.field_solver in {"jax_gmg", "jax_gmg_structured"}:
         assemble = lambda: _assemble_gmg_fields(inputs, static, jnp)
         solve_qn = lambda assembled: _solve_gmg_equation(
             assembled[0],
@@ -128,6 +135,7 @@ def main() -> int:
             tol=float(args.iterative_tol),
             atol=float(args.iterative_atol),
             maxiter=int(args.iterative_maxiter),
+            structured=args.field_solver == "jax_gmg_structured",
         )
         solve_amp = lambda assembled: _solve_gmg_equation(
             assembled[4],
@@ -138,6 +146,7 @@ def main() -> int:
             tol=float(args.iterative_tol),
             atol=float(args.iterative_atol),
             maxiter=int(args.iterative_maxiter),
+            structured=args.field_solver == "jax_gmg_structured",
         )
     else:
         assemble = lambda: _assemble_direct_fields(inputs, static, jnp)
@@ -232,23 +241,29 @@ def jax_vmap(jnp, fn, n_phi: int):
     return jax.vmap(fn)(jnp.arange(n_phi, dtype=jnp.int32))
 
 
-def _solve_gmg_equation(coeffs, rhs, diag, levels, static, *, tol: float, atol: float, maxiter: int):
-    import jax
-
-    def solve_one(items):
-        plane_coeffs, plane_rhs, plane_diag, plane_levels = items
-        return solve_field_operator_gmg(
-            plane_coeffs,
-            plane_rhs,
-            plane_diag,
-            static,
-            level_operators=plane_levels,
-            tol=tol,
-            atol=atol,
-            maxiter=maxiter,
-        )
-
-    return jax.lax.map(solve_one, (coeffs, rhs, diag, levels))
+def _solve_gmg_equation(
+    coeffs,
+    rhs,
+    diag,
+    levels,
+    static,
+    *,
+    tol: float,
+    atol: float,
+    maxiter: int,
+    structured: bool,
+):
+    solve = solve_field_operator_gmg_structured_batched if structured else solve_field_operator_gmg_batched
+    return solve(
+        coeffs,
+        rhs,
+        diag,
+        static,
+        level_operators=levels,
+        tol=tol,
+        atol=atol,
+        maxiter=maxiter,
+    )
 
 
 def _solve_direct_equation(data, rhs, static):

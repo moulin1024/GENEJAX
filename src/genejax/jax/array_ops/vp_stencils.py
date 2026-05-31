@@ -30,12 +30,12 @@ def vp_neighbor_arrays(f):
     """Return zero-extended ``vp`` neighbors ``left2, left1, right1, right2``."""
 
 
-    zero1 = jnp.zeros_like(f[:, :, :, :1, :])
-    zero2 = jnp.zeros_like(f[:, :, :, :2, :])
-    right1 = jnp.concatenate((f[:, :, :, 1:, :], zero1), axis=3)
-    right2 = jnp.concatenate((f[:, :, :, 2:, :], zero2), axis=3)
-    left1 = jnp.concatenate((zero1, f[:, :, :, :-1, :]), axis=3)
-    left2 = jnp.concatenate((zero2, f[:, :, :, :-2, :]), axis=3)
+    zero1 = jnp.zeros_like(f[..., :1, :])
+    zero2 = jnp.zeros_like(f[..., :2, :])
+    right1 = jnp.concatenate((f[..., 1:, :], zero1), axis=-2)
+    right2 = jnp.concatenate((f[..., 2:, :], zero2), axis=-2)
+    left1 = jnp.concatenate((zero1, f[..., :-1, :]), axis=-2)
+    left2 = jnp.concatenate((zero2, f[..., :-2, :]), axis=-2)
     return left2, left1, right1, right2
 
 
@@ -65,6 +65,6 @@ def shifted_derivative_reduction(values, vp, reducer):
     out = None
     for offset, coefficient in CENTERED_4TH_OFFSETS:
         target_v, source_v = vp_shift_slices(offset)
-        term = coefficient * inv_dv * reducer(target_v, values[:, :, :, source_v, :])
+        term = coefficient * inv_dv * reducer(target_v, values[..., source_v, :])
         out = term if out is None else out + term
     return out

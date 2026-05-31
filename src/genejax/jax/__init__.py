@@ -39,6 +39,7 @@ _EXPORTS = {
     "solve_assembled_direct_arrays": ".field_assembly",
     "solve_fields_for_state": ".integrator",
     "static_rhs": ".operators",
+    "static_rhs_structured_packed": ".operators",
 }
 
 __all__ = sorted(_EXPORTS)

@@ -69,8 +69,16 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--rk4-substeps", type=int, default=1)
     parser.add_argument("--mesh-layout", choices=("legacy", "compressed"), default="compressed")
     parser.add_argument("--n-levels", type=int, default=5)
-    parser.add_argument("--field-solver", choices=("jax_direct", "jax_gmg"), default="jax_gmg")
-    parser.add_argument("--ohms-law-backend", choices=("jax_direct", "jax_gmg"), default="jax_gmg")
+    parser.add_argument(
+        "--field-solver",
+        choices=("jax_direct", "jax_gmg", "jax_gmg_structured"),
+        default="jax_gmg_structured",
+    )
+    parser.add_argument(
+        "--ohms-law-backend",
+        choices=("jax_direct", "jax_gmg", "jax_gmg_structured"),
+        default="jax_gmg_structured",
+    )
     parser.add_argument("--iterative-tol", type=float, default=1.0e-10)
     parser.add_argument("--iterative-atol", type=float, default=1.0e-12)
     parser.add_argument("--iterative-maxiter", type=int, default=15)

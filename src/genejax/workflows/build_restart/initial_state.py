@@ -26,7 +26,7 @@ def build_initial_state_host(
     *,
     solve_initial_fields: bool = True,
     distribution_backend: str = "numpy",
-    initial_field_solver: str = "scipy_direct",
+    initial_field_solver: str = "jax_gmg_structured",
     n_levels: int | None = None,
     iterative_tol: float = 1.0e-10,
     iterative_atol: float = 1.0e-12,
@@ -77,7 +77,7 @@ def build_initial_state_host(
     initial_field_solver = str(initial_field_solver)
     if initial_field_solver == "scipy_direct":
         state, field_report = _solve_initial_fields_scipy_direct(state, context)
-    elif initial_field_solver in {"jax_direct", "jax_gmg"}:
+    elif initial_field_solver in {"jax_direct", "jax_gmg", "jax_gmg_structured"}:
         state, field_report = _solve_initial_fields_jax(
             state,
             context,
@@ -116,7 +116,7 @@ def generate_initial_restart(
     genex_output_dir: Path | None = None,
     solve_initial_fields: bool = True,
     distribution_backend: str = "numpy",
-    initial_field_solver: str = "scipy_direct",
+    initial_field_solver: str = "jax_gmg_structured",
     n_levels: int | None = None,
     iterative_tol: float = 1.0e-10,
     iterative_atol: float = 1.0e-12,
@@ -282,8 +282,7 @@ def _solve_initial_fields_jax(
 ) -> tuple[SimulationState, dict[str, Any]]:
     import jax
 
-    from genejax.jax.integrator import _solve_fields, make_solver_state, replace_jax_fields
-    from genejax.jax.operators import field_inputs
+    from genejax.jax.integrator import make_solver_state, solve_fields_for_state
     from genejax.jax.runtime_adapter import build_jax_static_context, from_jax_state, to_jax_state
 
     solve_context = _with_n_levels(context, n_levels)
@@ -296,9 +295,7 @@ def _solve_initial_fields_jax(
         iterative_atol=iterative_atol,
         iterative_maxiter=iterative_maxiter,
     )
-    inputs = field_inputs(jax_state.f, static)
-    phi, apar, bpar, diagnostics = _solve_fields(jax_state, static, inputs, solver_state)
-    jax_state = replace_jax_fields(jax_state, phi=phi, apar=apar, bpar=bpar)
+    jax_state, diagnostics = solve_fields_for_state(jax_state, static, solver_state)
     jax.block_until_ready((jax_state.phi, jax_state.apar, jax_state.bpar))
     solved = from_jax_state(jax_state, solve_context)
     field_report = {
@@ -330,7 +327,10 @@ def _with_n_levels(context: StaticContext, n_levels: int | None) -> StaticContex
 
 
 def _effective_jax_field_solver(field_solver: str, static) -> str:
-    if field_solver == "jax_gmg" and int(static.field_solver_arrays.get("gmg_n_levels", 1)) <= 1:
+    if (
+        field_solver in {"jax_gmg", "jax_gmg_structured"}
+        and int(static.field_solver_arrays.get("gmg_n_levels", 1)) <= 1
+    ):
         return "jax_direct_coarsest"
     return field_solver
 

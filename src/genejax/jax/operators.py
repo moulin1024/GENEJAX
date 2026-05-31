@@ -5,6 +5,11 @@ from __future__ import annotations
 import jax
 import jax.numpy as jnp
 
+from genejax.numerics.gmg_linear_solves import (
+    structured_tiles_to_compressed_fields,
+)
+
+from .static_operator import structured_packed_static_arrays
 from .array_ops import (
     CENTERED_4TH_OFFSETS,
     centered_derivative_4th,
@@ -37,20 +42,22 @@ def _jax_collision_moments(f_stack, arrays, params):
     vp = arrays["vp"]
     mu = arrays["mu"]
     quadrature = make_velocity_quadrature(vp, mu, arrays["vp_weights"], arrays["mu_weights"])
-    moments = velocity_moments(
-        f_stack,
-        quadrature,
-        COLLISION_MOMENT_BASIS,
-        layout=PLANE_SPECIES_MESH_VP_MU,
-    )
+    moments = _velocity_moments_layout(f_stack, quadrature, COLLISION_MOMENT_BASIS, phi_axis=False)
     moment_0 = moments[..., 0]
     moment_vp = moments[..., 1]
     moment_vp2 = moments[..., 2]
     moment_vp3 = moments[..., 3]
     moment_mu = moments[..., 4]
     moment_vp_mu = moments[..., 5]
-    abs_factor = abs_b[None, :]
-    curl_factor = prefac_bps[:, None] * curl_normb_y[None, :]
+    if f_stack.ndim == 5:
+        tile_shape = f_stack.shape[1:3]
+        abs_b = _mesh_array_to_tile(abs_b, arrays, tile_shape=tile_shape)
+        curl_normb_y = _mesh_array_to_tile(curl_normb_y, arrays, tile_shape=tile_shape)
+        abs_factor = abs_b[None, :, :]
+        curl_factor = prefac_bps[:, None, None] * curl_normb_y[None, :, :]
+    else:
+        abs_factor = abs_b[None, :]
+        curl_factor = prefac_bps[:, None] * curl_normb_y[None, :]
     density = abs_factor * moment_0 + curl_factor * moment_vp
     flow = abs_factor * moment_vp + curl_factor * moment_vp2
     energy = (
@@ -64,14 +71,14 @@ def _jax_collision_moments(f_stack, arrays, params):
         (2.0 / 3.0) * (energy / density - flow * flow),
         params["temp_floor"],
     )
-    return jnp.stack([density, flow, temperature], axis=1).transpose(2, 1, 0)
+    return jnp.moveaxis(jnp.stack([density, flow, temperature], axis=-1), 0, -1)
 
 
 def _jax_coulomb_logarithm(moments, params):
 
     electron_index = params["electron_index"]
-    dens = moments[:, 0, electron_index]
-    temp = moments[:, 2, electron_index]
+    dens = moments[..., 0, electron_index]
+    temp = moments[..., 2, electron_index]
     sqlambda_d = params["prefac_sqlambda_d"] * temp / dens
     sqlambda_db = params["prefac_sqlambda_db"] / temp
     sqlambda_l = params["prefac_sqlambda_l"] / (temp * temp)
@@ -82,10 +89,19 @@ def static_rhs(f, phi, apar, bpar, static: JaxStaticContext, *, dfdvp=None, hyp_
     """Compute static Vlasov RHS without leaving JAX arrays."""
 
     if f.ndim != 5:
+        if f.ndim == 6:
+            raise ValueError(
+                "dense-tile static_rhs was removed because it is slower than "
+                "packed active-row execution. Use static_rhs_structured_packed "
+                "for structured static RHS components."
+            )
         raise ValueError(
             "static_rhs requires a full toroidal distribution with shape "
             "(n_phi, n_species, n_mesh, n_vp, n_mu). Single-plane static RHS is physically invalid."
         )
+    phi = _field_state_to_compressed(phi, static)
+    apar = _field_state_to_compressed(apar, static)
+    bpar = _field_state_to_compressed(bpar, static)
     if dfdvp is not None and hyp_vp is not None:
         return static.static_toroidal_kernel_with_vp_terms(
             f,
@@ -109,6 +125,49 @@ def static_rhs(f, phi, apar, bpar, static: JaxStaticContext, *, dfdvp=None, hyp_
     )
 
 
+def static_rhs_structured_packed(f, phi, apar, bpar, static: JaxStaticContext, *, dfdvp=None, hyp_vp=None):
+    """Compute static RHS using active-row packed buffers plus structured metadata.
+
+    This is the component-level structured layout for GPU-oriented kinetic
+    kernels: the hot arrays stay packed by active mesh row, while the context
+    carries Cartesian row metadata for future RZ decomposition.  Dense tile
+    arrays are not passed into the static kernel.
+    """
+
+    if f.ndim != 5:
+        raise ValueError(
+            "static_rhs_structured_packed expects packed distribution shape "
+            "(n_phi, n_species, n_rows, n_vp, n_mu)."
+        )
+    if phi.ndim != 2 or apar.ndim != 2 or bpar.ndim != 2:
+        raise ValueError(
+            "static_rhs_structured_packed expects packed field shape "
+            "(n_phi, n_rows)."
+        )
+    arrays = structured_packed_static_arrays(static.static_arrays)
+    if dfdvp is not None and hyp_vp is not None:
+        return static.static_toroidal_kernel_with_vp_terms(
+            f,
+            phi,
+            apar,
+            bpar,
+            dfdvp,
+            hyp_vp,
+            static.static_species_params,
+            arrays,
+            static.static_prefactors,
+        )
+    return static.static_toroidal_kernel(
+        f,
+        phi,
+        apar,
+        bpar,
+        static.static_species_params,
+        arrays,
+        static.static_prefactors,
+    )
+
+
 def collision_moments(f, static: JaxStaticContext):
     """Compute BGK collision moments for all planes."""
 
@@ -126,7 +185,13 @@ def coulomb_logarithm(moments, static: JaxStaticContext):
     """Compute Coulomb logarithm for all planes."""
 
 
-    return jax.vmap(lambda item: _jax_coulomb_logarithm(item, static.collision_params))(moments)
+    electron_index = static.collision_params["electron_index"]
+    dens = moments[..., 0, electron_index]
+    temp = moments[..., 2, electron_index]
+    sqlambda_d = static.collision_params["prefac_sqlambda_d"] * temp / dens
+    sqlambda_db = static.collision_params["prefac_sqlambda_db"] / temp
+    sqlambda_l = static.collision_params["prefac_sqlambda_l"] / (temp * temp)
+    return 0.5 * jnp.log(1.0 + sqlambda_d / (sqlambda_db + sqlambda_l))
 
 
 def collision_rhs(f, collog, static: JaxStaticContext):
@@ -188,26 +253,37 @@ def field_inputs_kernel(f, arrays):
     jac_over_b2 = jacobian / (abs_b * abs_b)
 
     quadrature = make_velocity_quadrature(arrays["vp"], arrays["mu"], arrays["vp_weights"], arrays["mu_weights"])
-    moments = velocity_moments(f, quadrature, FIELD_MOMENT_BASIS, layout=PHI_SPECIES_MESH_VP_MU)
+    moments = _velocity_moments_layout(f, quadrature, FIELD_MOMENT_BASIS, phi_axis=True)
     moment_0 = moments[..., 0]
     moment_vp = moments[..., 1]
     moment_vp2 = moments[..., 2]
     moment_mu = moments[..., 3]
     moment_vp_mu = moments[..., 4]
 
-    abs_factor = abs_b[None, None, :]
-    curl_factor = prefac_bps[None, :, None] * curl_normb_y[None, None, :]
+    if _is_structured_distribution(f):
+        tile_shape = f.shape[2:4]
+        abs_b = _mesh_array_to_tile(abs_b, arrays, tile_shape=tile_shape)
+        curl_normb_y = _mesh_array_to_tile(curl_normb_y, arrays, tile_shape=tile_shape)
+        jac_over_b2 = _mesh_array_to_tile(jac_over_b2, arrays, tile_shape=tile_shape)
+        is_compute = _mesh_array_to_tile(is_compute, arrays, tile_shape=tile_shape)
+        abs_factor = abs_b[None, None, :, :]
+        curl_factor = prefac_bps[None, :, None, None] * curl_normb_y[None, None, :, :]
+        species_mesh_axis = (None, slice(None), None, None)
+    else:
+        abs_factor = abs_b[None, None, :]
+        curl_factor = prefac_bps[None, :, None] * curl_normb_y[None, None, :]
+        species_mesh_axis = (None, slice(None), None)
     density_like = abs_factor * moment_0 + curl_factor * moment_vp
     parallel_like = abs_factor * moment_vp + curl_factor * moment_vp2
     magnetic_like = abs_factor * moment_mu + curl_factor * moment_vp_mu
 
-    co_qn = jnp.sum(prefac_co_qn[None, :, None] * density_like, axis=1) * jac_over_b2[None, :]
-    b_qn = jnp.sum(charge[None, :, None] * density_like, axis=1)
-    b_amps_law = jnp.sum(prefac_b_amp[None, :, None] * parallel_like, axis=1)
-    b_bpar = jnp.sum(prefac_b_bpar[None, :, None] * magnetic_like, axis=1)
+    co_qn = jnp.sum(prefac_co_qn[species_mesh_axis] * density_like, axis=1) * jac_over_b2[None, ...]
+    b_qn = jnp.sum(charge[species_mesh_axis] * density_like, axis=1)
+    b_amps_law = jnp.sum(prefac_b_amp[species_mesh_axis] * parallel_like, axis=1)
+    b_bpar = jnp.sum(prefac_b_bpar[species_mesh_axis] * magnetic_like, axis=1)
 
-    b_qn = jnp.where(is_compute[None, :] == 1.0, b_qn, 0.0)
-    b_amps_law = jnp.where(is_compute[None, :] == 1.0, b_amps_law, 0.0)
+    b_qn = jnp.where(is_compute[None, ...] == 1.0, b_qn, 0.0)
+    b_amps_law = jnp.where(is_compute[None, ...] == 1.0, b_amps_law, 0.0)
     return co_qn, b_qn, b_amps_law, b_bpar
 
 
@@ -255,7 +331,7 @@ def _ohms_inputs_from_f_reduced_kernel(f, df_pre_dynamic, arrays):
     lambda_base = shifted_derivative_reduction(
         f,
         vp,
-        lambda target_v, source: reduce_species_velocity(
+        lambda target_v, source: _reduce_species_velocity_layout(
             source,
             lambda_prefactors,
             velocity_area_vp[target_v, :],
@@ -264,7 +340,7 @@ def _ohms_inputs_from_f_reduced_kernel(f, df_pre_dynamic, arrays):
     lambda_curl = shifted_derivative_reduction(
         f,
         vp,
-        lambda target_v, source: reduce_species_velocity(
+        lambda target_v, source: _reduce_species_velocity_layout(
             source,
             lambda_prefactors,
             velocity_area_vp2[target_v, :],
@@ -272,17 +348,24 @@ def _ohms_inputs_from_f_reduced_kernel(f, df_pre_dynamic, arrays):
         ),
     )
 
-    b_base = reduce_species_velocity(
+    b_base = _reduce_species_velocity_layout(
         df_pre_dynamic,
         b_prefactors,
         velocity_area_vp,
     )
-    b_curl = reduce_species_velocity(
+    b_curl = _reduce_species_velocity_layout(
         df_pre_dynamic,
         b_prefactors,
         velocity_area_vp2,
         species_factor=prefac_bps,
     )
+
+    if _is_structured_distribution(f):
+        tile_shape = f.shape[2:4]
+        abs_b = _mesh_array_to_tile(abs_b, arrays, tile_shape=tile_shape)
+        curl_normb_y = _mesh_array_to_tile(curl_normb_y, arrays, tile_shape=tile_shape)
+        is_compute = _mesh_array_to_tile(is_compute, arrays, tile_shape=tile_shape)
+        not_in_target = _mesh_array_to_tile(not_in_target, arrays, tile_shape=tile_shape)
 
     return _finish_ohms_inputs(
         lambda_base,
@@ -320,28 +403,35 @@ def ohms_inputs_kernel(df_pre_dynamic, dfdvp, arrays):
     velocity_area_vp = velocity_moment_weights(quadrature, GYRO_VP_MOMENT_BASIS)[0]
     velocity_area_vp2 = velocity_area_vp * vp[:, None]
 
-    lambda_base = reduce_species_velocity(
+    lambda_base = _reduce_species_velocity_layout(
         dfdvp,
         lambda_prefactors,
         velocity_area_vp,
     )
-    lambda_curl = reduce_species_velocity(
+    lambda_curl = _reduce_species_velocity_layout(
         dfdvp,
         lambda_prefactors,
         velocity_area_vp2,
         species_factor=prefac_bps,
     )
-    b_base = reduce_species_velocity(
+    b_base = _reduce_species_velocity_layout(
         df_pre_dynamic,
         b_prefactors,
         velocity_area_vp,
     )
-    b_curl = reduce_species_velocity(
+    b_curl = _reduce_species_velocity_layout(
         df_pre_dynamic,
         b_prefactors,
         velocity_area_vp2,
         species_factor=prefac_bps,
     )
+
+    if _is_structured_distribution(df_pre_dynamic):
+        tile_shape = df_pre_dynamic.shape[2:4]
+        abs_b = _mesh_array_to_tile(abs_b, arrays, tile_shape=tile_shape)
+        curl_normb_y = _mesh_array_to_tile(curl_normb_y, arrays, tile_shape=tile_shape)
+        is_compute = _mesh_array_to_tile(is_compute, arrays, tile_shape=tile_shape)
+        not_in_target = _mesh_array_to_tile(not_in_target, arrays, tile_shape=tile_shape)
 
     return _finish_ohms_inputs(
         lambda_base,
@@ -366,6 +456,19 @@ def _finish_ohms_inputs(
     not_in_target,
 ):
 
+    if lambda_base.ndim == 3:
+        if abs_b.ndim != 2:
+            raise ValueError("structured Ohm inputs require structured mesh factors")
+        lambda_full = abs_b[None, :, :] * lambda_base + curl_normb_y[None, :, :] * lambda_curl
+        b_full = abs_b[None, :, :] * b_base + curl_normb_y[None, :, :] * b_curl
+        b_full = jnp.where(is_compute[None, :, :] == 1.0, b_full, 0.0)
+        lambda_full = jnp.where(is_compute[None, :, :] == 1.0, lambda_full, 0.0)
+        lambda_full = jnp.where(
+            (is_compute[None, :, :] != 1.0) & (not_in_target[None, :, :] == 0.0),
+            1.0,
+            lambda_full,
+        )
+        return lambda_full, b_full
     lambda_full = abs_b[None, :] * lambda_base + curl_normb_y[None, :] * lambda_curl
     b_full = abs_b[None, :] * b_base + curl_normb_y[None, :] * b_curl
     b_full = jnp.where(is_compute[None, :] == 1.0, b_full, 0.0)
@@ -383,6 +486,9 @@ def dynamic_rhs(f, e_parallel, static: JaxStaticContext, *, dfdvp=None):
 
 
     arrays = static.field_input_arrays
+    structured = _is_structured_distribution(f)
+    if not structured:
+        e_parallel = _field_state_to_compressed(e_parallel, static)
     if dfdvp is None:
         return _get_dynamic_rhs_from_f_kernel()(f, e_parallel, arrays)
     charge = arrays["charge"]
@@ -390,6 +496,14 @@ def dynamic_rhs(f, e_parallel, static: JaxStaticContext, *, dfdvp=None):
     temp_scaling = arrays["temp_scaling"]
     is_compute = arrays["is_compute"]
     prefac_norm = charge / jnp.sqrt(2.0 * mass * temp_scaling)
+    if structured:
+        is_compute = _mesh_array_to_tile(is_compute, arrays, tile_shape=f.shape[2:4])
+        return (
+            prefac_norm[None, :, None, None, None, None]
+            * e_parallel[:, None, :, :, None, None]
+            * dfdvp
+            * is_compute[None, None, :, :, None, None]
+        )
     return (
         prefac_norm[None, :, None, None, None]
         * e_parallel[:, None, :, None, None]
@@ -414,6 +528,21 @@ def _dynamic_rhs_from_f_kernel(f, e_parallel, arrays):
     temp_scaling = arrays["temp_scaling"]
     is_compute = arrays["is_compute"]
     prefac_norm = charge / jnp.sqrt(2.0 * mass * temp_scaling)
+    if _is_structured_distribution(f):
+        is_compute = _mesh_array_to_tile(is_compute, arrays, tile_shape=f.shape[2:4])
+        prefactor = (
+            prefac_norm[None, :, None, None, None, None]
+            * e_parallel[:, None, :, :, None, None]
+            * is_compute[None, None, :, :, None, None]
+        )
+        out = jnp.zeros_like(f)
+        inv_dv = 1.0 / (arrays["vp"][1] - arrays["vp"][0])
+        for offset, coefficient in CENTERED_4TH_OFFSETS:
+            target_v, source_v = vp_shift_slices(offset)
+            out = out.at[:, :, :, :, target_v, :].add(
+                coefficient * inv_dv * prefactor * f[:, :, :, :, source_v, :]
+            )
+        return out
     prefactor = (
         prefac_norm[None, :, None, None, None]
         * e_parallel[:, None, :, None, None]
@@ -465,3 +594,70 @@ def _get_centered_vp_terms_kernel():
 
 def _centered_vp_terms_kernel(f, vp, prefac_hyp_vp):
     return centered_derivative_4th(f, vp), hyperdiffusion_4th(f, prefac_hyp_vp)
+
+
+def _field_state_to_compressed(values, static: JaxStaticContext):
+    if values.ndim >= 3 and "gmg_hierarchy" in static.field_solver_arrays:
+        return structured_tiles_to_compressed_fields(values, static)
+    return values
+
+
+def _is_structured_distribution(values) -> bool:
+    return values.ndim == 6
+
+
+def _structured_metadata(arrays):
+    return arrays.get("structured")
+
+
+def _mesh_array_to_tile(values, arrays, *, tile_shape=None):
+    structured = _structured_metadata(arrays)
+    if structured is None:
+        return values
+    if tile_shape is None:
+        tile_shape = (int(structured["shape_i"]), int(structured["shape_j"]))
+    if values.ndim >= 2 and values.shape[-2:] == tuple(tile_shape):
+        return values
+    leading = values.shape[:-1]
+    flat = values.reshape((-1, values.shape[-1]))
+    tiled = jnp.zeros(
+        (
+            flat.shape[0],
+            int(tile_shape[0]),
+            int(tile_shape[1]),
+        ),
+        dtype=values.dtype,
+    ).at[:, structured["local_i"], structured["local_j"]].set(flat, unique_indices=True)
+    return tiled.reshape(tuple(leading) + tiled.shape[1:])
+
+
+def _velocity_moments_layout(values, quadrature, basis, *, phi_axis: bool):
+    if values.ndim == 6:
+        weights = velocity_moment_weights(quadrature, basis)
+        return jnp.einsum("psijvl,kvl->psijk", values, weights, optimize=True)
+    if values.ndim == 5 and phi_axis:
+        return velocity_moments(values, quadrature, basis, layout=PHI_SPECIES_MESH_VP_MU)
+    if values.ndim == 5:
+        weights = velocity_moment_weights(quadrature, basis)
+        return jnp.einsum("sijvl,kvl->sijk", values, weights, optimize=True)
+    return velocity_moments(values, quadrature, basis, layout=PLANE_SPECIES_MESH_VP_MU)
+
+
+def _reduce_species_velocity_layout(values, species_weights, velocity_weights, *, species_factor=None):
+    if values.ndim == 6:
+        if species_factor is None:
+            return jnp.einsum("s,vl,psijvl->pij", species_weights, velocity_weights, values, optimize=True)
+        return jnp.einsum(
+            "s,s,vl,psijvl->pij",
+            species_weights,
+            species_factor,
+            velocity_weights,
+            values,
+            optimize=True,
+        )
+    return reduce_species_velocity(
+        values,
+        species_weights,
+        velocity_weights,
+        species_factor=species_factor,
+    )

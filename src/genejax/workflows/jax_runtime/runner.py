@@ -21,11 +21,12 @@ def step_jax_first(
 ) -> tuple[SimulationState, dict[str, object]]:
     """Compatibility boundary: host state in/out, JAX runtime inside."""
 
-    jax_state = to_jax_state(state, host_context)
     solver_state = make_solver_state(
         field_solver=field_solver,
         ohms_law_backend=ohms_law_backend,
         cached_collog=cached_collog,
     )
+    field_layout = "structured" if "jax_gmg_structured" in {field_solver, ohms_law_backend} else "compressed"
+    jax_state = to_jax_state(state, host_context, field_layout=field_layout)
     out, typed_diagnostics = rk4_step(jax_state, static, solver_state)
     return from_jax_state(out, host_context), step_diagnostics_to_dict(typed_diagnostics)

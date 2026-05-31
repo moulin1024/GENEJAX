@@ -4,6 +4,10 @@ from __future__ import annotations
 
 import jax
 import jax.numpy as jnp
+from genejax.numerics.gmg_linear_solves import (
+    compressed_fields_to_structured_tiles,
+    structured_tiles_to_compressed_fields,
+)
 
 from .field_assembly import (
     assemble_field_operator_hierarchy_from_components,
@@ -11,6 +15,8 @@ from .field_assembly import (
     assemble_field_operator,
     assemble_field_rhs,
     assemble_field_system,
+    field_operator_hierarchy_to_structured_tiles,
+    field_operator_to_structured_tiles,
     restrict_field_co_levels,
     restrict_field_inner_levels,
 )
@@ -156,16 +162,20 @@ def field_operator_hierarchies_for_stage(field_inputs, static: JaxStaticContext,
     amp_diag = amp_cache["diag"]
     amp_levels = amp_cache["levels"]
     amp_rhs = assemble_field_rhs(field_inputs.b_amps_law[phi_index], static)
+    if _is_field_plane_structured(field_inputs.b_amps_law[phi_index], static):
+        amp_coeffs, amp_diag = field_operator_to_structured_tiles(amp_coeffs, amp_diag, static)
+        amp_levels = field_operator_hierarchy_to_structured_tiles(amp_levels, static)
     return qn_coeffs, qn_rhs, qn_diag, qn_levels, amp_coeffs, amp_rhs, amp_diag, amp_levels
 
 
 def ohm_system_for_stage(lambda_ohm, b_ohm, static: JaxStaticContext, phi_index: int):
     """Assemble one Ohm-law system for one plane."""
 
+    lambda_plane = _field_plane_to_compressed(lambda_ohm[phi_index], static)
     return assemble_field_system(
         static.field_input_arrays["jacobian"],
         ohms_xi(static),
-        lambda_ohm[phi_index][static.field_solver_arrays["inner0"]],
+        lambda_plane[static.field_solver_arrays["inner0"]],
         b_ohm[phi_index],
         static,
     )
@@ -174,10 +184,11 @@ def ohm_system_for_stage(lambda_ohm, b_ohm, static: JaxStaticContext, phi_index:
 def ohm_operator_for_stage(lambda_ohm, b_ohm, static: JaxStaticContext, phi_index: int):
     """Assemble one matrix-free Ohm-law operator for one plane."""
 
+    lambda_plane = _field_plane_to_compressed(lambda_ohm[phi_index], static)
     return assemble_field_operator(
         static.field_input_arrays["jacobian"],
         ohms_xi(static),
-        lambda_ohm[phi_index][static.field_solver_arrays["inner0"]],
+        lambda_plane[static.field_solver_arrays["inner0"]],
         b_ohm[phi_index],
         static,
     )
@@ -187,10 +198,20 @@ def ohm_operator_hierarchy_for_stage(lambda_ohm, b_ohm, static: JaxStaticContext
     """Assemble one Ohm-law matrix-free operator with rediscretized GMG hierarchy."""
 
     cache = static.field_solver_arrays["ohm_static_hierarchy"]
+    lambda_plane = lambda_ohm[phi_index]
+    co_levels = cache["co_levels"]
+    if _is_field_plane_structured(lambda_plane, static):
+        co_levels = restrict_field_co_levels(
+            compressed_fields_to_structured_tiles(static.field_input_arrays["jacobian"], static),
+            static,
+        )
+    else:
+        lambda_plane = _field_plane_to_compressed(lambda_plane, static)
+        lambda_plane = lambda_plane[static.field_solver_arrays["inner0"]]
     return assemble_field_operator_hierarchy_from_components(
-        cache["co_levels"],
+        co_levels,
         cache["xi_levels"],
-        restrict_field_inner_levels(lambda_ohm[phi_index][static.field_solver_arrays["inner0"]], static),
+        restrict_field_inner_levels(lambda_plane, static),
         b_ohm[phi_index],
         static,
     )
@@ -229,3 +250,27 @@ def ohms_xi(static: JaxStaticContext):
 def _max_abs(value):
 
     return jnp.max(jnp.abs(value))
+
+
+def _field_plane_to_compressed(values, static: JaxStaticContext):
+    levels = static.field_solver_arrays.get("gmg_hierarchy", ())
+    if not levels or "structured" not in levels[0]:
+        return values
+    structured = levels[0]["structured"]
+    if values.ndim >= 2 and values.shape[-2:] == (
+        int(structured["shape_i"]),
+        int(structured["shape_j"]),
+    ):
+        return structured_tiles_to_compressed_fields(values[None, ...], static)[0]
+    return values
+
+
+def _is_field_plane_structured(values, static: JaxStaticContext) -> bool:
+    levels = static.field_solver_arrays.get("gmg_hierarchy", ())
+    if not levels or "structured" not in levels[0] or values.ndim < 2:
+        return False
+    structured = levels[0]["structured"]
+    return values.shape[-2:] == (
+        int(structured["shape_i"]),
+        int(structured["shape_j"]),
+    )

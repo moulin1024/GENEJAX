@@ -130,6 +130,13 @@ def build_jax_static_context(host_context: StaticContext, *, n_phi: int | None =
         n_phi = int(host_context.run.mesh.n_points_phi)
     field_solver_arrays = build_jax_field_solver_arrays(host_context, jnp)
     field_solver_arrays.update(build_host_static_gmg_caches(host_context, field_solver_arrays, jnp))
+    _attach_structured_metadata_to_mesh_arrays(
+        field_solver_arrays,
+        field_input_arrays,
+        ohms_arrays,
+        coll_cache["arrays"],
+        static_cache["arrays"],
+    )
     static_context = JaxStaticContext(
         n_phi=int(n_phi),
         species_names=species_names,
@@ -152,3 +159,23 @@ def build_jax_static_context(host_context: StaticContext, *, n_phi: int | None =
         config=config,
     )
     return static_context
+
+
+def _attach_structured_metadata_to_mesh_arrays(field_solver_arrays, *array_groups) -> None:
+    levels = field_solver_arrays.get("gmg_hierarchy", ())
+    if not levels or "structured" not in levels[0]:
+        return
+    structured = levels[0]["structured"]
+    for arrays in array_groups:
+        arrays["structured"] = structured
+        arrays["structured_packed"] = _structured_packed_metadata(structured)
+
+
+def _structured_packed_metadata(structured):
+    return {
+        "shape": jnp.asarray([int(structured["shape_i"]), int(structured["shape_j"])], dtype=jnp.int32),
+        "offset": jnp.asarray([int(structured["i_min"]), int(structured["j_min"])], dtype=jnp.int32),
+        "row_i": structured["local_i"],
+        "row_j": structured["local_j"],
+        "point_index0": structured["point_index0"],
+    }
