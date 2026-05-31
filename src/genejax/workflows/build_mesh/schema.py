@@ -61,6 +61,9 @@ def create_base_mesh_nc(
         create_rz_grid(mesh, topo, n_phi, compressed_axisymmetric=compressed_axisymmetric)
         log(f"  base mesh: RZ grid write in {perf_counter() - stage_start:.3f}s")
         stage_start = perf_counter()
+        create_structured_rz_grid(mesh, topo)
+        log(f"  base mesh: structured RZ grid write in {perf_counter() - stage_start:.3f}s")
+        stage_start = perf_counter()
         create_phi_grid(mesh, n_phi)
         create_velocity_grids(mesh, run)
         log(f"  base mesh: phi/velocity grids write in {perf_counter() - stage_start:.3f}s")
@@ -108,6 +111,98 @@ def create_rz_grid(
     write_axisymmetric("jacobian", "f8", topo["r"])
 
 
+def create_structured_rz_grid(mesh: Dataset, topo: dict[str, np.ndarray]) -> None:
+    """Write a dense Cartesian view of the compressed R-Z topology.
+
+    The legacy ``RZ_grid`` group remains the compatibility surface for existing
+    readers.  This sidecar view preserves the Cartesian structure that generated
+    the compressed point list, so future matrix-free field kernels can operate on
+    dense row/column tiles and reserve sparse handling for the cut-cell fringe.
+    """
+
+    cart_i = np.asarray(topo["cart_i"], dtype=np.int32)
+    cart_j = np.asarray(topo["cart_j"], dtype=np.int32)
+    if cart_i.size == 0:
+        raise ValueError("structured RZ grid requires at least one topology point")
+
+    i_min = int(cart_i.min())
+    i_max = int(cart_i.max())
+    j_min = int(cart_j.min())
+    j_max = int(cart_j.max())
+    n_i = i_max - i_min + 1
+    n_j = j_max - j_min + 1
+    local_i = cart_i.astype(np.int64) - i_min
+    local_j = cart_j.astype(np.int64) - j_min
+
+    shape = (n_i, n_j)
+    point_index0 = np.full(shape, -1, dtype=np.int32)
+    point_index = np.zeros(shape, dtype=np.int32)
+    point_index0[local_i, local_j] = np.arange(cart_i.size, dtype=np.int32)
+    point_index[local_i, local_j] = np.arange(1, cart_i.size + 1, dtype=np.int32)
+
+    active_mask = point_index0 >= 0
+    pinfo_dense = np.zeros(shape, dtype=np.int32)
+    district_dense = np.zeros(shape, dtype=np.int32)
+    not_ghost_dense = np.zeros(shape, dtype=np.float64)
+    not_filler_dense = np.zeros(shape, dtype=np.float64)
+    buf_zone_dense = np.zeros(shape, dtype=np.int32)
+    r_dense = np.full(shape, np.nan, dtype=np.float64)
+    z_dense = np.full(shape, np.nan, dtype=np.float64)
+    jacobian_dense = np.full(shape, np.nan, dtype=np.float64)
+    rzw_dense = np.zeros(shape, dtype=np.float64)
+
+    pinfo_dense[local_i, local_j] = np.asarray(topo["pinfo"], dtype=np.int32)
+    district_dense[local_i, local_j] = np.asarray(topo["district"], dtype=np.int32)
+    not_ghost_dense[local_i, local_j] = np.asarray(topo["not_ghost"], dtype=np.float64)
+    not_filler_dense[local_i, local_j] = np.asarray(topo["not_filler"], dtype=np.float64)
+    buf_zone_dense[local_i, local_j] = np.asarray(topo["buf_zone"], dtype=np.int32)
+    r_dense[local_i, local_j] = np.asarray(topo["r"], dtype=np.float64)
+    z_dense[local_i, local_j] = np.asarray(topo["z"], dtype=np.float64)
+    jacobian_dense[local_i, local_j] = np.asarray(topo["r"], dtype=np.float64)
+    rzw_dense[local_i, local_j] = 1.0
+
+    spacing = float(np.asarray(topo["spacing"], dtype=np.float64))
+    xmin = float(np.asarray(topo["xmin"], dtype=np.float64))
+    ymin = float(np.asarray(topo["ymin"], dtype=np.float64))
+    axis_i = np.arange(i_min, i_max + 1, dtype=np.int32)
+    axis_j = np.arange(j_min, j_max + 1, dtype=np.int32)
+
+    group = mesh.createGroup("RZ_grid_structured")
+    group.setncattr("schema", "genejax.workflows.build_mesh.structured_rz.v1")
+    group.setncattr("indexing", "ij")
+    group.setncattr("inactive_point_index0", -1)
+    group.setncattr("inactive_point_index", 0)
+    group.createDimension("dim_cart_i", n_i)
+    group.createDimension("dim_cart_j", n_j)
+    dims = ("dim_cart_i", "dim_cart_j")
+
+    group.createVariable("cart_i", "i4", ("dim_cart_i",))[:] = axis_i
+    group.createVariable("cart_j", "i4", ("dim_cart_j",))[:] = axis_j
+    group.createVariable("R_axis", "f8", ("dim_cart_i",))[:] = xmin + (axis_i.astype(np.float64) - 1.0) * spacing
+    group.createVariable("Z_axis", "f8", ("dim_cart_j",))[:] = ymin + (axis_j.astype(np.float64) - 1.0) * spacing
+    group.createVariable("spacing", "f8")[...] = np.asarray(spacing, dtype=np.float64)
+    group.createVariable("xmin", "f8")[...] = np.asarray(xmin, dtype=np.float64)
+    group.createVariable("ymin", "f8")[...] = np.asarray(ymin, dtype=np.float64)
+    group.createVariable("i_min", "i4")[...] = np.asarray(i_min, dtype=np.int32)
+    group.createVariable("j_min", "i4")[...] = np.asarray(j_min, dtype=np.int32)
+
+    group.createVariable("point_index0", "i4", dims)[:] = point_index0
+    group.createVariable("point_index", "i4", dims)[:] = point_index
+    group.createVariable("active_mask", "i1", dims)[:] = active_mask.astype(np.int8)
+    group.createVariable("inner_mask", "i1", dims)[:] = (pinfo_dense == 1).astype(np.int8)
+    group.createVariable("boundary_mask", "i1", dims)[:] = (pinfo_dense == 2).astype(np.int8)
+    group.createVariable("ghost_mask", "i1", dims)[:] = (pinfo_dense == 3).astype(np.int8)
+    group.createVariable("pinfo", "i4", dims)[:] = pinfo_dense
+    group.createVariable("district", "i4", dims)[:] = district_dense
+    group.createVariable("not_ghost", "f8", dims)[:] = not_ghost_dense
+    group.createVariable("not_filler", "f8", dims)[:] = not_filler_dense
+    group.createVariable("buf_zone", "i4", dims)[:] = buf_zone_dense
+    group.createVariable("R", "f8", dims)[:] = r_dense
+    group.createVariable("Z", "f8", dims)[:] = z_dense
+    group.createVariable("RZw", "f8", dims)[:] = rzw_dense
+    group.createVariable("jacobian", "f8", dims)[:] = jacobian_dense
+
+
 def create_phi_grid(mesh: Dataset, n_phi: int) -> None:
     group = mesh.createGroup("phi_grid")
     group.createVariable("phi", "f8", ("dim_phi",))[:] = 2.0 * np.pi * np.arange(n_phi, dtype=np.float64) / float(n_phi)
@@ -128,14 +223,26 @@ def create_multigrid_level(mesh: Dataset, topo: dict[str, np.ndarray], *, n_leve
         raise ValueError(f"n_levels must be >= 1, got {n_levels}")
     root = mesh.createGroup("multigrid")
     plane = root.createGroup("multigrid_plane001")
+    structured_root = mesh.createGroup("multigrid_structured")
+    structured_root.setncattr("schema", "genejax.workflows.build_mesh.structured_multigrid.v1")
+    structured_root.setncattr("legacy_source", "multigrid/multigrid_plane001")
+    structured_plane = structured_root.createGroup("multigrid_plane001")
     current = _mesh_level_from_topology(topo)
+    base_spacing = float(np.asarray(topo["spacing"], dtype=np.float64))
     for level_index in range(n_levels):
         level_number = level_index + 1
+        level_spacing = base_spacing * (2.0**level_index)
         _write_multigrid_mesh_level(
             plane,
             name=f"mesh_lvl_{level_number:03d}",
             level=current,
             size_neighbor=5 if level_number == 1 else 3,
+        )
+        _write_structured_multigrid_mesh_level(
+            structured_plane,
+            name=f"mesh_lvl_{level_number:03d}",
+            level=current,
+            spacing=level_spacing,
         )
         if level_index == n_levels - 1:
             break
@@ -154,6 +261,15 @@ def create_multigrid_level(mesh: Dataset, topo: dict[str, np.ndarray], *, n_leve
             plane,
             name=f"prolongation_lvl_{level_number + 1:03d}_to_{level_number:03d}",
             csr=transfer["prolongation"],
+        )
+        _write_structured_multigrid_transfer(
+            structured_plane,
+            name=f"transfer_lvl_{level_number:03d}_to_{level_number + 1:03d}",
+            fine_level=current,
+            coarse_level=transfer["coarse"],
+            transfer=transfer,
+            fine_level_number=level_number,
+            coarse_level_number=level_number + 1,
         )
         current = transfer["coarse"]
 
@@ -196,6 +312,131 @@ def _write_multigrid_mesh_level(
         "index_neighbor"
     ]
     group.createVariable("redblack_indices", "i4", ("n_points",))[:] = level["redblack_indices"]
+
+
+def _write_structured_multigrid_mesh_level(
+    plane,
+    *,
+    name: str,
+    level: dict[str, np.ndarray],
+    spacing: float,
+) -> None:
+    cart_i = np.asarray(level["cart_i"], dtype=np.int32)
+    cart_j = np.asarray(level["cart_j"], dtype=np.int32)
+    pinfo = np.asarray(level["pinfo"], dtype=np.int32)
+    district = np.asarray(level["district"], dtype=np.int32)
+    if cart_i.size == 0:
+        raise ValueError(f"structured multigrid level {name} has no points")
+
+    i_min = int(cart_i.min())
+    i_max = int(cart_i.max())
+    j_min = int(cart_j.min())
+    j_max = int(cart_j.max())
+    n_i = i_max - i_min + 1
+    n_j = j_max - j_min + 1
+    local_i = cart_i.astype(np.int64) - i_min
+    local_j = cart_j.astype(np.int64) - j_min
+    shape = (n_i, n_j)
+
+    point_index0 = np.full(shape, -1, dtype=np.int32)
+    point_index = np.zeros(shape, dtype=np.int32)
+    pinfo_dense = np.zeros(shape, dtype=np.int32)
+    district_dense = np.zeros(shape, dtype=np.int32)
+    redblack_rank0 = np.full(shape, -1, dtype=np.int32)
+    point_index0[local_i, local_j] = np.arange(cart_i.size, dtype=np.int32)
+    point_index[local_i, local_j] = np.arange(1, cart_i.size + 1, dtype=np.int32)
+    pinfo_dense[local_i, local_j] = pinfo
+    district_dense[local_i, local_j] = district
+    redblack0 = np.asarray(level["redblack_indices"], dtype=np.int32) - 1
+    redblack_rank = np.empty((redblack0.size,), dtype=np.int32)
+    redblack_rank[redblack0] = np.arange(redblack0.size, dtype=np.int32)
+    redblack_rank0[local_i, local_j] = redblack_rank
+
+    group = plane.createGroup(name)
+    group.setncattr("schema", "genejax.workflows.build_mesh.structured_multigrid_level.v1")
+    group.setncattr("indexing", "ij")
+    group.setncattr("inactive_point_index0", -1)
+    group.setncattr("inactive_point_index", 0)
+    group.createDimension("dim_cart_i", n_i)
+    group.createDimension("dim_cart_j", n_j)
+    dims = ("dim_cart_i", "dim_cart_j")
+    axis_i = np.arange(i_min, i_max + 1, dtype=np.int32)
+    axis_j = np.arange(j_min, j_max + 1, dtype=np.int32)
+    group.createVariable("cart_i", "i4", ("dim_cart_i",))[:] = axis_i
+    group.createVariable("cart_j", "i4", ("dim_cart_j",))[:] = axis_j
+    group.createVariable("spacing", "f8")[...] = np.asarray(float(spacing), dtype=np.float64)
+    group.createVariable("i_min", "i4")[...] = np.asarray(i_min, dtype=np.int32)
+    group.createVariable("j_min", "i4")[...] = np.asarray(j_min, dtype=np.int32)
+    group.createVariable("n_points", "i4")[...] = np.asarray(cart_i.size, dtype=np.int32)
+    group.createVariable("point_index0", "i4", dims)[:] = point_index0
+    group.createVariable("point_index", "i4", dims)[:] = point_index
+    group.createVariable("active_mask", "i1", dims)[:] = (point_index0 >= 0).astype(np.int8)
+    group.createVariable("inner_mask", "i1", dims)[:] = (pinfo_dense == 1).astype(np.int8)
+    group.createVariable("boundary_mask", "i1", dims)[:] = (pinfo_dense == 2).astype(np.int8)
+    group.createVariable("ghost_mask", "i1", dims)[:] = (pinfo_dense == 3).astype(np.int8)
+    group.createVariable("pinfo", "i4", dims)[:] = pinfo_dense
+    group.createVariable("district", "i4", dims)[:] = district_dense
+    group.createVariable("redblack_rank0", "i4", dims)[:] = redblack_rank0
+
+
+def _write_structured_multigrid_transfer(
+    plane,
+    *,
+    name: str,
+    fine_level: dict[str, np.ndarray],
+    coarse_level: dict[str, np.ndarray],
+    transfer: dict[str, object],
+    fine_level_number: int,
+    coarse_level_number: int,
+) -> None:
+    fine_i = np.asarray(fine_level["cart_i"], dtype=np.int32)
+    fine_j = np.asarray(fine_level["cart_j"], dtype=np.int32)
+    coarse_i = np.asarray(coarse_level["cart_i"], dtype=np.int32)
+    coarse_j = np.asarray(coarse_level["cart_j"], dtype=np.int32)
+    fine_to_coarse = np.asarray(transfer["fine_to_coarse"], dtype=np.int32)
+    counts = np.asarray(transfer["coarse_child_counts"], dtype=np.int32)
+    if fine_i.size != fine_to_coarse.size:
+        raise ValueError(f"structured transfer {name} has inconsistent fine point count")
+
+    fine_i_min = int(fine_i.min())
+    fine_j_min = int(fine_j.min())
+    fine_shape = (int(fine_i.max()) - fine_i_min + 1, int(fine_j.max()) - fine_j_min + 1)
+    fine_local_i = fine_i.astype(np.int64) - fine_i_min
+    fine_local_j = fine_j.astype(np.int64) - fine_j_min
+
+    coarse_i_min = int(coarse_i.min())
+    coarse_j_min = int(coarse_j.min())
+    coarse_shape = (int(coarse_i.max()) - coarse_i_min + 1, int(coarse_j.max()) - coarse_j_min + 1)
+    coarse_local_i = coarse_i.astype(np.int64) - coarse_i_min
+    coarse_local_j = coarse_j.astype(np.int64) - coarse_j_min
+
+    parent_index0 = np.full(fine_shape, -1, dtype=np.int32)
+    restriction_weight = np.zeros(fine_shape, dtype=np.float64)
+    parent_index0[fine_local_i, fine_local_j] = fine_to_coarse
+    restriction_weight[fine_local_i, fine_local_j] = 1.0 / counts[fine_to_coarse].astype(np.float64)
+
+    child_count = np.zeros(coarse_shape, dtype=np.int32)
+    child_count[coarse_local_i, coarse_local_j] = counts
+
+    group = plane.createGroup(name)
+    group.setncattr("schema", "genejax.workflows.build_mesh.structured_multigrid_transfer.v1")
+    group.setncattr("fine_level", int(fine_level_number))
+    group.setncattr("coarse_level", int(coarse_level_number))
+    group.setncattr("kind", "cell_average_parent_child")
+    group.setncattr("correction_nnz", 0)
+    group.createDimension("fine_cart_i", fine_shape[0])
+    group.createDimension("fine_cart_j", fine_shape[1])
+    group.createDimension("coarse_cart_i", coarse_shape[0])
+    group.createDimension("coarse_cart_j", coarse_shape[1])
+    group.createVariable("fine_i_min", "i4")[...] = np.asarray(fine_i_min, dtype=np.int32)
+    group.createVariable("fine_j_min", "i4")[...] = np.asarray(fine_j_min, dtype=np.int32)
+    group.createVariable("coarse_i_min", "i4")[...] = np.asarray(coarse_i_min, dtype=np.int32)
+    group.createVariable("coarse_j_min", "i4")[...] = np.asarray(coarse_j_min, dtype=np.int32)
+    group.createVariable("ratio_i", "i4")[...] = np.asarray(2, dtype=np.int32)
+    group.createVariable("ratio_j", "i4")[...] = np.asarray(2, dtype=np.int32)
+    group.createVariable("parent_index0", "i4", ("fine_cart_i", "fine_cart_j"))[:] = parent_index0
+    group.createVariable("restriction_weight", "f8", ("fine_cart_i", "fine_cart_j"))[:] = restriction_weight
+    group.createVariable("coarse_child_count", "i4", ("coarse_cart_i", "coarse_cart_j"))[:] = child_count
 
 
 def _coarsen_multigrid_level(level: dict[str, np.ndarray]) -> dict[str, object]:
@@ -248,6 +489,8 @@ def _coarsen_multigrid_level(level: dict[str, np.ndarray]) -> dict[str, object]:
 
     return {
         "coarse": coarse,
+        "fine_to_coarse": fine_to_coarse.astype(np.int32),
+        "coarse_child_counts": counts.astype(np.int32),
         "restriction": _csr_from_entries(
             n_rows=n_coarse,
             rows=fine_to_coarse.astype(np.int32),

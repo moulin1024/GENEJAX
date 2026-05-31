@@ -21,6 +21,7 @@ from genejax.workflows.profile_cli import _iteration_report, _override_gmg_sweep
 from genejax.workflows.run_cli import (
     _configure_jax_backend_from_gpu_offload,
     _initial_context_and_state,
+    _jax_mesh_layout,
     _resolve_equilibrium_path,
     _resolve_mesh_path,
     _resolve_params_path,
@@ -37,8 +38,16 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--initial-perturbation", choices=("params", "none", "deterministic_noise"), default="params")
     parser.add_argument("--spline-backend", choices=("scipy", "parallax-numpy"), default="parallax-numpy")
     parser.add_argument("--rk4-substeps", type=int, default=1)
-    parser.add_argument("--field-solver", choices=("jax_direct", "jax_gmg"), default="jax_gmg")
-    parser.add_argument("--ohms-law-backend", choices=("jax_direct", "jax_gmg"), default=None)
+    parser.add_argument(
+        "--field-solver",
+        choices=("jax_direct", "jax_gmg", "jax_gmg_structured"),
+        default="jax_gmg_structured",
+    )
+    parser.add_argument(
+        "--ohms-law-backend",
+        choices=("jax_direct", "jax_gmg", "jax_gmg_structured"),
+        default=None,
+    )
     parser.add_argument(
         "--mode",
         choices=(
@@ -212,7 +221,11 @@ def _child_main(args: argparse.Namespace, events_file: Path) -> int:
             equilibrium_path=equilibrium_path,
         )
         static = build_jax_static_context(context, n_phi=int(context.run.mesh.n_points_phi))
-        state = to_jax_state(host_state, context)
+        state = to_jax_state(
+            host_state,
+            context,
+            field_layout=_jax_mesh_layout(str(args.field_solver), ohms_law_backend),
+        )
         solver = make_solver_state(
             field_solver=str(args.field_solver),
             ohms_law_backend=ohms_law_backend,
