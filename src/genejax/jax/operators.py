@@ -5,6 +5,8 @@ from __future__ import annotations
 import jax
 import jax.numpy as jnp
 
+from genejax.numerics.gmg_linear_solves import structured_tiles_to_compressed_fields
+
 from .array_ops import (
     CENTERED_4TH_OFFSETS,
     centered_derivative_4th,
@@ -86,6 +88,9 @@ def static_rhs(f, phi, apar, bpar, static: JaxStaticContext, *, dfdvp=None, hyp_
             "static_rhs requires a full toroidal distribution with shape "
             "(n_phi, n_species, n_mesh, n_vp, n_mu). Single-plane static RHS is physically invalid."
         )
+    phi = _field_state_to_compressed(phi, static)
+    apar = _field_state_to_compressed(apar, static)
+    bpar = _field_state_to_compressed(bpar, static)
     if dfdvp is not None and hyp_vp is not None:
         return static.static_toroidal_kernel_with_vp_terms(
             f,
@@ -383,6 +388,7 @@ def dynamic_rhs(f, e_parallel, static: JaxStaticContext, *, dfdvp=None):
 
 
     arrays = static.field_input_arrays
+    e_parallel = _field_state_to_compressed(e_parallel, static)
     if dfdvp is None:
         return _get_dynamic_rhs_from_f_kernel()(f, e_parallel, arrays)
     charge = arrays["charge"]
@@ -465,3 +471,9 @@ def _get_centered_vp_terms_kernel():
 
 def _centered_vp_terms_kernel(f, vp, prefac_hyp_vp):
     return centered_derivative_4th(f, vp), hyperdiffusion_4th(f, prefac_hyp_vp)
+
+
+def _field_state_to_compressed(values, static: JaxStaticContext):
+    if values.ndim >= 3 and "gmg_hierarchy" in static.field_solver_arrays:
+        return structured_tiles_to_compressed_fields(values, static)
+    return values

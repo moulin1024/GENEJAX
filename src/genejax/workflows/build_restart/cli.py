@@ -68,7 +68,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--solve-initial-fields", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument(
         "--initial-field-solver",
-        choices=("scipy_direct", "jax_direct", "jax_gmg"),
+        choices=("scipy_direct", "jax_direct", "jax_gmg", "jax_gmg_structured"),
         default="scipy_direct",
         help="solver used to initialize phi/apar/bpar in full restart files",
     )

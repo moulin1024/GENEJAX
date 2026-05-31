@@ -54,9 +54,9 @@ def from_jax_state(jax_state: JaxState, host_context: StaticContext) -> Simulati
     """Convert a JAX-first state back to the existing host/audit state."""
 
     f = np.asarray(jax_state.f, dtype=np.float64)
-    phi = np.asarray(jax_state.phi, dtype=np.float64)
-    apar = np.asarray(jax_state.apar, dtype=np.float64)
-    bpar = np.asarray(jax_state.bpar, dtype=np.float64)
+    phi = _field_from_jax_layout(jax_state.phi, host_context)
+    apar = _field_from_jax_layout(jax_state.apar, host_context)
+    bpar = _field_from_jax_layout(jax_state.bpar, host_context)
     expected_n_phi = int(host_context.run.mesh.n_points_phi)
     if f.ndim != 5 or int(f.shape[0]) != expected_n_phi:
         raise ValueError(
@@ -98,3 +98,19 @@ def _field_to_planes(value, jnp_module=jnp):
             f"field array must be full toroidal with shape (n_phi, n_mesh); got {arr.shape}"
         )
     return jnp_module.asarray(arr, dtype=jnp_module.float64)
+
+
+def _field_from_jax_layout(value, host_context: StaticContext) -> np.ndarray:
+    arr = np.asarray(value, dtype=np.float64)
+    if arr.ndim == 2:
+        return arr
+    if arr.ndim != 3:
+        raise ValueError(f"field arrays must be compressed or structured tiles; got shape {arr.shape}.")
+    field_mesh = host_context.metadata.get("field_mesh", {})
+    cart_i = np.asarray(field_mesh.get("cart_i"), dtype=np.int32)
+    cart_j = np.asarray(field_mesh.get("cart_j"), dtype=np.int32)
+    if cart_i.size == 0 or cart_j.size == 0:
+        raise ValueError("structured field tile conversion requires field_mesh cart_i/cart_j metadata")
+    local_i = cart_i - int(np.min(cart_i))
+    local_j = cart_j - int(np.min(cart_j))
+    return arr[:, local_i, local_j]

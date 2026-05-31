@@ -11,7 +11,13 @@ from .field_assembly import (
     solve_assembled_direct_arrays,
     solve_field_operator_gmg,
     solve_field_operator_gmg_batched,
+    solve_field_operator_gmg_structured_batched,
+    solve_field_operator_gmg_structured_tile_batched,
     solve_field_operator_gmg_vcycle_batched,
+)
+from genejax.numerics.gmg_linear_solves import (
+    compressed_fields_to_structured_tiles,
+    is_structured_field_tiles,
 )
 from .operators import collision_moments, coulomb_logarithm, field_inputs
 from .stage import (
@@ -75,6 +81,7 @@ def rk4_step(
         solver_state = make_solver_state()
     _require_supported_solver(solver_state.field_solver, name="field_solver")
     _require_supported_solver(solver_state.ohms_law_backend, name="ohms_law_backend")
+    state = _ensure_field_state_layout(state, static, solver_state)
 
     dt = static.config.dt
     initial = state
@@ -168,6 +175,7 @@ def run_steps(
         solver_state = make_solver_state()
     _require_supported_solver(solver_state.field_solver, name="field_solver")
     _require_supported_solver(solver_state.ohms_law_backend, name="ohms_law_backend")
+    state = _ensure_field_state_layout(state, static, solver_state)
 
     def body(current, _):
         next_state, diagnostics = rk4_step(current, static, solver_state=solver_state)
@@ -202,6 +210,7 @@ def run_steps_sectioned(
         solver_state = make_solver_state()
     _require_supported_solver(solver_state.field_solver, name="field_solver")
     _require_supported_solver(solver_state.ohms_law_backend, name="ohms_law_backend")
+    state = _ensure_field_state_layout(state, static, solver_state)
 
     kernels = _SectionedStepKernels(static, solver_state, block_between_sections=block_between_sections)
     diagnostics = []
@@ -230,6 +239,7 @@ def run_steps_stage_fused(
         solver_state = make_solver_state()
     _require_supported_solver(solver_state.field_solver, name="field_solver")
     _require_supported_solver(solver_state.ohms_law_backend, name="ohms_law_backend")
+    state = _ensure_field_state_layout(state, static, solver_state)
 
     runner = make_stage_fused_runner(
         static,
@@ -262,7 +272,7 @@ def make_stage_fused_runner(
 
     def run(state: JaxState, *, n_steps: int) -> tuple[JaxState, JaxStepDiagnostics]:
         diagnostics = []
-        current = state
+        current = _ensure_field_state_layout(state, static, solver_state)
         for _ in range(int(n_steps)):
             current, step_diagnostics = kernels.step(current)
             diagnostics.append(step_diagnostics)
@@ -286,6 +296,7 @@ def compile_production_runner(
         solver_state = make_solver_state()
     _require_supported_solver(solver_state.field_solver, name="field_solver")
     _require_supported_solver(solver_state.ohms_law_backend, name="ohms_law_backend")
+    state = _ensure_field_state_layout(state, static, solver_state)
 
     def run(state_arg):
         return run_production(state_arg, static, solver_state=solver_state, n_steps=int(n_steps))
@@ -347,7 +358,7 @@ class _StageFusedStepKernels:
         )
 
     def precompile(self, state: JaxState, progress=None):
-        initial = state
+        initial = _ensure_field_state_layout(state, self.static, self.solver_state)
         if int(self.static.config.coll_type_id) == 1 and self.solver_state.cached_collog is None:
             _emit_precompile_progress(progress, "start", "collog", 0, 0)
             self.collog_fn = self.collog_fn.lower(initial).compile()
@@ -658,7 +669,7 @@ class _StageFusedStepKernels:
         return jax.jit(stage_fn)
 
     def step(self, state: JaxState) -> tuple[JaxState, JaxStepDiagnostics]:
-        initial = state
+        initial = _ensure_field_state_layout(state, self.static, self.solver_state)
         collog = self.solver_state.cached_collog
         if int(self.static.config.coll_type_id) == 1 and collog is None:
             with jax.profiler.TraceAnnotation("genejax.physics.collision_coulomb_logarithm"):
@@ -874,7 +885,7 @@ class _SectionedStepKernels:
         static = self.static
         solver_state = self.solver_state
         dt = static.config.dt
-        initial = state
+        initial = _ensure_field_state_layout(state, static, solver_state)
         collog = solver_state.cached_collog
         if int(static.config.coll_type_id) == 1 and collog is None:
             with jax.profiler.TraceAnnotation("genejax.physics.collision_coulomb_logarithm"):
@@ -1164,6 +1175,8 @@ def _solve_fields(
             )
         phi_planes = field_solution_batch[0]
         apar_planes = field_solution_batch[1]
+        if solver_state.field_solver == "jax_gmg_structured":
+            bpar_planes = compressed_fields_to_structured_tiles(bpar_planes, static)
         return (
             phi_planes,
             apar_planes,
@@ -1274,7 +1287,32 @@ def _map_matrix_free_solves(
 ):
     if solver == "bicgstab":
         batch_shape = rhs.shape[:-1]
-        solution, diagnostics = solve_field_operator_gmg_batched(
+        if backend == "jax_gmg_structured":
+            flat_x0 = None
+            if x0 is not None:
+                flat_x0 = _flatten_structured_field_guess(x0, batch_shape)
+            solution, diagnostics = solve_field_operator_gmg_structured_tile_batched(
+                _flatten_field_solve_batch(coeffs, batch_shape),
+                _flatten_field_solve_batch(rhs, batch_shape),
+                _flatten_field_solve_batch(diag, batch_shape),
+                static,
+                level_operators=_flatten_level_operator_batch(level_operators, batch_shape),
+                x0=flat_x0,
+                tol=solver_state.iterative_tol,
+                atol=solver_state.iterative_atol,
+                maxiter=solver_state.iterative_maxiter,
+                preconditioner_precision=solver_state.gmg_preconditioner_precision,
+                gmg_presweeps=gmg_presweeps,
+                gmg_postsweeps=gmg_postsweeps,
+                gmg_coarsest_sweeps=gmg_coarsest_sweeps,
+            )
+            return _unflatten_field_solve_batch(solution, batch_shape), diagnostics
+        solve_batched = (
+            solve_field_operator_gmg_structured_batched
+            if backend == "jax_gmg_structured"
+            else solve_field_operator_gmg_batched
+        )
+        solution, diagnostics = solve_batched(
             _flatten_field_solve_batch(coeffs, batch_shape),
             _flatten_field_solve_batch(rhs, batch_shape),
             _flatten_field_solve_batch(diag, batch_shape),
@@ -1359,6 +1397,11 @@ def _flatten_field_solve_batch(value, batch_shape):
     return value.reshape((flat_batch,) + value.shape[len(batch_shape):])
 
 
+def _flatten_structured_field_guess(value, batch_shape):
+    flat_batch = int(prod(batch_shape))
+    return value.reshape((flat_batch,) + value.shape[len(batch_shape):])
+
+
 def _unflatten_field_solve_batch(value, batch_shape):
     return value.reshape(tuple(batch_shape) + value.shape[1:])
 
@@ -1376,12 +1419,28 @@ def _flatten_level_operator_batch(level_operators, batch_shape):
 
 
 def _uses_matrix_free_solver(backend: str, static: JaxStaticContext) -> bool:
-    if backend == "jax_gmg":
+    if backend in {"jax_gmg", "jax_gmg_structured"}:
         n_levels = int(static.field_solver_arrays.get("gmg_n_levels", 1))
         if n_levels == 1:
             return False
         return True
     return False
+
+
+def _ensure_field_state_layout(
+    state: JaxState,
+    static: JaxStaticContext,
+    solver_state: JaxSolverState,
+) -> JaxState:
+    if solver_state.field_solver != "jax_gmg_structured":
+        return state
+    if is_structured_field_tiles(state.phi, static):
+        return state
+    return state._replace(
+        phi=compressed_fields_to_structured_tiles(state.phi, static),
+        apar=compressed_fields_to_structured_tiles(state.apar, static),
+        bpar=compressed_fields_to_structured_tiles(state.bpar, static),
+    )
 
 
 def _compact_solver_arrays(residual_norms, relative_residuals, iterations) -> JaxSolveDiagnostics:
@@ -1478,7 +1537,7 @@ def _state_plus_df(state: JaxState, df, *, scale, time, step_index) -> JaxState:
 
 
 def _require_supported_solver(value: str, *, name: str) -> None:
-    if value not in {"jax_direct", "jax_gmg"}:
+    if value not in {"jax_direct", "jax_gmg", "jax_gmg_structured"}:
         raise ValueError(
-            f"{name}={value!r} is not supported; use 'jax_direct' or 'jax_gmg'."
+            f"{name}={value!r} is not supported; use 'jax_direct', 'jax_gmg', or 'jax_gmg_structured'."
         )

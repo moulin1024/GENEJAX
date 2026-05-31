@@ -10,7 +10,11 @@ from genejax.numerics.field_linear_solves.template import assembly_template
 from genejax.io.state import StaticContext
 
 
-def build_host_static_gmg_caches(host_context: StaticContext, field_solver_arrays: dict[str, object], jnp) -> dict[str, object]:
+def build_host_static_gmg_caches(
+    host_context: StaticContext,
+    field_solver_arrays: dict[str, object],
+    jnp,
+) -> dict[str, object]:
     levels = field_solver_arrays.pop("_gmg_hierarchy_host")
     jacobian = np.asarray(host_context.equilibrium.fields["jacobian"], dtype=np.float64)
     masks = host_context.metadata.get("mesh_masks", {})
@@ -353,6 +357,7 @@ def _build_gmg_hierarchy_host(
         pinfo = transfer["coarse_pinfo"]
         boundary_types_by_point = transfer["coarse_boundary_types_by_point"]
         spacing *= 2.0
+    _attach_structured_gmg_metadata(levels)
     return tuple(levels)
 
 
@@ -435,6 +440,7 @@ def _read_parallax_gmg_hierarchy_host(
                 level["prolongation"] = prolongation
                 level["coarse_n_points"] = int(restriction["n_rows"])
             levels.append(level)
+        _attach_structured_gmg_metadata(levels)
         return tuple(levels)
 
 
@@ -451,6 +457,104 @@ def _csr_group_to_arrays(group) -> dict[str, np.ndarray | int]:
         "values": values,
         "row_ids": np.repeat(np.arange(n_rows, dtype=np.int32), np.diff(indptr)),
         "n_rows": n_rows,
+    }
+
+
+def _attach_structured_gmg_metadata(levels: list[dict[str, object]]) -> None:
+    for level in levels:
+        level["structured"] = _structured_level_metadata(
+            np.asarray(level["cart_i"], dtype=np.int32),
+            np.asarray(level["cart_j"], dtype=np.int32),
+            np.asarray(level["pinfo"], dtype=np.int32),
+        )
+    for level_index in range(len(levels) - 1):
+        levels[level_index]["structured_transfer"] = _structured_transfer_metadata(
+            np.asarray(levels[level_index]["cart_i"], dtype=np.int32),
+            np.asarray(levels[level_index]["cart_j"], dtype=np.int32),
+            np.asarray(levels[level_index + 1]["cart_i"], dtype=np.int32),
+            np.asarray(levels[level_index + 1]["cart_j"], dtype=np.int32),
+        )
+
+
+def _structured_level_metadata(
+    cart_i: np.ndarray,
+    cart_j: np.ndarray,
+    pinfo: np.ndarray,
+) -> dict[str, np.ndarray | int]:
+    i_min = int(np.min(cart_i))
+    j_min = int(np.min(cart_j))
+    n_i = int(np.max(cart_i)) - i_min + 1
+    n_j = int(np.max(cart_j)) - j_min + 1
+    local_i = np.asarray(cart_i, dtype=np.int32) - i_min
+    local_j = np.asarray(cart_j, dtype=np.int32) - j_min
+    point_index0 = np.full((n_i, n_j), -1, dtype=np.int32)
+    point_index0[local_i, local_j] = np.arange(cart_i.size, dtype=np.int32)
+    inner0 = np.flatnonzero(pinfo == 1).astype(np.int32)
+    return {
+        "shape_i": n_i,
+        "shape_j": n_j,
+        "i_min": i_min,
+        "j_min": j_min,
+        "local_i": local_i.astype(np.int32),
+        "local_j": local_j.astype(np.int32),
+        "inner_i": local_i[inner0].astype(np.int32),
+        "inner_j": local_j[inner0].astype(np.int32),
+        "point_index0": point_index0,
+    }
+
+
+def _structured_transfer_metadata(
+    fine_i: np.ndarray,
+    fine_j: np.ndarray,
+    coarse_i: np.ndarray,
+    coarse_j: np.ndarray,
+) -> dict[str, np.ndarray | int]:
+    fine_i_min = int(np.min(fine_i))
+    fine_j_min = int(np.min(fine_j))
+    fine_shape_i = int(np.max(fine_i)) - fine_i_min + 1
+    fine_shape_j = int(np.max(fine_j)) - fine_j_min + 1
+    fine_local_i = np.asarray(fine_i, dtype=np.int32) - fine_i_min
+    fine_local_j = np.asarray(fine_j, dtype=np.int32) - fine_j_min
+    coarse_lookup = {
+        (int(i), int(j)): index
+        for index, (i, j) in enumerate(zip(coarse_i, coarse_j, strict=True))
+    }
+    parent = np.empty((fine_i.size,), dtype=np.int32)
+    for point_index, (i_value, j_value) in enumerate(zip(fine_i, fine_j, strict=True)):
+        key = (
+            int(np.floor_divide(int(i_value) - fine_i_min, 2)) + 1,
+            int(np.floor_divide(int(j_value) - fine_j_min, 2)) + 1,
+        )
+        found = coarse_lookup.get(key)
+        if found is None:
+            raise ValueError(f"structured transfer parent {key} is missing for fine point {point_index}")
+        parent[point_index] = int(found)
+    counts = np.bincount(parent, minlength=int(coarse_i.size)).astype(np.float64)
+    parent_index0 = np.full((fine_shape_i, fine_shape_j), -1, dtype=np.int32)
+    parent_local_i = np.zeros((fine_shape_i, fine_shape_j), dtype=np.int32)
+    parent_local_j = np.zeros((fine_shape_i, fine_shape_j), dtype=np.int32)
+    restriction_weight = np.zeros((fine_shape_i, fine_shape_j), dtype=np.float64)
+    coarse_shape_i = int(np.max(coarse_i)) - int(np.min(coarse_i)) + 1
+    coarse_shape_j = int(np.max(coarse_j)) - int(np.min(coarse_j)) + 1
+    coarse_child_count = np.zeros((coarse_shape_i, coarse_shape_j), dtype=np.int32)
+    parent_index0[fine_local_i, fine_local_j] = parent
+    coarse_local_i = np.asarray(coarse_i, dtype=np.int32) - int(np.min(coarse_i))
+    coarse_local_j = np.asarray(coarse_j, dtype=np.int32) - int(np.min(coarse_j))
+    parent_local_i[fine_local_i, fine_local_j] = coarse_local_i[parent]
+    parent_local_j[fine_local_i, fine_local_j] = coarse_local_j[parent]
+    restriction_weight[fine_local_i, fine_local_j] = 1.0 / counts[parent]
+    coarse_child_count[coarse_local_i, coarse_local_j] = counts.astype(np.int32)
+    return {
+        "parent_index0": parent_index0,
+        "parent_local_i": parent_local_i,
+        "parent_local_j": parent_local_j,
+        "restriction_weight": restriction_weight,
+        "coarse_child_count": coarse_child_count,
+        "coarse_i_min": int(np.min(coarse_i)),
+        "coarse_j_min": int(np.min(coarse_j)),
+        "fine_local_i": fine_local_i.astype(np.int32),
+        "fine_local_j": fine_local_j.astype(np.int32),
+        "coarse_n_points": int(coarse_i.size),
     }
 
 
@@ -494,6 +598,33 @@ def _jaxify_gmg_hierarchy(levels: tuple[dict[str, object], ...], jnp) -> tuple[d
                     "row_ids": jnp.asarray(csr["row_ids"], dtype=jnp.int32),
                     "n_rows": int(csr["n_rows"]),
                 }
+        if "structured" in level:
+            structured = level["structured"]
+            item["structured"] = {
+                "shape_i": int(structured["shape_i"]),
+                "shape_j": int(structured["shape_j"]),
+                "i_min": int(structured["i_min"]),
+                "j_min": int(structured["j_min"]),
+                "local_i": jnp.asarray(structured["local_i"], dtype=jnp.int32),
+                "local_j": jnp.asarray(structured["local_j"], dtype=jnp.int32),
+                "inner_i": jnp.asarray(structured["inner_i"], dtype=jnp.int32),
+                "inner_j": jnp.asarray(structured["inner_j"], dtype=jnp.int32),
+                "point_index0": jnp.asarray(structured["point_index0"], dtype=jnp.int32),
+            }
+        if "structured_transfer" in level:
+            transfer = level["structured_transfer"]
+            item["structured_transfer"] = {
+                "parent_index0": jnp.asarray(transfer["parent_index0"], dtype=jnp.int32),
+                "parent_local_i": jnp.asarray(transfer["parent_local_i"], dtype=jnp.int32),
+                "parent_local_j": jnp.asarray(transfer["parent_local_j"], dtype=jnp.int32),
+                "restriction_weight": jnp.asarray(transfer["restriction_weight"], dtype=jnp.float64),
+                "coarse_child_count": jnp.asarray(transfer["coarse_child_count"], dtype=jnp.int32),
+                "coarse_i_min": int(transfer["coarse_i_min"]),
+                "coarse_j_min": int(transfer["coarse_j_min"]),
+                "fine_local_i": jnp.asarray(transfer["fine_local_i"], dtype=jnp.int32),
+                "fine_local_j": jnp.asarray(transfer["fine_local_j"], dtype=jnp.int32),
+                "coarse_n_points": int(transfer["coarse_n_points"]),
+            }
         out.append(item)
     return tuple(out)
 

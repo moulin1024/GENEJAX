@@ -58,8 +58,16 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--spline-backend", choices=("scipy", "parallax-numpy"), default="parallax-numpy")
     parser.add_argument("--rk4-substeps", type=int, default=1)
-    parser.add_argument("--field-solver", choices=("jax_direct", "jax_gmg"), default="jax_gmg")
-    parser.add_argument("--ohms-law-backend", choices=("jax_direct", "jax_gmg"), default=None)
+    parser.add_argument(
+        "--field-solver",
+        choices=("jax_direct", "jax_gmg", "jax_gmg_structured"),
+        default="jax_gmg",
+    )
+    parser.add_argument(
+        "--ohms-law-backend",
+        choices=("jax_direct", "jax_gmg", "jax_gmg_structured"),
+        default=None,
+    )
     parser.add_argument(
         "--jit-mode",
         choices=("fused", "stage-fused", "stage-fused-lowmem", "sectioned"),

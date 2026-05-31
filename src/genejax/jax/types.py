@@ -9,7 +9,7 @@ class JaxState(NamedTuple):
     """Hot-path runtime state with stacked plane/species axes.
 
     Shapes:
-    - fields: ``(n_phi, n_mesh)``
+    - fields: ``(n_phi, n_mesh)`` or structured tiles ``(n_phi, n_i, n_j)``
     - distribution ``f``: ``(n_phi, n_sp, n_mesh, n_vp, n_mu)``
     """
 

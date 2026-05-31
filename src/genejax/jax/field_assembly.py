@@ -18,6 +18,10 @@ from genejax.numerics.gmg_linear_solves import (
     solve_field_operator_gmg_batched as _solve_batched_via_numerics,
 )
 from genejax.numerics.gmg_linear_solves import (
+    solve_field_operator_gmg_structured_batched as _solve_structured_batched_via_numerics,
+    solve_field_operator_gmg_structured_tile_batched as _solve_structured_tile_batched_via_numerics,
+)
+from genejax.numerics.gmg_linear_solves import (
     solve_field_operator_gmg_vcycle_batched as _solve_vcycle_batched_via_numerics,
 )
 
@@ -120,7 +124,13 @@ def assemble_field_operator_hierarchy(co, xi, lambda_, source, static: JaxStatic
     return coeffs, rhs, diag, build_field_operator_hierarchy(co, xi, lambda_, static)
 
 
-def assemble_field_operator_hierarchy_from_components(co_levels, xi_levels, lambda_levels, source, static: JaxStaticContext):
+def assemble_field_operator_hierarchy_from_components(
+    co_levels,
+    xi_levels,
+    lambda_levels,
+    source,
+    static: JaxStaticContext,
+):
     """Assemble finest operator/RHS plus GMG levels from restricted components."""
 
     levels = build_operator_hierarchy_from_components(co_levels, xi_levels, lambda_levels, static)
@@ -251,6 +261,86 @@ def solve_field_operator_gmg_batched(
     """Solve batched matrix-free field systems with BiCGSTAB and GMG preconditioning."""
 
     solution, diagnostics = _solve_batched_via_numerics(
+        coeffs,
+        rhs,
+        diag,
+        static,
+        level_operators=level_operators,
+        x0=x0,
+        tol=tol,
+        atol=atol,
+        maxiter=maxiter,
+        preconditioner_precision=preconditioner_precision,
+        gmg_presweeps=gmg_presweeps,
+        gmg_postsweeps=gmg_postsweeps,
+        gmg_coarsest_sweeps=gmg_coarsest_sweeps,
+    )
+    return solution, JaxSolveDiagnostics(
+        max_residual_norm=diagnostics["max_residual_norm"],
+        max_relative_residual=diagnostics["max_relative_residual"],
+        iterations=diagnostics["iterations"],
+    )
+
+
+def solve_field_operator_gmg_structured_batched(
+    coeffs,
+    rhs,
+    diag,
+    static: JaxStaticContext,
+    *,
+    level_operators=None,
+    x0=None,
+    tol: float = 1.0e-10,
+    atol: float = 1.0e-12,
+    maxiter: int = 200,
+    preconditioner_precision: str = "fp32",
+    gmg_presweeps: int | None = None,
+    gmg_postsweeps: int | None = None,
+    gmg_coarsest_sweeps: int | None = None,
+):
+    """Solve batched field systems with structured Cartesian GMG kernels."""
+
+    solution, diagnostics = _solve_structured_batched_via_numerics(
+        coeffs,
+        rhs,
+        diag,
+        static,
+        level_operators=level_operators,
+        x0=x0,
+        tol=tol,
+        atol=atol,
+        maxiter=maxiter,
+        preconditioner_precision=preconditioner_precision,
+        gmg_presweeps=gmg_presweeps,
+        gmg_postsweeps=gmg_postsweeps,
+        gmg_coarsest_sweeps=gmg_coarsest_sweeps,
+    )
+    return solution, JaxSolveDiagnostics(
+        max_residual_norm=diagnostics["max_residual_norm"],
+        max_relative_residual=diagnostics["max_relative_residual"],
+        iterations=diagnostics["iterations"],
+    )
+
+
+def solve_field_operator_gmg_structured_tile_batched(
+    coeffs,
+    rhs,
+    diag,
+    static: JaxStaticContext,
+    *,
+    level_operators=None,
+    x0=None,
+    tol: float = 1.0e-10,
+    atol: float = 1.0e-12,
+    maxiter: int = 200,
+    preconditioner_precision: str = "fp32",
+    gmg_presweeps: int | None = None,
+    gmg_postsweeps: int | None = None,
+    gmg_coarsest_sweeps: int | None = None,
+):
+    """Solve batched field systems and return structured Cartesian field tiles."""
+
+    solution, diagnostics = _solve_structured_tile_batched_via_numerics(
         coeffs,
         rhs,
         diag,
