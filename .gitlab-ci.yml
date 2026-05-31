@@ -42,7 +42,7 @@ build-genex-public-cpu-intel:
     - bash audit/ci/run_genex_public_audit_config.sh
   artifacts:
     when: always
-    expire_in: 1 week
+    expire_in: 1 day
     paths:
       - audit/output/genex-public-audit-config/
   rules:
@@ -74,8 +74,8 @@ test-genejax-audit-cpu:
   script:
     - bash audit/ci/run_audit_tests.sh
   artifacts:
-    when: always
-    expire_in: 1 week
+    when: on_failure
+    expire_in: 3 days
     paths:
       - audit/output/genejax-workflows-audit/
   rules:
@@ -109,8 +109,8 @@ test-genejax-audit-cuda:
   script:
     - bash audit/ci/run_audit_tests.sh
   artifacts:
-    when: always
-    expire_in: 1 week
+    when: on_failure
+    expire_in: 3 days
     paths:
       - audit/output/genejax-workflows-audit/
   rules:
