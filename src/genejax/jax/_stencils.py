@@ -187,12 +187,12 @@ def vp_terms_all(distribution, prefac_cd_vp, prefac_hyp_vp, *, with_hyp_vp: bool
 
 def vp_terms_mu(distribution_mu, prefac_cd_vp, prefac_hyp_vp, *, with_hyp_vp: bool):
 
-    zero1 = jnp.zeros_like(distribution_mu[:, :1])
-    zero2 = jnp.zeros_like(distribution_mu[:, :2])
-    right1 = jnp.concatenate((distribution_mu[:, 1:], zero1), axis=1)
-    right2 = jnp.concatenate((distribution_mu[:, 2:], zero2), axis=1)
-    left1 = jnp.concatenate((zero1, distribution_mu[:, :-1]), axis=1)
-    left2 = jnp.concatenate((zero2, distribution_mu[:, :-2]), axis=1)
+    zero1 = jnp.zeros_like(distribution_mu[..., :1])
+    zero2 = jnp.zeros_like(distribution_mu[..., :2])
+    right1 = jnp.concatenate((distribution_mu[..., 1:], zero1), axis=-1)
+    right2 = jnp.concatenate((distribution_mu[..., 2:], zero2), axis=-1)
+    left1 = jnp.concatenate((zero1, distribution_mu[..., :-1]), axis=-1)
+    left2 = jnp.concatenate((zero2, distribution_mu[..., :-2]), axis=-1)
     dfdvp = prefac_cd_vp * (
         -right2 / 12.0
         + 2.0 * right1 / 3.0
@@ -332,4 +332,3 @@ def y_hyper(center, mapped, prefac):
         + p["hyp_p"] * mapped["p"]
         + p["hyp_pp"] * mapped["pp"]
     )
-

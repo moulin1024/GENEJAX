@@ -18,6 +18,7 @@ if str(ROOT) not in sys.path:
 
 from genejax.workflows.context import build_static_context_from_ref
 from genejax.workflows.jax_runtime import build_jax_static_context, to_jax_state
+from genejax.workflows.run_cli import _jax_mesh_layout
 from genejax.io.restart import read_restart_h5
 from genejax.jax.integrator import (
     compile_production_runner,
@@ -54,6 +55,10 @@ from genejax.jax._stencils import (
     y_first_hyper,
 )
 from genejax.jax.static_operator import prepare_field_terms
+from genejax.numerics.gmg_linear_solves import (
+    is_structured_field_tiles,
+    structured_tiles_to_compressed_fields,
+)
 
 
 def _block(value: Any) -> None:
@@ -1411,6 +1416,16 @@ def _solver_config_report(static) -> dict[str, Any]:
     }
 
 
+def _compressed_field_view_for_static_profile(state, static):
+    if not is_structured_field_tiles(state.phi, static):
+        return state
+    return state._replace(
+        phi=structured_tiles_to_compressed_fields(state.phi, static),
+        apar=structured_tiles_to_compressed_fields(state.apar, static),
+        bpar=structured_tiles_to_compressed_fields(state.bpar, static),
+    )
+
+
 def _print_report(report: dict[str, Any]) -> None:
     print("JAX execution profile")
     print(f"shape: {tuple(report['shape'])}")
@@ -1614,13 +1629,13 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--field-solver",
-        choices=("jax_direct", "jax_gmg"),
+        choices=("jax_direct", "jax_gmg", "jax_gmg_structured"),
         default="jax_direct",
         help="Field solver backend used by the JAX runtime profile.",
     )
     parser.add_argument(
         "--ohms-law-backend",
-        choices=("jax_direct", "jax_gmg"),
+        choices=("jax_direct", "jax_gmg", "jax_gmg_structured"),
         default=None,
         help="Ohm-law solver backend. Defaults to --field-solver.",
     )
@@ -1680,8 +1695,12 @@ def main() -> int:
     static = build_jax_static_context(context, n_phi=int(context.run.mesh.n_points_phi))
     _override_gmg_sweeps(static, args)
     print(f"[setup] reading initial state from restart: {args.restart}", flush=True)
-    state = to_jax_state(read_restart_h5(args.restart), context)
     ohms_law_backend = args.field_solver if args.ohms_law_backend is None else args.ohms_law_backend
+    state = to_jax_state(
+        read_restart_h5(args.restart),
+        context,
+        field_layout=_jax_mesh_layout(args.field_solver, ohms_law_backend),
+    )
     solver = make_solver_state(
         field_solver=args.field_solver,
         ohms_law_backend=ohms_law_backend,
@@ -1820,7 +1839,7 @@ def main() -> int:
         "step_min_s": float(np.min(step_times)),
         "step_max_s": float(np.max(step_times)),
         "static_subsystem": _profile_static_subsystem(
-            state,
+            _compressed_field_view_for_static_profile(state, static),
             static,
             context,
             sample_planes=args.static_sample_planes,

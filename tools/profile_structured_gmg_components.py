@@ -76,13 +76,13 @@ def main() -> int:
     assembled = _assemble_batched_systems(inputs, static, jnp)
     coeffs, rhs, diag, level_operators = assembled
     _block((state, inputs, assembled))
-    dense_levels = sgmg._dense_level_operators(level_operators, static)
+    dense_levels = sgmg._level_operators_to_dense(level_operators, static)
     rhs_dense = sgmg._compressed_to_dense_batched(rhs, dense_levels[0]["level"]["structured"])
     diag_dense = sgmg._compressed_to_dense_batched(diag, dense_levels[0]["level"]["structured"])
     precond_levels = dense_levels
     precond_diag = diag_dense
     if args.preconditioner_precision == "fp32":
-        precond_levels = sgmg._dense_level_operators(
+        precond_levels = sgmg._level_operators_to_dense(
             sgmg._operator_hierarchy_as_dtype(level_operators, jnp.float32),
             static,
         )
@@ -301,11 +301,14 @@ def _build_kernels(
     kernels["krylov_one_iteration"] = jax.jit(one_bicgstab_iteration)
     kernels["solve_tile"] = jax.jit(
         lambda: sgmg_module.solve_field_operator_gmg_structured_tile_batched(
-            _dense_to_compressed_input(dense_levels[0]["coeffs"], dense_levels[0]["level"]),
-            _dense_to_compressed_input(rhs_dense, dense_levels[0]["level"]),
-            _dense_to_compressed_input(diag_dense, dense_levels[0]["level"]),
+            dense_levels[0]["coeffs"],
+            rhs_dense,
+            diag_dense,
             static,
-            level_operators=_compressed_level_operators(dense_levels, sgmg_module),
+            level_operators=tuple(
+                {"coeffs": level["coeffs"], "diag": level["diag"]}
+                for level in dense_levels
+            ),
             tol=float(args.iterative_tol),
             atol=float(args.iterative_atol),
             maxiter=int(args.iterative_maxiter),
@@ -378,23 +381,6 @@ def _stack_system_axis(first, second):
 
 def _flatten_field_solve_batch(value, batch_shape):
     return value.reshape((int(np.prod(batch_shape)),) + value.shape[len(batch_shape) :])
-
-
-def _dense_to_compressed_input(value, level):
-    if value.ndim == 4:
-        structured = level["structured"]
-        return value[:, structured["inner_i"], structured["inner_j"], :]
-    return sgmg._dense_to_compressed_batched(value, level["structured"])
-
-
-def _compressed_level_operators(dense_levels, sgmg_module):
-    return tuple(
-        {
-            "coeffs": _dense_to_compressed_input(level["coeffs"], level["level"]),
-            "diag": sgmg_module._dense_to_compressed_batched(level["diag"], level["level"]["structured"]),
-        }
-        for level in dense_levels
-    )
 
 
 def _without_last(result: dict[str, Any]) -> dict[str, Any]:

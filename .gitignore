@@ -26,3 +26,4 @@ audit/output/
 CMakeVars.txt
 REAXCMakeVars.txt
 toolchain.sh
+traces

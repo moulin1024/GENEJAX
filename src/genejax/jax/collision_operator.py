@@ -12,6 +12,7 @@ from genejax.numerics.velocity_space import (
     COLLISION_MOMENT_BASIS,
     PLANE_SPECIES_MESH_VP_MU,
     make_velocity_quadrature,
+    velocity_moment_weights,
     velocity_moments,
 )
 
@@ -102,11 +103,18 @@ def _jax_bgk_collision_kernel(f_stack, collog_values, arrays, params):
     mu = arrays["mu"]
     relx_type = params["relx_type"]
     n_sp = f_stack.shape[0]
-    vp_3d = vp[None, :, None]
-    mu_3d = mu[None, None, :]
-    abs_b_3d = abs_b[:, None, None]
-    curl_3d = curl_normb_y[:, None, None]
-    is_compute_3d = is_compute[:, None, None]
+    structured = f_stack.ndim == 5
+    if structured:
+        tile_shape = f_stack.shape[1:3]
+        abs_b = _mesh_array_to_tile(abs_b, arrays, tile_shape=tile_shape)
+        curl_normb_y = _mesh_array_to_tile(curl_normb_y, arrays, tile_shape=tile_shape)
+        is_compute = _mesh_array_to_tile(is_compute, arrays, tile_shape=tile_shape)
+    field_rank = f_stack.ndim - 3
+    vp_grid = vp.reshape((1,) * field_rank + (vp.shape[0], 1))
+    mu_grid = mu.reshape((1,) * field_rank + (1, mu.shape[0]))
+    abs_b_grid = abs_b.reshape(abs_b.shape + (1, 1))
+    curl_grid = curl_normb_y.reshape(curl_normb_y.shape + (1, 1))
+    is_compute_grid = is_compute.reshape(is_compute.shape + (1, 1))
     outputs = []
     for alpha in range(n_sp):
         m_alpha = mass[alpha]
@@ -138,38 +146,38 @@ def _jax_bgk_collision_kernel(f_stack, collog_values, arrays, params):
             nu = (
                 prefac_full_nu
                 * collog
-                * moments[:, 0, beta]
+                * moments[..., 0, beta]
                 * (
-                    m_alpha * moments[:, 2, beta] * temp_beta
-                    + m_beta * moments[:, 2, alpha] * temp_alpha
+                    m_alpha * moments[..., 2, beta] * temp_beta
+                    + m_beta * moments[..., 2, alpha] * temp_alpha
                 )
                 ** (-1.5)
             )
-            u_ab = prefac_relx_u_a * moments[:, 1, alpha] + prefac_relx_u_b * moments[:, 1, beta]
+            u_ab = prefac_relx_u_a * moments[..., 1, alpha] + prefac_relx_u_b * moments[..., 1, beta]
             t_ab = (
-                prefac_relx_t_a * moments[:, 2, alpha]
-                + prefac_relx_t_b * moments[:, 2, beta]
+                prefac_relx_t_a * moments[..., 2, alpha]
+                + prefac_relx_t_b * moments[..., 2, beta]
                 + prefac_velpart_t
                 * (
-                    moments[:, 1, beta] * prefac_vth_beta
-                    - moments[:, 1, alpha] * prefac_vth_alpha
+                    moments[..., 1, beta] * prefac_vth_beta
+                    - moments[..., 1, alpha] * prefac_vth_alpha
                 )
                 ** 2
             )
-            mfac_ab = moments[:, 0, alpha] * (jnp.pi * t_ab) ** (-1.5)
-            bps = abs_b_3d + prefac_bps * vp_3d * curl_3d
+            mfac_ab = moments[..., 0, alpha] * (jnp.pi * t_ab) ** (-1.5)
+            bps = abs_b_grid + prefac_bps * vp_grid * curl_grid
             maxw = (
-                mfac_ab[:, None, None]
-                * (abs_b_3d / bps)
+                mfac_ab[..., None, None]
+                * (abs_b_grid / bps)
                 * jnp.exp(
                     -(
-                        (vp_3d - u_ab[:, None, None]) ** 2
-                        + abs_b_3d * mu_3d
+                        (vp_grid - u_ab[..., None, None]) ** 2
+                        + abs_b_grid * mu_grid
                     )
-                    / t_ab[:, None, None]
+                    / t_ab[..., None, None]
                 )
             )
-            rhs = rhs + nu[:, None, None] * (maxw - f_stack[alpha]) * is_compute_3d
+            rhs = rhs + nu[..., None, None] * (maxw - f_stack[alpha]) * is_compute_grid
         outputs.append(rhs)
     return jnp.stack(outputs, axis=0)
 
@@ -185,20 +193,22 @@ def _jax_collision_moments(f_stack, arrays, params):
     vp = arrays["vp"]
     mu = arrays["mu"]
     quadrature = make_velocity_quadrature(vp, mu, arrays["vp_weights"], arrays["mu_weights"])
-    moments = velocity_moments(
-        f_stack,
-        quadrature,
-        COLLISION_MOMENT_BASIS,
-        layout=PLANE_SPECIES_MESH_VP_MU,
-    )
+    moments = _velocity_moments_layout(f_stack, quadrature, COLLISION_MOMENT_BASIS)
     moment_0 = moments[..., 0]
     moment_vp = moments[..., 1]
     moment_vp2 = moments[..., 2]
     moment_vp3 = moments[..., 3]
     moment_mu = moments[..., 4]
     moment_vp_mu = moments[..., 5]
-    abs_factor = abs_b[None, :]
-    curl_factor = prefac_bps[:, None] * curl_normb_y[None, :]
+    if f_stack.ndim == 5:
+        tile_shape = f_stack.shape[1:3]
+        abs_b = _mesh_array_to_tile(abs_b, arrays, tile_shape=tile_shape)
+        curl_normb_y = _mesh_array_to_tile(curl_normb_y, arrays, tile_shape=tile_shape)
+        abs_factor = abs_b[None, :, :]
+        curl_factor = prefac_bps[:, None, None] * curl_normb_y[None, :, :]
+    else:
+        abs_factor = abs_b[None, :]
+        curl_factor = prefac_bps[:, None] * curl_normb_y[None, :]
     density = abs_factor * moment_0 + curl_factor * moment_vp
     flow = abs_factor * moment_vp + curl_factor * moment_vp2
     energy = (
@@ -212,15 +222,43 @@ def _jax_collision_moments(f_stack, arrays, params):
         (2.0 / 3.0) * (energy / density - flow * flow),
         params["temp_floor"],
     )
-    return jnp.stack([density, flow, temperature], axis=1).transpose(2, 1, 0)
+    return jnp.moveaxis(jnp.stack([density, flow, temperature], axis=-1), 0, -1)
 
 
 def _jax_coulomb_logarithm(moments, params):
 
     electron_index = params["electron_index"]
-    dens = moments[:, 0, electron_index]
-    temp = moments[:, 2, electron_index]
+    dens = moments[..., 0, electron_index]
+    temp = moments[..., 2, electron_index]
     sqlambda_d = params["prefac_sqlambda_d"] * temp / dens
     sqlambda_db = params["prefac_sqlambda_db"] / temp
     sqlambda_l = params["prefac_sqlambda_l"] / (temp * temp)
     return 0.5 * jnp.log(1.0 + sqlambda_d / (sqlambda_db + sqlambda_l))
+
+
+def _mesh_array_to_tile(values, arrays, *, tile_shape=None):
+    structured = arrays.get("structured")
+    if structured is None:
+        return values
+    if tile_shape is None:
+        tile_shape = (int(structured["shape_i"]), int(structured["shape_j"]))
+    if values.ndim >= 2 and values.shape[-2:] == tuple(tile_shape):
+        return values
+    leading = values.shape[:-1]
+    flat = values.reshape((-1, values.shape[-1]))
+    tiled = jnp.zeros(
+        (
+            flat.shape[0],
+            int(tile_shape[0]),
+            int(tile_shape[1]),
+        ),
+        dtype=values.dtype,
+    ).at[:, structured["local_i"], structured["local_j"]].set(flat, unique_indices=True)
+    return tiled.reshape(tuple(leading) + tiled.shape[1:])
+
+
+def _velocity_moments_layout(values, quadrature, basis):
+    if values.ndim == 5:
+        weights = velocity_moment_weights(quadrature, basis)
+        return jnp.einsum("sijvl,kvl->sijk", values, weights, optimize=True)
+    return velocity_moments(values, quadrature, basis, layout=PLANE_SPECIES_MESH_VP_MU)

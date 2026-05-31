@@ -26,6 +26,45 @@ from ._stencils import (
     y_stencils_toroidal,
 )
 
+_PACKED_STATIC_ARRAY_KEYS = (
+    "neighbor",
+    "maps",
+    "y_prefac",
+    "is_compute",
+    "abs_b",
+    "curl_normb_y",
+    "inv_g",
+    "gyx",
+    "gyz",
+    "dabs_bdx",
+    "dabs_bdy",
+    "dabs_bdz",
+    "dgyxdy_over_g",
+    "dgyzdy_over_g",
+    "dgyxdz_over_g",
+    "dgyzdx_over_g",
+    "vp",
+    "mu",
+    "prefac_buffer",
+)
+
+
+def structured_packed_static_arrays(arrays):
+    """Return the active-row packed static-kernel view of structured metadata.
+
+    This is the structured compute layout intended for kinetic hot paths:
+    values remain packed by active mesh row, while ``arrays`` still carries the
+    Cartesian row metadata needed for future RZ block ownership and halo plans.
+    Dense tile sidecars are intentionally omitted from the kernel arguments.
+    """
+
+    if "structured_packed" not in arrays:
+        raise ValueError("structured packed static RHS requires structured_packed metadata")
+    missing = [name for name in _PACKED_STATIC_ARRAY_KEYS if name not in arrays]
+    if missing:
+        raise ValueError(f"structured packed static RHS is missing static arrays: {missing!r}")
+    return {name: arrays[name] for name in _PACKED_STATIC_ARRAY_KEYS}
+
 
 def _neighbor_accessor(context: StaticContext) -> dict[tuple[int, int], np.ndarray]:
     raw = np.asarray(
@@ -681,13 +720,13 @@ def static_species_kernel(
             )
 
         zeta_base = (
-            charge * phi[:, None]
-            - prefac_flutter_xyz * apar[:, None] * vp_row
-            + mass * field_terms["h2"][:, None]
+            charge * phi[..., None]
+            - prefac_flutter_xyz * apar[..., None] * vp_row
+            + mass * field_terms["h2"][..., None]
         )
         if with_bpar:
-            zeta_base = zeta_base + prefac_bpar * mu_value * bpar[:, None]
-        grad_h_y_flutter = grad_h_y[:, None] - prefac_flutter_xyz * field_terms["dady"][:, None] * vp_row
+            zeta_base = zeta_base + prefac_bpar * mu_value * bpar[..., None]
+        grad_h_y_flutter = grad_h_y[..., None] - prefac_flutter_xyz * field_terms["dady"][..., None] * vp_row
         pb = prefactors["prefac_arakawa"] * arakawa(zeta_base, f_mu, arrays["neighbor"])
         pb = pb - dfdz * (
             -mu_value * temp_scaling * arrays["dabs_bdx"][:, None]
@@ -699,9 +738,9 @@ def static_species_kernel(
         )
         pb = pb - dfdy * (
             -arrays["gyx"][:, None]
-            * (grad_h_z[:, None] - prefac_flutter_xyz * field_terms["dadz"][:, None] * vp_row)
+            * (grad_h_z[..., None] - prefac_flutter_xyz * field_terms["dadz"][..., None] * vp_row)
             + arrays["gyz"][:, None]
-            * (grad_h_x[:, None] - prefac_flutter_xyz * field_terms["dadx"][:, None] * vp_row)
+            * (grad_h_x[..., None] - prefac_flutter_xyz * field_terms["dadx"][..., None] * vp_row)
         )
         bx_adv = pb * arrays["inv_g"][:, None] * prefac_orth
 
@@ -723,9 +762,9 @@ def static_species_kernel(
             + grad_h_z * (arrays["gyx"] * field_terms["dady"] - field_terms["dadx"])
             + grad_h_y * (arrays["gyz"] * field_terms["dadx"] - arrays["gyx"] * field_terms["dadz"])
         )
-        vp_adv = prefac_par * arrays["abs_b"][:, None] * grad_h_y[:, None] * dfdvp
-        vp_adv = vp_adv - prefac_orth * curvature_grad[:, None] * vp_row * dfdvp
-        vp_adv = vp_adv - prefac_flutter_vp * arrays["inv_g"][:, None] * flutter_grad[:, None] * dfdvp
+        vp_adv = prefac_par * arrays["abs_b"][:, None] * grad_h_y[..., None] * dfdvp
+        vp_adv = vp_adv - prefac_orth * curvature_grad[..., None] * vp_row * dfdvp
+        vp_adv = vp_adv - prefac_flutter_vp * arrays["inv_g"][:, None] * flutter_grad[..., None] * dfdvp
 
         bps = arrays["abs_b"][:, None] + prefac_bps * arrays["curl_normb_y"][:, None] * vp_row
         return (
@@ -762,7 +801,6 @@ def _static_lax_map_axes() -> frozenset[str]:
             f"{sorted(unknown)!r}; supported axes are phi,species,mu,all,none."
         )
     return frozenset(values)
-
 
 
 def _parallel_prefactors(context: StaticContext) -> dict[str, np.ndarray]:

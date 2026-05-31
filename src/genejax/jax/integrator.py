@@ -18,6 +18,7 @@ from .field_assembly import (
 from genejax.numerics.gmg_linear_solves import (
     compressed_fields_to_structured_tiles,
     is_structured_field_tiles,
+    structured_tiles_to_compressed_fields,
 )
 from .operators import collision_moments, coulomb_logarithm, field_inputs
 from .stage import (
@@ -1049,6 +1050,7 @@ def solve_fields_for_state(
     """Return ``state`` with Maxwell fields solved through JAX sparse solve."""
 
     _require_supported_solver(solver_state.field_solver, name="field_solver")
+    state = _ensure_field_state_layout(state, static, solver_state)
     inputs = field_inputs(state.f, static)
     phi, apar, bpar, info = _solve_fields(
         state,
@@ -1143,6 +1145,8 @@ def _solve_fields(
 ):
 
     n_phi = int(state.f.shape[0])
+    if solver_state.field_solver == "jax_gmg_structured":
+        field_inputs = _field_inputs_to_structured_tiles(field_inputs, static)
     if initial_guess is None:
         phi_x0, apar_x0 = state.phi, state.apar
     else:
@@ -1227,6 +1231,11 @@ def _solve_ohms(
 
     n_phi = int(state.f.shape[0])
     if _uses_matrix_free_solver(solver_state.ohms_law_backend, static):
+        if solver_state.ohms_law_backend == "jax_gmg_structured":
+            lambda_ohm = _field_values_to_structured_tiles(lambda_ohm, static)
+            b_ohm = _field_values_to_structured_tiles(b_ohm, static)
+            if initial_guess is not None and not is_structured_field_tiles(initial_guess, static):
+                initial_guess = compressed_fields_to_structured_tiles(initial_guess, static)
         with jax.named_scope("ohms_assembly"):
             coeffs, rhs, diag, levels = jax.vmap(
                 lambda phi_index: ohm_operator_hierarchy_for_stage(lambda_ohm, b_ohm, static, phi_index)
@@ -1286,10 +1295,12 @@ def _map_matrix_free_solves(
     gmg_coarsest_sweeps: int | None = None,
 ):
     if solver == "bicgstab":
-        batch_shape = rhs.shape[:-1]
         if backend == "jax_gmg_structured":
+            batch_shape = rhs.shape[:-2] if is_structured_field_tiles(rhs, static) else rhs.shape[:-1]
             flat_x0 = None
             if x0 is not None:
+                if not is_structured_field_tiles(x0, static):
+                    x0 = compressed_fields_to_structured_tiles(x0, static)
                 flat_x0 = _flatten_structured_field_guess(x0, batch_shape)
             solution, diagnostics = solve_field_operator_gmg_structured_tile_batched(
                 _flatten_field_solve_batch(coeffs, batch_shape),
@@ -1307,11 +1318,14 @@ def _map_matrix_free_solves(
                 gmg_coarsest_sweeps=gmg_coarsest_sweeps,
             )
             return _unflatten_field_solve_batch(solution, batch_shape), diagnostics
+        batch_shape = rhs.shape[:-1]
         solve_batched = (
             solve_field_operator_gmg_structured_batched
             if backend == "jax_gmg_structured"
             else solve_field_operator_gmg_batched
         )
+        if x0 is not None and backend != "jax_gmg_structured" and is_structured_field_tiles(x0, static):
+            x0 = structured_tiles_to_compressed_fields(x0, static)
         solution, diagnostics = solve_batched(
             _flatten_field_solve_batch(coeffs, batch_shape),
             _flatten_field_solve_batch(rhs, batch_shape),
@@ -1330,6 +1344,8 @@ def _map_matrix_free_solves(
         return _unflatten_field_solve_batch(solution, batch_shape), diagnostics
     if solver == "vcycle":
         batch_shape = rhs.shape[:-1]
+        if x0 is not None and is_structured_field_tiles(x0, static):
+            x0 = structured_tiles_to_compressed_fields(x0, static)
         solution, diagnostics = solve_field_operator_gmg_vcycle_batched(
             _flatten_field_solve_batch(coeffs, batch_shape),
             _flatten_field_solve_batch(rhs, batch_shape),
@@ -1432,15 +1448,31 @@ def _ensure_field_state_layout(
     static: JaxStaticContext,
     solver_state: JaxSolverState,
 ) -> JaxState:
-    if solver_state.field_solver != "jax_gmg_structured":
+    if "jax_gmg_structured" not in {solver_state.field_solver, solver_state.ohms_law_backend}:
         return state
-    if is_structured_field_tiles(state.phi, static):
+    fields_structured = is_structured_field_tiles(state.phi, static)
+    if fields_structured:
         return state
     return state._replace(
-        phi=compressed_fields_to_structured_tiles(state.phi, static),
-        apar=compressed_fields_to_structured_tiles(state.apar, static),
-        bpar=compressed_fields_to_structured_tiles(state.bpar, static),
+        phi=state.phi if fields_structured else compressed_fields_to_structured_tiles(state.phi, static),
+        apar=state.apar if fields_structured else compressed_fields_to_structured_tiles(state.apar, static),
+        bpar=state.bpar if fields_structured else compressed_fields_to_structured_tiles(state.bpar, static),
     )
+
+
+def _field_inputs_to_structured_tiles(inputs: JaxFieldInputs, static: JaxStaticContext) -> JaxFieldInputs:
+    return JaxFieldInputs(
+        co_qn=_field_values_to_structured_tiles(inputs.co_qn, static),
+        b_qn=_field_values_to_structured_tiles(inputs.b_qn, static),
+        b_amps_law=_field_values_to_structured_tiles(inputs.b_amps_law, static),
+        b_bpar=_field_values_to_structured_tiles(inputs.b_bpar, static),
+    )
+
+
+def _field_values_to_structured_tiles(values, static: JaxStaticContext):
+    if is_structured_field_tiles(values, static):
+        return values
+    return compressed_fields_to_structured_tiles(values, static)
 
 
 def _compact_solver_arrays(residual_norms, relative_residuals, iterations) -> JaxSolveDiagnostics:

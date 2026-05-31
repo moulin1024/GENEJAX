@@ -21,6 +21,7 @@ from genejax.workflows.profile_cli import _iteration_report, _override_gmg_sweep
 from genejax.workflows.run_cli import (
     _configure_jax_backend_from_gpu_offload,
     _initial_context_and_state,
+    _jax_mesh_layout,
     _resolve_equilibrium_path,
     _resolve_mesh_path,
     _resolve_params_path,
@@ -220,7 +221,11 @@ def _child_main(args: argparse.Namespace, events_file: Path) -> int:
             equilibrium_path=equilibrium_path,
         )
         static = build_jax_static_context(context, n_phi=int(context.run.mesh.n_points_phi))
-        state = to_jax_state(host_state, context)
+        state = to_jax_state(
+            host_state,
+            context,
+            field_layout=_jax_mesh_layout(str(args.field_solver), ohms_law_backend),
+        )
         solver = make_solver_state(
             field_solver=str(args.field_solver),
             ohms_law_backend=ohms_law_backend,

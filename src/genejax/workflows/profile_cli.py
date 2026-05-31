@@ -16,9 +16,11 @@ from genejax.io.params import read_run_config
 from genejax.workflows.run_cli import (
     _configure_jax_backend_from_gpu_offload,
     _initial_context_and_state,
+    _jax_mesh_layout,
     _resolve_equilibrium_path,
     _resolve_mesh_path,
     _resolve_params_path,
+    _structured_layout_report,
 )
 
 
@@ -64,6 +66,12 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--warmup-steps", type=int, default=1, help="Initial production steps excluded from timing.")
     parser.add_argument("--full-profile-warmup", type=int, default=1)
+    parser.add_argument(
+        "--full-profile-samples",
+        type=int,
+        default=1,
+        help="Number of synchronous full-step profile samples to collect; the lowest profiled-work sample is reported.",
+    )
     parser.add_argument(
         "--gmg-internal-profile",
         action=argparse.BooleanOptionalAction,
@@ -195,7 +203,11 @@ def main() -> int:
         equilibrium_path=equilibrium_path,
     )
     static = build_jax_static_context(context, n_phi=int(context.run.mesh.n_points_phi))
-    state = to_jax_state(host_state, context)
+    state = to_jax_state(
+        host_state,
+        context,
+        field_layout=_jax_mesh_layout(str(args.field_solver), ohms_law_backend),
+    )
     solver = make_solver_state(
         field_solver=str(args.field_solver),
         ohms_law_backend=ohms_law_backend,
@@ -276,6 +288,7 @@ def main() -> int:
             static,
             solver,
             warmup=int(args.full_profile_warmup),
+            samples=int(args.full_profile_samples),
             gmg_internal_profile=bool(args.gmg_internal_profile),
             gmg_profile_repeats=int(args.gmg_profile_repeats),
             gmg_profile_scope=str(args.gmg_profile_scope),
@@ -292,6 +305,8 @@ def main() -> int:
         "device_backend": device_backend,
         "field_solver": str(args.field_solver),
         "ohms_law_backend": ohms_law_backend,
+        "jax_mesh_layout": _jax_mesh_layout(str(args.field_solver), ohms_law_backend),
+        "structured_layout": _structured_layout_report(context),
         "jit_mode": str(args.jit_mode),
         "shape": tuple(int(x) for x in state.f.shape),
         "total_production_steps": total_steps,

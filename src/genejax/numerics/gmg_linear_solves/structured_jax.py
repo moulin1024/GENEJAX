@@ -39,15 +39,30 @@ def solve_field_operator_gmg_structured_batched(
     gmg_postsweeps: int | None = None,
     gmg_coarsest_sweeps: int | None = None,
 ):
-    """Solve batched field systems using structured Cartesian GMG kernels."""
+    """Compatibility wrapper for compressed inputs.
 
+    The performance path is ``solve_field_operator_gmg_structured_tile_batched``,
+    which expects tile-resident systems.  This wrapper exists for legacy callers
+    that still assemble compressed field systems.
+    """
+
+    if level_operators is None:
+        raise ValueError("jax_gmg_structured requires rediscretized level_operators")
+    _require_structured_hierarchy(static)
+    levels = static.field_solver_arrays["gmg_hierarchy"]
+    dense_levels = _level_operators_to_dense(level_operators, static)
+    finest_structured = levels[0]["structured"]
+    rhs_dense = _field_values_to_dense_batched(rhs, finest_structured)
+    diag_dense = _field_values_to_dense_batched(diag, finest_structured)
+    coeffs_dense = _coeffs_to_dense_batched(coeffs, levels[0])
+    x0_dense = None if x0 is None else _field_guess_to_dense_batched(x0, finest_structured)
     solution_dense, diagnostics = solve_field_operator_gmg_structured_tile_batched(
-        coeffs,
-        rhs,
-        diag,
+        coeffs_dense,
+        rhs_dense,
+        diag_dense,
         static,
-        level_operators=level_operators,
-        x0=x0,
+        level_operators=dense_levels,
+        x0=x0_dense,
         tol=tol,
         atol=atol,
         maxiter=maxiter,
@@ -58,7 +73,7 @@ def solve_field_operator_gmg_structured_batched(
     )
     return _dense_to_compressed_batched(
         solution_dense,
-        static.field_solver_arrays["gmg_hierarchy"][0]["structured"],
+        finest_structured,
     ), diagnostics
 
 
@@ -78,7 +93,7 @@ def solve_field_operator_gmg_structured_tile_batched(
     gmg_postsweeps: int | None = None,
     gmg_coarsest_sweeps: int | None = None,
 ):
-    """Solve batched field systems and keep the solution in dense Cartesian tiles."""
+    """Solve tile-resident batched field systems and return tile solutions."""
 
     n_levels = int(static.field_solver_arrays.get("gmg_n_levels", 1))
     if n_levels <= 1:
@@ -91,20 +106,19 @@ def solve_field_operator_gmg_structured_tile_batched(
         raise ValueError("jax_gmg_structured requires rediscretized level_operators")
     _require_structured_hierarchy(static)
 
-    dense_levels = _dense_level_operators(level_operators, static)
-    rhs_dense = _compressed_to_dense_batched(rhs, static.field_solver_arrays["gmg_hierarchy"][0]["structured"])
-    diag_dense = _compressed_to_dense_batched(diag, static.field_solver_arrays["gmg_hierarchy"][0]["structured"])
-    x0_dense = None if x0 is None else _field_guess_to_dense_batched(
-        x0,
-        static.field_solver_arrays["gmg_hierarchy"][0]["structured"],
-    )
+    dense_levels = _require_dense_level_operators(level_operators, static)
+    finest_structured = static.field_solver_arrays["gmg_hierarchy"][0]["structured"]
+    _require_dense_coeff_batch(coeffs, finest_structured, name="coeffs")
+    rhs_dense = _require_dense_field_batch(rhs, finest_structured, name="rhs")
+    diag_dense = _require_dense_field_batch(diag, finest_structured, name="diag")
+    x0_dense = None if x0 is None else _require_dense_field_batch(x0, finest_structured, name="x0")
     rhs_flat = _dense_to_flat(rhs_dense)
     x0_flat = None if x0_dense is None else _dense_to_flat(x0_dense)
     finest_shape = rhs_dense.shape[1:]
     precond_levels = dense_levels
     precond_diag = diag_dense
     if preconditioner_precision == "fp32":
-        precond_levels = _dense_level_operators(_operator_hierarchy_as_dtype(level_operators, jnp.float32), static)
+        precond_levels = _require_dense_level_operators(_operator_hierarchy_as_dtype(level_operators, jnp.float32), static)
         precond_diag = diag_dense.astype(jnp.float32)
 
     def matvec(x):
@@ -238,20 +252,49 @@ def _dense_gmg_vcycle_preconditioner(
     return vcycle(0, rhs, diag)
 
 
-def _dense_level_operators(level_operators, static):
+def _level_operators_to_dense(level_operators, static):
     levels = static.field_solver_arrays["gmg_hierarchy"]
     return tuple(
         {
             "level": level,
             "coeffs": _coeffs_to_dense_batched(operator["coeffs"], level),
-            "diag": _compressed_to_dense_batched(operator["diag"], level["structured"]),
+            "diag": _field_values_to_dense_batched(operator["diag"], level["structured"]),
         }
         for level, operator in zip(levels, level_operators, strict=True)
     )
 
 
+def _require_dense_level_operators(level_operators, static):
+    levels = static.field_solver_arrays["gmg_hierarchy"]
+    out = []
+    for level_index, (level, operator) in enumerate(zip(levels, level_operators, strict=True)):
+        structured = level["structured"]
+        out.append(
+            {
+                "level": level,
+                "coeffs": _require_dense_coeff_batch(
+                    operator["coeffs"],
+                    structured,
+                    name=f"level_operators[{level_index}]['coeffs']",
+                ),
+                "diag": _require_dense_field_batch(
+                    operator["diag"],
+                    structured,
+                    name=f"level_operators[{level_index}]['diag']",
+                ),
+            }
+        )
+    return tuple(out)
+
+
 def _coeffs_to_dense_batched(coeffs, level):
     structured = level["structured"]
+    if coeffs.ndim >= 4 and coeffs.shape[-3:] == (
+        int(structured["shape_i"]),
+        int(structured["shape_j"]),
+        5,
+    ):
+        return coeffs
     return jnp.zeros(
         (
             coeffs.shape[0],
@@ -261,6 +304,42 @@ def _coeffs_to_dense_batched(coeffs, level):
         ),
         dtype=coeffs.dtype,
     ).at[:, structured["inner_i"], structured["inner_j"], :].set(coeffs, unique_indices=True)
+
+
+def _require_dense_coeff_batch(coeffs, structured, *, name: str):
+    expected = (
+        int(structured["shape_i"]),
+        int(structured["shape_j"]),
+        5,
+    )
+    if coeffs.ndim >= 4 and coeffs.shape[-3:] == expected:
+        return coeffs
+    raise ValueError(
+        f"jax_gmg_structured tile solver expects {name} to be tile-resident with "
+        f"trailing shape {expected}; got {tuple(coeffs.shape)}."
+    )
+
+
+def _require_dense_field_batch(values, structured, *, name: str):
+    expected = (
+        int(structured["shape_i"]),
+        int(structured["shape_j"]),
+    )
+    if values.ndim >= 3 and values.shape[-2:] == expected:
+        return values
+    raise ValueError(
+        f"jax_gmg_structured tile solver expects {name} to be tile-resident with "
+        f"trailing shape {expected}; got {tuple(values.shape)}."
+    )
+
+
+def _field_values_to_dense_batched(values, structured):
+    if values.ndim >= 3 and values.shape[-2:] == (
+        int(structured["shape_i"]),
+        int(structured["shape_j"]),
+    ):
+        return values
+    return _compressed_to_dense_batched(values, structured)
 
 
 def _dense_level_matvec(coeffs_dense, x_dense, level):
@@ -382,8 +461,37 @@ def structured_field_matvec_batched(coeffs, x, static, level_index: int, *, leve
     return _structured_level_matvec_batched(coeffs, x, level)
 
 
+def structured_field_operator_residual_batched(coeffs, x, rhs, static, *, level_operators=None):
+    """Return ``A @ x - rhs`` using the structured finest-level matvec."""
+
+    matvec = structured_field_matvec_batched(
+        coeffs,
+        x,
+        static,
+        0,
+        level_operators=level_operators,
+    )
+    structured = static.field_solver_arrays["gmg_hierarchy"][0]["structured"]
+    if rhs.ndim >= 3 and rhs.shape[-2:] == (
+        int(structured["shape_i"]),
+        int(structured["shape_j"]),
+    ):
+        matvec = _compressed_to_dense_batched(matvec, structured)
+    return matvec - rhs
+
+
 def _structured_level_matvec_batched(level_coeffs, x, level):
     structured = level["structured"]
+    if level_coeffs.ndim >= 4 and level_coeffs.shape[-3:] == (
+        int(structured["shape_i"]),
+        int(structured["shape_j"]),
+        5,
+    ):
+        dense = _compressed_to_dense_batched(x, structured)
+        return _dense_to_compressed_batched(
+            _dense_level_matvec(level_coeffs, dense, level),
+            structured,
+        )
     dense = _compressed_to_dense_batched(x, structured)
     inner_i = structured["inner_i"]
     inner_j = structured["inner_j"]
@@ -447,6 +555,54 @@ def structured_tiles_to_compressed_fields(values, static):
     flat = values.reshape((-1,) + values.shape[-2:])
     compressed = _dense_to_compressed_batched(flat, structured)
     return compressed.reshape(tuple(leading) + compressed.shape[1:])
+
+
+def compressed_distribution_to_structured_tiles(values, static):
+    """Convert distribution values ``(..., n_mesh, n_vp, n_mu)`` to structured RZ tiles."""
+
+    structured = static.field_solver_arrays["gmg_hierarchy"][0]["structured"]
+    tile_shape = (
+        int(structured["shape_i"]),
+        int(structured["shape_j"]),
+    )
+    if values.ndim >= 4 and values.shape[-4:-2] == tile_shape:
+        return values
+    leading = values.shape[:-3]
+    n_vp = int(values.shape[-2])
+    n_mu = int(values.shape[-1])
+    flat = values.reshape((-1, values.shape[-3], n_vp, n_mu))
+    tiled = jnp.zeros(
+        (
+            flat.shape[0],
+            tile_shape[0],
+            tile_shape[1],
+            n_vp,
+            n_mu,
+        ),
+        dtype=values.dtype,
+    ).at[:, structured["local_i"], structured["local_j"], :, :].set(flat, unique_indices=True)
+    return tiled.reshape(tuple(leading) + tiled.shape[1:])
+
+
+def structured_distribution_to_compressed(values, static):
+    """Convert distribution values ``(..., n_i, n_j, n_vp, n_mu)`` to compressed mesh layout."""
+
+    structured = static.field_solver_arrays["gmg_hierarchy"][0]["structured"]
+    n_mesh = int(structured["local_i"].shape[0])
+    if values.ndim >= 3 and values.shape[-3] == n_mesh:
+        return values
+    leading = values.shape[:-4]
+    flat = values.reshape((-1,) + values.shape[-4:])
+    compressed = flat[:, structured["local_i"], structured["local_j"], :, :]
+    return compressed.reshape(tuple(leading) + compressed.shape[1:])
+
+
+def is_structured_distribution_tiles(values, static) -> bool:
+    structured = static.field_solver_arrays["gmg_hierarchy"][0]["structured"]
+    return values.ndim >= 4 and values.shape[-4:-2] == (
+        int(structured["shape_i"]),
+        int(structured["shape_j"]),
+    )
 
 
 def is_structured_field_tiles(values, static) -> bool:

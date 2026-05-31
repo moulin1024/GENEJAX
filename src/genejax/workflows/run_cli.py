@@ -265,6 +265,8 @@ def main() -> int:
         "use_gpu_offload": bool(run.gpu_offload.use_gpu_offload),
         "field_solver": str(args.field_solver),
         "ohms_law_backend": ohms_law_backend,
+        "jax_mesh_layout": _jax_mesh_layout(str(args.field_solver), ohms_law_backend),
+        "structured_layout": _structured_layout_report(context),
         "iterative_tol": float(args.iterative_tol),
         "iterative_atol": float(args.iterative_atol),
         "iterative_maxiter": int(args.iterative_maxiter),
@@ -422,7 +424,11 @@ def _solve_initial_fields(
         iterative_maxiter=int(iterative_maxiter),
         gmg_preconditioner_precision=str(gmg_preconditioner_precision),
     )
-    solved, _diagnostics = solve_fields_for_state(to_jax_state(state, context), static, solver_state)
+    solved, _diagnostics = solve_fields_for_state(
+        to_jax_state(state, context, field_layout=_jax_mesh_layout(field_solver, field_solver)),
+        static,
+        solver_state,
+    )
     return from_jax_state(solved, context)
 
 
@@ -470,7 +476,11 @@ def _advance_interval(
         cache["jax_static_context"] = static
     jax_state = cache.get("jax_state")
     if jax_state is None:
-        jax_state = to_jax_state(state, context)
+        jax_state = to_jax_state(
+            state,
+            context,
+            field_layout=_jax_mesh_layout(field_solver, ohms_law_backend),
+        )
         cache["jax_state"] = jax_state
     else:
         try:
@@ -478,7 +488,11 @@ def _advance_interval(
         except Exception:
             cached_step = int(state.step_index)
         if cached_step != int(state.step_index):
-            jax_state = to_jax_state(state, context)
+            jax_state = to_jax_state(
+                state,
+                context,
+                field_layout=_jax_mesh_layout(field_solver, ohms_law_backend),
+            )
             cache["jax_state"] = jax_state
     cached_collog = cache.get("cached_collog")
     if cached_collog is None and int(static.config.coll_type_id) == 1:
@@ -575,9 +589,9 @@ def _fields_only_host_state(jax_state, previous_state: SimulationState, context:
     """Materialize only fields/time for diagnostics while keeping kinetic state on the JAX side."""
 
     expected_n_phi = int(context.run.mesh.n_points_phi)
-    phi = np.asarray(jax_state.phi, dtype=np.float64)
-    apar = np.asarray(jax_state.apar, dtype=np.float64)
-    bpar = np.asarray(jax_state.bpar, dtype=np.float64)
+    phi = _field_from_jax_layout(jax_state.phi, context)
+    apar = _field_from_jax_layout(jax_state.apar, context)
+    bpar = _field_from_jax_layout(jax_state.bpar, context)
     if phi.ndim != 2 or int(phi.shape[0]) != expected_n_phi:
         raise ValueError(
             f"field arrays must be full toroidal with leading n_phi={expected_n_phi}; got phi shape {phi.shape}."
@@ -597,6 +611,22 @@ def _fields_only_host_state(jax_state, previous_state: SimulationState, context:
     )
 
 
+def _field_from_jax_layout(value, context: StaticContext) -> np.ndarray:
+    arr = np.asarray(value, dtype=np.float64)
+    if arr.ndim == 2:
+        return arr
+    if arr.ndim != 3:
+        raise ValueError(f"field arrays must be compressed or structured tiles; got shape {arr.shape}.")
+    field_mesh = context.metadata.get("field_mesh", {})
+    cart_i = np.asarray(field_mesh.get("cart_i"), dtype=np.int32)
+    cart_j = np.asarray(field_mesh.get("cart_j"), dtype=np.int32)
+    if cart_i.size == 0 or cart_j.size == 0:
+        raise ValueError("structured field tile conversion requires field_mesh cart_i/cart_j metadata")
+    local_i = cart_i - int(np.min(cart_i))
+    local_j = cart_j - int(np.min(cart_j))
+    return arr[:, local_i, local_j]
+
+
 def _override_gmg_sweeps(
     static,
     *,
@@ -610,6 +640,24 @@ def _override_gmg_sweeps(
         static.field_solver_arrays["gmg_postsweeps"] = int(gmg_postsweeps)
     if gmg_coarsest_sweeps is not None:
         static.field_solver_arrays["gmg_coarsest_sweeps"] = int(gmg_coarsest_sweeps)
+
+
+def _jax_mesh_layout(field_solver: str, ohms_law_backend: str) -> str:
+    return "structured" if "jax_gmg_structured" in {str(field_solver), str(ohms_law_backend)} else "compressed"
+
+
+def _structured_layout_report(context: StaticContext) -> dict[str, object] | None:
+    field_mesh = context.metadata.get("field_mesh", {})
+    cart_i = np.asarray(field_mesh.get("cart_i"), dtype=np.int32)
+    cart_j = np.asarray(field_mesh.get("cart_j"), dtype=np.int32)
+    if cart_i.size == 0 or cart_j.size == 0:
+        return None
+    shape_i = int(np.max(cart_i) - np.min(cart_i) + 1)
+    shape_j = int(np.max(cart_j) - np.min(cart_j) + 1)
+    return {
+        "field_shape": (int(context.run.mesh.n_points_phi), shape_i, shape_j),
+        "distribution_mesh_shape": (shape_i, shape_j),
+    }
 
 
 def _solver_iteration_summary(diagnostics: dict[str, object]) -> dict[str, int]:

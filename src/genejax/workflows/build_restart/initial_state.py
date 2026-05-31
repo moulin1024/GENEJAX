@@ -282,8 +282,7 @@ def _solve_initial_fields_jax(
 ) -> tuple[SimulationState, dict[str, Any]]:
     import jax
 
-    from genejax.jax.integrator import _solve_fields, make_solver_state, replace_jax_fields
-    from genejax.jax.operators import field_inputs
+    from genejax.jax.integrator import make_solver_state, solve_fields_for_state
     from genejax.jax.runtime_adapter import build_jax_static_context, from_jax_state, to_jax_state
 
     solve_context = _with_n_levels(context, n_levels)
@@ -296,9 +295,7 @@ def _solve_initial_fields_jax(
         iterative_atol=iterative_atol,
         iterative_maxiter=iterative_maxiter,
     )
-    inputs = field_inputs(jax_state.f, static)
-    phi, apar, bpar, diagnostics = _solve_fields(jax_state, static, inputs, solver_state)
-    jax_state = replace_jax_fields(jax_state, phi=phi, apar=apar, bpar=bpar)
+    jax_state, diagnostics = solve_fields_for_state(jax_state, static, solver_state)
     jax.block_until_ready((jax_state.phi, jax_state.apar, jax_state.bpar))
     solved = from_jax_state(jax_state, solve_context)
     field_report = {
