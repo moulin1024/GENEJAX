@@ -69,7 +69,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--initial-field-solver",
         choices=("scipy_direct", "jax_direct", "jax_gmg", "jax_gmg_structured"),
-        default="scipy_direct",
+        default="jax_gmg_structured",
         help="solver used to initialize phi/apar/bpar in full restart files",
     )
     parser.add_argument("--n-levels", type=int, default=None, help="override params_mesh.n_levels for JAX initial field solves")

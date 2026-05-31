@@ -1630,7 +1630,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--field-solver",
         choices=("jax_direct", "jax_gmg", "jax_gmg_structured"),
-        default="jax_direct",
+        default="jax_gmg_structured",
         help="Field solver backend used by the JAX runtime profile.",
     )
     parser.add_argument(

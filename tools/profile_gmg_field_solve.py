@@ -68,7 +68,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--field-solver",
         choices=("jax_direct", "jax_gmg", "jax_gmg_structured"),
-        default="jax_gmg",
+        default="jax_gmg_structured",
     )
     parser.add_argument("--n-levels", type=int, default=None)
     parser.add_argument("--warmup", type=int, default=1)

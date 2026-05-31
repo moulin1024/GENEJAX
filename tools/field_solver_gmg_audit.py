@@ -49,7 +49,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--mesh", type=Path, default=Path("data/audit_ref/generated/mesh_jax.nc"))
     parser.add_argument("--equilibrium", type=Path, default=Path("data/audit_ref/default/TCV-X21.nc"))
     parser.add_argument("--equation", choices=("quasineutrality", "ampere", "ohm"), default="quasineutrality")
-    parser.add_argument("--solver", choices=("jax_gmg", "jax_gmg_structured"), default="jax_gmg")
+    parser.add_argument(
+        "--solver",
+        choices=("jax_gmg", "jax_gmg_structured"),
+        default="jax_gmg_structured",
+    )
     parser.add_argument(
         "--compare-solver",
         choices=("jax_gmg", "jax_gmg_structured"),
