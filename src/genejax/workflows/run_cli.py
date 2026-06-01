@@ -153,11 +153,13 @@ def main() -> int:
     step_reports: list[dict[str, Any]] = []
     timing_intervals: list[dict[str, Any]] = []
     total_advance_wall_time_s = 0.0
+    total_compile_wall_time_s = 0.0
     total_step_io_wall_time_s = 0.0
     time_loop_t0 = perf_counter()
     interval_start_step = int(state.step_index)
     interval_t0 = time_loop_t0
     interval_advance_wall_time_s = 0.0
+    interval_compile_wall_time_s = 0.0
     interval_io_wall_time_s = 0.0
     while int(state.step_index) < n_timesteps:
         start_step = int(state.step_index)
@@ -174,7 +176,7 @@ def main() -> int:
                 f"towards final step {n_timesteps}"
             )
         advance_t0 = perf_counter()
-        state, interval_diagnostics = _advance_interval(
+        state, interval_diagnostics, compile_wall_time_s = _advance_interval(
             state,
             context,
             n_steps=advance_steps,
@@ -192,7 +194,9 @@ def main() -> int:
         )
         advance_wall_time_s = perf_counter() - advance_t0
         total_advance_wall_time_s += advance_wall_time_s
+        total_compile_wall_time_s += compile_wall_time_s
         interval_advance_wall_time_s += advance_wall_time_s
+        interval_compile_wall_time_s += compile_wall_time_s
         step_index = int(state.step_index)
         io_t0 = perf_counter()
         wrote_diagnostics = False
@@ -224,8 +228,11 @@ def main() -> int:
         if _ends_timing_interval(step_index, n_timesteps, steps_diagnostics):
             interval_wall_time_s = perf_counter() - interval_t0
             interval_steps = int(step_index - interval_start_step)
-            advance_mean = interval_advance_wall_time_s / interval_steps if interval_steps > 0 else 0.0
-            wall_mean = interval_wall_time_s / interval_steps if interval_steps > 0 else 0.0
+            net_advance_s = interval_advance_wall_time_s - interval_compile_wall_time_s
+            net_wall_s = interval_wall_time_s - interval_compile_wall_time_s
+            advance_mean = net_advance_s / interval_steps if interval_steps > 0 else 0.0
+            wall_mean = net_wall_s / interval_steps if interval_steps > 0 else 0.0
+            compile_msg = f" compile={interval_compile_wall_time_s:.3f}s" if interval_compile_wall_time_s > 0 else ""
             timing_intervals.append(
                 {
                     "start_step": int(interval_start_step),
@@ -234,6 +241,7 @@ def main() -> int:
                     "end_time": float(state.time),
                     "wall_time_s": float(interval_wall_time_s),
                     "advance_wall_time_s": float(interval_advance_wall_time_s),
+                    "compile_wall_time_s": float(interval_compile_wall_time_s),
                     "io_wall_time_s": float(interval_io_wall_time_s),
                     "advance_wall_time_per_step_s": float(advance_mean),
                     "wall_time_per_step_s": float(wall_mean),
@@ -242,12 +250,13 @@ def main() -> int:
             print(
                 f"[run] completed steps {interval_start_step + 1}-{step_index}/{n_timesteps} "
                 f"t={state.time:.12g} avg_step={wall_mean:.3f}s "
-                f"avg_advance={advance_mean:.3f}s interval={interval_wall_time_s:.3f}s",
+                f"avg_advance={advance_mean:.3f}s{compile_msg} interval={interval_wall_time_s:.3f}s",
                 flush=True,
             )
             interval_start_step = step_index
             interval_t0 = perf_counter()
             interval_advance_wall_time_s = 0.0
+            interval_compile_wall_time_s = 0.0
             interval_io_wall_time_s = 0.0
     time_loop_wall_time_s = perf_counter() - time_loop_t0
 
@@ -282,8 +291,11 @@ def main() -> int:
         "timings_s": {
             "time_loop_wall": float(time_loop_wall_time_s),
             "advance_wall_total": float(total_advance_wall_time_s),
+            "compile_wall_total": float(total_compile_wall_time_s),
             "step_io_wall_total": float(total_step_io_wall_time_s),
-            "advance_wall_per_step_mean": float(total_advance_wall_time_s / n_timesteps)
+            "advance_wall_per_step_mean": float(
+                (total_advance_wall_time_s - total_compile_wall_time_s) / n_timesteps
+            )
             if n_timesteps > 0
             else 0.0,
             "step_io_wall_per_step_mean": float(total_step_io_wall_time_s / n_timesteps)
@@ -296,10 +308,12 @@ def main() -> int:
     summary_path.parent.mkdir(parents=True, exist_ok=True)
     summary_path.write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     print(f"[run] wrote summary {summary_path}", flush=True)
+    net_advance_total_s = total_advance_wall_time_s - total_compile_wall_time_s
+    compile_summary = f" compile_total={total_compile_wall_time_s:.3f}s" if total_compile_wall_time_s > 0 else ""
     print(
         f"[run] done final_step={state.step_index} final_time={state.time:.12g} "
         f"diagnostics={diagnostics_written} checkpoints={checkpoints_written} "
-        f"advance_total={total_advance_wall_time_s:.3f}s io_total={total_step_io_wall_time_s:.3f}s",
+        f"advance_total={net_advance_total_s:.3f}s{compile_summary} io_total={total_step_io_wall_time_s:.3f}s",
         flush=True,
     )
     return 0
@@ -307,7 +321,8 @@ def main() -> int:
 
 def _configure_jax_backend_from_gpu_offload(run) -> str:
     if not bool(run.gpu_offload.use_gpu_offload):
-        return "cpu-or-default"
+        os.environ.setdefault("JAX_PLATFORMS", "cpu")
+        return "cpu"
     os.environ.setdefault("JAX_PLATFORMS", "cuda")
     os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
     os.environ.setdefault("TF_GPU_ALLOCATOR", "cuda_malloc_async")
@@ -448,7 +463,7 @@ def _advance_interval(
     gmg_coarsest_sweeps: int | None,
     jit_mode: str,
     materialize_full_state: bool,
-) -> tuple[SimulationState, list[dict[str, object]]]:
+) -> tuple[SimulationState, list[dict[str, object]], float]:
     from genejax.jax.operators import collision_moments, coulomb_logarithm
     from genejax.jax.integrator import (
         compile_production_runner,
@@ -519,7 +534,7 @@ def _advance_interval(
             host_state = from_jax_state(next_jax_state, context)
         else:
             host_state = _fields_only_host_state(next_jax_state, state, context)
-        return host_state, scan_diagnostics_to_dict_list(diagnostics)
+        return host_state, scan_diagnostics_to_dict_list(diagnostics), 0.0
     if str(jit_mode) in {"stage-fused", "stage-fused-lowmem"}:
         runner_key = (
             str(field_solver),
@@ -535,13 +550,18 @@ def _advance_interval(
         )
         runner_cache = cache.setdefault("stage_fused_runners", {})
         runner = runner_cache.get(runner_key)
+        compile_wall_time_s = 0.0
         if runner is None:
+            print("[run] compiling kernels...", flush=True)
+            compile_t0 = perf_counter()
             runner = make_stage_fused_runner(
                 static,
                 solver_state=solver_state,
                 split_accumulate=str(jit_mode) == "stage-fused-lowmem",
             )
             runner.precompile(jax_state)
+            compile_wall_time_s = perf_counter() - compile_t0
+            print(f"[run] compiled kernels in {compile_wall_time_s:.3f}s", flush=True)
             runner_cache[runner_key] = runner
         next_jax_state, diagnostics = runner(jax_state, n_steps=n_steps)
         cache["jax_state"] = next_jax_state
@@ -549,7 +569,7 @@ def _advance_interval(
             host_state = from_jax_state(next_jax_state, context)
         else:
             host_state = _fields_only_host_state(next_jax_state, state, context)
-        return host_state, scan_diagnostics_to_dict_list(diagnostics)
+        return host_state, scan_diagnostics_to_dict_list(diagnostics), compile_wall_time_s
     if str(jit_mode) != "fused":
         raise ValueError(f"unsupported jit_mode={jit_mode!r}")
     runner_key = (
@@ -567,7 +587,10 @@ def _advance_interval(
     )
     runner_cache = cache.setdefault("compiled_interval_runners", {})
     runner = runner_cache.get(runner_key)
+    compile_wall_time_s = 0.0
     if runner is None:
+        print("[run] compiling kernels...", flush=True)
+        compile_t0 = perf_counter()
         runner = compile_production_runner(
             jax_state,
             static,
@@ -575,6 +598,8 @@ def _advance_interval(
             n_steps=n_steps,
             donate_state=True,
         )
+        compile_wall_time_s = perf_counter() - compile_t0
+        print(f"[run] compiled kernels in {compile_wall_time_s:.3f}s", flush=True)
         runner_cache[runner_key] = runner
     next_jax_state, diagnostics = runner(jax_state)
     cache["jax_state"] = next_jax_state
@@ -582,7 +607,7 @@ def _advance_interval(
         host_state = from_jax_state(next_jax_state, context)
     else:
         host_state = _fields_only_host_state(next_jax_state, state, context)
-    return host_state, scan_diagnostics_to_dict_list(diagnostics)
+    return host_state, scan_diagnostics_to_dict_list(diagnostics), compile_wall_time_s
 
 
 def _fields_only_host_state(jax_state, previous_state: SimulationState, context: StaticContext) -> SimulationState:
