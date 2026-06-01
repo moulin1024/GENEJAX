@@ -5,8 +5,8 @@ from __future__ import annotations
 import jax
 import jax.numpy as jnp
 
-_DEFAULT_GMG_PRESWEEPS = 2
-_DEFAULT_GMG_POSTSWEEPS = 2
+_DEFAULT_GMG_PRESWEEPS = 3
+_DEFAULT_GMG_POSTSWEEPS = 3
 _DEFAULT_GMG_COARSEST_SWEEPS = 10
 
 __all__ = [

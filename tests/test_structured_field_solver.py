@@ -8,19 +8,12 @@ import numpy as np
 
 jax.config.update("jax_enable_x64", True)
 
-from genejax.numerics.gmg_linear_solves import build_operator_hierarchy_from_components
-from genejax.numerics.gmg_linear_solves.jax import (
-    _field_matvec_matrix_free_batched,
-    solve_field_operator_gmg_batched,
-)
-from genejax.numerics.gmg_linear_solves.structured_jax import (
-    compressed_distribution_to_structured_tiles,
-    compressed_fields_to_structured_tiles,
-    solve_field_operator_gmg_structured_batched,
-    structured_distribution_to_compressed,
-    structured_field_operator_residual_batched,
-    structured_field_matvec_batched,
-    structured_tiles_to_compressed_fields,
+from genejax.io.state import FieldState, SimulationState, SpeciesState
+from genejax.jax._stencils import vp_terms_mu
+from genejax.jax.field_assembly import (
+    assemble_field_operator,
+    assemble_field_operator_hierarchy_from_components,
+    restrict_field_co_levels,
 )
 from genejax.jax.operators import (
     collision_moments,
@@ -28,14 +21,28 @@ from genejax.jax.operators import (
     field_inputs_kernel,
     ohms_inputs_kernel,
 )
-from genejax.jax.field_assembly import (
-    assemble_field_operator,
-    assemble_field_operator_hierarchy_from_components,
-    assemble_field_rhs,
-    restrict_field_co_levels,
+from genejax.numerics.gmg_linear_solves import build_operator_hierarchy_from_components
+from genejax.numerics.gmg_linear_solves.jax import (
+    _field_matvec_matrix_free_batched,
+    solve_field_operator_gmg_batched,
 )
-from genejax.jax._stencils import vp_terms_mu
-from genejax.io.state import FieldState, SimulationState, SpeciesState
+from genejax.numerics.gmg_linear_solves.structured_jax import (
+    StructuredFieldJShardingConfig,
+    _coeffs_to_dense_batched,
+    _field_values_to_dense_batched,
+    _jsharded_split_levels,
+    compressed_distribution_to_structured_tiles,
+    compressed_fields_to_structured_tiles,
+    solve_field_operator_gmg_structured_batched,
+    solve_field_operator_gmg_structured_jsharded_batched,
+    solve_field_operator_gmg_structured_tile_batched,
+    structured_distribution_to_compressed,
+    structured_field_jsharded_matvec_batched,
+    structured_field_matvec_batched,
+    structured_field_operator_residual_batched,
+    structured_tiles_to_compressed_fields,
+    validate_structured_j_sharding,
+)
 from genejax.workflows.jax_runtime import from_jax_state, to_jax_state
 from genejax.workflows.jax_runtime.field_cache import (
     _attach_structured_gmg_metadata,
@@ -134,6 +141,104 @@ def test_structured_solver_matches_compressed_gmg_on_small_system() -> None:
     )
     assert int(np.asarray(structured_diag["iterations"])) <= 30
     assert int(np.asarray(compressed_diag["iterations"])) <= 30
+
+
+def test_structured_jsharded_matvec_gathers_to_full_matvec() -> None:
+    static = _structured_static((16, 8, 4))
+    level_operators = _dense_operator_levels(static, batch_size=2)
+    coeffs = level_operators[0]["coeffs"]
+    x = jnp.sin(0.07 * jnp.arange(2 * 16 * 16, dtype=jnp.float64).reshape((2, 16, 16)))
+
+    full = structured_field_matvec_batched(
+        coeffs,
+        structured_tiles_to_compressed_fields(x, static),
+        static,
+        0,
+        level_operators=level_operators,
+    )
+    sharded = structured_field_jsharded_matvec_batched(
+        coeffs,
+        x,
+        static,
+        StructuredFieldJShardingConfig(4, use_shard_map=False),
+    )
+
+    np.testing.assert_allclose(
+        np.asarray(sharded),
+        np.asarray(compressed_fields_to_structured_tiles(full, static)),
+        rtol=0.0,
+        atol=1.0e-12,
+    )
+
+
+def test_structured_jsharded_solver_matches_unsharded_tile_solver() -> None:
+    static = _structured_static((16, 8, 4))
+    level_operators = _dense_operator_levels(static, batch_size=1)
+    coeffs = level_operators[0]["coeffs"]
+    diag = level_operators[0]["diag"]
+    x_exact = jnp.sin(0.1 * jnp.arange(16 * 16, dtype=jnp.float64).reshape((1, 16, 16)))
+    rhs = structured_field_jsharded_matvec_batched(
+        coeffs,
+        x_exact,
+        static,
+        StructuredFieldJShardingConfig(4, use_shard_map=False),
+    )
+    solve_kwargs = dict(
+        level_operators=level_operators,
+        x0=jnp.zeros_like(x_exact),
+        tol=1.0e-10,
+        atol=1.0e-12,
+        maxiter=60,
+        preconditioner_precision="fp32",
+        gmg_presweeps=3,
+        gmg_postsweeps=3,
+        gmg_coarsest_sweeps=8,
+    )
+
+    unsharded_solution, unsharded_diag = solve_field_operator_gmg_structured_tile_batched(
+        coeffs,
+        rhs,
+        diag,
+        static,
+        **solve_kwargs,
+    )
+    for n_shards in (1, 2, 4):
+        sharded_solution, sharded_diag = solve_field_operator_gmg_structured_jsharded_batched(
+            coeffs,
+            rhs,
+            diag,
+            static,
+            StructuredFieldJShardingConfig(n_shards, use_shard_map=False),
+            **solve_kwargs,
+        )
+        np.testing.assert_allclose(
+            np.asarray(sharded_solution),
+            np.asarray(unsharded_solution),
+            rtol=1.0e-6,
+            atol=1.0e-6,
+        )
+        assert float(np.asarray(sharded_diag["max_relative_residual"])) < 1.0e-9
+        assert int(np.asarray(sharded_diag["iterations"])) <= 60
+    assert int(np.asarray(unsharded_diag["iterations"])) <= 60
+
+
+def test_structured_jsharded_validation_and_coverage() -> None:
+    static = _structured_static((16, 8, 4))
+    config = StructuredFieldJShardingConfig(4, use_shard_map=False)
+    validate_structured_j_sharding(static, config)
+
+    levels = _dense_operator_levels(static, batch_size=1)
+    split_levels = _jsharded_split_levels(levels, static, config)
+    for level, split in zip(static.field_solver_arrays["gmg_hierarchy"], split_levels, strict=True):
+        active = np.asarray(level["structured"]["point_index0"] >= 0)
+        split_active = np.asarray(split["active_mask"])
+        assert int(split_active.sum()) == int(active.sum())
+        assert split_active.shape[0] == 4
+
+    with np.testing.assert_raises_regex(ValueError, "divisible"):
+        validate_structured_j_sharding(_structured_static((9, 5, 3)), StructuredFieldJShardingConfig(2))
+    with np.testing.assert_raises_regex(ValueError, "2x coarsening"):
+        validate_structured_j_sharding(_structured_static((12, 6, 4)), StructuredFieldJShardingConfig(2))
 
 
 def test_structured_distribution_roundtrip_exact() -> None:
@@ -461,6 +566,20 @@ def _operator_levels(static, *, batch_size: int):
             "diag": jnp.broadcast_to(level["diag"], (batch_size,) + level["diag"].shape),
         }
         for level in levels_one
+    )
+
+
+def _dense_operator_levels(static, *, batch_size: int):
+    levels = _operator_levels(static, batch_size=batch_size)
+    return tuple(
+        {
+            "coeffs": _coeffs_to_dense_batched(level["coeffs"], static.field_solver_arrays["gmg_hierarchy"][index]),
+            "diag": _field_values_to_dense_batched(
+                level["diag"],
+                static.field_solver_arrays["gmg_hierarchy"][index]["structured"],
+            ),
+        }
+        for index, level in enumerate(levels)
     )
 
 

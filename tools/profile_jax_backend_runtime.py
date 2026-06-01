@@ -1000,8 +1000,8 @@ def _profile_gmg_vcycle_breakdown_batched(
             )
             continue
 
-        presweeps = int(static.field_solver_arrays.get("gmg_presweeps", 2))
-        postsweeps = int(static.field_solver_arrays.get("gmg_postsweeps", 2))
+        presweeps = int(static.field_solver_arrays.get("gmg_presweeps", 3))
+        postsweeps = int(static.field_solver_arrays.get("gmg_postsweeps", 3))
         presmooth_kernel = jax.jit(
             lambda level_index=level_index: gmg._level_weighted_jacobi_smoother_batched(
                 coeffs,

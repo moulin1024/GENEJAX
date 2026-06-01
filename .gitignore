@@ -27,3 +27,4 @@ CMakeVars.txt
 REAXCMakeVars.txt
 toolchain.sh
 traces
+output
