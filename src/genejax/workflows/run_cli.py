@@ -60,12 +60,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--rk4-substeps", type=int, default=1)
     parser.add_argument(
         "--field-solver",
-        choices=("jax_direct", "jax_gmg", "jax_gmg_structured"),
-        default="jax_gmg_structured",
+        choices=("jax_direct", "jax_gmg"),
+        default="jax_gmg",
     )
     parser.add_argument(
         "--ohms-law-backend",
-        choices=("jax_direct", "jax_gmg", "jax_gmg_structured"),
+        choices=("jax_direct", "jax_gmg"),
         default=None,
     )
     parser.add_argument(
@@ -668,7 +668,7 @@ def _override_gmg_sweeps(
 
 
 def _jax_mesh_layout(field_solver: str, ohms_law_backend: str) -> str:
-    return "structured" if "jax_gmg_structured" in {str(field_solver), str(ohms_law_backend)} else "compressed"
+    return "compressed"
 
 
 def _structured_layout_report(context: StaticContext) -> dict[str, object] | None:

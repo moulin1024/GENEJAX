@@ -27,3 +27,6 @@ CMakeVars.txt
 REAXCMakeVars.txt
 toolchain.sh
 traces
+.conda-envs
+.conda-pkgs
+cache

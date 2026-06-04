@@ -1629,13 +1629,13 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--field-solver",
-        choices=("jax_direct", "jax_gmg", "jax_gmg_structured"),
-        default="jax_gmg_structured",
+        choices=("jax_direct", "jax_gmg"),
+        default="jax_gmg",
         help="Field solver backend used by the JAX runtime profile.",
     )
     parser.add_argument(
         "--ohms-law-backend",
-        choices=("jax_direct", "jax_gmg", "jax_gmg_structured"),
+        choices=("jax_direct", "jax_gmg"),
         default=None,
         help="Ohm-law solver backend. Defaults to --field-solver.",
     )

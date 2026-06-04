@@ -7,6 +7,7 @@ repo_root="$(cd "${audit_dir}/.." && pwd)"
 
 toolchain="${GENEJAX_CI_TOOLCHAIN:-mpcdf_image-cpu-intel}"
 audit_output_dir="${GENEJAX_CI_AUDIT_OUTPUT_DIR:-audit/output/genex-public-audit-config}"
+workflow_report_dir="${GENEJAX_CI_WORKFLOW_REPORT_DIR:-audit/output/genejax-workflows-audit}"
 venv_dir="${GENEJAX_CI_PYTHON_VENV:-audit/build/audit-python-venv}"
 pip_packages="${GENEJAX_CI_PIP_PACKAGES:-jax}"
 genejax_use_gpu_offload="${GENEJAX_CI_USE_GPU_OFFLOAD:-0}"
@@ -14,6 +15,9 @@ jax_enable_x64="${GENEJAX_CI_JAX_ENABLE_X64:-1}"
 
 if [[ "${venv_dir}" != /* ]]; then
   venv_dir="${repo_root}/${venv_dir}"
+fi
+if [[ "${workflow_report_dir}" != /* ]]; then
+  workflow_report_dir="${repo_root}/${workflow_report_dir}"
 fi
 
 ensure_module_command() {
@@ -126,7 +130,6 @@ fi
 if [[ "${GENEJAX_CI_SKIP_GENEX_AUDIT:-0}" == "1" ]]; then
   echo "Skipping GENEX correctness audit because GENEJAX_CI_SKIP_GENEX_AUDIT=1"
 else
-  workflow_report_dir="${repo_root}/audit/output/genejax-workflows-audit"
   mkdir -p "${workflow_report_dir}"
   workflow_ref_dir="${audit_output_dir}"
   if [[ "${workflow_ref_dir}" != /* ]]; then

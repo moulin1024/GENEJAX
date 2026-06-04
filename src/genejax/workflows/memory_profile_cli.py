@@ -40,12 +40,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--rk4-substeps", type=int, default=1)
     parser.add_argument(
         "--field-solver",
-        choices=("jax_direct", "jax_gmg", "jax_gmg_structured"),
-        default="jax_gmg_structured",
+        choices=("jax_direct", "jax_gmg"),
+        default="jax_gmg",
     )
     parser.add_argument(
         "--ohms-law-backend",
-        choices=("jax_direct", "jax_gmg", "jax_gmg_structured"),
+        choices=("jax_direct", "jax_gmg"),
         default=None,
     )
     parser.add_argument(

@@ -357,7 +357,6 @@ def _build_gmg_hierarchy_host(
         pinfo = transfer["coarse_pinfo"]
         boundary_types_by_point = transfer["coarse_boundary_types_by_point"]
         spacing *= 2.0
-    _attach_structured_gmg_metadata(levels)
     return tuple(levels)
 
 
@@ -440,7 +439,6 @@ def _read_parallax_gmg_hierarchy_host(
                 level["prolongation"] = prolongation
                 level["coarse_n_points"] = int(restriction["n_rows"])
             levels.append(level)
-        _attach_structured_gmg_metadata(levels)
         return tuple(levels)
 
 
