@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import subprocess
 import sys
 import textwrap
@@ -29,10 +28,10 @@ def test_jax_gmg_field_solver_mms(
     if os.environ.get("GENEJAX_RUN_FIELD_SOLVER_MMS_AUDIT") != "1":
         pytest.skip("set GENEJAX_RUN_FIELD_SOLVER_MMS_AUDIT=1 to run the iterative field solver MMS audit")
 
-    case_name = "synthetic-periodic-field-operator"
+    case_name = "annulus-weighted-poisson"
     platform = os.environ.get("GENEJAX_FIELD_SOLVER_MMS_PLATFORM", "cuda")
     mesh_levels = int(os.environ.get("GENEJAX_FIELD_SOLVER_MMS_MESH_LEVELS", "3"))
-    grid_points = int(os.environ.get("GENEJAX_FIELD_SOLVER_MMS_GRID_POINTS", "32"))
+    grid_points = int(os.environ.get("GENEJAX_FIELD_SOLVER_MMS_GRID_POINTS", "64"))
     batch_size = int(os.environ.get("GENEJAX_FIELD_SOLVER_MMS_BATCH_SIZE", "2"))
     if mesh_levels <= 1:
         raise ValueError("GENEJAX_FIELD_SOLVER_MMS_MESH_LEVELS must be greater than 1")
@@ -105,6 +104,8 @@ def _mms_summary(case_name: str, report: dict[str, Any]) -> list[str]:
         f"case={case_name}",
         f"backend={report['jax_backend']} device={report['device']}",
         f"mesh_levels={report['mesh_levels']} grid_points={report['grid_points']} batch_size={report['batch_size']}",
+        f"level_active_points={report['level_active_points']}",
+        f"level_inner_points={report['level_inner_points']}",
         f"iterations={report['iterations']} maxiter={report['maxiter']}",
         f"solution_relative_error={report['solution_relative_error']:.3e} "
         f"tol={report['solution_relative_error_tol']:.3e}",
@@ -118,6 +119,7 @@ _MMS_RUNNER = textwrap.dedent(
     from __future__ import annotations
 
     import json
+    import os
     import sys
     from types import SimpleNamespace
 
@@ -128,17 +130,16 @@ _MMS_RUNNER = textwrap.dedent(
     batch_size = int(sys.argv[5])
     platform = sys.argv[6]
 
+    sys.path.insert(0, repo_root)
     sys.path.insert(0, repo_root + "/src")
 
     import jax
     import jax.numpy as jnp
     import numpy as np
 
-    from genejax.numerics.gmg_linear_solves.jax import (
-        _field_matvec_matrix_free_batched,
-        build_operator_hierarchy_from_components,
-        solve_field_operator_gmg_batched,
-    )
+    from genejax.numerics.gmg_linear_solves.jax import _field_matvec_matrix_free_batched, solve_field_operator_gmg_batched
+    from genejax.workflows.jax_runtime.field_cache import _attach_structured_gmg_metadata, _jaxify_gmg_hierarchy
+    from tools import annulus_weighted_poisson_compare as annulus
 
     jax.config.update("jax_enable_x64", True)
     actual_backend = jax.default_backend()
@@ -150,104 +151,54 @@ _MMS_RUNNER = textwrap.dedent(
     if accepted.isdisjoint(observed):
         raise SystemExit(f"expected one of {sorted(accepted)!r}, got {sorted(observed)!r}")
 
-    def make_periodic_level(n):
-        point_ids = np.arange(n * n, dtype=np.int32).reshape(n, n)
-        west = np.roll(point_ids, shift=1, axis=1).ravel() + 1
-        east = np.roll(point_ids, shift=-1, axis=1).ravel() + 1
-        south = np.roll(point_ids, shift=1, axis=0).ravel() + 1
-        north = np.roll(point_ids, shift=-1, axis=0).ravel() + 1
-        center = point_ids.ravel() + 1
-        level = {
-            "n_points": int(n * n),
-            "fes": jnp.asarray(np.stack([west, east, south, north, center], axis=1), dtype=jnp.int32),
-            "inner0": jnp.arange(n * n, dtype=jnp.int32),
-            "boundary0": jnp.asarray([], dtype=jnp.int32),
-            "ghost0": jnp.asarray([], dtype=jnp.int32),
-            "indices": jnp.asarray([], dtype=jnp.int32),
-            "ghost_positions": jnp.asarray([], dtype=jnp.int32),
-            "n_boundary": 0,
-            "boundary_types": jnp.asarray([], dtype=jnp.int32),
-            "spacing": float(1.0 / n),
-        }
-        if n > 1:
-            ii, jj = np.indices((n, n))
-            fine_to_coarse = ((ii // 2) * (n // 2) + (jj // 2)).astype(np.int32).ravel()
-            level.update(
-                {
-                    "coarse_n_points": int((n // 2) * (n // 2)),
-                    "fine_to_coarse": jnp.asarray(fine_to_coarse, dtype=jnp.int32),
-                    "restriction_weights": jnp.full((n * n,), 0.25, dtype=jnp.float64),
-                }
-            )
-        return level
+    args = SimpleNamespace(
+        n=grid_points,
+        levels=mesh_levels,
+        inner_radius=float(os.environ.get("GENEJAX_FIELD_SOLVER_MMS_INNER_RADIUS", "0.22")),
+        outer_radius=float(os.environ.get("GENEJAX_FIELD_SOLVER_MMS_OUTER_RADIUS", "0.45")),
+        alpha=float(os.environ.get("GENEJAX_FIELD_SOLVER_MMS_ALPHA", "0.0")),
+        weight_amplitude=float(os.environ.get("GENEJAX_FIELD_SOLVER_MMS_WEIGHT_AMPLITUDE", "0.5")),
+        rtol=float(os.environ.get("GENEJAX_FIELD_SOLVER_MMS_RTOL", "1.0e-8")),
+        atol=float(os.environ.get("GENEJAX_FIELD_SOLVER_MMS_ATOL", "1.0e-12")),
+        maxiter=int(os.environ.get("GENEJAX_FIELD_SOLVER_MMS_MAXITER", "80")),
+        presweeps=int(os.environ.get("GENEJAX_FIELD_SOLVER_MMS_PRESWEEPS", "4")),
+        postsweeps=int(os.environ.get("GENEJAX_FIELD_SOLVER_MMS_POSTSWEEPS", "4")),
+        coarse_sweeps=int(os.environ.get("GENEJAX_FIELD_SOLVER_MMS_COARSE_SWEEPS", "20")),
+        warmup=0,
+        repeats=1,
+    )
 
-    level_sizes = [grid_points // (2 ** level_index) for level_index in range(mesh_levels)]
-    if any(size < 2 for size in level_sizes):
-        raise SystemExit(f"grid_points={grid_points} is too small for mesh_levels={mesh_levels}")
-    levels = tuple(make_periodic_level(size) for size in level_sizes)
-    field_solver_arrays = {
-        "gmg_hierarchy": levels,
-        "gmg_n_levels": int(mesh_levels),
-        "gmg_presweeps": 4,
-        "gmg_postsweeps": 4,
-        "gmg_coarsest_sweeps": 8,
-        "n_points": int(levels[0]["n_points"]),
-        "fes": levels[0]["fes"],
-        "inner0": levels[0]["inner0"],
-        "boundary0": levels[0]["boundary0"],
-        "ghost0": levels[0]["ghost0"],
-        "indices": levels[0]["indices"],
-        "ghost_positions": levels[0]["ghost_positions"],
-    }
-    static = SimpleNamespace(field_solver_arrays=field_solver_arrays)
+    host_levels = annulus.build_annulus_hierarchy(args)
+    _attach_structured_gmg_metadata(host_levels)
+    levels = _jaxify_gmg_hierarchy(tuple(host_levels), jnp)
+    static = annulus.make_static(levels, args, jnp)
     gmg_levels = int(static.field_solver_arrays.get("gmg_n_levels", 1))
     if gmg_levels != mesh_levels:
         raise SystemExit(f"expected gmg_n_levels={mesh_levels}, got {gmg_levels}")
 
-    levels = static.field_solver_arrays["gmg_hierarchy"]
-    n_levels = int(static.field_solver_arrays["gmg_n_levels"])
-    co_levels = tuple(
-        jnp.ones((int(levels[level_index]["n_points"]),), dtype=jnp.float64)
-        for level_index in range(n_levels)
-    )
-    xi_levels = tuple(
-        jnp.full((int(levels[level_index]["inner0"].shape[0]),), 0.85, dtype=jnp.float64)
-        for level_index in range(n_levels)
-    )
-    lambda_levels = tuple(
-        jnp.full((int(levels[level_index]["inner0"].shape[0]),), 0.35, dtype=jnp.float64)
-        for level_index in range(n_levels)
-    )
-    level_operators = build_operator_hierarchy_from_components(co_levels, xi_levels, lambda_levels, static)
-    coeffs_one = level_operators[0]["coeffs"]
-    diag_one = level_operators[0]["diag"]
+    operators = annulus.build_jax_operators(host_levels, levels, static, args, jnp)
     batched_level_operators = tuple(
         {
             "coeffs": jnp.broadcast_to(level["coeffs"], (batch_size,) + level["coeffs"].shape),
             "diag": jnp.broadcast_to(level["diag"], (batch_size,) + level["diag"].shape),
         }
-        for level in level_operators
+        for level in operators
     )
 
     arrays = static.field_solver_arrays
-    n_points = int(arrays["n_points"])
-    indices = jnp.arange(n_points, dtype=jnp.float64)
+    base_exact = jnp.asarray(annulus.manufactured_exact(host_levels[0], args), dtype=jnp.float64)
     exact_rows = []
     for batch_index in range(batch_size):
-        scale = jnp.asarray(batch_index + 1, dtype=jnp.float64)
-        values = (
-            jnp.sin((0.011 + 0.001 * scale) * (indices + 1.0))
-            + 0.25 * jnp.cos((0.037 + 0.002 * scale) * (indices + 1.0))
-            + 0.03 * scale
-        )
-        if "ghost0" in arrays:
-            ghost_targets = arrays["indices"][arrays["ghost_positions"]]
-            values = values.at[arrays["ghost0"]].set(values[ghost_targets])
-        exact_rows.append(values)
+        scale = jnp.asarray(1.0 + 0.125 * batch_index, dtype=jnp.float64)
+        exact_rows.append(scale * base_exact)
     x_exact = jnp.stack(exact_rows, axis=0)
-    coeffs = jnp.broadcast_to(coeffs_one, (batch_size,) + coeffs_one.shape)
-    diag = jnp.broadcast_to(diag_one, (batch_size,) + diag_one.shape)
+    coeffs = batched_level_operators[0]["coeffs"]
+    diag = batched_level_operators[0]["diag"]
     rhs = _field_matvec_matrix_free_batched(coeffs, x_exact, static)
+    x0 = jnp.zeros_like(x_exact).at[:, levels[0]["boundary0"]].set(
+        x_exact[:, levels[0]["boundary0"]],
+        unique_indices=True,
+    )
 
     @jax.jit
     def solve():
@@ -257,11 +208,14 @@ _MMS_RUNNER = textwrap.dedent(
             diag,
             static,
             level_operators=batched_level_operators,
-            x0=jnp.zeros_like(x_exact),
-            tol=1.0e-10,
-            atol=1.0e-12,
-            maxiter=30,
+            x0=x0,
+            tol=float(args.rtol),
+            atol=float(args.atol),
+            maxiter=int(args.maxiter),
             preconditioner_precision="fp32",
+            gmg_presweeps=int(args.presweeps),
+            gmg_postsweeps=int(args.postsweeps),
+            gmg_coarsest_sweeps=int(args.coarse_sweeps),
         )
 
     solution, info = solve()
@@ -278,12 +232,17 @@ _MMS_RUNNER = textwrap.dedent(
         "mesh_levels": gmg_levels,
         "grid_points": grid_points,
         "batch_size": batch_size,
+        "inner_radius": float(args.inner_radius),
+        "outer_radius": float(args.outer_radius),
+        "weight_amplitude": float(args.weight_amplitude),
+        "level_active_points": [int(level["n_points"]) for level in host_levels],
+        "level_inner_points": [int(level["inner0"].shape[0]) for level in host_levels],
         "iterations": int(np.asarray(info["iterations"])),
-        "maxiter": 30,
+        "maxiter": int(args.maxiter),
         "solution_relative_error": float(np.asarray(solution_relative_error)),
         "solution_relative_error_tol": 1.0e-6,
         "residual_relative_norm": float(np.asarray(residual_relative_norm)),
-        "residual_relative_norm_tol": 1.0e-10,
+        "residual_relative_norm_tol": 5.0 * float(args.rtol),
     }
     print(json.dumps(summary, sort_keys=True))
     """

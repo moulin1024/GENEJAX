@@ -660,6 +660,37 @@ def _restrict_inner_to_coarse(fine_values, level: dict[str, object], next_level:
     return jnp.zeros((coarse_n_inner,), dtype=fine_values.dtype).at[coarse0].add(fine_values[fine0] * weights)
 
 
+def _restrict_residual_to_coarse(fine_values, level: dict[str, object], next_level: dict[str, object]):
+    """Restrict full residuals while keeping coarse boundary rows pinned."""
+
+    fine_inner = fine_values[level["inner0"]]
+    coarse_inner = _restrict_inner_to_coarse(fine_inner, level, next_level)
+    return jnp.zeros((int(next_level["n_points"]),), dtype=fine_values.dtype).at[next_level["inner0"]].set(
+        coarse_inner,
+        unique_indices=True,
+    )
+
+
+def _restrict_residual_to_coarse_batched(fine_values, level: dict[str, object], next_level: dict[str, object]):
+    """Batched full-residual restriction with zero coarse boundary rows."""
+
+    fine_inner = fine_values[:, level["inner0"]]
+    if "restriction_inner" in level:
+        coarse_inner = _csr_matvec_batched(level["restriction_inner"], fine_inner)
+    else:
+        coarse_n_inner = int(next_level["inner0"].shape[0])
+        fine0 = level["inner_restriction_fine0"]
+        coarse0 = level["inner_restriction_coarse0"]
+        weights = level["inner_restriction_weights"].astype(fine_values.dtype)
+        coarse_inner = jnp.zeros((fine_values.shape[0], coarse_n_inner), dtype=fine_values.dtype).at[:, coarse0].add(
+            fine_inner[:, fine0] * weights[None, :]
+        )
+    return jnp.zeros((fine_values.shape[0], int(next_level["n_points"])), dtype=fine_values.dtype).at[
+        :,
+        next_level["inner0"],
+    ].set(coarse_inner, unique_indices=True)
+
+
 def _prolongate_to_fine(coarse_values, level: dict[str, object]):
     """Piecewise-constant prolongation from coarse cells to fine points."""
 
@@ -802,7 +833,7 @@ def _gmg_vcycle_preconditioner(
             x,
             level_operators=level_operators,
         )
-        coarse_rhs = _restrict_to_coarse(residual, levels[int(level_index)])
+        coarse_rhs = _restrict_residual_to_coarse(residual, levels[int(level_index)], levels[int(level_index) + 1])
         coarse_diag = level_diag(diag_values, int(level_index) + 1)
         coarse_correction = vcycle(int(level_index) + 1, coarse_rhs, coarse_diag)
         fine_correction = _project_boundary_correction(
@@ -899,7 +930,11 @@ def _gmg_vcycle_preconditioner_batched(
             x,
             level_operators=level_operators,
         )
-        coarse_rhs = _restrict_to_coarse_batched(residual, levels[int(level_index)])
+        coarse_rhs = _restrict_residual_to_coarse_batched(
+            residual,
+            levels[int(level_index)],
+            levels[int(level_index) + 1],
+        )
         coarse_diag = level_diag(diag_values, int(level_index) + 1)
         coarse_correction = vcycle(int(level_index) + 1, coarse_rhs, coarse_diag)
         fine_correction = _project_boundary_correction_batched(
