@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import jax
 import jax.numpy as jnp
+
 from genejax.numerics.gmg_linear_solves import (
     compressed_fields_to_structured_tiles,
     structured_tiles_to_compressed_fields,
@@ -21,10 +22,12 @@ from .field_assembly import (
 )
 from .operators import (
     collision_rhs,
+    collision_rhs_sharded_spmd,
     dynamic_rhs,
     ohms_inputs,
+    ohms_inputs_sharded_spmd,
     static_rhs,
-    static_rhs_phi_sharded_spmd,
+    static_rhs_sharded_spmd,
 )
 from .types import JaxState, JaxStaticContext
 
@@ -63,6 +66,53 @@ def compute_pre_dynamic_rhs(
     return pre_dynamic_df, metrics
 
 
+def compute_pre_dynamic_rhs_sharded_spmd(
+    stage_state: JaxState,
+    static: JaxStaticContext,
+    collog,
+    layout,
+    *,
+    dfdvp=None,
+    hyp_vp=None,
+    collision_moments=None,
+    collect_metrics: bool = False,
+):
+    """Return static+collision RHS for sharded global arrays.
+
+    The static Vlasov term is the only current stage term that needs phi
+    neighbors, so it runs through the SPMD halo-exchange implementation.
+    """
+
+    with jax.named_scope("static_vlasov_rhs_sharded"):
+        static_df = static_rhs_sharded_spmd(
+            stage_state.f,
+            stage_state.phi,
+            stage_state.apar,
+            stage_state.bpar,
+            static,
+            layout,
+            dfdvp=dfdvp,
+            hyp_vp=hyp_vp,
+        )
+    with jax.named_scope("collision_rhs"):
+        collision_df = collision_rhs_sharded_spmd(
+            stage_state.f,
+            collog,
+            static,
+            layout,
+            moments=collision_moments,
+        )
+    metrics = {}
+    if collect_metrics:
+        metrics = {
+            "static_max_abs": _max_abs(static_df),
+            "collision_max_abs": _max_abs(collision_df),
+        }
+    with jax.named_scope("pre_dynamic_rhs_add"):
+        pre_dynamic_df = static_df + collision_df
+    return pre_dynamic_df, metrics
+
+
 def compute_pre_dynamic_rhs_phi_sharded_spmd(
     stage_state: JaxState,
     static: JaxStaticContext,
@@ -73,34 +123,17 @@ def compute_pre_dynamic_rhs_phi_sharded_spmd(
     hyp_vp=None,
     collect_metrics: bool = False,
 ):
-    """Return static+collision RHS for phi-sharded global arrays.
+    """Return static+collision RHS for legacy phi-sharded global arrays."""
 
-    The static Vlasov term is the only current stage term that needs phi
-    neighbors, so it runs through the SPMD halo-exchange implementation.
-    """
-
-    with jax.named_scope("static_vlasov_rhs_phi_sharded"):
-        static_df = static_rhs_phi_sharded_spmd(
-            stage_state.f,
-            stage_state.phi,
-            stage_state.apar,
-            stage_state.bpar,
-            static,
-            mesh,
-            dfdvp=dfdvp,
-            hyp_vp=hyp_vp,
-        )
-    with jax.named_scope("collision_rhs"):
-        collision_df = collision_rhs(stage_state.f, collog, static)
-    metrics = {}
-    if collect_metrics:
-        metrics = {
-            "static_max_abs": _max_abs(static_df),
-            "collision_max_abs": _max_abs(collision_df),
-        }
-    with jax.named_scope("pre_dynamic_rhs_add"):
-        pre_dynamic_df = static_df + collision_df
-    return pre_dynamic_df, metrics
+    return compute_pre_dynamic_rhs_sharded_spmd(
+        stage_state,
+        static,
+        collog,
+        mesh,
+        dfdvp=dfdvp,
+        hyp_vp=hyp_vp,
+        collect_metrics=collect_metrics,
+    )
 
 
 def compute_ohm_buffers(
@@ -114,6 +147,27 @@ def compute_ohm_buffers(
 
     with jax.named_scope("ohms_inputs"):
         lambda_ohm, b_ohm = ohms_inputs(stage_state.f, pre_dynamic_df, static, dfdvp=dfdvp)
+    return lambda_ohm, b_ohm, dfdvp
+
+
+def compute_ohm_buffers_sharded_spmd(
+    stage_state: JaxState,
+    pre_dynamic_df,
+    static: JaxStaticContext,
+    layout,
+    *,
+    dfdvp=None,
+):
+    """Return Ohm-law buffers for sharded global arrays."""
+
+    with jax.named_scope("ohms_inputs_sharded"):
+        lambda_ohm, b_ohm = ohms_inputs_sharded_spmd(
+            stage_state.f,
+            pre_dynamic_df,
+            static,
+            layout,
+            dfdvp=dfdvp,
+        )
     return lambda_ohm, b_ohm, dfdvp
 
 

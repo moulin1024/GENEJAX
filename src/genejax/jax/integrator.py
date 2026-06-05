@@ -13,11 +13,18 @@ from .field_assembly import (
     solve_field_operator_gmg_batched,
     solve_field_operator_gmg_vcycle_batched,
 )
-from .operators import collision_moments, coulomb_logarithm, field_inputs
+from .operators import (
+    collision_moments,
+    collision_moments_sharded_spmd,
+    coulomb_logarithm,
+    field_inputs,
+    field_inputs_sharded_spmd,
+)
 from .stage import (
     compute_ohm_buffers,
+    compute_ohm_buffers_sharded_spmd,
     compute_pre_dynamic_rhs,
-    compute_pre_dynamic_rhs_phi_sharded_spmd,
+    compute_pre_dynamic_rhs_sharded_spmd,
     field_operator_hierarchies_for_stage,
     field_systems_for_stage,
     finish_rhs_with_epar,
@@ -156,37 +163,40 @@ def rk4_step(
     return finished, diagnostics
 
 
-def rk4_step_phi_sharded_spmd(
+def rk4_step_sharded_spmd(
     state: JaxState,
     static: JaxStaticContext,
-    mesh,
+    layout,
     solver_state: JaxSolverState | None = None,
     *,
     collect_diagnostics: bool = True,
 ) -> tuple[JaxState, JaxStepDiagnostics]:
-    """Advance one RK4 step on phi-sharded global JAX arrays.
+    """Advance one RK4 step on sharded global JAX arrays.
 
     This keeps the existing per-plane field and Ohm solves, but replaces the
     cross-phi static Vlasov term with the SPMD halo-exchange implementation.
     """
 
+    mesh = _runtime_mesh_from_layout(layout)
+    _require_supported_runtime_layout(layout, context="rk4_step_sharded_spmd")
     if solver_state is None:
         solver_state = make_solver_state()
     _require_supported_solver(solver_state.field_solver, name="field_solver")
     _require_supported_solver(solver_state.ohms_law_backend, name="ohms_law_backend")
-    if _is_single_phi_partition(mesh):
+    if _is_single_runtime_partition(mesh):
         return rk4_step(state, static, solver_state)
 
     dt = static.config.dt
     initial = state
     collog = None
+    initial_collision_moments = None
     if static.config.coll_type_id == 1:
         collog = solver_state.cached_collog
         if collog is None:
             with jax.named_scope("collision_coulomb_logarithm"):
                 with jax.named_scope("collision_moments"):
-                    moments = collision_moments(initial.f, static)
-                collog = coulomb_logarithm(moments, static)
+                    initial_collision_moments = collision_moments_sharded_spmd(initial.f, static, mesh)
+                collog = coulomb_logarithm(initial_collision_moments, static)
 
     nodes = (0.0, 0.5, 0.5, 1.0)
     weights = (1.0 / 6.0, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 6.0)
@@ -219,6 +229,7 @@ def rk4_step_phi_sharded_spmd(
                 solver_state=solver_state,
                 field_initial_guess=previous_stage_fields,
                 ohm_initial_guess=previous_e_parallel,
+                collision_moments=initial_collision_moments if stage_index == 1 else None,
                 collect_diagnostics=collect_diagnostics,
             )
             with jax.named_scope("rk_accumulate"):
@@ -239,7 +250,7 @@ def rk4_step_phi_sharded_spmd(
             time=initial.time + dt,
             step_index=initial.step_index + 1,
         )
-        final_inputs = field_inputs(finished_input.f, static)
+        final_inputs = field_inputs_sharded_spmd(finished_input.f, static, mesh)
         phi, apar, bpar, final_info = _solve_fields_phi_sharded_spmd(
             finished_input,
             static,
@@ -261,6 +272,25 @@ def rk4_step_phi_sharded_spmd(
         ),
     )
     return finished, diagnostics
+
+
+def rk4_step_phi_sharded_spmd(
+    state: JaxState,
+    static: JaxStaticContext,
+    mesh,
+    solver_state: JaxSolverState | None = None,
+    *,
+    collect_diagnostics: bool = True,
+) -> tuple[JaxState, JaxStepDiagnostics]:
+    """Advance one RK4 step on legacy phi-sharded global JAX arrays."""
+
+    return rk4_step_sharded_spmd(
+        state,
+        static,
+        mesh,
+        solver_state=solver_state,
+        collect_diagnostics=collect_diagnostics,
+    )
 
 
 def run_steps(
@@ -384,22 +414,24 @@ def make_stage_fused_runner(
     return run
 
 
-def make_stage_fused_phi_sharded_runner(
+def make_stage_fused_sharded_runner(
     static: JaxStaticContext,
-    mesh,
+    layout,
     *,
     solver_state: JaxSolverState | None = None,
     block_between_stages: bool = False,
     split_accumulate: bool = False,
     collect_diagnostics: bool = True,
 ):
-    """Create a reusable stage-fused runner for phi-sharded global arrays."""
+    """Create a reusable stage-fused runner for sharded global arrays."""
 
+    mesh = _runtime_mesh_from_layout(layout)
+    _require_supported_runtime_layout(layout, context="make_stage_fused_sharded_runner")
     if solver_state is None:
         solver_state = make_solver_state()
     _require_supported_solver(solver_state.field_solver, name="field_solver")
     _require_supported_solver(solver_state.ohms_law_backend, name="ohms_law_backend")
-    if _is_single_phi_partition(mesh):
+    if _is_single_runtime_partition(mesh):
         return make_stage_fused_runner(
             static,
             solver_state=solver_state,
@@ -426,6 +458,27 @@ def make_stage_fused_phi_sharded_runner(
 
     run.precompile = kernels.precompile
     return run
+
+
+def make_stage_fused_phi_sharded_runner(
+    static: JaxStaticContext,
+    mesh,
+    *,
+    solver_state: JaxSolverState | None = None,
+    block_between_stages: bool = False,
+    split_accumulate: bool = False,
+    collect_diagnostics: bool = True,
+):
+    """Create a reusable stage-fused runner for legacy phi-sharded global arrays."""
+
+    return make_stage_fused_sharded_runner(
+        static,
+        mesh,
+        solver_state=solver_state,
+        block_between_stages=block_between_stages,
+        split_accumulate=split_accumulate,
+        collect_diagnostics=collect_diagnostics,
+    )
 
 
 def compile_production_runner(
@@ -920,6 +973,13 @@ class _PhiShardedStageFusedStepKernels(_StageFusedStepKernels):
             block_between_stages=block_between_stages,
             split_accumulate=split_accumulate,
         )
+        def collog_fn(state_arg):
+            with jax.named_scope("collision_coulomb_logarithm"):
+                with jax.named_scope("collision_moments"):
+                    moments = collision_moments_sharded_spmd(state_arg.f, static, self.mesh)
+                return coulomb_logarithm(moments, static), moments
+
+        self.collog_fn = jax.jit(collog_fn)
 
     def _make_stage_fn(self, stage_index: int, node: float, weight: float):
         solve_fields_before_rhs = bool(stage_index != 1)
@@ -929,16 +989,18 @@ class _PhiShardedStageFusedStepKernels(_StageFusedStepKernels):
         if self.split_accumulate:
             if stage_index == 1:
                 def first_stage_fn(initial, phi_x0, apar_x0, bpar_x0, epar_x0, collog):
+                    collog_value, collision_moments = _collision_aux_parts(collog)
                     with jax.named_scope("rk4_stage_1"):
                         derivative, diagnostics, stage_fields, e_parallel = _evolve_stage_phi_sharded_spmd(
                             initial,
                             self.static,
                             mesh=self.mesh,
                             solve_fields_before_rhs=False,
-                            collog=collog,
+                            collog=collog_value,
                             solver_state=self.solver_state,
                             field_initial_guess=(phi_x0, apar_x0, bpar_x0),
                             ohm_initial_guess=epar_x0,
+                            collision_moments=collision_moments,
                             collect_diagnostics=self.collect_diagnostics,
                         )
                     return derivative, diagnostics, stage_fields[0], stage_fields[1], stage_fields[2], e_parallel
@@ -946,6 +1008,7 @@ class _PhiShardedStageFusedStepKernels(_StageFusedStepKernels):
                 return jax.jit(first_stage_fn)
 
             def stage_fn(initial, previous_df, phi_x0, apar_x0, bpar_x0, epar_x0, collog):
+                collog_value, _collision_moments = _collision_aux_parts(collog)
                 dt = self.static.config.dt
                 with jax.named_scope(f"rk4_stage_{stage_index}"):
                     with jax.named_scope("build_stage_state"):
@@ -961,7 +1024,7 @@ class _PhiShardedStageFusedStepKernels(_StageFusedStepKernels):
                         self.static,
                         mesh=self.mesh,
                         solve_fields_before_rhs=solve_fields_before_rhs,
-                        collog=collog,
+                        collog=collog_value,
                         solver_state=self.solver_state,
                         field_initial_guess=(phi_x0, apar_x0, bpar_x0),
                         ohm_initial_guess=epar_x0,
@@ -973,16 +1036,18 @@ class _PhiShardedStageFusedStepKernels(_StageFusedStepKernels):
 
         if stage_index == 1:
             def first_stage_fn(initial, accumulated, phi_x0, apar_x0, bpar_x0, epar_x0, collog):
+                collog_value, collision_moments = _collision_aux_parts(collog)
                 with jax.named_scope("rk4_stage_1"):
                     derivative, diagnostics, stage_fields, e_parallel = _evolve_stage_phi_sharded_spmd(
                         initial,
                         self.static,
                         mesh=self.mesh,
                         solve_fields_before_rhs=False,
-                        collog=collog,
+                        collog=collog_value,
                         solver_state=self.solver_state,
                         field_initial_guess=(phi_x0, apar_x0, bpar_x0),
                         ohm_initial_guess=epar_x0,
+                        collision_moments=collision_moments,
                         collect_diagnostics=self.collect_diagnostics,
                     )
                     with jax.named_scope("rk_accumulate"):
@@ -1006,6 +1071,7 @@ class _PhiShardedStageFusedStepKernels(_StageFusedStepKernels):
             return jax.jit(first_stage_fn)
 
         def stage_fn(initial, accumulated, previous_df, phi_x0, apar_x0, bpar_x0, epar_x0, collog):
+            collog_value, _collision_moments = _collision_aux_parts(collog)
             dt = self.static.config.dt
             with jax.named_scope(f"rk4_stage_{stage_index}"):
                 with jax.named_scope("build_stage_state"):
@@ -1021,7 +1087,7 @@ class _PhiShardedStageFusedStepKernels(_StageFusedStepKernels):
                     self.static,
                     mesh=self.mesh,
                     solve_fields_before_rhs=solve_fields_before_rhs,
-                    collog=collog,
+                    collog=collog_value,
                     solver_state=self.solver_state,
                     field_initial_guess=(phi_x0, apar_x0, bpar_x0),
                     ohm_initial_guess=epar_x0,
@@ -1054,7 +1120,7 @@ class _PhiShardedStageFusedStepKernels(_StageFusedStepKernels):
                 step_index=initial.step_index + 1,
             )
             with jax.named_scope("field_inputs"):
-                final_inputs = field_inputs(finished_input.f, self.static)
+                final_inputs = field_inputs_sharded_spmd(finished_input.f, self.static, self.mesh)
             with jax.named_scope("field_solve_phi_sharded"):
                 phi, apar, bpar, final_info = _solve_fields_phi_sharded_spmd(
                     finished_input,
@@ -1337,16 +1403,18 @@ def solve_fields_for_state(
     return replace_jax_fields(state, phi=phi, apar=apar, bpar=bpar), info
 
 
-def solve_fields_for_state_phi_sharded_spmd(
+def solve_fields_for_state_sharded_spmd(
     state: JaxState,
     static: JaxStaticContext,
     solver_state: JaxSolverState,
-    mesh,
+    layout,
 ) -> tuple[JaxState, JaxSolveDiagnostics]:
-    """Return ``state`` with fields solved locally on each phi shard."""
+    """Return ``state`` with fields solved locally on each sharded phi block."""
 
+    mesh = _runtime_mesh_from_layout(layout)
+    _require_supported_runtime_layout(layout, context="solve_fields_for_state_sharded_spmd")
     _require_supported_solver(solver_state.field_solver, name="field_solver")
-    inputs = field_inputs(state.f, static)
+    inputs = field_inputs_sharded_spmd(state.f, static, mesh)
     phi, apar, bpar, info = _solve_fields_phi_sharded_spmd(
         state,
         static,
@@ -1358,6 +1426,17 @@ def solve_fields_for_state_phi_sharded_spmd(
     return replace_jax_fields(state, phi=phi, apar=apar, bpar=bpar), info
 
 
+def solve_fields_for_state_phi_sharded_spmd(
+    state: JaxState,
+    static: JaxStaticContext,
+    solver_state: JaxSolverState,
+    mesh,
+) -> tuple[JaxState, JaxSolveDiagnostics]:
+    """Return ``state`` with fields solved locally through the legacy phi entrypoint."""
+
+    return solve_fields_for_state_sharded_spmd(state, static, solver_state, mesh)
+
+
 def _evolve_stage(
     stage_state: JaxState,
     static: JaxStaticContext,
@@ -1367,7 +1446,7 @@ def _evolve_stage(
     solver_state: JaxSolverState,
     field_initial_guess=None,
     ohm_initial_guess=None,
-):
+    ):
     with jax.named_scope("field_inputs"):
         inputs = field_inputs(stage_state.f, static)
     with jax.named_scope("field_solve"):
@@ -1435,10 +1514,11 @@ def _evolve_stage_phi_sharded_spmd(
     solver_state: JaxSolverState,
     field_initial_guess=None,
     ohm_initial_guess=None,
+    collision_moments=None,
     collect_diagnostics: bool = True,
 ):
     with jax.named_scope("field_inputs"):
-        inputs = field_inputs(stage_state.f, static)
+        inputs = field_inputs_sharded_spmd(stage_state.f, static, mesh)
     with jax.named_scope("field_solve_phi_sharded"):
         phi, apar, bpar, field_info = _solve_fields_phi_sharded_spmd(
             stage_state,
@@ -1454,18 +1534,20 @@ def _evolve_stage_phi_sharded_spmd(
             stage_state = replace_jax_fields(stage_state, phi=phi, apar=apar, bpar=bpar)
 
     with jax.named_scope("pre_dynamic_rhs"):
-        pre_dynamic_df, _pre_dynamic_metrics = compute_pre_dynamic_rhs_phi_sharded_spmd(
+        pre_dynamic_df, _pre_dynamic_metrics = compute_pre_dynamic_rhs_sharded_spmd(
             stage_state,
             static,
             collog,
             mesh,
+            collision_moments=collision_moments,
             collect_metrics=False,
         )
     with jax.named_scope("ohms_inputs"):
-        lambda_ohm, b_ohm, dfdvp = compute_ohm_buffers(
+        lambda_ohm, b_ohm, dfdvp = compute_ohm_buffers_sharded_spmd(
             stage_state,
             pre_dynamic_df,
             static,
+            mesh,
         )
     with jax.named_scope("ohms_solve_phi_sharded"):
         e_parallel, ohms_info = _solve_ohms_phi_sharded_spmd(
@@ -2064,6 +2146,26 @@ def _state_plus_df(state: JaxState, df, *, scale, time, step_index) -> JaxState:
 
 def _is_single_phi_partition(mesh) -> bool:
     return int(mesh.shape["phi"]) == 1
+
+
+def _is_single_runtime_partition(mesh) -> bool:
+    return all(int(size) == 1 for size in getattr(mesh, "shape", {}).values())
+
+
+def _collision_aux_parts(value):
+    if isinstance(value, tuple):
+        return value
+    return value, None
+
+
+def _runtime_mesh_from_layout(layout):
+    return getattr(layout, "mesh", layout)
+
+
+def _require_supported_runtime_layout(layout, *, context: str) -> None:
+    config = getattr(layout, "kinetic", None)
+    if config is not None:
+        config.require_supported_runtime(context=context)
 
 
 def _require_supported_solver(value: str, *, name: str) -> None:

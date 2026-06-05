@@ -450,15 +450,16 @@ def _run_phi_sharded(
 
         from genejax.jax.distributed import (
             addressable_phi_shards,
-            make_phi_mesh,
+            make_runtime_mesh,
             process_summary,
-            validate_phi_sharding_ready,
+            validate_runtime_sharding_ready,
         )
         from genejax.jax.integrator import (
+            make_stage_fused_sharded_runner,
             make_solver_state,
-            make_stage_fused_phi_sharded_runner,
-            solve_fields_for_state_phi_sharded_spmd,
+            solve_fields_for_state_sharded_spmd,
         )
+        from genejax.jax.sharding import make_runtime_layout
         from genejax.workflows.jax_runtime import (
             build_jax_static_context,
             make_phi_sharded_initial_jax_state,
@@ -513,10 +514,11 @@ def _run_phi_sharded(
             gmg_postsweeps=args.gmg_postsweeps,
             gmg_coarsest_sweeps=args.gmg_coarsest_sweeps,
         )
-        phi_partitions = _resolve_phi_partitions_from_params(args, params_path)
-        phi_mesh = make_phi_mesh(phi_partitions=phi_partitions)
-        state = make_phi_sharded_initial_jax_state(args.sharded_restart_dir, context, phi_mesh)
-        validate_phi_sharding_ready(state, phi_partitions=phi_partitions)
+        sharding_config = _resolve_runtime_sharding_from_params(args, params_path)
+        runtime_mesh = make_runtime_mesh(sharding_config)
+        runtime_layout = make_runtime_layout(sharding_config, runtime_mesh)
+        state = make_phi_sharded_initial_jax_state(args.sharded_restart_dir, context, runtime_mesh)
+        validate_runtime_sharding_ready(state, sharding_config)
         shards = addressable_phi_shards(state.f)
         solver_state = make_solver_state(
             field_solver=str(args.field_solver),
@@ -526,9 +528,9 @@ def _run_phi_sharded(
             iterative_maxiter=int(args.iterative_maxiter),
             gmg_preconditioner_precision=str(args.gmg_preconditioner_precision),
         )
-        runner = make_stage_fused_phi_sharded_runner(
+        runner = make_stage_fused_sharded_runner(
             static,
-            phi_mesh,
+            runtime_layout,
             solver_state=solver_state,
             block_between_stages=str(args.jit_mode) == "stage-fused-lowmem",
             split_accumulate=str(args.jit_mode) == "stage-fused-lowmem",
@@ -536,7 +538,7 @@ def _run_phi_sharded(
         )
         setup_s = perf_counter() - setup_t0
         setup_timing = _aggregate_run_timing(setup_s)
-        _run_primary_print(is_primary, f"[run] phi_partitions: {phi_partitions}")
+        _run_primary_print(is_primary, f"[run] sharding: {sharding_config.to_parallelization_dict()}")
         _run_primary_print(is_primary, f"[run] addressable phi shards per rank: {len(shards)}")
         _run_primary_print(
             is_primary,
@@ -553,11 +555,11 @@ def _run_phi_sharded(
             print("[run] compiling initial field solve", flush=True)
         initial_solve_compile_t0 = perf_counter()
         initial_field_solve = jax.jit(
-            lambda state_arg: solve_fields_for_state_phi_sharded_spmd(
+            lambda state_arg: solve_fields_for_state_sharded_spmd(
                 state_arg,
                 static,
                 solver_state,
-                phi_mesh,
+                runtime_layout,
             )
         ).lower(state).compile()
         _sync_global_run("genejax_run_phi_initial_field_solve_compile_done")
@@ -659,7 +661,8 @@ def _run_phi_sharded(
             "process_count": process_count,
             "process": process_summary(),
             "distributed": None if distributed_config is None else asdict(distributed_config),
-            "phi_partitions": int(phi_partitions),
+            "phi_partitions": int(sharding_config.phi),
+            "sharding": sharding_config.to_parallelization_dict(),
             "jit_mode": str(args.jit_mode),
             "field_solver": str(args.field_solver),
             "ohms_law_backend": ohms_law_backend,
@@ -851,25 +854,30 @@ def _json_safe(value):
     return value
 
 
-def _resolve_phi_partitions_from_params(args: argparse.Namespace, params_path: Path) -> int:
+def _resolve_runtime_sharding_from_params(args: argparse.Namespace, params_path: Path):
     from genejax.workflows.build_restart.sharded import read_parallelization_config
+    from genejax.jax.sharding import RuntimeShardingConfig
 
     parallel = read_parallelization_config(params_path)
-    if parallel.n_procs_sp != 1 or parallel.n_procs_vp != 1 or parallel.n_procs_mu != 1:
-        raise SystemExit(
-            "phi-sharded JAX runtime currently requires phi-only params_parallelization; "
-            f"got n_procs_phi={parallel.n_procs_phi}, n_procs_sp={parallel.n_procs_sp}, "
-            f"n_procs_vp={parallel.n_procs_vp}, n_procs_mu={parallel.n_procs_mu}"
-        )
-    phi_partitions = int(parallel.n_procs_phi)
-    if phi_partitions <= 0:
-        raise SystemExit(f"params_parallelization.n_procs_phi must be positive; got {phi_partitions}")
-    if args.phi_partitions is not None and int(args.phi_partitions) != phi_partitions:
+    config = RuntimeShardingConfig.from_parallelization(parallel)
+    try:
+        config.require_supported_runtime()
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+    if int(config.phi) <= 0:
+        raise SystemExit(f"params_parallelization.n_procs_phi must be positive; got {config.phi}")
+    if args.phi_partitions is not None and int(args.phi_partitions) != int(config.phi):
         raise SystemExit(
             "--phi-partitions is only a consistency check for sharded runs; "
-            f"got CLI value {int(args.phi_partitions)} but params_parallelization.n_procs_phi={phi_partitions}"
+            f"got CLI value {int(args.phi_partitions)} but params_parallelization.n_procs_phi={config.phi}"
         )
-    return phi_partitions
+    return config
+
+
+def _resolve_phi_partitions_from_params(args: argparse.Namespace, params_path: Path) -> int:
+    """Compatibility helper for callers that still need only the phi count."""
+
+    return int(_resolve_runtime_sharding_from_params(args, params_path).phi)
 
 
 def _ends_timing_interval(step_index: int, n_timesteps: int, steps_diagnostics: int) -> bool:

@@ -3,16 +3,28 @@ import numpy as np
 import pytest
 
 from genejax.jax.operators import (
+    collision_moments,
+    collision_moments_sharded_spmd,
+    collision_rhs,
+    collision_rhs_sharded_spmd,
+    field_inputs,
+    field_inputs_kernel,
+    field_inputs_sharded_spmd,
+    ohms_inputs,
+    ohms_inputs_sharded_spmd,
     static_rhs,
     static_rhs_phi_sharded_simulated,
     static_rhs_phi_sharded_spmd,
     static_rhs_phi_window,
+    static_rhs_sharded_spmd,
 )
 from genejax.jax.phi_sharding import (
     PHI_STATIC_RHS_HALO_WIDTH,
+    partition_axis,
     partition_phi,
     phi_window_indices,
 )
+from genejax.jax.sharding import RuntimeShardingConfig, make_runtime_layout
 
 
 def test_phi_window_indices_wrap_periodically():
@@ -30,6 +42,7 @@ def test_partition_phi_builds_contiguous_local_ranges_with_halos():
         (4, 6, 2),
         (6, 8, 2),
     ]
+    assert all(item.axis == "phi" for item in ranges)
     assert [item.window_indices for item in ranges] == [
         (6, 7, 0, 1, 2, 3),
         (0, 1, 2, 3, 4, 5),
@@ -48,6 +61,28 @@ def test_partition_phi_supports_uneven_shards():
     ]
     assert ranges[0].window_indices == (8, 9, 0, 1, 2, 3, 4)
     assert ranges[-1].window_indices == (4, 5, 6, 7, 8, 9, 0, 1)
+
+
+def test_partition_axis_phi_matches_partition_phi():
+    generic = partition_axis("phi", 8, 4, halo_width=PHI_STATIC_RHS_HALO_WIDTH, periodic=True)
+    legacy = partition_phi(8, 4)
+
+    assert generic == legacy
+
+
+def test_partition_axis_describes_non_phi_axes_without_periodic_halos():
+    ranges = partition_axis("vp", 7, 3, halo_width=1, periodic=False)
+
+    assert [(item.axis, item.start, item.stop, item.local_size) for item in ranges] == [
+        ("vp", 0, 2, 2),
+        ("vp", 2, 4, 2),
+        ("vp", 4, 7, 3),
+    ]
+    assert [item.window_indices for item in ranges] == [
+        (0, 1, 2),
+        (1, 2, 3, 4),
+        (3, 4, 5, 6),
+    ]
 
 
 @pytest.mark.parametrize(
@@ -231,3 +266,206 @@ def test_static_rhs_two_phi_shard_map_matches_unsharded_reference_when_two_devic
     sharded = static_rhs_phi_sharded_spmd(f, phi, apar, bpar, static, mesh)
 
     assert jnp.allclose(sharded, reference)
+
+
+def test_static_rhs_phi_sp_shard_map_matches_unsharded_reference_when_four_devices_available():
+    import jax
+    from jax.sharding import Mesh, NamedSharding
+    from jax.sharding import PartitionSpec as P
+
+    devices = jax.devices()
+    if len(devices) < 4:
+        pytest.skip("requires at least four JAX devices for 2x2 phi/species sharding")
+
+    class StaticWithSpeciesParams(_StaticWithTwoHaloPhiStencil):
+        static_species_params = jnp.arange(2.0)[:, None]
+
+    mesh = Mesh(np.asarray(devices[:4], dtype=object).reshape((2, 2, 1, 1)), ("phi", "sp", "vp", "mu"))
+    layout = make_runtime_layout(RuntimeShardingConfig(phi=2, sp=2), mesh)
+    static = StaticWithSpeciesParams()
+    f, phi, apar, bpar = _two_shard_rhs_inputs()
+    f_sharding = NamedSharding(mesh, P("phi", "sp", None, None, None))
+    field_sharding = NamedSharding(mesh, P("phi", None))
+
+    reference = static_rhs(f, phi, apar, bpar, static)
+    sharded = static_rhs_sharded_spmd(
+        jax.device_put(f, f_sharding),
+        jax.device_put(phi, field_sharding),
+        jax.device_put(apar, field_sharding),
+        jax.device_put(bpar, field_sharding),
+        static,
+        layout,
+    )
+
+    assert jnp.allclose(sharded, reference)
+
+
+def test_collision_rhs_species_sharding_uses_global_species_values_when_four_devices_available():
+    import jax
+    from jax.sharding import Mesh, NamedSharding
+    from jax.sharding import PartitionSpec as P
+
+    devices = jax.devices()
+    if len(devices) < 4:
+        pytest.skip("requires at least four JAX devices for 2x2 phi/species sharding")
+
+    class _Config:
+        coll_type_id = 1
+
+    class _Static:
+        config = _Config()
+        collision_arrays = {}
+        collision_params = {}
+
+        def collision_kernel(self, f_stack, collog_plane, _arrays, _params):
+            all_species_sum = jnp.sum(f_stack, axis=0)
+            return f_stack + 0.25 * all_species_sum[None, ...] + collog_plane[:, None, None]
+
+    mesh = Mesh(np.asarray(devices[:4], dtype=object).reshape((2, 2, 1, 1)), ("phi", "sp", "vp", "mu"))
+    f = jnp.arange(4 * 2 * 3 * 2 * 2, dtype=jnp.float64).reshape((4, 2, 3, 2, 2))
+    collog = jnp.arange(4 * 3, dtype=jnp.float64).reshape((4, 3)) * 0.01
+    f_sharded = jax.device_put(f, NamedSharding(mesh, P("phi", "sp", None, None, None)))
+    collog_sharded = jax.device_put(collog, NamedSharding(mesh, P("phi", None)))
+    static = _Static()
+
+    reference = collision_rhs(f, collog, static)
+    sharded = collision_rhs(f_sharded, collog_sharded, static)
+
+    assert jnp.allclose(sharded, reference)
+
+
+def test_bgk_collision_rhs_species_sharding_matches_unsharded_when_four_devices_available():
+    import jax
+    from jax.sharding import Mesh, NamedSharding
+    from jax.sharding import PartitionSpec as P
+
+    from genejax.jax.collision_operator import _jax_bgk_collision_kernel
+
+    devices = jax.devices()
+    if len(devices) < 4:
+        pytest.skip("requires at least four JAX devices for 2x2 phi/species sharding")
+
+    class _Config:
+        coll_type_id = 1
+
+    class _Static:
+        config = _Config()
+        collision_arrays = {
+            "abs_b": jnp.asarray([1.0, 1.1, 1.2], dtype=jnp.float64),
+            "curl_normb_y": jnp.asarray([0.01, -0.02, 0.03], dtype=jnp.float64),
+            "is_compute": jnp.ones((3,), dtype=jnp.float64),
+            "vp": jnp.linspace(-1.0, 1.0, 5, dtype=jnp.float64),
+            "mu": jnp.linspace(0.1, 0.7, 4, dtype=jnp.float64),
+            "vp_weights": jnp.ones((5,), dtype=jnp.float64) * 0.2,
+            "mu_weights": jnp.ones((4,), dtype=jnp.float64) * 0.15,
+            "mass": jnp.asarray([2.0, 1.0], dtype=jnp.float64),
+            "charge": jnp.asarray([1.0, -1.0], dtype=jnp.float64),
+            "temp_scaling": jnp.asarray([1.0, 1.3], dtype=jnp.float64),
+        }
+        collision_params = {
+            "rho_over_l": jnp.asarray(0.01, dtype=jnp.float64),
+            "coll_ref": jnp.asarray(0.05, dtype=jnp.float64),
+            "dens_floor": jnp.asarray(1.0e-12, dtype=jnp.float64),
+            "temp_floor": jnp.asarray(1.0e-12, dtype=jnp.float64),
+            "relx_type": jnp.asarray(0, dtype=jnp.int32),
+            "electron_index": jnp.asarray(1, dtype=jnp.int32),
+            "prefac_sqlambda_d": jnp.asarray(1.0e-4, dtype=jnp.float64),
+            "prefac_sqlambda_db": jnp.asarray(1.0e-5, dtype=jnp.float64),
+            "prefac_sqlambda_l": jnp.asarray(1.0e-6, dtype=jnp.float64),
+        }
+        collision_kernel = staticmethod(jax.jit(_jax_bgk_collision_kernel))
+
+    mesh = Mesh(np.asarray(devices[:4], dtype=object).reshape((2, 2, 1, 1)), ("phi", "sp", "vp", "mu"))
+    layout = make_runtime_layout(RuntimeShardingConfig(phi=2, sp=2), mesh)
+    raw = jnp.arange(4 * 2 * 3 * 5 * 4, dtype=jnp.float64).reshape((4, 2, 3, 5, 4))
+    f = 0.5 + raw * 1.0e-3
+    collog = jnp.ones((4, 3), dtype=jnp.float64) * 3.0
+    f_sharded = jax.device_put(f, NamedSharding(mesh, P("phi", "sp", None, None, None)))
+    collog_sharded = jax.device_put(collog, NamedSharding(mesh, P("phi", None)))
+    static = _Static()
+
+    reference = collision_rhs(f, collog, static)
+    reference_moments = collision_moments(f, static)
+    sharded = collision_rhs_sharded_spmd(f_sharded, collog_sharded, static, layout)
+    sharded_moments = collision_moments_sharded_spmd(f_sharded, static, layout)
+    sharded_reusing_moments = collision_rhs_sharded_spmd(
+        f_sharded,
+        collog_sharded,
+        static,
+        layout,
+        moments=sharded_moments,
+    )
+
+    assert jnp.all(jnp.isfinite(sharded))
+    assert jnp.allclose(sharded, reference, rtol=1.0e-12, atol=1.0e-12)
+    assert jnp.allclose(sharded_reusing_moments, reference, rtol=1.0e-12, atol=1.0e-12)
+    assert jnp.allclose(sharded_moments, reference_moments, rtol=1.0e-12, atol=1.0e-12)
+
+
+def test_field_and_ohms_species_sharding_match_unsharded_when_four_devices_available():
+    import jax
+    from jax.sharding import Mesh, NamedSharding
+    from jax.sharding import PartitionSpec as P
+
+    devices = jax.devices()
+    if len(devices) < 4:
+        pytest.skip("requires at least four JAX devices for 2x2 phi/species sharding")
+
+    vp = jnp.linspace(-1.0, 1.0, 5, dtype=jnp.float64)
+    mu = jnp.linspace(0.1, 0.7, 4, dtype=jnp.float64)
+    vp_weights = jnp.ones((5,), dtype=jnp.float64) * 0.2
+    mu_weights = jnp.ones((4,), dtype=jnp.float64) * 0.15
+    abs_b = jnp.asarray([1.0, 1.1, 1.2], dtype=jnp.float64)
+    curl = jnp.asarray([0.01, -0.02, 0.03], dtype=jnp.float64)
+    is_compute = jnp.ones((3,), dtype=jnp.float64)
+
+    class _Static:
+        field_inputs_kernel = staticmethod(field_inputs_kernel)
+        field_input_arrays = {
+            "jacobian": jnp.asarray([0.9, 1.0, 1.1], dtype=jnp.float64),
+            "abs_b": abs_b,
+            "curl_normb_y": curl,
+            "is_compute": is_compute,
+            "charge": jnp.asarray([1.0, -1.0], dtype=jnp.float64),
+            "prefac_co_qn": jnp.asarray([0.2, 0.3], dtype=jnp.float64),
+            "prefac_b_amp": jnp.asarray([0.4, 0.5], dtype=jnp.float64),
+            "prefac_b_bpar": jnp.asarray([-0.1, -0.2], dtype=jnp.float64),
+            "prefac_bps": jnp.asarray([0.01, -0.02], dtype=jnp.float64),
+            "vp": vp,
+            "mu": mu,
+            "vp_weights": vp_weights,
+            "mu_weights": mu_weights,
+        }
+        ohms_arrays = {
+            "lambda_prefactors": jnp.asarray([0.6, 0.7], dtype=jnp.float64),
+            "b_prefactors": jnp.asarray([-0.3, 0.4], dtype=jnp.float64),
+            "prefac_bps": field_input_arrays["prefac_bps"],
+            "abs_b": abs_b,
+            "curl_normb_y": curl,
+            "is_compute": is_compute,
+            "not_in_target": jnp.zeros((3,), dtype=jnp.float64),
+            "vp": vp,
+            "vp_weights": vp_weights,
+            "mu_weights": mu_weights,
+        }
+
+    mesh = Mesh(np.asarray(devices[:4], dtype=object).reshape((2, 2, 1, 1)), ("phi", "sp", "vp", "mu"))
+    layout = make_runtime_layout(RuntimeShardingConfig(phi=2, sp=2), mesh)
+    raw = jnp.arange(4 * 2 * 3 * 5 * 4, dtype=jnp.float64).reshape((4, 2, 3, 5, 4))
+    f = 0.5 + raw * 1.0e-3
+    df = f * 0.125
+    f_sharded = jax.device_put(f, NamedSharding(mesh, P("phi", "sp", None, None, None)))
+    df_sharded = jax.device_put(df, NamedSharding(mesh, P("phi", "sp", None, None, None)))
+    static = _Static()
+
+    reference_fields = field_inputs(f, static)
+    sharded_fields = field_inputs_sharded_spmd(f_sharded, static, layout)
+    assert jnp.allclose(sharded_fields.co_qn, reference_fields.co_qn, rtol=1.0e-12, atol=1.0e-12)
+    assert jnp.allclose(sharded_fields.b_qn, reference_fields.b_qn, rtol=1.0e-12, atol=1.0e-12)
+    assert jnp.allclose(sharded_fields.b_amps_law, reference_fields.b_amps_law, rtol=1.0e-12, atol=1.0e-12)
+    assert jnp.allclose(sharded_fields.b_bpar, reference_fields.b_bpar, rtol=1.0e-12, atol=1.0e-12)
+
+    reference_ohms = ohms_inputs(f, df, static)
+    sharded_ohms = ohms_inputs_sharded_spmd(f_sharded, df_sharded, static, layout)
+    assert jnp.allclose(sharded_ohms[0], reference_ohms[0], rtol=1.0e-12, atol=1.0e-12)
+    assert jnp.allclose(sharded_ohms[1], reference_ohms[1], rtol=1.0e-12, atol=1.0e-12)

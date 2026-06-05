@@ -11,7 +11,7 @@ from typing import Any
 import numpy as np
 
 from .phi_sharding import PhiShardRange, phi_window_indices
-from .sharding import KineticShardingConfig
+from .sharding import RuntimeShardingConfig, field_partition_spec, kinetic_f_partition_spec
 from .types import JaxState
 
 
@@ -87,8 +87,34 @@ def resolve_jax_distributed_config(*, coordinator_port: int | None = None) -> Ja
     )
 
 
+def make_runtime_mesh(config: RuntimeShardingConfig):
+    """Create a JAX mesh for the canonical runtime sharding config.
+
+    The public runtime layout has four kinetic axes.  ``phi`` and ``sp`` are
+    implemented today; ``vp/mu`` remain size-one mesh axes until their halo and
+    reduction semantics are implemented.
+    """
+
+    import jax
+    from jax.sharding import Mesh
+
+    config.require_supported_runtime()
+    devices = jax.devices()
+    phi_partitions = int(config.phi)
+    sp_partitions = int(config.sp)
+    size = int(config.phi) * int(config.sp)
+    if phi_partitions <= 0:
+        raise ValueError(f"phi_partitions must be positive; got {phi_partitions}")
+    if sp_partitions <= 0:
+        raise ValueError(f"sp_partitions must be positive; got {sp_partitions}")
+    if len(devices) < size:
+        raise ValueError(f"runtime mesh needs {size} devices, got {len(devices)}")
+    selected = np.asarray(devices[:size], dtype=object)
+    return Mesh(selected.reshape((phi_partitions, sp_partitions, 1, 1)), ("phi", "sp", "vp", "mu"))
+
+
 def make_phi_mesh(*, phi_partitions: int | None = None):
-    """Create a one-axis JAX mesh for phi-only sharding."""
+    """Create a one-axis JAX mesh for legacy phi-only sharding."""
 
     import jax
     from jax.sharding import Mesh
@@ -103,6 +129,25 @@ def make_phi_mesh(*, phi_partitions: int | None = None):
         raise ValueError(f"phi mesh needs {phi_partitions} devices, got {len(devices)}")
     selected = np.asarray(devices[:phi_partitions], dtype=object)
     return Mesh(selected.reshape((phi_partitions,)), ("phi",))
+
+
+def runtime_shardings(mesh, config: RuntimeShardingConfig | None = None) -> dict[str, Any]:
+    """Return NamedSharding objects for canonical runtime state arrays."""
+
+    from jax.sharding import NamedSharding
+    from jax.sharding import PartitionSpec as P
+
+    if config is not None:
+        config.require_supported_runtime()
+    axis_names = tuple(str(axis) for axis in getattr(mesh, "axis_names", ()))
+    if {"sp", "vp", "mu"}.issubset(axis_names):
+        f_spec = kinetic_f_partition_spec()
+    else:
+        f_spec = P("phi", None, None, None, None)
+    return {
+        "f": NamedSharding(mesh, f_spec),
+        "field": NamedSharding(mesh, field_partition_spec()),
+    }
 
 
 def phi_runtime_shardings(mesh) -> dict[str, Any]:
@@ -123,6 +168,26 @@ def device_put_phi_sharded_state(state: JaxState, mesh) -> JaxState:
     import jax
 
     shardings = phi_runtime_shardings(mesh)
+    return JaxState(
+        time=state.time,
+        step_index=state.step_index,
+        f=jax.device_put(state.f, shardings["f"]),
+        phi=jax.device_put(state.phi, shardings["field"]),
+        apar=jax.device_put(state.apar, shardings["field"]),
+        bpar=jax.device_put(state.bpar, shardings["field"]),
+    )
+
+
+def device_put_sharded_state(
+    state: JaxState,
+    mesh,
+    config: RuntimeShardingConfig,
+) -> JaxState:
+    """Place full host/device state onto a runtime-sharded global JAX mesh."""
+
+    import jax
+
+    shardings = runtime_shardings(mesh, config)
     return JaxState(
         time=state.time,
         step_index=state.step_index,
@@ -180,10 +245,19 @@ def validate_phi_sharding_ready(state: JaxState, *, phi_partitions: int) -> None
         raise ValueError(f"f must have shape (phi, species, mesh, vp, mu); got {tuple(state.f.shape)}")
 
 
-def validate_runtime_sharding_ready(state: JaxState, config: KineticShardingConfig) -> None:
+def validate_runtime_sharding_ready(state: JaxState, config: RuntimeShardingConfig) -> None:
     """Validate state shape constraints for the currently supported runtime layout."""
 
     config.require_supported_runtime()
+    n_sp = int(state.f.shape[1])
+    sp_partitions = int(config.sp)
+    if sp_partitions <= 0:
+        raise ValueError(f"sp_partitions must be positive; got {sp_partitions}")
+    if n_sp % sp_partitions != 0:
+        raise ValueError(
+            f"current JAX distributed sp sharding requires n_sp divisible by sp_partitions; "
+            f"got n_sp={n_sp}, sp_partitions={sp_partitions}"
+        )
     validate_phi_sharding_ready(state, phi_partitions=int(config.phi))
 
 

@@ -12,7 +12,8 @@ import jax.numpy as jnp
 import numpy as np
 
 from genejax.io.state import StaticContext
-from genejax.jax.distributed import phi_runtime_shardings
+from genejax.jax.distributed import runtime_shardings
+from genejax.jax.sharding import RuntimeShardingConfig
 from genejax.jax.types import JaxState
 from genejax.workflows.build_restart.sharded import (
     SHARDED_INITIAL_RESTART_SCHEMA,
@@ -49,7 +50,7 @@ def read_phi_sharded_initial_shard(
     directory = Path(directory)
     metadata = _read_metadata(directory / "metadata.json")
     parallel = _parallelization_from_metadata(metadata.get("parallelization") or {})
-    _validate_phi_only_parallelization(parallel)
+    _validate_phi_sp_parallelization(parallel)
     global_shape = tuple(int(value) for value in metadata["global_shape"])
     expected_global = _global_shape_from_context(context)
     if global_shape != expected_global:
@@ -125,7 +126,7 @@ def make_phi_sharded_initial_jax_state(directory: Path, context: StaticContext, 
     directory = Path(directory)
     metadata = _read_metadata(directory / "metadata.json")
     parallel = _parallelization_from_metadata(metadata.get("parallelization") or {})
-    _validate_phi_only_parallelization(parallel)
+    _validate_phi_sp_parallelization(parallel)
     global_shape = tuple(int(value) for value in metadata["global_shape"])
     expected_global = _global_shape_from_context(context)
     if global_shape != expected_global:
@@ -134,20 +135,20 @@ def make_phi_sharded_initial_jax_state(directory: Path, context: StaticContext, 
     if len(shard_records) != parallel.size:
         raise ValueError(f"metadata contains {len(shard_records)} shards, expected {parallel.size}")
 
-    phi_to_file: dict[tuple[int, int], Path] = {}
+    shard_to_file: dict[tuple[tuple[int, int], tuple[int, int], tuple[int, int], tuple[int, int]], Path] = {}
     for record in shard_records:
         slices = _decode_slices(record["slices"])
-        phi_start, phi_stop = _normalized_pair(slices["phi"], global_shape[0])
-        phi_to_file[(phi_start, phi_stop)] = directory / str(record["file"])
-    if len(phi_to_file) != parallel.size:
-        raise ValueError("sharded restart metadata has duplicate phi slices")
+        key = _distribution_slice_key(slices, global_shape)
+        shard_to_file[key] = directory / str(record["file"])
+    if len(shard_to_file) != parallel.size:
+        raise ValueError("sharded restart metadata has duplicate distribution slices")
 
-    time_value, step_index = _read_state_scalars(next(iter(phi_to_file.values())))
-    shardings = phi_runtime_shardings(mesh)
+    time_value, step_index = _read_state_scalars(next(iter(shard_to_file.values())))
+    shardings = runtime_shardings(mesh, RuntimeShardingConfig.from_parallelization(parallel))
     f = jax.make_array_from_callback(
         global_shape,
         shardings["f"],
-        lambda index: _read_distribution_for_callback(index, global_shape, phi_to_file),
+        lambda index: _read_distribution_for_callback(index, global_shape, shard_to_file),
     )
     field_shape = (global_shape[0], global_shape[2])
 
@@ -209,11 +210,11 @@ def _parallelization_from_metadata(value: dict[str, Any]) -> ParallelizationConf
     )
 
 
-def _validate_phi_only_parallelization(parallel: ParallelizationConfig) -> None:
-    if parallel.n_procs_sp != 1 or parallel.n_procs_vp != 1 or parallel.n_procs_mu != 1:
+def _validate_phi_sp_parallelization(parallel: ParallelizationConfig) -> None:
+    if parallel.n_procs_vp != 1 or parallel.n_procs_mu != 1:
         raise ValueError(
-            "distributed runtime preflight currently supports phi-only sharded restarts; "
-            f"got shape={parallel.shape}"
+            "JAX sharded runtime currently supports phi/sp sharding only; "
+            f"unsupported axes active: vp={parallel.n_procs_vp}, mu={parallel.n_procs_mu}"
         )
 
 
@@ -260,6 +261,37 @@ def _normalized_pair(pair: tuple[int | None, int | None], size: int) -> tuple[in
     return start, stop
 
 
+def _distribution_slice_key(
+    slices: dict[str, tuple[int | None, int | None]],
+    global_shape: tuple[int, int, int, int, int],
+) -> tuple[tuple[int, int], tuple[int, int], tuple[int, int], tuple[int, int]]:
+    return (
+        _normalized_pair(slices["phi"], global_shape[0]),
+        _normalized_pair(slices["sp"], global_shape[1]),
+        _normalized_pair(slices["vp"], global_shape[3]),
+        _normalized_pair(slices["mu"], global_shape[4]),
+    )
+
+
+def _distribution_index_key(
+    index,
+    global_shape: tuple[int, int, int, int, int],
+) -> tuple[tuple[int, int], tuple[int, int], tuple[int, int], tuple[int, int]]:
+    return (
+        _index_pair(index[0], global_shape[0]),
+        _index_pair(index[1], global_shape[1]),
+        _index_pair(index[3], global_shape[3]),
+        _index_pair(index[4], global_shape[4]),
+    )
+
+
+def _index_pair(index, size: int) -> tuple[int, int]:
+    if isinstance(index, slice):
+        return _normalized_pair((index.start, index.stop), size)
+    value = int(index)
+    return value, value + 1
+
+
 def _slice_extent_from_index(index, size: int) -> int:
     if isinstance(index, slice):
         start, stop = _normalized_pair((index.start, index.stop), size)
@@ -275,15 +307,12 @@ def _read_state_scalars(path: Path) -> tuple[float, int]:
 def _read_distribution_for_callback(
     index,
     global_shape: tuple[int, int, int, int, int],
-    phi_to_file: dict[tuple[int, int], Path],
+    shard_to_file: dict[tuple[tuple[int, int], tuple[int, int], tuple[int, int], tuple[int, int]], Path],
 ) -> np.ndarray:
-    phi_index = index[0]
-    if not isinstance(phi_index, slice):
-        raise ValueError(f"expected phi slice in callback index, got {index!r}")
-    phi_range = _normalized_pair((phi_index.start, phi_index.stop), global_shape[0])
-    path = phi_to_file.get(phi_range)
+    key = _distribution_index_key(index, global_shape)
+    path = shard_to_file.get(key)
     if path is None:
-        raise ValueError(f"no sharded restart rank file covers callback phi slice {phi_range}")
+        raise ValueError(f"no sharded restart rank file covers callback distribution slice {key}")
     with h5py.File(path, "r") as h5:
         species_names = tuple(str(name) for name in json.loads(h5.attrs["species_names_json"]))
         return np.stack(

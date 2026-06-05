@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import jax
 import jax.numpy as jnp
@@ -15,6 +15,10 @@ from genejax.numerics.velocity_space import (
     velocity_moment_weights,
     velocity_moments,
 )
+
+if TYPE_CHECKING:
+    from genejax.io.state import StaticContext
+
 
 def collision_cache(context: StaticContext, jnp: Any) -> dict[str, object]:
 
@@ -91,6 +95,32 @@ def _jax_bgk_collision_kernel(f_stack, collog_values, arrays, params):
         if collog_values is None
         else collog_values
     )
+    return _jax_bgk_collision_kernel_from_moments(
+        f_stack,
+        moments,
+        collog,
+        arrays,
+        params,
+        species_offset=0,
+    )
+
+
+def _jax_bgk_collision_kernel_from_moments(
+    f_stack,
+    moments,
+    collog_values,
+    arrays,
+    params,
+    *,
+    species_offset=0,
+):
+    """Compute BGK RHS for local alpha species using globally reduced moments."""
+
+    collog = (
+        _jax_coulomb_logarithm(moments, params)
+        if collog_values is None
+        else collog_values
+    )
     mass = arrays["mass"]
     charge = arrays["charge"]
     temp_scaling = arrays["temp_scaling"]
@@ -115,14 +145,16 @@ def _jax_bgk_collision_kernel(f_stack, collog_values, arrays, params):
     abs_b_grid = abs_b.reshape(abs_b.shape + (1, 1))
     curl_grid = curl_normb_y.reshape(curl_normb_y.shape + (1, 1))
     is_compute_grid = is_compute.reshape(is_compute.shape + (1, 1))
+    global_n_sp = int(mass.shape[0])
     outputs = []
     for alpha in range(n_sp):
-        m_alpha = mass[alpha]
-        q_alpha = charge[alpha]
-        temp_alpha = temp_scaling[alpha]
+        alpha_global = species_offset + alpha
+        m_alpha = mass[alpha_global]
+        q_alpha = charge[alpha_global]
+        temp_alpha = temp_scaling[alpha_global]
         prefac_bps = jnp.sqrt(2.0 * m_alpha * temp_alpha) * rho_over_l / q_alpha
         rhs = jnp.zeros_like(f_stack[alpha])
-        for beta in range(n_sp):
+        for beta in range(global_n_sp):
             m_beta = mass[beta]
             q_beta = charge[beta]
             temp_beta = temp_scaling[beta]
@@ -149,22 +181,22 @@ def _jax_bgk_collision_kernel(f_stack, collog_values, arrays, params):
                 * moments[..., 0, beta]
                 * (
                     m_alpha * moments[..., 2, beta] * temp_beta
-                    + m_beta * moments[..., 2, alpha] * temp_alpha
+                    + m_beta * moments[..., 2, alpha_global] * temp_alpha
                 )
                 ** (-1.5)
             )
-            u_ab = prefac_relx_u_a * moments[..., 1, alpha] + prefac_relx_u_b * moments[..., 1, beta]
+            u_ab = prefac_relx_u_a * moments[..., 1, alpha_global] + prefac_relx_u_b * moments[..., 1, beta]
             t_ab = (
-                prefac_relx_t_a * moments[..., 2, alpha]
+                prefac_relx_t_a * moments[..., 2, alpha_global]
                 + prefac_relx_t_b * moments[..., 2, beta]
                 + prefac_velpart_t
                 * (
                     moments[..., 1, beta] * prefac_vth_beta
-                    - moments[..., 1, alpha] * prefac_vth_alpha
+                    - moments[..., 1, alpha_global] * prefac_vth_alpha
                 )
                 ** 2
             )
-            mfac_ab = moments[..., 0, alpha] * (jnp.pi * t_ab) ** (-1.5)
+            mfac_ab = moments[..., 0, alpha_global] * (jnp.pi * t_ab) ** (-1.5)
             bps = abs_b_grid + prefac_bps * vp_grid * curl_grid
             maxw = (
                 mfac_ab[..., None, None]

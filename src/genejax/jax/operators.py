@@ -31,6 +31,10 @@ from .phi_sharding import PHI_STATIC_RHS_HALO_WIDTH, PhiShardRange, partition_ph
 from .static_operator import structured_packed_static_arrays
 from .types import JaxFieldInputs, JaxStaticContext
 
+_COLLISION_SPECIES_ARRAY_KEYS = ("mass", "charge", "temp_scaling")
+_FIELD_SPECIES_ARRAY_KEYS = ("charge", "prefac_co_qn", "prefac_b_amp", "prefac_b_bpar", "prefac_bps")
+_OHMS_SPECIES_ARRAY_KEYS = ("lambda_prefactors", "b_prefactors", "prefac_bps")
+
 
 def _jax_collision_moments(f_stack, arrays, params):
 
@@ -86,7 +90,17 @@ def _jax_coulomb_logarithm(moments, params):
     return 0.5 * jnp.log(1.0 + sqlambda_d / (sqlambda_db + sqlambda_l))
 
 
-def static_rhs(f, phi, apar, bpar, static: JaxStaticContext, *, dfdvp=None, hyp_vp=None):
+def static_rhs(
+    f,
+    phi,
+    apar,
+    bpar,
+    static: JaxStaticContext,
+    *,
+    dfdvp=None,
+    hyp_vp=None,
+    static_species_params=None,
+):
     """Compute static Vlasov RHS without leaving JAX arrays."""
 
     if f.ndim != 5:
@@ -103,6 +117,7 @@ def static_rhs(f, phi, apar, bpar, static: JaxStaticContext, *, dfdvp=None, hyp_
     phi = _field_state_to_compressed(phi, static)
     apar = _field_state_to_compressed(apar, static)
     bpar = _field_state_to_compressed(bpar, static)
+    species_params = static.static_species_params if static_species_params is None else static_species_params
     if dfdvp is not None and hyp_vp is not None:
         return static.static_toroidal_kernel_with_vp_terms(
             f,
@@ -111,7 +126,7 @@ def static_rhs(f, phi, apar, bpar, static: JaxStaticContext, *, dfdvp=None, hyp_
             bpar,
             dfdvp,
             hyp_vp,
-            static.static_species_params,
+            species_params,
             static.static_arrays,
             static.static_prefactors,
         )
@@ -120,7 +135,7 @@ def static_rhs(f, phi, apar, bpar, static: JaxStaticContext, *, dfdvp=None, hyp_
         phi,
         apar,
         bpar,
-        static.static_species_params,
+        species_params,
         static.static_arrays,
         static.static_prefactors,
     )
@@ -179,6 +194,7 @@ def static_rhs_phi_window(
     local_size: int | None = None,
     dfdvp_window=None,
     hyp_vp_window=None,
+    static_species_params=None,
 ):
     """Compute static RHS for the center planes of a local phi window.
 
@@ -202,6 +218,7 @@ def static_rhs_phi_window(
             "static_rhs_phi_window requires exactly two phi halo planes on each side: "
             f"got window size {n_window}, local_size {local_size}, expected {expected_window}."
         )
+    species_params = static.static_species_params if static_species_params is None else static_species_params
     if hasattr(static, "static_toroidal_center_kernel"):
         if dfdvp_window is not None or hyp_vp_window is not None:
             if dfdvp_window is None or hyp_vp_window is None:
@@ -213,7 +230,7 @@ def static_rhs_phi_window(
                 bpar_window,
                 dfdvp_window,
                 hyp_vp_window,
-                static.static_species_params,
+                species_params,
                 static.static_arrays,
                 static.static_prefactors,
                 local_start=halo,
@@ -224,7 +241,7 @@ def static_rhs_phi_window(
             phi_window,
             apar_window,
             bpar_window,
-            static.static_species_params,
+            species_params,
             static.static_arrays,
             static.static_prefactors,
             local_start=halo,
@@ -241,9 +258,17 @@ def static_rhs_phi_window(
             static,
             dfdvp=dfdvp_window,
             hyp_vp=hyp_vp_window,
+            static_species_params=species_params,
         )
     else:
-        rhs_window = static_rhs(f_window, phi_window, apar_window, bpar_window, static)
+        rhs_window = static_rhs(
+            f_window,
+            phi_window,
+            apar_window,
+            bpar_window,
+            static,
+            static_species_params=species_params,
+        )
     return rhs_window[halo : halo + local_size]
 
 
@@ -320,7 +345,7 @@ def static_rhs_phi_sharded_simulated(
     return jnp.concatenate(pieces, axis=0)
 
 
-def static_rhs_phi_sharded_spmd(
+def _static_rhs_phi_sharded_spmd_impl(
     f,
     phi,
     apar,
@@ -338,12 +363,12 @@ def static_rhs_phi_sharded_spmd(
 
     halo = PHI_STATIC_RHS_HALO_WIDTH
     phi_partitions = int(mesh.shape["phi"])
+    sp_partitions = int(mesh.shape.get("sp", 1))
     n_phi = int(f.shape[0])
+    n_sp = int(f.shape[1])
     if dfdvp is not None or hyp_vp is not None:
         if dfdvp is None or hyp_vp is None:
             raise ValueError("dfdvp and hyp_vp must be passed together")
-    if phi_partitions == 1:
-        return static_rhs(f, phi, apar, bpar, static, dfdvp=dfdvp, hyp_vp=hyp_vp)
     phi = _field_state_to_compressed(phi, static)
     apar = _field_state_to_compressed(apar, static)
     bpar = _field_state_to_compressed(bpar, static)
@@ -353,11 +378,73 @@ def static_rhs_phi_sharded_spmd(
             f"got n_phi={n_phi}, phi_partitions={phi_partitions}"
         )
     local_size = n_phi // phi_partitions
-    if local_size < halo:
+    if n_sp % sp_partitions != 0:
+        raise ValueError(
+            f"static_rhs_sharded_spmd requires n_sp divisible by sp_partitions; "
+            f"got n_sp={n_sp}, sp_partitions={sp_partitions}"
+        )
+    if phi_partitions > 1 and local_size < halo:
         raise ValueError(
             f"static_rhs_phi_sharded_spmd requires at least {halo} local phi planes per shard; "
             f"got local_size={local_size}"
         )
+
+    def local_species_params(local_sp_size):
+        if sp_partitions == 1:
+            return static.static_species_params
+        sp_index = lax.axis_index("sp")
+        return lax.dynamic_slice_in_dim(
+            static.static_species_params,
+            sp_index * local_sp_size,
+            local_sp_size,
+            axis=0,
+        )
+
+    f_spec = P("phi", "sp", None, None, None) if sp_partitions > 1 else P("phi", None, None, None, None)
+    out_spec = f_spec
+
+    if phi_partitions == 1:
+        if sp_partitions == 1:
+            return static_rhs(f, phi, apar, bpar, static, dfdvp=dfdvp, hyp_vp=hyp_vp)
+        if dfdvp is not None or hyp_vp is not None:
+            @jax.shard_map(
+                mesh=mesh,
+                in_specs=(f_spec, P("phi", None), P("phi", None), P("phi", None), f_spec, f_spec),
+                out_specs=out_spec,
+                axis_names={"phi", "sp"},
+            )
+            def rhs_body(f_local, phi_local, apar_local, bpar_local, dfdvp_local, hyp_vp_local):
+                return static_rhs(
+                    f_local,
+                    phi_local,
+                    apar_local,
+                    bpar_local,
+                    static,
+                    dfdvp=dfdvp_local,
+                    hyp_vp=hyp_vp_local,
+                    static_species_params=local_species_params(f_local.shape[1]),
+                )
+
+            return rhs_body(f, phi, apar, bpar, dfdvp, hyp_vp)
+
+        @jax.shard_map(
+            mesh=mesh,
+            in_specs=(f_spec, P("phi", None), P("phi", None), P("phi", None)),
+            out_specs=out_spec,
+            axis_names={"phi", "sp"},
+        )
+        def rhs_body(f_local, phi_local, apar_local, bpar_local):
+            return static_rhs(
+                f_local,
+                phi_local,
+                apar_local,
+                bpar_local,
+                static,
+                static_species_params=local_species_params(f_local.shape[1]),
+            )
+
+        return rhs_body(f, phi, apar, bpar)
+
     prev_perm = tuple((source, (source + 1) % phi_partitions) for source in range(phi_partitions))
     next_perm = tuple((source, (source - 1) % phi_partitions) for source in range(phi_partitions))
 
@@ -377,15 +464,15 @@ def static_rhs_phi_sharded_spmd(
         @jax.shard_map(
             mesh=mesh,
             in_specs=(
-                P("phi", None, None, None, None),
+                f_spec,
                 P("phi", None),
                 P("phi", None),
                 P("phi", None),
-                P("phi", None, None, None, None),
-                P("phi", None, None, None, None),
+                f_spec,
+                f_spec,
             ),
-            out_specs=P("phi", None, None, None, None),
-            axis_names={"phi"},
+            out_specs=out_spec,
+            axis_names={"phi", "sp"} if sp_partitions > 1 else {"phi"},
         )
         def rhs_body(f_local, phi_local, apar_local, bpar_local, dfdvp_local, hyp_vp_local):
             f_window, phi_window, apar_window, bpar_window = with_phi_halos(
@@ -403,6 +490,7 @@ def static_rhs_phi_sharded_spmd(
                 local_size=local_size,
                 dfdvp_window=with_discarded_phi_halos(dfdvp_local),
                 hyp_vp_window=with_discarded_phi_halos(hyp_vp_local),
+                static_species_params=local_species_params(f_local.shape[1]),
             )
 
         return rhs_body(f, phi, apar, bpar, dfdvp, hyp_vp)
@@ -410,13 +498,13 @@ def static_rhs_phi_sharded_spmd(
     @jax.shard_map(
         mesh=mesh,
         in_specs=(
-            P("phi", None, None, None, None),
+            f_spec,
             P("phi", None),
             P("phi", None),
             P("phi", None),
         ),
-        out_specs=P("phi", None, None, None, None),
-        axis_names={"phi"},
+        out_specs=out_spec,
+        axis_names={"phi", "sp"} if sp_partitions > 1 else {"phi"},
     )
     def rhs_body(f_local, phi_local, apar_local, bpar_local):
         f_window, phi_window, apar_window, bpar_window = with_phi_halos(
@@ -432,9 +520,128 @@ def static_rhs_phi_sharded_spmd(
             bpar_window,
             static,
             local_size=local_size,
+            static_species_params=local_species_params(f_local.shape[1]),
         )
 
     return rhs_body(f, phi, apar, bpar)
+
+
+def static_rhs_sharded_spmd(
+    f,
+    phi,
+    apar,
+    bpar,
+    static: JaxStaticContext,
+    layout,
+    *,
+    dfdvp=None,
+    hyp_vp=None,
+):
+    """Compute static RHS through the canonical sharded runtime layout."""
+
+    mesh = _runtime_mesh_from_layout(layout)
+    _require_supported_runtime_layout(layout, context="static_rhs_sharded_spmd")
+    return _static_rhs_phi_sharded_spmd_impl(
+        f,
+        phi,
+        apar,
+        bpar,
+        static,
+        mesh,
+        dfdvp=dfdvp,
+        hyp_vp=hyp_vp,
+    )
+
+
+def static_rhs_phi_sharded_spmd(
+    f,
+    phi,
+    apar,
+    bpar,
+    static: JaxStaticContext,
+    mesh,
+    *,
+    dfdvp=None,
+    hyp_vp=None,
+):
+    """Compute static RHS with legacy phi-sharded ``shard_map`` entrypoint."""
+
+    return static_rhs_sharded_spmd(
+        f,
+        phi,
+        apar,
+        bpar,
+        static,
+        mesh,
+        dfdvp=dfdvp,
+        hyp_vp=hyp_vp,
+    )
+
+
+def _runtime_mesh_from_layout(layout):
+    return getattr(layout, "mesh", layout)
+
+
+def _require_supported_runtime_layout(layout, *, context: str) -> None:
+    config = getattr(layout, "kinetic", None)
+    if config is not None:
+        config.require_supported_runtime(context=context)
+
+
+def _runtime_axis_size(mesh, axis: str) -> int:
+    return int(getattr(mesh, "shape", {}).get(axis, 1))
+
+
+def _runtime_f_partition_spec(mesh):
+    from jax.sharding import PartitionSpec as P
+
+    if _runtime_axis_size(mesh, "sp") > 1:
+        return P("phi", "sp", None, None, None)
+    return P("phi", None, None, None, None)
+
+
+def _field_partition_spec_for_rank(rank: int):
+    from jax.sharding import PartitionSpec as P
+
+    return P("phi", *([None] * (int(rank) - 1)))
+
+
+def _require_divisible_species(f, mesh, *, context: str) -> None:
+    sp_partitions = _runtime_axis_size(mesh, "sp")
+    n_sp = int(f.shape[1])
+    if n_sp % sp_partitions != 0:
+        raise ValueError(
+            f"{context} requires n_sp divisible by sp_partitions; "
+            f"got n_sp={n_sp}, sp_partitions={sp_partitions}"
+        )
+
+
+def _local_species_arrays(arrays, species_start, local_species_size: int, keys: tuple[str, ...]):
+    from jax import lax
+
+    local = dict(arrays)
+    for key in keys:
+        if key in local:
+            local[key] = lax.dynamic_slice_in_dim(
+                local[key],
+                species_start,
+                int(local_species_size),
+                axis=0,
+            )
+    return local
+
+
+def _psum_species_padded(local_values, global_species_size: int, species_start, local_species_size: int):
+    from jax import lax
+
+    full = jnp.zeros(local_values.shape[:-1] + (int(global_species_size),), dtype=local_values.dtype)
+    species_start = jnp.asarray(species_start)
+    zero = jnp.zeros((), dtype=species_start.dtype)
+    starts = (zero,) * (local_values.ndim - 1) + (species_start,)
+    padded = lax.dynamic_update_slice(full, local_values, starts)
+    if int(local_species_size) == int(global_species_size):
+        return padded
+    return lax.psum(padded, axis_name="sp")
 
 
 def collision_moments(f, static: JaxStaticContext):
@@ -448,6 +655,48 @@ def collision_moments(f, static: JaxStaticContext):
             static.collision_params,
         )
     )(f)
+
+
+def collision_moments_sharded_spmd(f, static: JaxStaticContext, layout):
+    """Compute BGK moments with GeneX-style explicit species collective."""
+
+    from jax import lax
+
+    mesh = _runtime_mesh_from_layout(layout)
+    _require_supported_runtime_layout(layout, context="collision_moments_sharded_spmd")
+    sp_partitions = _runtime_axis_size(mesh, "sp")
+    if sp_partitions == 1:
+        return collision_moments(f, static)
+    _require_divisible_species(f, mesh, context="collision_moments_sharded_spmd")
+    n_sp = int(f.shape[1])
+    f_spec = _runtime_f_partition_spec(mesh)
+    moments_spec = _field_partition_spec_for_rank(f.ndim - 1)
+
+    @jax.shard_map(
+        mesh=mesh,
+        in_specs=(f_spec,),
+        out_specs=moments_spec,
+        axis_names={"phi", "sp"},
+    )
+    def moments_body(f_local):
+        local_sp = int(f_local.shape[1])
+        species_start = lax.axis_index("sp") * local_sp
+        arrays_local = _local_species_arrays(
+            static.collision_arrays,
+            species_start,
+            local_sp,
+            _COLLISION_SPECIES_ARRAY_KEYS,
+        )
+        moments_local = jax.vmap(
+            lambda f_plane: _jax_collision_moments(
+                f_plane,
+                arrays_local,
+                static.collision_params,
+            )
+        )(f_local)
+        return _psum_species_padded(moments_local, n_sp, species_start, local_sp)
+
+    return moments_body(f)
 
 
 def coulomb_logarithm(moments, static: JaxStaticContext):
@@ -487,6 +736,55 @@ def collision_rhs(f, collog, static: JaxStaticContext):
     return jax.vmap(plane_body, in_axes=(0, 0))(f, collog)
 
 
+def collision_rhs_sharded_spmd(f, collog, static: JaxStaticContext, layout, *, moments=None):
+    """Compute BGK collision RHS using explicit species-moment collective."""
+
+    from jax import lax
+
+    if static.config.coll_type_id != 1:
+        return jnp.zeros_like(f)
+    mesh = _runtime_mesh_from_layout(layout)
+    _require_supported_runtime_layout(layout, context="collision_rhs_sharded_spmd")
+    sp_partitions = _runtime_axis_size(mesh, "sp")
+    if sp_partitions == 1:
+        return collision_rhs(f, collog, static)
+    _require_divisible_species(f, mesh, context="collision_rhs_sharded_spmd")
+
+    from .collision_operator import _jax_bgk_collision_kernel_from_moments
+
+    if moments is None:
+        moments = collision_moments_sharded_spmd(f, static, layout)
+    if collog is None:
+        collog = coulomb_logarithm(moments, static)
+    elif collog is not None:
+        collog = _mesh_values_like_distribution(collog, f, static)
+
+    f_spec = _runtime_f_partition_spec(mesh)
+    field_spec = _field_partition_spec_for_rank(collog.ndim)
+
+    @jax.shard_map(
+        mesh=mesh,
+        in_specs=(f_spec, _field_partition_spec_for_rank(moments.ndim), field_spec),
+        out_specs=f_spec,
+        axis_names={"phi", "sp"},
+    )
+    def rhs_body(f_local, moments_local, collog_local):
+        local_sp = int(f_local.shape[1])
+        species_start = lax.axis_index("sp") * local_sp
+        return jax.vmap(
+            lambda f_plane, moments_plane, collog_plane: _jax_bgk_collision_kernel_from_moments(
+                f_plane,
+                moments_plane,
+                collog_plane,
+                static.collision_arrays,
+                static.collision_params,
+                species_offset=species_start,
+            )
+        )(f_local, moments_local, collog_local)
+
+    return rhs_body(f, moments, collog)
+
+
 def field_inputs(f, static: JaxStaticContext) -> JaxFieldInputs:
     """Compute Maxwell-equation input buffers for all planes."""
 
@@ -494,6 +792,47 @@ def field_inputs(f, static: JaxStaticContext) -> JaxFieldInputs:
         f,
         static.field_input_arrays,
     )
+    return JaxFieldInputs(
+        co_qn=co_qn,
+        b_qn=b_qn,
+        b_amps_law=b_amps_law,
+        b_bpar=b_bpar,
+    )
+
+
+def field_inputs_sharded_spmd(f, static: JaxStaticContext, layout) -> JaxFieldInputs:
+    """Compute Maxwell inputs with explicit species reduction over the sp mesh axis."""
+
+    from jax import lax
+
+    mesh = _runtime_mesh_from_layout(layout)
+    _require_supported_runtime_layout(layout, context="field_inputs_sharded_spmd")
+    sp_partitions = _runtime_axis_size(mesh, "sp")
+    if sp_partitions == 1:
+        return field_inputs(f, static)
+    _require_divisible_species(f, mesh, context="field_inputs_sharded_spmd")
+    f_spec = _runtime_f_partition_spec(mesh)
+    field_spec = _field_partition_spec_for_rank(f.ndim - 3)
+
+    @jax.shard_map(
+        mesh=mesh,
+        in_specs=(f_spec,),
+        out_specs=(field_spec, field_spec, field_spec, field_spec),
+        axis_names={"phi", "sp"},
+    )
+    def field_body(f_local):
+        local_sp = int(f_local.shape[1])
+        species_start = lax.axis_index("sp") * local_sp
+        arrays_local = _local_species_arrays(
+            static.field_input_arrays,
+            species_start,
+            local_sp,
+            _FIELD_SPECIES_ARRAY_KEYS,
+        )
+        local_outputs = field_inputs_kernel(f_local, arrays_local)
+        return tuple(lax.psum(value, axis_name="sp") for value in local_outputs)
+
+    co_qn, b_qn, b_amps_law, b_bpar = field_body(f)
     return JaxFieldInputs(
         co_qn=co_qn,
         b_qn=b_qn,
@@ -566,6 +905,62 @@ def ohms_inputs(f, df_pre_dynamic, static: JaxStaticContext, *, dfdvp=None):
     if dfdvp is None:
         return _get_ohms_inputs_from_f_kernel()(f, df_pre_dynamic, arrays)
     return static.ohms_kernel(df_pre_dynamic, dfdvp, arrays)
+
+
+def ohms_inputs_sharded_spmd(f, df_pre_dynamic, static: JaxStaticContext, layout, *, dfdvp=None):
+    """Compute Ohm-law buffers with explicit species reduction over the sp mesh axis."""
+
+    from jax import lax
+
+    mesh = _runtime_mesh_from_layout(layout)
+    _require_supported_runtime_layout(layout, context="ohms_inputs_sharded_spmd")
+    sp_partitions = _runtime_axis_size(mesh, "sp")
+    if sp_partitions == 1:
+        return ohms_inputs(f, df_pre_dynamic, static, dfdvp=dfdvp)
+    _require_divisible_species(f, mesh, context="ohms_inputs_sharded_spmd")
+    f_spec = _runtime_f_partition_spec(mesh)
+    field_spec = _field_partition_spec_for_rank(f.ndim - 3)
+
+    if dfdvp is not None:
+        @jax.shard_map(
+            mesh=mesh,
+            in_specs=(f_spec, f_spec),
+            out_specs=(field_spec, field_spec),
+            axis_names={"phi", "sp"},
+        )
+        def ohms_body(df_local, dfdvp_local):
+            local_sp = int(df_local.shape[1])
+            species_start = lax.axis_index("sp") * local_sp
+            arrays_local = _local_species_arrays(
+                static.ohms_arrays,
+                species_start,
+                local_sp,
+                _OHMS_SPECIES_ARRAY_KEYS,
+            )
+            lambda_local, b_local = ohms_inputs_kernel(df_local, dfdvp_local, arrays_local)
+            return lax.psum(lambda_local, axis_name="sp"), lax.psum(b_local, axis_name="sp")
+
+        return ohms_body(df_pre_dynamic, dfdvp)
+
+    @jax.shard_map(
+        mesh=mesh,
+        in_specs=(f_spec, f_spec),
+        out_specs=(field_spec, field_spec),
+        axis_names={"phi", "sp"},
+    )
+    def ohms_body(f_local, df_local):
+        local_sp = int(f_local.shape[1])
+        species_start = lax.axis_index("sp") * local_sp
+        arrays_local = _local_species_arrays(
+            static.ohms_arrays,
+            species_start,
+            local_sp,
+            _OHMS_SPECIES_ARRAY_KEYS,
+        )
+        lambda_local, b_local = _ohms_inputs_from_f_reduced_kernel(f_local, df_local, arrays_local)
+        return lax.psum(lambda_local, axis_name="sp"), lax.psum(b_local, axis_name="sp")
+
+    return ohms_body(f, df_pre_dynamic)
 
 
 def _get_ohms_inputs_from_f_kernel():
