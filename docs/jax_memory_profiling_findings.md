@@ -5,6 +5,9 @@ on the TCV case.  It is a performance engineering note, not a physics audit.
 The main lesson is that the important quantity is often the XLA executable live
 range, not the process-level GPU allocation reported by `nvidia-smi`.
 
+For implementation-time guardrails, also see
+[`jax_memory_harness_notes.md`](jax_memory_harness_notes.md).
+
 ## Reference Setup
 
 Representative commands:
@@ -284,4 +287,3 @@ Each change should be judged by both:
 
 - production step timing; and
 - XLA live-memory/rematerialization behavior.
-

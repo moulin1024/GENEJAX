@@ -7,8 +7,12 @@ import time
 from pathlib import Path
 from typing import Any
 
-from genejax.io.params import read_run_config
+from genejax.io.params import read_namelist_subset, read_run_config
+from genejax.jax.phi_sharding import PHI_STATIC_RHS_HALO_WIDTH
 from genejax.workflows.build_mesh import generate_mesh_nc
+
+
+PHI_SHARDING_RECOMMENDED_LOCAL_PHI = 4
 
 
 def parse_args() -> argparse.Namespace:
@@ -87,6 +91,7 @@ def main() -> int:
     else:
         print("[preprocess] phi indices: all", flush=True)
     print(f"[preprocess] spline backend: {args.spline_backend}", flush=True)
+    _preflight_phi_sharding(params_path)
 
     mesh_t0 = time.perf_counter()
     spline_backend = None if args.spline_backend == "auto" else args.spline_backend
@@ -210,6 +215,47 @@ def _resolve_equilibrium_path(args: argparse.Namespace, params_path: Path) -> Pa
             f"{path}. Pass --equilibrium or set equi_numerical_params.path_to_netcdf."
         )
     return path
+
+
+def _preflight_phi_sharding(params_path: Path) -> None:
+    groups = read_namelist_subset(params_path)
+    mesh_group = groups.get("params_mesh", {})
+    parallel_group = groups.get("params_parallelization", {})
+    n_phi = int(mesh_group.get("n_points_phi", 1))
+    n_procs_phi = int(parallel_group.get("n_procs_phi", 1))
+    if n_procs_phi <= 1:
+        return
+    if n_procs_phi <= 0:
+        raise SystemExit(f"params_parallelization.n_procs_phi must be positive; got {n_procs_phi}")
+    if n_phi % n_procs_phi != 0:
+        raise SystemExit(
+            "current JAX phi sharding requires params_mesh.n_points_phi divisible by "
+            "params_parallelization.n_procs_phi; "
+            f"got n_points_phi={n_phi}, n_procs_phi={n_procs_phi}"
+        )
+    local_phi = n_phi // n_procs_phi
+    halo = int(PHI_STATIC_RHS_HALO_WIDTH)
+    window_phi = local_phi + 2 * halo
+    amplification = float(window_phi) / float(local_phi)
+    if local_phi < halo:
+        raise SystemExit(
+            "invalid phi sharding for current static RHS halo: "
+            f"local_phi={local_phi} is smaller than halo_width={halo}. "
+            f"Use fewer phi partitions or increase n_points_phi."
+        )
+    message = (
+        "[preprocess] phi sharding preflight: "
+        f"n_phi={n_phi} n_procs_phi={n_procs_phi} local_phi={local_phi} "
+        f"halo_width={halo} window_phi={window_phi} halo_amplification={amplification:.3g}x"
+    )
+    if local_phi < PHI_SHARDING_RECOMMENDED_LOCAL_PHI:
+        print(
+            f"{message} WARNING: local_phi is below the recommended "
+            f"{PHI_SHARDING_RECOMMENDED_LOCAL_PHI}; phi halo overhead and temporary memory may be high.",
+            flush=True,
+        )
+    else:
+        print(message, flush=True)
 
 
 def _mesh_product_summary(path: Path) -> dict[str, Any]:

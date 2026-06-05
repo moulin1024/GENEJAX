@@ -267,6 +267,7 @@ def solve_field_operator_gmg_batched(
     gmg_presweeps: int | None = None,
     gmg_postsweeps: int | None = None,
     gmg_coarsest_sweeps: int | None = None,
+    manual_axis_names: tuple[str, ...] = (),
 ):
     """Solve batched matrix-free field systems with BiCGSTAB and GMG preconditioning."""
 
@@ -328,6 +329,7 @@ def solve_field_operator_gmg_batched(
         atol=float(atol),
         maxiter=int(maxiter),
         M=precondition,
+        manual_axis_names=manual_axis_names,
     )
     full_solution = _full_field_from_inner_batched(solution, static, boundary_values=boundary_rhs)
     residual = _field_matvec_matrix_free_batched(coeffs, full_solution, static) - rhs
@@ -352,6 +354,7 @@ def solve_field_operator_gmg_vcycle_batched(
     tol: float = 1.0e-10,
     atol: float = 1.0e-12,
     maxiter: int = 200,
+    manual_axis_names: tuple[str, ...] = (),
 ):
     """Solve batched field systems by stationary GMG V-cycle correction iterations."""
 
@@ -373,6 +376,7 @@ def solve_field_operator_gmg_vcycle_batched(
         atol=float(atol),
         maxiter=int(maxiter),
         M=precondition,
+        manual_axis_names=manual_axis_names,
     )
     residual = matvec(solution) - rhs
     residual_norm = _batched_norm(residual)
@@ -453,7 +457,17 @@ def _bicgstab_while_loop(matvec, rhs, *, x0, tol: float, atol: float, maxiter: i
     return final[1], final[0]
 
 
-def _bicgstab_batched_while_loop(matvec, rhs, *, x0, tol: float, atol: float, maxiter: int, M):
+def _bicgstab_batched_while_loop(
+    matvec,
+    rhs,
+    *,
+    x0,
+    tol: float,
+    atol: float,
+    maxiter: int,
+    M,
+    manual_axis_names: tuple[str, ...] = (),
+):
     """Batched BiCGSTAB with per-plane convergence and a shared JAX while-loop."""
 
     x = x0
@@ -517,6 +531,11 @@ def _bicgstab_batched_while_loop(matvec, rhs, *, x0, tol: float, atol: float, ma
             counts + active.astype(jnp.int32),
         )
 
+    rho = _pcast_varying(rho, manual_axis_names)
+    alpha = _pcast_varying(alpha, manual_axis_names)
+    omega = _pcast_varying(omega, manual_axis_names)
+    counts = _pcast_varying(counts, manual_axis_names)
+
     initial = (
         jnp.asarray(0, dtype=jnp.int32),
         x,
@@ -534,7 +553,17 @@ def _bicgstab_batched_while_loop(matvec, rhs, *, x0, tol: float, atol: float, ma
     return final[1], final[10]
 
 
-def _vcycle_iteration_batched_while_loop(matvec, rhs, *, x0, tol: float, atol: float, maxiter: int, M):
+def _vcycle_iteration_batched_while_loop(
+    matvec,
+    rhs,
+    *,
+    x0,
+    tol: float,
+    atol: float,
+    maxiter: int,
+    M,
+    manual_axis_names: tuple[str, ...] = (),
+):
     """Batched stationary iteration using one GMG V-cycle as the correction."""
 
     x = x0
@@ -569,6 +598,8 @@ def _vcycle_iteration_batched_while_loop(matvec, rhs, *, x0, tol: float, atol: f
             counts + active.astype(jnp.int32),
         )
 
+    counts = _pcast_varying(counts, manual_axis_names)
+
     initial = (
         jnp.asarray(0, dtype=jnp.int32),
         x,
@@ -578,6 +609,12 @@ def _vcycle_iteration_batched_while_loop(matvec, rhs, *, x0, tol: float, atol: f
     )
     final = jax.lax.while_loop(keep_going, body, initial)
     return final[1], final[4]
+
+
+def _pcast_varying(value, manual_axis_names: tuple[str, ...]):
+    if not manual_axis_names:
+        return value
+    return jax.lax.pcast(value, manual_axis_names, to="varying")
 
 
 def _safe_divide(numerator, denominator, eps):

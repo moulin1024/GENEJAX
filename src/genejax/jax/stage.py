@@ -10,9 +10,8 @@ from genejax.numerics.gmg_linear_solves import (
 )
 
 from .field_assembly import (
-    assemble_field_operator_hierarchy_from_components,
-    assemble_field_operator_hierarchy,
     assemble_field_operator,
+    assemble_field_operator_hierarchy_from_components,
     assemble_field_rhs,
     assemble_field_system,
     field_operator_hierarchy_to_structured_tiles,
@@ -23,9 +22,9 @@ from .field_assembly import (
 from .operators import (
     collision_rhs,
     dynamic_rhs,
-    field_inputs,
     ohms_inputs,
     static_rhs,
+    static_rhs_phi_sharded_spmd,
 )
 from .types import JaxState, JaxStaticContext
 
@@ -48,6 +47,46 @@ def compute_pre_dynamic_rhs(
             stage_state.apar,
             stage_state.bpar,
             static,
+            dfdvp=dfdvp,
+            hyp_vp=hyp_vp,
+        )
+    with jax.named_scope("collision_rhs"):
+        collision_df = collision_rhs(stage_state.f, collog, static)
+    metrics = {}
+    if collect_metrics:
+        metrics = {
+            "static_max_abs": _max_abs(static_df),
+            "collision_max_abs": _max_abs(collision_df),
+        }
+    with jax.named_scope("pre_dynamic_rhs_add"):
+        pre_dynamic_df = static_df + collision_df
+    return pre_dynamic_df, metrics
+
+
+def compute_pre_dynamic_rhs_phi_sharded_spmd(
+    stage_state: JaxState,
+    static: JaxStaticContext,
+    collog,
+    mesh,
+    *,
+    dfdvp=None,
+    hyp_vp=None,
+    collect_metrics: bool = False,
+):
+    """Return static+collision RHS for phi-sharded global arrays.
+
+    The static Vlasov term is the only current stage term that needs phi
+    neighbors, so it runs through the SPMD halo-exchange implementation.
+    """
+
+    with jax.named_scope("static_vlasov_rhs_phi_sharded"):
+        static_df = static_rhs_phi_sharded_spmd(
+            stage_state.f,
+            stage_state.phi,
+            stage_state.apar,
+            stage_state.bpar,
+            static,
+            mesh,
             dfdvp=dfdvp,
             hyp_vp=hyp_vp,
         )

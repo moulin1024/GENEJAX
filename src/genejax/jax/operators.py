@@ -8,15 +8,6 @@ import jax.numpy as jnp
 from genejax.numerics.gmg_linear_solves import (
     structured_tiles_to_compressed_fields,
 )
-
-from .static_operator import structured_packed_static_arrays
-from .array_ops import (
-    CENTERED_4TH_OFFSETS,
-    centered_derivative_4th,
-    hyperdiffusion_4th,
-    shifted_derivative_reduction,
-    vp_shift_slices,
-)
 from genejax.numerics.velocity_space import (
     COLLISION_MOMENT_BASIS,
     FIELD_MOMENT_BASIS,
@@ -28,6 +19,16 @@ from genejax.numerics.velocity_space import (
     velocity_moment_weights,
     velocity_moments,
 )
+
+from .array_ops import (
+    CENTERED_4TH_OFFSETS,
+    centered_derivative_4th,
+    hyperdiffusion_4th,
+    shifted_derivative_reduction,
+    vp_shift_slices,
+)
+from .phi_sharding import PHI_STATIC_RHS_HALO_WIDTH, PhiShardRange, partition_phi
+from .static_operator import structured_packed_static_arrays
 from .types import JaxFieldInputs, JaxStaticContext
 
 
@@ -168,6 +169,274 @@ def static_rhs_structured_packed(f, phi, apar, bpar, static: JaxStaticContext, *
     )
 
 
+def static_rhs_phi_window(
+    f_window,
+    phi_window,
+    apar_window,
+    bpar_window,
+    static: JaxStaticContext,
+    *,
+    local_size: int | None = None,
+    dfdvp_window=None,
+    hyp_vp_window=None,
+):
+    """Compute static RHS for the center planes of a local phi window.
+
+    The input window must contain two halo planes on each side of the local
+    output region because the y-direction stencil reaches phi +/- 2.  This is
+    the single-process contract used by future phi-sharded execution: exchange
+    halo planes first, run the existing toroidal kernel over local+halo, then
+    keep only the center local planes.
+    """
+
+    halo = PHI_STATIC_RHS_HALO_WIDTH
+    n_window = int(f_window.shape[0])
+    if local_size is None:
+        local_size = n_window - 2 * halo
+    local_size = int(local_size)
+    if local_size <= 0:
+        raise ValueError(f"local_size must be positive; got {local_size}")
+    expected_window = local_size + 2 * halo
+    if n_window != expected_window:
+        raise ValueError(
+            "static_rhs_phi_window requires exactly two phi halo planes on each side: "
+            f"got window size {n_window}, local_size {local_size}, expected {expected_window}."
+        )
+    if hasattr(static, "static_toroidal_center_kernel"):
+        if dfdvp_window is not None or hyp_vp_window is not None:
+            if dfdvp_window is None or hyp_vp_window is None:
+                raise ValueError("dfdvp_window and hyp_vp_window must be passed together")
+            return static.static_toroidal_center_kernel_with_vp_terms(
+                f_window,
+                phi_window,
+                apar_window,
+                bpar_window,
+                dfdvp_window,
+                hyp_vp_window,
+                static.static_species_params,
+                static.static_arrays,
+                static.static_prefactors,
+                local_start=halo,
+                local_size=local_size,
+            )
+        return static.static_toroidal_center_kernel(
+            f_window,
+            phi_window,
+            apar_window,
+            bpar_window,
+            static.static_species_params,
+            static.static_arrays,
+            static.static_prefactors,
+            local_start=halo,
+            local_size=local_size,
+        )
+    if dfdvp_window is not None or hyp_vp_window is not None:
+        if dfdvp_window is None or hyp_vp_window is None:
+            raise ValueError("dfdvp_window and hyp_vp_window must be passed together")
+        rhs_window = static_rhs(
+            f_window,
+            phi_window,
+            apar_window,
+            bpar_window,
+            static,
+            dfdvp=dfdvp_window,
+            hyp_vp=hyp_vp_window,
+        )
+    else:
+        rhs_window = static_rhs(f_window, phi_window, apar_window, bpar_window, static)
+    return rhs_window[halo : halo + local_size]
+
+
+def static_rhs_phi_shard(
+    f,
+    phi,
+    apar,
+    bpar,
+    static: JaxStaticContext,
+    shard: PhiShardRange,
+    *,
+    dfdvp=None,
+    hyp_vp=None,
+):
+    """Compute static RHS for one simulated phi shard from full toroidal inputs."""
+
+    indices = jnp.asarray(shard.window_indices, dtype=jnp.int32)
+    if dfdvp is not None or hyp_vp is not None:
+        if dfdvp is None or hyp_vp is None:
+            raise ValueError("dfdvp and hyp_vp must be passed together")
+        return static_rhs_phi_window(
+            f[indices],
+            phi[indices],
+            apar[indices],
+            bpar[indices],
+            static,
+            local_size=shard.local_size,
+            dfdvp_window=dfdvp[indices],
+            hyp_vp_window=hyp_vp[indices],
+        )
+    return static_rhs_phi_window(
+        f[indices],
+        phi[indices],
+        apar[indices],
+        bpar[indices],
+        static,
+        local_size=shard.local_size,
+    )
+
+
+def static_rhs_phi_sharded_simulated(
+    f,
+    phi,
+    apar,
+    bpar,
+    static: JaxStaticContext,
+    *,
+    shard_count: int,
+    dfdvp=None,
+    hyp_vp=None,
+):
+    """Compute static RHS by simulating phi sharding on one process.
+
+    This path is intended as the pre-distributed reference for phi sharding:
+    each shard reads its periodic local+halo window, computes the center local
+    output with ``static_rhs_phi_window``, and the local outputs are concatenated
+    back into global phi order.
+    """
+
+    n_phi = int(f.shape[0])
+    pieces = [
+        static_rhs_phi_shard(
+            f,
+            phi,
+            apar,
+            bpar,
+            static,
+            shard,
+            dfdvp=dfdvp,
+            hyp_vp=hyp_vp,
+        )
+        for shard in partition_phi(n_phi, shard_count)
+    ]
+    return jnp.concatenate(pieces, axis=0)
+
+
+def static_rhs_phi_sharded_spmd(
+    f,
+    phi,
+    apar,
+    bpar,
+    static: JaxStaticContext,
+    mesh,
+    *,
+    dfdvp=None,
+    hyp_vp=None,
+):
+    """Compute static RHS with phi-sharded ``shard_map`` and neighbor halo exchange."""
+
+    from jax import lax
+    from jax.sharding import PartitionSpec as P
+
+    halo = PHI_STATIC_RHS_HALO_WIDTH
+    phi_partitions = int(mesh.shape["phi"])
+    n_phi = int(f.shape[0])
+    if dfdvp is not None or hyp_vp is not None:
+        if dfdvp is None or hyp_vp is None:
+            raise ValueError("dfdvp and hyp_vp must be passed together")
+    if phi_partitions == 1:
+        return static_rhs(f, phi, apar, bpar, static, dfdvp=dfdvp, hyp_vp=hyp_vp)
+    phi = _field_state_to_compressed(phi, static)
+    apar = _field_state_to_compressed(apar, static)
+    bpar = _field_state_to_compressed(bpar, static)
+    if n_phi % phi_partitions != 0:
+        raise ValueError(
+            f"static_rhs_phi_sharded_spmd requires n_phi divisible by phi_partitions; "
+            f"got n_phi={n_phi}, phi_partitions={phi_partitions}"
+        )
+    local_size = n_phi // phi_partitions
+    if local_size < halo:
+        raise ValueError(
+            f"static_rhs_phi_sharded_spmd requires at least {halo} local phi planes per shard; "
+            f"got local_size={local_size}"
+        )
+    prev_perm = tuple((source, (source + 1) % phi_partitions) for source in range(phi_partitions))
+    next_perm = tuple((source, (source - 1) % phi_partitions) for source in range(phi_partitions))
+
+    def with_phi_halos(*locals_):
+        prev_halos = lax.ppermute(tuple(local[-halo:] for local in locals_), axis_name="phi", perm=prev_perm)
+        next_halos = lax.ppermute(tuple(local[:halo] for local in locals_), axis_name="phi", perm=next_perm)
+        return tuple(
+            jnp.concatenate([prev_halo, local, next_halo], axis=0)
+            for local, prev_halo, next_halo in zip(locals_, prev_halos, next_halos, strict=True)
+        )
+
+    def with_discarded_phi_halos(local):
+        dummy_halo = jnp.zeros_like(local[:halo])
+        return jnp.concatenate([dummy_halo, local, dummy_halo], axis=0)
+
+    if dfdvp is not None or hyp_vp is not None:
+        @jax.shard_map(
+            mesh=mesh,
+            in_specs=(
+                P("phi", None, None, None, None),
+                P("phi", None),
+                P("phi", None),
+                P("phi", None),
+                P("phi", None, None, None, None),
+                P("phi", None, None, None, None),
+            ),
+            out_specs=P("phi", None, None, None, None),
+            axis_names={"phi"},
+        )
+        def rhs_body(f_local, phi_local, apar_local, bpar_local, dfdvp_local, hyp_vp_local):
+            f_window, phi_window, apar_window, bpar_window = with_phi_halos(
+                f_local,
+                phi_local,
+                apar_local,
+                bpar_local,
+            )
+            return static_rhs_phi_window(
+                f_window,
+                phi_window,
+                apar_window,
+                bpar_window,
+                static,
+                local_size=local_size,
+                dfdvp_window=with_discarded_phi_halos(dfdvp_local),
+                hyp_vp_window=with_discarded_phi_halos(hyp_vp_local),
+            )
+
+        return rhs_body(f, phi, apar, bpar, dfdvp, hyp_vp)
+
+    @jax.shard_map(
+        mesh=mesh,
+        in_specs=(
+            P("phi", None, None, None, None),
+            P("phi", None),
+            P("phi", None),
+            P("phi", None),
+        ),
+        out_specs=P("phi", None, None, None, None),
+        axis_names={"phi"},
+    )
+    def rhs_body(f_local, phi_local, apar_local, bpar_local):
+        f_window, phi_window, apar_window, bpar_window = with_phi_halos(
+            f_local,
+            phi_local,
+            apar_local,
+            bpar_local,
+        )
+        return static_rhs_phi_window(
+            f_window,
+            phi_window,
+            apar_window,
+            bpar_window,
+            static,
+            local_size=local_size,
+        )
+
+    return rhs_body(f, phi, apar, bpar)
+
+
 def collision_moments(f, static: JaxStaticContext):
     """Compute BGK collision moments for all planes."""
 
@@ -200,6 +469,9 @@ def collision_rhs(f, collog, static: JaxStaticContext):
 
     if static.config.coll_type_id != 1:
         return jnp.zeros_like(f)
+
+    if collog is not None:
+        collog = _mesh_values_like_distribution(collog, f, static)
 
     def plane_body(f_plane, collog_plane):
         return static.collision_kernel(
@@ -597,6 +869,14 @@ def _centered_vp_terms_kernel(f, vp, prefac_hyp_vp):
 
 
 def _field_state_to_compressed(values, static: JaxStaticContext):
+    if values.ndim >= 3 and "gmg_hierarchy" in static.field_solver_arrays:
+        return structured_tiles_to_compressed_fields(values, static)
+    return values
+
+
+def _mesh_values_like_distribution(values, f, static: JaxStaticContext):
+    if _is_structured_distribution(f):
+        return _mesh_array_to_tile(values, static.collision_arrays, tile_shape=f.shape[2:4])
     if values.ndim >= 3 and "gmg_hierarchy" in static.field_solver_arrays:
         return structured_tiles_to_compressed_fields(values, static)
     return values

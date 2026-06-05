@@ -4,10 +4,21 @@ from __future__ import annotations
 
 from .config import configure_jax
 from .context import build_jax_static_context
-from .diagnostics import scan_diagnostics_to_dict_list, solve_diagnostics_to_dict, step_diagnostics_to_dict
+from .diagnostics import (
+    scan_diagnostics_to_dict_list,
+    solve_diagnostics_to_dict,
+    step_diagnostics_to_dict,
+)
 from .field_cache import build_host_static_gmg_caches, build_jax_field_solver_arrays
 from .initialization import build_jax_initialization_arrays, initialize_jax_state
 from .runner import step_jax_first
+from .sharded_restart import (
+    PhiShardedInitialShard,
+    make_phi_sharded_initial_jax_state,
+    phi_sharded_initial_report,
+    phi_sharded_initial_shard_to_jax_state,
+    read_phi_sharded_initial_shard,
+)
 from .state import from_jax_state, replace_jax_fields, to_jax_state
 
 __all__ = [
@@ -18,6 +29,11 @@ __all__ = [
     "configure_jax",
     "from_jax_state",
     "initialize_jax_state",
+    "make_phi_sharded_initial_jax_state",
+    "PhiShardedInitialShard",
+    "phi_sharded_initial_report",
+    "phi_sharded_initial_shard_to_jax_state",
+    "read_phi_sharded_initial_shard",
     "replace_jax_fields",
     "scan_diagnostics_to_dict_list",
     "solve_diagnostics_to_dict",

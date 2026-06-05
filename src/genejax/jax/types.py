@@ -91,6 +91,8 @@ class JaxStaticContext(NamedTuple):
     static_species_params: Any
     static_toroidal_kernel: Any
     static_toroidal_kernel_with_vp_terms: Any
+    static_toroidal_center_kernel: Any
+    static_toroidal_center_kernel_with_vp_terms: Any
     collision_arrays: dict[str, Any]
     collision_params: dict[str, Any]
     collision_kernel: Any
