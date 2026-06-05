@@ -300,6 +300,78 @@ def static_operator_cache(
             use_lax_mu_map=use_lax_mu_map,
         )
 
+    def toroidal_center_kernel(
+        f,
+        phi,
+        apar,
+        bpar,
+        species_params_stack,
+        arrays,
+        prefactors,
+        *,
+        local_start,
+        local_size,
+    ):
+        return static_toroidal_center_kernel(
+            f,
+            phi,
+            apar,
+            bpar,
+            species_params_stack,
+            arrays,
+            prefactors,
+            local_start=local_start,
+            local_size=local_size,
+            with_bpar=with_bpar,
+            with_em_flutter=with_em_flutter,
+            with_nlin_polarization=with_nlin_polarization,
+            with_hyp_y=with_hyp_y,
+            with_hyp_xz=with_hyp_xz,
+            with_hyp_vp=with_hyp_vp,
+            with_buffer_diffusion=with_buffer_diffusion,
+            use_lax_phi_map=use_lax_phi_map,
+            use_lax_species_map=use_lax_species_map,
+            use_lax_mu_map=use_lax_mu_map,
+        )
+
+    def toroidal_center_kernel_with_vp_terms(
+        f,
+        phi,
+        apar,
+        bpar,
+        dfdvp,
+        hyp_vp,
+        species_params_stack,
+        arrays,
+        prefactors,
+        *,
+        local_start,
+        local_size,
+    ):
+        return static_toroidal_center_kernel(
+            f,
+            phi,
+            apar,
+            bpar,
+            species_params_stack,
+            arrays,
+            prefactors,
+            local_start=local_start,
+            local_size=local_size,
+            dfdvp_stack=dfdvp,
+            hyp_vp_stack=hyp_vp,
+            with_bpar=with_bpar,
+            with_em_flutter=with_em_flutter,
+            with_nlin_polarization=with_nlin_polarization,
+            with_hyp_y=with_hyp_y,
+            with_hyp_xz=with_hyp_xz,
+            with_hyp_vp=with_hyp_vp,
+            with_buffer_diffusion=with_buffer_diffusion,
+            use_lax_phi_map=use_lax_phi_map,
+            use_lax_species_map=use_lax_species_map,
+            use_lax_mu_map=use_lax_mu_map,
+        )
+
     cache.update(
         {
             "arrays": arrays,
@@ -309,6 +381,14 @@ def static_operator_cache(
             "stack_kernel_with_vp_terms": jax.jit(stack_kernel_with_vp_terms),
             "toroidal_kernel": jax.jit(toroidal_kernel),
             "toroidal_kernel_with_vp_terms": jax.jit(toroidal_kernel_with_vp_terms),
+            "toroidal_center_kernel": jax.jit(
+                toroidal_center_kernel,
+                static_argnames=("local_start", "local_size"),
+            ),
+            "toroidal_center_kernel_with_vp_terms": jax.jit(
+                toroidal_center_kernel_with_vp_terms,
+                static_argnames=("local_start", "local_size"),
+            ),
         }
     )
     return cache
@@ -619,6 +699,85 @@ def static_toroidal_kernel(
     if use_lax_phi_map:
         return jax.lax.map(plane_body, jnp.arange(f.shape[0]))
     return jax.vmap(plane_body)(jnp.arange(f.shape[0]))
+
+
+def static_toroidal_center_kernel(
+    f,
+    phi,
+    apar,
+    bpar,
+    species_params_stack,
+    arrays,
+    prefactors,
+    *,
+    local_start: int,
+    local_size: int,
+    dfdvp_stack=None,
+    hyp_vp_stack=None,
+    with_bpar: bool,
+    with_em_flutter: bool,
+    with_nlin_polarization: bool,
+    with_hyp_y: bool,
+    with_hyp_xz: bool,
+    with_hyp_vp: bool,
+    with_buffer_diffusion: bool,
+    use_lax_phi_map: bool = False,
+    use_lax_species_map: bool = False,
+    use_lax_mu_map: bool = False,
+):
+
+    start = int(local_start)
+    size = int(local_size)
+    use_external_vp_terms = dfdvp_stack is not None and hyp_vp_stack is not None
+    if not use_external_vp_terms:
+        dfdvp_stack = f
+        hyp_vp_stack = f
+
+    def plane_body(phi_index):
+        field_terms = prepare_field_terms_toroidal(
+            phi,
+            apar,
+            bpar,
+            phi_index,
+            arrays,
+            prefactors,
+            with_bpar=with_bpar,
+            with_nlin_polarization=with_nlin_polarization,
+        )
+
+        def species_body(species_index, species_params):
+            return static_species_kernel(
+                f[phi_index, species_index],
+                phi[phi_index],
+                apar[phi_index],
+                bpar[phi_index],
+                field_terms,
+                species_params,
+                arrays,
+                prefactors,
+                dfdvp_all=dfdvp_stack[phi_index, species_index],
+                hyp_vp_all=hyp_vp_stack[phi_index, species_index],
+                use_external_vp_terms=use_external_vp_terms,
+                with_bpar=with_bpar,
+                with_em_flutter=with_em_flutter,
+                with_hyp_y=with_hyp_y,
+                with_hyp_xz=with_hyp_xz,
+                with_hyp_vp=with_hyp_vp,
+                with_buffer_diffusion=with_buffer_diffusion,
+                f_toroidal=f[:, species_index],
+                phi_index=phi_index,
+                use_lax_mu_map=use_lax_mu_map,
+            )
+
+        if use_lax_species_map:
+            species_indices = jnp.arange(f.shape[1])
+            return jax.lax.map(lambda item: species_body(*item), (species_indices, species_params_stack))
+        return jax.vmap(species_body)(jnp.arange(f.shape[1]), species_params_stack)
+
+    phi_indices = jnp.arange(start, start + size)
+    if use_lax_phi_map:
+        return jax.lax.map(plane_body, phi_indices)
+    return jax.vmap(plane_body)(phi_indices)
 
 
 def static_species_kernel(

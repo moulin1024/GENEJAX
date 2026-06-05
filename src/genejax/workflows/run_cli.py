@@ -6,7 +6,7 @@ import argparse
 import json
 import os
 import shutil
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from time import perf_counter
 from typing import Any
@@ -42,6 +42,28 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Optional GeneJAX restart_initial.h5 input. If omitted, initialize from the namelist.",
     )
+    parser.add_argument(
+        "--sharded-restart-dir",
+        type=Path,
+        default=None,
+        help="Run from a phi-sharded initial restart directory produced by genejax.init.",
+    )
+    parser.add_argument(
+        "--phi-partitions",
+        type=int,
+        default=None,
+        help=(
+            "Optional consistency check for params_parallelization.n_procs_phi. "
+            "Sharded runs read the partition count from the namelist."
+        ),
+    )
+    parser.add_argument(
+        "--jax-distributed",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Initialize JAX distributed for sharded runs from Slurm/GeneJAX environment variables.",
+    )
+    parser.add_argument("--coordinator-port", type=int, default=None)
     parser.add_argument(
         "--output-dir",
         type=Path,
@@ -107,8 +129,23 @@ def main() -> int:
         raise SystemExit(f"unsupported time_stepping_scheme={scheme!r}; only rk4 is implemented")
     if n_timesteps < 0:
         raise SystemExit("--n-timesteps must be non-negative")
-    device_backend = _configure_jax_backend_from_gpu_offload(run)
+    if args.sharded_restart_dir is not None:
+        device_backend = _configure_jax_platform_env_from_gpu_offload(run)
+        return _run_phi_sharded(
+            args,
+            params_path=params_path,
+            mesh_path=mesh_path,
+            equilibrium_path=equilibrium_path,
+            output_dir=output_dir,
+            summary_path=summary_path,
+            run=run,
+            n_timesteps=n_timesteps,
+            dt=dt,
+            device_backend=device_backend,
+            ohms_law_backend=str(args.ohms_law_backend or args.field_solver),
+        )
 
+    device_backend = _configure_jax_backend_from_gpu_offload(run)
     print("[run] starting GeneJAX time loop", flush=True)
     print(f"[run] params: {params_path}", flush=True)
     print(f"[run] mesh: {mesh_path}", flush=True)
@@ -149,6 +186,24 @@ def main() -> int:
     if steps_diagnostics > 0:
         _append_diagnostics(output_dir / "part_1", state, context)
         diagnostics_written += 1
+
+    if n_timesteps > 0:
+        precompile_report = _precompile_run_stage_fused(
+            state,
+            context,
+            field_solver=str(args.field_solver),
+            ohms_law_backend=ohms_law_backend,
+            iterative_tol=float(args.iterative_tol),
+            iterative_atol=float(args.iterative_atol),
+            iterative_maxiter=int(args.iterative_maxiter),
+            gmg_preconditioner_precision=str(args.gmg_preconditioner_precision),
+            gmg_presweeps=args.gmg_presweeps,
+            gmg_postsweeps=args.gmg_postsweeps,
+            gmg_coarsest_sweeps=args.gmg_coarsest_sweeps,
+            jit_mode=str(args.jit_mode),
+        )
+    else:
+        precompile_report = {"enabled": False, "reason": "n_timesteps=0"}
 
     step_reports: list[dict[str, Any]] = []
     timing_intervals: list[dict[str, Any]] = []
@@ -293,6 +348,7 @@ def main() -> int:
             "advance_wall_total": float(total_advance_wall_time_s),
             "compile_wall_total": float(total_compile_wall_time_s),
             "step_io_wall_total": float(total_step_io_wall_time_s),
+            "precompile_wall": float(precompile_report.get("elapsed_s", 0.0)),
             "advance_wall_per_step_mean": float(
                 (total_advance_wall_time_s - total_compile_wall_time_s) / n_timesteps
             )
@@ -302,6 +358,7 @@ def main() -> int:
             if n_timesteps > 0
             else 0.0,
         },
+        "precompile": precompile_report,
         "timing_intervals": timing_intervals,
         "steps": step_reports,
     }
@@ -313,6 +370,7 @@ def main() -> int:
     print(
         f"[run] done final_step={state.step_index} final_time={state.time:.12g} "
         f"diagnostics={diagnostics_written} checkpoints={checkpoints_written} "
+        f"precompile_total={float(precompile_report.get('elapsed_s', 0.0)):.3f}s "
         f"advance_total={net_advance_total_s:.3f}s{compile_summary} io_total={total_step_io_wall_time_s:.3f}s",
         flush=True,
     )
@@ -320,12 +378,9 @@ def main() -> int:
 
 
 def _configure_jax_backend_from_gpu_offload(run) -> str:
-    if not bool(run.gpu_offload.use_gpu_offload):
-        os.environ.setdefault("JAX_PLATFORMS", "cpu")
-        return "cpu"
-    os.environ.setdefault("JAX_PLATFORMS", "cuda")
-    os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
-    os.environ.setdefault("TF_GPU_ALLOCATOR", "cuda_malloc_async")
+    platform_hint = _configure_jax_platform_env_from_gpu_offload(run)
+    if platform_hint != "cuda":
+        return platform_hint
     try:
         import jax
     except Exception as exc:  # pragma: no cover - depends on local installation
@@ -351,6 +406,470 @@ def _configure_jax_backend_from_gpu_offload(run) -> str:
             "Install CUDA JAX, for example: pip install -U 'jax[cuda12]', or set use_gpu_offload=.false."
         )
     return backend
+
+
+def _configure_jax_platform_env_from_gpu_offload(run) -> str:
+    if not bool(run.gpu_offload.use_gpu_offload):
+        return "cpu-or-default"
+    os.environ.setdefault("JAX_PLATFORMS", "cuda")
+    os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
+    os.environ.setdefault("TF_GPU_ALLOCATOR", "cuda_malloc_async")
+    return "cuda"
+
+
+def _run_phi_sharded(
+    args: argparse.Namespace,
+    *,
+    params_path: Path,
+    mesh_path: Path,
+    equilibrium_path: Path,
+    output_dir: Path,
+    summary_path: Path,
+    run,
+    n_timesteps: int,
+    dt: float,
+    device_backend: str,
+    ohms_law_backend: str,
+) -> int:
+    if args.input_restart is not None:
+        raise SystemExit("--input-restart cannot be combined with --sharded-restart-dir")
+    if str(args.jit_mode) not in {"stage-fused", "stage-fused-lowmem"}:
+        raise SystemExit("sharded run currently supports --jit-mode stage-fused or stage-fused-lowmem")
+
+    distributed_initialized = False
+    distributed_config = None
+    shutdown_jax_distributed = None
+    if bool(args.jax_distributed):
+        from genejax.jax.distributed import initialize_jax_distributed_from_environment, shutdown_jax_distributed
+
+        distributed_config = initialize_jax_distributed_from_environment(coordinator_port=args.coordinator_port)
+        distributed_initialized = True
+
+    try:
+        import jax
+
+        from genejax.jax.distributed import (
+            addressable_phi_shards,
+            make_phi_mesh,
+            process_summary,
+            validate_phi_sharding_ready,
+        )
+        from genejax.jax.integrator import (
+            make_solver_state,
+            make_stage_fused_phi_sharded_runner,
+            solve_fields_for_state_phi_sharded_spmd,
+        )
+        from genejax.workflows.jax_runtime import (
+            build_jax_static_context,
+            make_phi_sharded_initial_jax_state,
+            solve_diagnostics_to_dict,
+            step_diagnostics_to_dict,
+        )
+
+        process_index = int(jax.process_index())
+        process_count = int(jax.process_count())
+        is_primary = process_index == 0
+
+        _run_primary_print(is_primary, "[run] starting GeneJAX phi-sharded time loop")
+        _run_primary_print(is_primary, f"[run] params: {params_path}")
+        _run_primary_print(is_primary, f"[run] mesh: {mesh_path}")
+        _run_primary_print(is_primary, f"[run] equilibrium: {equilibrium_path}")
+        _run_primary_print(is_primary, f"[run] sharded restart dir: {args.sharded_restart_dir}")
+        _run_primary_print(is_primary, f"[run] output dir: {output_dir}")
+        _run_primary_print(is_primary, f"[run] dt: {dt}")
+        _run_primary_print(is_primary, f"[run] n_timesteps: {n_timesteps}")
+        _run_primary_print(is_primary, f"[run] device backend: {device_backend}")
+        _run_primary_print(is_primary, f"[run] JAX backend: {jax.default_backend()}")
+        _run_primary_print(is_primary, f"[run] process: {process_summary()}")
+        if distributed_config is not None:
+            _run_primary_print(is_primary, f"[run] distributed: {asdict(distributed_config)}")
+        _run_primary_print(is_primary, f"[run] field solver: {args.field_solver}")
+        _run_primary_print(is_primary, f"[run] Ohm solver: {ohms_law_backend}")
+        _run_primary_print(is_primary, f"[run] JIT mode: {args.jit_mode}")
+
+        _preflight_output_dir(output_dir, params_path=params_path, overwrite=bool(args.overwrite))
+        if is_primary:
+            _prepare_output_dir(output_dir, params_path=params_path, overwrite=bool(args.overwrite))
+        _sync_global_run("genejax_run_phi_sharded_output_ready")
+        setup_t0 = perf_counter()
+        context = build_static_context_from_ref(
+            params_path=params_path,
+            mesh_path=mesh_path,
+            equilibrium_path=equilibrium_path,
+            spline_backend=args.spline_backend,
+            rk4_substeps=args.rk4_substeps,
+        )
+        if dt != float(context.run.time_loop.dt):
+            context = replace(context, run=replace(context.run, time_loop=replace(context.run.time_loop, dt=dt)))
+        if n_timesteps != int(context.run.time_loop.n_timesteps):
+            context = replace(
+                context,
+                run=replace(context.run, time_loop=replace(context.run.time_loop, n_timesteps=n_timesteps)),
+            )
+        static = build_jax_static_context(context, n_phi=int(context.run.mesh.n_points_phi))
+        _override_gmg_sweeps(
+            static,
+            gmg_presweeps=args.gmg_presweeps,
+            gmg_postsweeps=args.gmg_postsweeps,
+            gmg_coarsest_sweeps=args.gmg_coarsest_sweeps,
+        )
+        phi_partitions = _resolve_phi_partitions_from_params(args, params_path)
+        phi_mesh = make_phi_mesh(phi_partitions=phi_partitions)
+        state = make_phi_sharded_initial_jax_state(args.sharded_restart_dir, context, phi_mesh)
+        validate_phi_sharding_ready(state, phi_partitions=phi_partitions)
+        shards = addressable_phi_shards(state.f)
+        solver_state = make_solver_state(
+            field_solver=str(args.field_solver),
+            ohms_law_backend=ohms_law_backend,
+            iterative_tol=float(args.iterative_tol),
+            iterative_atol=float(args.iterative_atol),
+            iterative_maxiter=int(args.iterative_maxiter),
+            gmg_preconditioner_precision=str(args.gmg_preconditioner_precision),
+        )
+        runner = make_stage_fused_phi_sharded_runner(
+            static,
+            phi_mesh,
+            solver_state=solver_state,
+            block_between_stages=str(args.jit_mode) == "stage-fused-lowmem",
+            split_accumulate=str(args.jit_mode) == "stage-fused-lowmem",
+            collect_diagnostics=True,
+        )
+        setup_s = perf_counter() - setup_t0
+        setup_timing = _aggregate_run_timing(setup_s)
+        _run_primary_print(is_primary, f"[run] phi_partitions: {phi_partitions}")
+        _run_primary_print(is_primary, f"[run] addressable phi shards per rank: {len(shards)}")
+        _run_primary_print(
+            is_primary,
+            "[run] shapes: "
+            f"f={tuple(int(x) for x in state.f.shape)} "
+            f"phi={tuple(int(x) for x in state.phi.shape)} "
+            f"local_f={tuple(int(x) for x in state.f.addressable_shards[0].data.shape)} "
+            f"local_phi={tuple(int(x) for x in state.phi.addressable_shards[0].data.shape)}",
+        )
+        _run_primary_print(is_primary, f"[run] GMG config: {_run_gmg_config_report(static)}")
+
+        _sync_global_run("genejax_run_phi_initial_field_solve_compile_start")
+        if is_primary:
+            print("[run] compiling initial field solve", flush=True)
+        initial_solve_compile_t0 = perf_counter()
+        initial_field_solve = jax.jit(
+            lambda state_arg: solve_fields_for_state_phi_sharded_spmd(
+                state_arg,
+                static,
+                solver_state,
+                phi_mesh,
+            )
+        ).lower(state).compile()
+        _sync_global_run("genejax_run_phi_initial_field_solve_compile_done")
+        initial_solve_compile_s = perf_counter() - initial_solve_compile_t0
+        initial_solve_compile_timing = _aggregate_run_timing(initial_solve_compile_s)
+        if is_primary:
+            print(
+                f"[run] initial field solve compile: max={initial_solve_compile_timing['max_s']:.6f}s "
+                f"mean={initial_solve_compile_timing['mean_s']:.6f}s",
+                flush=True,
+            )
+
+        _sync_global_run("genejax_run_phi_initial_field_solve_execute_start")
+        initial_solve_t0 = perf_counter()
+        state, initial_solve_diag = initial_field_solve(state)
+        _block_jax((state, initial_solve_diag))
+        initial_solve_s = perf_counter() - initial_solve_t0
+        initial_solve_timing = _aggregate_run_timing(initial_solve_s)
+        if is_primary:
+            print(
+                f"[run] initial field solve execute: max={initial_solve_timing['max_s']:.6f}s "
+                f"mean={initial_solve_timing['mean_s']:.6f}s",
+                flush=True,
+            )
+
+        _sync_global_run("genejax_run_phi_precompile_start")
+        compile_t0 = perf_counter()
+        runner.precompile(state, progress=_run_precompile_progress if is_primary else None)
+        _sync_global_run("genejax_run_phi_precompile_done")
+        compile_s = perf_counter() - compile_t0
+        compile_timing = _aggregate_run_timing(compile_s)
+        if is_primary:
+            print(
+                f"[run] precompile: max={compile_timing['max_s']:.6f}s "
+                f"mean={compile_timing['mean_s']:.6f}s",
+                flush=True,
+            )
+
+        step_reports = []
+        step_timing_reports = []
+        time_loop_t0 = perf_counter()
+        for step in range(1, int(n_timesteps) + 1):
+            _sync_global_run(f"genejax_run_phi_step_{step}_start")
+            step_t0 = perf_counter()
+            state, diagnostics = runner(state, n_steps=1)
+            _block_jax((state, diagnostics))
+            step_s = perf_counter() - step_t0
+            step_timing = _aggregate_run_timing(step_s)
+            step_timing_reports.append(step_timing)
+            diag_dict = step_diagnostics_to_dict(diagnostics)
+            step_reports.append(
+                {
+                    "step": int(step),
+                    "time": float(np.asarray(state.time)),
+                    "elapsed_s": float(step_s),
+                    "timing": step_timing,
+                    "diagnostics": diag_dict,
+                    "solver_iterations": _solver_iteration_summary(diag_dict),
+                }
+            )
+            if is_primary:
+                print(
+                    f"[run] sharded step {step}/{n_timesteps}: "
+                    f"max={step_timing['max_s']:.6f}s mean={step_timing['mean_s']:.6f}s "
+                    f"rank0={step_timing['rank0_s']:.6f}s "
+                    f"t={float(np.asarray(state.time)):.12g}",
+                    flush=True,
+                )
+        time_loop_wall_time_s = perf_counter() - time_loop_t0
+        time_loop_timing = _aggregate_run_timing(time_loop_wall_time_s)
+
+        final_shards = []
+        all_finite = _jax_state_finite(state)
+        for shard in shards:
+            final_shards.append(
+                {
+                    **asdict(shard),
+                    "f_shape": [
+                        int(shard.local_size),
+                        int(state.f.shape[1]),
+                        int(state.f.shape[2]),
+                        int(state.f.shape[3]),
+                        int(state.f.shape[4]),
+                    ],
+                    "phi_shape": [int(shard.local_size), int(state.phi.shape[1])],
+                }
+            )
+        all_finite = _aggregate_run_all_finite(all_finite)
+        step_times = [float(item["max_s"]) for item in step_timing_reports]
+        summary = {
+            "schema": "genejax.workflows.run.phi_sharded.v1",
+            "params": str(params_path),
+            "mesh": str(mesh_path),
+            "equilibrium": str(equilibrium_path),
+            "output_dir": str(output_dir),
+            "sharded_restart_dir": str(args.sharded_restart_dir),
+            "device_backend": device_backend,
+            "process_index": process_index,
+            "process_count": process_count,
+            "process": process_summary(),
+            "distributed": None if distributed_config is None else asdict(distributed_config),
+            "phi_partitions": int(phi_partitions),
+            "jit_mode": str(args.jit_mode),
+            "field_solver": str(args.field_solver),
+            "ohms_law_backend": ohms_law_backend,
+            "dt": float(dt),
+            "n_timesteps": int(n_timesteps),
+            "shapes": {
+                "f": [int(x) for x in state.f.shape],
+                "phi": [int(x) for x in state.phi.shape],
+                "local_f": [int(x) for x in state.f.addressable_shards[0].data.shape],
+                "local_phi": [int(x) for x in state.phi.addressable_shards[0].data.shape],
+            },
+            "gmg_config": _run_gmg_config_report(static),
+            "final_step": int(np.asarray(state.step_index)),
+            "final_time": float(np.asarray(state.time)),
+            "setup_s": float(setup_s),
+            "setup_timing": setup_timing,
+            "initial_field_solve_s": float(initial_solve_s),
+            "initial_field_solve_timing": initial_solve_timing,
+            "initial_field_solve_compile_s": float(initial_solve_compile_s),
+            "initial_field_solve_compile_timing": initial_solve_compile_timing,
+            "initial_field_solve_execute_s": float(initial_solve_s),
+            "initial_field_solve_execute_timing": initial_solve_timing,
+            "precompile_s": float(compile_s),
+            "precompile_timing": compile_timing,
+            "initial_field_solve": solve_diagnostics_to_dict(initial_solve_diag),
+            "timings_s": {
+                "time_loop_wall": float(time_loop_timing["max_s"]),
+                "rank0_time_loop_wall": float(time_loop_timing["rank0_s"]),
+                "advance_wall_per_step_mean": float(np.mean(step_times)) if step_times else 0.0,
+                "advance_wall_per_step_min": float(np.min(step_times)) if step_times else 0.0,
+                "advance_wall_per_step_max": float(np.max(step_times)) if step_times else 0.0,
+            },
+            "time_loop_timing": time_loop_timing,
+            "step_timing_reports": step_timing_reports,
+            "steps": step_reports,
+            "shards": final_shards,
+            "all_finite": bool(all_finite),
+        }
+        if is_primary:
+            summary_path.parent.mkdir(parents=True, exist_ok=True)
+            summary_path.write_text(json.dumps(_json_safe(summary), indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            print(f"[run] wrote sharded summary {summary_path}", flush=True)
+            print(
+                f"[run] sharded done final_step={summary['final_step']} final_time={summary['final_time']:.12g} "
+                f"mean_step_global_max={summary['timings_s']['advance_wall_per_step_mean']:.6f}s",
+                flush=True,
+            )
+        return 0 if all_finite else 1
+    finally:
+        if distributed_initialized and shutdown_jax_distributed is not None:
+            shutdown_jax_distributed(barrier_name="genejax_run_phi_sharded_done")
+
+
+def _sync_global_run(name: str) -> None:
+    import jax
+
+    if int(jax.process_count()) <= 1:
+        return
+    from jax.experimental import multihost_utils
+
+    multihost_utils.sync_global_devices(name)
+
+
+def _aggregate_run_timing(elapsed_s: float) -> dict[str, float | int]:
+    local = float(elapsed_s)
+    try:
+        import jax
+
+        process_count = int(jax.process_count())
+        process_index = int(jax.process_index())
+        if process_count <= 1:
+            values = np.asarray([local], dtype=np.float64)
+        else:
+            from jax.experimental import multihost_utils
+
+            values = np.asarray(
+                multihost_utils.process_allgather(np.asarray([local], dtype=np.float64)),
+                dtype=np.float64,
+            ).reshape(-1)
+    except Exception as exc:  # pragma: no cover - best-effort run timing aggregation
+        return {
+            "rank0_s": local,
+            "local_s": local,
+            "min_s": local,
+            "max_s": local,
+            "mean_s": local,
+            "count": 1,
+            "aggregation_error": repr(exc),
+        }
+
+    rank0_s = float(values[0]) if values.size else local
+    local_s = float(values[process_index]) if values.size > process_index else local
+    return {
+        "rank0_s": rank0_s,
+        "local_s": local_s,
+        "min_s": float(values.min()) if values.size else local,
+        "max_s": float(values.max()) if values.size else local,
+        "mean_s": float(values.mean()) if values.size else local,
+        "count": int(values.size),
+    }
+
+
+def _aggregate_run_all_finite(local_finite: bool) -> bool:
+    local = 1 if bool(local_finite) else 0
+    try:
+        import jax
+
+        if int(jax.process_count()) <= 1:
+            return bool(local)
+        from jax.experimental import multihost_utils
+
+        values = np.asarray(multihost_utils.process_allgather(np.asarray([local], dtype=np.int32))).reshape(-1)
+        return bool(np.all(values == 1))
+    except Exception as exc:  # pragma: no cover - best-effort final status aggregation
+        print(f"[run] finite status aggregation failed: {exc!r}", flush=True)
+        return bool(local)
+
+
+def _run_primary_print(is_primary: bool, message: str) -> None:
+    if is_primary:
+        print(message, flush=True)
+
+
+def _run_gmg_config_report(static) -> dict[str, object]:
+    levels = static.field_solver_arrays.get("gmg_hierarchy", ())
+    return {
+        "n_levels": int(static.field_solver_arrays.get("gmg_n_levels", 1)),
+        "level_points": [int(level["n_points"]) for level in levels],
+        "level_structured_shapes": [
+            [
+                int(level["structured"]["shape_i"]),
+                int(level["structured"]["shape_j"]),
+            ]
+            for level in levels
+            if "structured" in level
+        ],
+        "presweeps": int(static.field_solver_arrays.get("gmg_presweeps", 0)),
+        "postsweeps": int(static.field_solver_arrays.get("gmg_postsweeps", 0)),
+        "coarsest_sweeps": int(static.field_solver_arrays.get("gmg_coarsest_sweeps", 0)),
+    }
+
+
+def _block_jax(value) -> None:
+    if hasattr(value, "block_until_ready"):
+        value.block_until_ready()
+        return
+    if isinstance(value, dict):
+        for item in value.values():
+            _block_jax(item)
+        return
+    if isinstance(value, (tuple, list)):
+        for item in value:
+            _block_jax(item)
+        return
+    if hasattr(value, "_asdict"):
+        for item in value:
+            _block_jax(item)
+
+
+def _jax_state_finite(state) -> bool:
+    import jax
+    import jax.numpy as jnp
+
+    @jax.jit
+    def finite_check(f, phi, apar, bpar):
+        return (
+            jnp.all(jnp.isfinite(f))
+            & jnp.all(jnp.isfinite(phi))
+            & jnp.all(jnp.isfinite(apar))
+            & jnp.all(jnp.isfinite(bpar))
+        )
+
+    finite = finite_check(state.f, state.phi, state.apar, state.bpar)
+    return bool(np.asarray(jax.device_get(finite)))
+
+
+def _json_safe(value):
+    if hasattr(value, "item") and not isinstance(value, (str, bytes)):
+        try:
+            return value.item()
+        except ValueError:
+            pass
+    if isinstance(value, np.ndarray):
+        return value.tolist()
+    if isinstance(value, dict):
+        return {str(key): _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (tuple, list)):
+        return [_json_safe(item) for item in value]
+    return value
+
+
+def _resolve_phi_partitions_from_params(args: argparse.Namespace, params_path: Path) -> int:
+    from genejax.workflows.build_restart.sharded import read_parallelization_config
+
+    parallel = read_parallelization_config(params_path)
+    if parallel.n_procs_sp != 1 or parallel.n_procs_vp != 1 or parallel.n_procs_mu != 1:
+        raise SystemExit(
+            "phi-sharded JAX runtime currently requires phi-only params_parallelization; "
+            f"got n_procs_phi={parallel.n_procs_phi}, n_procs_sp={parallel.n_procs_sp}, "
+            f"n_procs_vp={parallel.n_procs_vp}, n_procs_mu={parallel.n_procs_mu}"
+        )
+    phi_partitions = int(parallel.n_procs_phi)
+    if phi_partitions <= 0:
+        raise SystemExit(f"params_parallelization.n_procs_phi must be positive; got {phi_partitions}")
+    if args.phi_partitions is not None and int(args.phi_partitions) != phi_partitions:
+        raise SystemExit(
+            "--phi-partitions is only a consistency check for sharded runs; "
+            f"got CLI value {int(args.phi_partitions)} but params_parallelization.n_procs_phi={phi_partitions}"
+        )
+    return phi_partitions
 
 
 def _ends_timing_interval(step_index: int, n_timesteps: int, steps_diagnostics: int) -> bool:
@@ -447,6 +966,102 @@ def _solve_initial_fields(
     return from_jax_state(solved, context)
 
 
+def _precompile_run_stage_fused(
+    state: SimulationState,
+    context: StaticContext,
+    *,
+    field_solver: str,
+    ohms_law_backend: str,
+    iterative_tol: float,
+    iterative_atol: float,
+    iterative_maxiter: int,
+    gmg_preconditioner_precision: str,
+    gmg_presweeps: int | None,
+    gmg_postsweeps: int | None,
+    gmg_coarsest_sweeps: int | None,
+    jit_mode: str,
+) -> dict[str, object]:
+    if str(jit_mode) not in {"stage-fused", "stage-fused-lowmem"}:
+        return {"enabled": False, "reason": f"jit_mode={jit_mode!r} does not use stage-fused precompile"}
+
+    from genejax.jax.operators import collision_moments, coulomb_logarithm
+    from genejax.jax.integrator import make_solver_state, make_stage_fused_runner
+    from genejax.workflows.jax_runtime import build_jax_static_context, to_jax_state
+
+    cache = context.metadata.setdefault("_genejax_run_cache", {})
+    t0 = perf_counter()
+    static = cache.get("jax_static_context")
+    if static is None:
+        print("[run] preparing JAX static context", flush=True)
+        static = build_jax_static_context(context, n_phi=int(context.run.mesh.n_points_phi))
+        _override_gmg_sweeps(
+            static,
+            gmg_presweeps=gmg_presweeps,
+            gmg_postsweeps=gmg_postsweeps,
+            gmg_coarsest_sweeps=gmg_coarsest_sweeps,
+        )
+        cache["jax_static_context"] = static
+    jax_state = cache.get("jax_state")
+    if jax_state is None:
+        print("[run] transferring initial state to JAX device", flush=True)
+        jax_state = to_jax_state(
+            state,
+            context,
+            field_layout=_jax_mesh_layout(field_solver, ohms_law_backend),
+        )
+        cache["jax_state"] = jax_state
+
+    cached_collog = cache.get("cached_collog")
+    if cached_collog is None and int(static.config.coll_type_id) == 1:
+        print("[run] preparing cached Coulomb logarithm", flush=True)
+        cached_collog = coulomb_logarithm(collision_moments(jax_state.f, static), static)
+        _block_jax(cached_collog)
+        cache["cached_collog"] = cached_collog
+
+    runner_key = _stage_fused_runner_key(
+        field_solver=field_solver,
+        ohms_law_backend=ohms_law_backend,
+        iterative_tol=iterative_tol,
+        iterative_atol=iterative_atol,
+        iterative_maxiter=iterative_maxiter,
+        gmg_preconditioner_precision=gmg_preconditioner_precision,
+        gmg_presweeps=gmg_presweeps,
+        gmg_postsweeps=gmg_postsweeps,
+        gmg_coarsest_sweeps=gmg_coarsest_sweeps,
+        jit_mode=jit_mode,
+    )
+    runner_cache = cache.setdefault("stage_fused_runners", {})
+    if runner_key in runner_cache:
+        elapsed_s = perf_counter() - t0
+        return {"enabled": True, "already_cached": True, "elapsed_s": float(elapsed_s)}
+
+    solver_state = make_solver_state(
+        field_solver=field_solver,
+        ohms_law_backend=ohms_law_backend,
+        iterative_tol=float(iterative_tol),
+        iterative_atol=float(iterative_atol),
+        iterative_maxiter=int(iterative_maxiter),
+        gmg_preconditioner_precision=str(gmg_preconditioner_precision),
+        cached_collog=cached_collog,
+    )
+    runner = make_stage_fused_runner(
+        static,
+        solver_state=solver_state,
+        split_accumulate=str(jit_mode) == "stage-fused-lowmem",
+    )
+    print("[run] precompiling stage-fused production kernels", flush=True)
+    runner.precompile(jax_state, progress=_run_precompile_progress)
+    runner_cache[runner_key] = runner
+    elapsed_s = perf_counter() - t0
+    print(f"[run] precompile complete: {elapsed_s:.3f}s", flush=True)
+    return {
+        "enabled": True,
+        "already_cached": False,
+        "jit_mode": str(jit_mode),
+        "elapsed_s": float(elapsed_s),
+    }
+
+
 def _advance_interval(
     state: SimulationState,
     context: StaticContext,
@@ -536,30 +1151,30 @@ def _advance_interval(
             host_state = _fields_only_host_state(next_jax_state, state, context)
         return host_state, scan_diagnostics_to_dict_list(diagnostics), 0.0
     if str(jit_mode) in {"stage-fused", "stage-fused-lowmem"}:
-        runner_key = (
-            str(field_solver),
-            str(ohms_law_backend),
-            float(iterative_tol),
-            float(iterative_atol),
-            int(iterative_maxiter),
-            str(gmg_preconditioner_precision),
-            int(gmg_presweeps) if gmg_presweeps is not None else None,
-            int(gmg_postsweeps) if gmg_postsweeps is not None else None,
-            int(gmg_coarsest_sweeps) if gmg_coarsest_sweeps is not None else None,
-            str(jit_mode),
+        runner_key = _stage_fused_runner_key(
+            field_solver=field_solver,
+            ohms_law_backend=ohms_law_backend,
+            iterative_tol=iterative_tol,
+            iterative_atol=iterative_atol,
+            iterative_maxiter=iterative_maxiter,
+            gmg_preconditioner_precision=gmg_preconditioner_precision,
+            gmg_presweeps=gmg_presweeps,
+            gmg_postsweeps=gmg_postsweeps,
+            gmg_coarsest_sweeps=gmg_coarsest_sweeps,
+            jit_mode=jit_mode,
         )
         runner_cache = cache.setdefault("stage_fused_runners", {})
         runner = runner_cache.get(runner_key)
         compile_wall_time_s = 0.0
         if runner is None:
-            print("[run] compiling kernels...", flush=True)
+            print("[run] precompiling stage-fused production kernels", flush=True)
             compile_t0 = perf_counter()
             runner = make_stage_fused_runner(
                 static,
                 solver_state=solver_state,
                 split_accumulate=str(jit_mode) == "stage-fused-lowmem",
             )
-            runner.precompile(jax_state)
+            runner.precompile(jax_state, progress=_run_precompile_progress)
             compile_wall_time_s = perf_counter() - compile_t0
             print(f"[run] compiled kernels in {compile_wall_time_s:.3f}s", flush=True)
             runner_cache[runner_key] = runner
@@ -636,6 +1251,40 @@ def _fields_only_host_state(jax_state, previous_state: SimulationState, context:
     )
 
 
+def _stage_fused_runner_key(
+    *,
+    field_solver: str,
+    ohms_law_backend: str,
+    iterative_tol: float,
+    iterative_atol: float,
+    iterative_maxiter: int,
+    gmg_preconditioner_precision: str,
+    gmg_presweeps: int | None,
+    gmg_postsweeps: int | None,
+    gmg_coarsest_sweeps: int | None,
+    jit_mode: str,
+) -> tuple[object, ...]:
+    return (
+        str(field_solver),
+        str(ohms_law_backend),
+        float(iterative_tol),
+        float(iterative_atol),
+        int(iterative_maxiter),
+        str(gmg_preconditioner_precision),
+        int(gmg_presweeps) if gmg_presweeps is not None else None,
+        int(gmg_postsweeps) if gmg_postsweeps is not None else None,
+        int(gmg_coarsest_sweeps) if gmg_coarsest_sweeps is not None else None,
+        str(jit_mode),
+    )
+
+
+def _run_precompile_progress(event: str, name: str, index: int, total: int) -> None:
+    if total:
+        print(f"[run] precompile {event}: {name} {index}/{total}", flush=True)
+        return
+    print(f"[run] precompile {event}: {name}", flush=True)
+
+
 def _field_from_jax_layout(value, context: StaticContext) -> np.ndarray:
     arr = np.asarray(value, dtype=np.float64)
     if arr.ndim == 2:
@@ -696,16 +1345,23 @@ def _solver_iteration_summary(diagnostics: dict[str, object]) -> dict[str, int]:
             field = stage.get("field_solve", {})
             ohm = stage.get("ohms_law", {})
             if isinstance(field, dict) and "iterations" in field:
-                field_values.append(int(field["iterations"]))
+                field_values.append(_max_iteration_value(field["iterations"]))
             if isinstance(ohm, dict) and "iterations" in ohm:
-                ohm_values.append(int(ohm["iterations"]))
+                ohm_values.append(_max_iteration_value(ohm["iterations"]))
     final = diagnostics.get("final_field_solve", {})
     if isinstance(final, dict) and "iterations" in final:
-        field_values.append(int(final["iterations"]))
+        field_values.append(_max_iteration_value(final["iterations"]))
     return {
         "field_max": max(field_values, default=0),
         "ohm_max": max(ohm_values, default=0),
     }
+
+
+def _max_iteration_value(value: object) -> int:
+    arr = np.asarray(value)
+    if arr.size == 0:
+        return 0
+    return int(np.max(arr))
 
 
 def _write_checkpoint(path: Path, state: SimulationState, context: StaticContext) -> None:
@@ -856,6 +1512,15 @@ def _resolve_summary_path(args: argparse.Namespace, output_dir: Path) -> Path:
     return Path(args.summary)
 
 
+def _preflight_output_dir(output_dir: Path, *, params_path: Path, overwrite: bool) -> None:
+    if not output_dir.exists() or not any(output_dir.iterdir()):
+        return
+    if not overwrite:
+        raise SystemExit(f"output dir is not empty: {output_dir}. Pass --overwrite or choose another --output-dir.")
+    if output_dir.resolve() == params_path.parent.resolve():
+        raise SystemExit("refusing to --overwrite the case directory itself; choose a dedicated --output-dir.")
+
+
 def _prepare_output_dir(output_dir: Path, *, params_path: Path, overwrite: bool) -> None:
     if output_dir.exists() and any(output_dir.iterdir()):
         if not overwrite:
@@ -864,3 +1529,7 @@ def _prepare_output_dir(output_dir: Path, *, params_path: Path, overwrite: bool)
             raise SystemExit("refusing to --overwrite the case directory itself; choose a dedicated --output-dir.")
         shutil.rmtree(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

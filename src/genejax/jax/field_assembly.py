@@ -557,6 +557,7 @@ def solve_field_operator_gmg_batched(
     gmg_presweeps: int | None = None,
     gmg_postsweeps: int | None = None,
     gmg_coarsest_sweeps: int | None = None,
+    manual_axis_names: tuple[str, ...] = (),
 ):
     """Solve batched matrix-free field systems with BiCGSTAB and GMG preconditioning."""
 
@@ -574,13 +575,13 @@ def solve_field_operator_gmg_batched(
         gmg_presweeps=gmg_presweeps,
         gmg_postsweeps=gmg_postsweeps,
         gmg_coarsest_sweeps=gmg_coarsest_sweeps,
+        manual_axis_names=manual_axis_names,
     )
     return solution, JaxSolveDiagnostics(
         max_residual_norm=diagnostics["max_residual_norm"],
         max_relative_residual=diagnostics["max_relative_residual"],
         iterations=diagnostics["iterations"],
     )
-
 
 def solve_field_operator_gmg_vcycle_batched(
     coeffs,
@@ -593,6 +594,7 @@ def solve_field_operator_gmg_vcycle_batched(
     tol: float = 1.0e-10,
     atol: float = 1.0e-12,
     maxiter: int = 200,
+    manual_axis_names: tuple[str, ...] = (),
 ):
     """Solve batched field systems by stationary GMG V-cycle correction iterations."""
 
@@ -606,6 +608,7 @@ def solve_field_operator_gmg_vcycle_batched(
         tol=tol,
         atol=atol,
         maxiter=maxiter,
+        manual_axis_names=manual_axis_names,
     )
     return solution, JaxSolveDiagnostics(
         max_residual_norm=diagnostics["max_residual_norm"],

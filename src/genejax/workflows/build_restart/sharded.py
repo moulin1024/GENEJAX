@@ -70,6 +70,12 @@ class ProcessWorld:
 def read_parallelization_config(params_path: Path) -> ParallelizationConfig:
     groups = read_namelist_subset(params_path)
     values = groups.get("params_parallelization", {})
+    n_procs_rz = int(values.get("n_procs_rz", 1))
+    if n_procs_rz != 1:
+        raise ValueError(
+            "params_parallelization.n_procs_rz is represented as a placeholder axis, "
+            "but sharded initial restart generation currently supports n_procs_rz=1 only"
+        )
     return ParallelizationConfig(
         n_procs_phi=int(values.get("n_procs_phi", 1)),
         n_procs_sp=int(values.get("n_procs_sp", 1)),
