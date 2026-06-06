@@ -21,9 +21,9 @@ from genejax.workflows.run_cli import (
     _initial_context_and_state,
     _jax_mesh_layout,
     _resolve_equilibrium_path,
-    _resolve_phi_partitions_from_params,
     _resolve_mesh_path,
     _resolve_params_path,
+    _resolve_runtime_sharding_from_params,
     _structured_layout_report,
 )
 
@@ -44,7 +44,7 @@ def parse_args() -> argparse.Namespace:
         "--sharded-restart-dir",
         type=Path,
         default=None,
-        help="Profile from a phi-sharded initial restart directory produced by genejax.init.",
+        help="Profile from a runtime-sharded initial restart directory produced by genejax.init.",
     )
     parser.add_argument(
         "--phi-partitions",
@@ -52,7 +52,7 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help=(
             "Optional consistency check for params_parallelization.n_procs_phi. "
-            "Sharded profiles read the partition count from the namelist."
+            "Sharded profiles read the full runtime sharding config from the namelist."
         ),
     )
     parser.add_argument(
@@ -199,7 +199,7 @@ def main() -> int:
     )
     if args.sharded_restart_dir is not None:
         device_backend = _configure_jax_platform_env_from_gpu_offload(run)
-        return _profile_phi_sharded(
+        return _profile_runtime_sharded(
             args,
             params_path=params_path,
             mesh_path=mesh_path,
@@ -215,8 +215,8 @@ def main() -> int:
     device_backend = _configure_jax_backend_from_gpu_offload(run)
     from genejax.jax.integrator import (
         compile_production_runner,
-        make_stage_fused_runner,
         make_solver_state,
+        make_stage_fused_runner,
         run_steps_sectioned,
     )
     from genejax.workflows.jax_runtime import build_jax_static_context, to_jax_state
@@ -371,7 +371,7 @@ def main() -> int:
     return 0
 
 
-def _profile_phi_sharded(
+def _profile_runtime_sharded(
     args: argparse.Namespace,
     *,
     params_path: Path,
@@ -396,7 +396,10 @@ def _profile_phi_sharded(
     distributed_initialized = False
     shutdown_jax_distributed = None
     if bool(args.jax_distributed):
-        from genejax.jax.distributed import initialize_jax_distributed_from_environment, shutdown_jax_distributed
+        from genejax.jax.distributed import (
+            initialize_jax_distributed_from_environment,
+            shutdown_jax_distributed,
+        )
 
         distributed_config = initialize_jax_distributed_from_environment(coordinator_port=args.coordinator_port)
         distributed_initialized = True
@@ -406,15 +409,16 @@ def _profile_phi_sharded(
 
         from genejax.jax.distributed import (
             addressable_phi_shards,
-            make_phi_mesh,
+            make_runtime_mesh,
             process_summary,
-            validate_phi_sharding_ready,
+            validate_runtime_sharding_ready,
         )
         from genejax.jax.integrator import (
             make_solver_state,
-            make_stage_fused_phi_sharded_runner,
-            solve_fields_for_state_phi_sharded_spmd,
+            make_stage_fused_sharded_runner,
+            solve_fields_for_state_sharded_spmd,
         )
+        from genejax.jax.sharding import make_runtime_layout
         from genejax.workflows.jax_runtime import (
             build_jax_static_context,
             make_phi_sharded_initial_jax_state,
@@ -426,7 +430,7 @@ def _profile_phi_sharded(
         process_count = int(jax.process_count())
         is_primary = process_index == 0
 
-        _profile_print(is_primary, "[profile] starting GeneJAX phi-sharded profile")
+        _profile_print(is_primary, "[profile] starting GeneJAX runtime-sharded profile")
         _profile_print(is_primary, f"[profile] params: {params_path}")
         _profile_print(is_primary, f"[profile] mesh: {mesh_path}")
         _profile_print(is_primary, f"[profile] equilibrium: {equilibrium_path}")
@@ -457,10 +461,11 @@ def _profile_phi_sharded(
         )
         static = build_jax_static_context(context, n_phi=int(context.run.mesh.n_points_phi))
         _override_gmg_sweeps(static, args)
-        phi_partitions = _resolve_phi_partitions_from_params(args, params_path)
-        phi_mesh = make_phi_mesh(phi_partitions=phi_partitions)
-        state = make_phi_sharded_initial_jax_state(args.sharded_restart_dir, context, phi_mesh)
-        validate_phi_sharding_ready(state, phi_partitions=phi_partitions)
+        sharding_config = _resolve_runtime_sharding_from_params(args, params_path)
+        runtime_mesh = make_runtime_mesh(sharding_config)
+        runtime_layout = make_runtime_layout(sharding_config, runtime_mesh)
+        state = make_phi_sharded_initial_jax_state(args.sharded_restart_dir, context, runtime_mesh)
+        validate_runtime_sharding_ready(state, sharding_config)
         shards = addressable_phi_shards(state.f)
         solver = make_solver_state(
             field_solver=str(args.field_solver),
@@ -470,9 +475,9 @@ def _profile_phi_sharded(
             iterative_maxiter=int(args.iterative_maxiter),
             gmg_preconditioner_precision=str(args.gmg_preconditioner_precision),
         )
-        runner = make_stage_fused_phi_sharded_runner(
+        runner = make_stage_fused_sharded_runner(
             static,
-            phi_mesh,
+            runtime_layout,
             solver_state=solver,
             block_between_stages=str(args.jit_mode) == "stage-fused-lowmem"
             or bool(args.xprof_trace_dir is not None and args.xprof_block_between_stages),
@@ -481,27 +486,27 @@ def _profile_phi_sharded(
         )
         _profile_tools()._block(state)
         setup_s = perf_counter() - setup_t0
-        _profile_print(is_primary, f"[profile] phi_partitions: {phi_partitions}")
+        _profile_print(is_primary, f"[profile] sharding: {sharding_config.to_parallelization_dict()}")
         _profile_print(is_primary, f"[profile] addressable phi shards per rank: {len(shards)}")
 
-        _sync_global("genejax_profile_phi_initial_field_solve_start")
+        _sync_global("genejax_profile_runtime_initial_field_solve_start")
         initial_solve_t0 = perf_counter()
-        state, initial_solve_diag = solve_fields_for_state_phi_sharded_spmd(state, static, solver, phi_mesh)
+        state, initial_solve_diag = solve_fields_for_state_sharded_spmd(state, static, solver, runtime_layout)
         _profile_tools()._block((state, initial_solve_diag))
         initial_solve_s = perf_counter() - initial_solve_t0
         _profile_print(is_primary, f"[profile] initial field solve: {initial_solve_s:.6f}s")
 
-        _sync_global("genejax_profile_phi_precompile_start")
+        _sync_global("genejax_profile_runtime_precompile_start")
         compile_t0 = perf_counter()
         runner.precompile(state)
-        _sync_global("genejax_profile_phi_precompile_done")
+        _sync_global("genejax_profile_runtime_precompile_done")
         compile_s = perf_counter() - compile_t0
         _profile_print(is_primary, f"[profile] compile: {compile_s:.6f}s")
 
         warmup_times = []
         warmup_timing_reports = []
         for index in range(warmup_steps):
-            _sync_global(f"genejax_profile_phi_warmup_{index}_start")
+            _sync_global(f"genejax_profile_runtime_warmup_{index}_start")
             t0 = perf_counter()
             state, diagnostics = runner(state, n_steps=1)
             _profile_tools()._block((state, diagnostics))
@@ -524,7 +529,7 @@ def _profile_phi_sharded(
         try:
             for index in range(measured_steps):
                 production_step = warmup_steps + index + 1
-                _sync_global(f"genejax_profile_phi_measured_{index}_start")
+                _sync_global(f"genejax_profile_runtime_measured_{index}_start")
                 t0 = perf_counter()
                 with _xprof_step_annotation(index=index, production_step=production_step, total_steps=total_steps):
                     state, diagnostics = runner(state, n_steps=1)
@@ -563,7 +568,7 @@ def _profile_phi_sharded(
 
         global_step_times = [float(item["max_s"]) for item in step_timing_reports]
         report = {
-            "schema": "genejax.profile.case.phi_sharded.v1",
+            "schema": "genejax.profile.case.runtime_sharded.v1",
             "params": str(params_path),
             "mesh": str(mesh_path),
             "equilibrium": str(equilibrium_path),
@@ -578,7 +583,9 @@ def _profile_phi_sharded(
             "ohms_law_backend": ohms_law_backend,
             "jit_mode": str(args.jit_mode),
             "shape": tuple(int(x) for x in state.f.shape),
-            "phi_partitions": int(phi_partitions),
+            "runtime_config": sharding_config.to_parallelization_dict(),
+            "runtime_layout": runtime_layout.report(),
+            "phi_partitions": int(sharding_config.phi),
             "total_production_steps": total_steps,
             "warmup_steps": warmup_steps,
             "measured_steps": measured_steps,
@@ -611,7 +618,7 @@ def _profile_phi_sharded(
         return 0 if all_finite else 1
     finally:
         if distributed_initialized and shutdown_jax_distributed is not None:
-            shutdown_jax_distributed(barrier_name="genejax_profile_phi_sharded_done")
+            shutdown_jax_distributed(barrier_name="genejax_profile_runtime_sharded_done")
 
 
 def _override_gmg_sweeps(static, args: argparse.Namespace) -> None:

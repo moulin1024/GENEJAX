@@ -31,7 +31,7 @@ from .phi_sharding import PHI_STATIC_RHS_HALO_WIDTH, PhiShardRange, partition_ph
 from .static_operator import structured_packed_static_arrays
 from .types import JaxFieldInputs, JaxStaticContext
 
-_COLLISION_SPECIES_ARRAY_KEYS = ("mass", "charge", "temp_scaling")
+_COLLISION_SPECIES_ARRAY_KEYS = ("mass", "charge", "temp_scaling", "prefac_bps")
 _FIELD_SPECIES_ARRAY_KEYS = ("charge", "prefac_co_qn", "prefac_b_amp", "prefac_b_bpar", "prefac_bps")
 _OHMS_SPECIES_ARRAY_KEYS = ("lambda_prefactors", "b_prefactors", "prefac_bps")
 
@@ -41,7 +41,7 @@ def _jax_collision_moments(f_stack, arrays, params):
     mass = arrays["mass"]
     charge = arrays["charge"]
     temp_scaling = arrays["temp_scaling"]
-    prefac_bps = jnp.sqrt(2.0 * mass * temp_scaling) * params["rho_over_l"] / charge
+    prefac_bps = arrays.get("prefac_bps", jnp.sqrt(2.0 * mass * temp_scaling) * params["rho_over_l"] / charge)
     abs_b = arrays["abs_b"]
     curl_normb_y = arrays["curl_normb_y"]
     vp = arrays["vp"]
@@ -631,17 +631,10 @@ def _local_species_arrays(arrays, species_start, local_species_size: int, keys: 
     return local
 
 
-def _psum_species_padded(local_values, global_species_size: int, species_start, local_species_size: int):
+def _all_gather_species_slices(local_values):
     from jax import lax
 
-    full = jnp.zeros(local_values.shape[:-1] + (int(global_species_size),), dtype=local_values.dtype)
-    species_start = jnp.asarray(species_start)
-    zero = jnp.zeros((), dtype=species_start.dtype)
-    starts = (zero,) * (local_values.ndim - 1) + (species_start,)
-    padded = lax.dynamic_update_slice(full, local_values, starts)
-    if int(local_species_size) == int(global_species_size):
-        return padded
-    return lax.psum(padded, axis_name="sp")
+    return lax.all_gather(local_values, axis_name="sp", axis=local_values.ndim - 1, tiled=True)
 
 
 def collision_moments(f, static: JaxStaticContext):
@@ -668,7 +661,6 @@ def collision_moments_sharded_spmd(f, static: JaxStaticContext, layout):
     if sp_partitions == 1:
         return collision_moments(f, static)
     _require_divisible_species(f, mesh, context="collision_moments_sharded_spmd")
-    n_sp = int(f.shape[1])
     f_spec = _runtime_f_partition_spec(mesh)
     moments_spec = _field_partition_spec_for_rank(f.ndim - 1)
 
@@ -676,7 +668,8 @@ def collision_moments_sharded_spmd(f, static: JaxStaticContext, layout):
         mesh=mesh,
         in_specs=(f_spec,),
         out_specs=moments_spec,
-        axis_names={"phi", "sp"},
+        axis_names={"phi", "sp", "vp", "mu"},
+        check_vma=False,
     )
     def moments_body(f_local):
         local_sp = int(f_local.shape[1])
@@ -694,7 +687,7 @@ def collision_moments_sharded_spmd(f, static: JaxStaticContext, layout):
                 static.collision_params,
             )
         )(f_local)
-        return _psum_species_padded(moments_local, n_sp, species_start, local_sp)
+        return _all_gather_species_slices(moments_local)
 
     return moments_body(f)
 

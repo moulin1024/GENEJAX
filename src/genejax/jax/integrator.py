@@ -1683,7 +1683,7 @@ def _solve_fields_phi_sharded_spmd(
     from jax import lax
     from jax.sharding import PartitionSpec as P
 
-    if _is_single_phi_partition(mesh):
+    if _is_single_runtime_partition(mesh):
         return _solve_fields(
             state,
             static,
@@ -1692,6 +1692,8 @@ def _solve_fields_phi_sharded_spmd(
             initial_guess=initial_guess,
         )
 
+    sp_partitions = int(mesh.shape.get("sp", 1))
+    axis_names = {"phi", "sp"} if sp_partitions > 1 else {"phi"}
     field_specs = (P("phi", None), P("phi", None), P("phi", None), P("phi", None))
     if initial_guess is None:
         phi_x0, apar_x0, bpar_x0 = state.phi, state.apar, state.bpar
@@ -1707,23 +1709,64 @@ def _solve_fields_phi_sharded_spmd(
             P("phi", None),
         ),
         out_specs=(P("phi", None), P("phi", None), P("phi", None), P(), P(), P()),
-        axis_names={"phi"},
+        axis_names=axis_names,
     )
     def solve_local(co_qn, b_qn, b_amps_law, b_bpar, px0, ax0, bx0):
-        local_inputs = JaxFieldInputs(
-            co_qn=co_qn,
-            b_qn=b_qn,
-            b_amps_law=b_amps_law,
-            b_bpar=b_bpar,
-        )
-        phi_out, apar_out, bpar_out, info = _solve_fields(
-            None,
-            static,
-            local_inputs,
-            solver_state,
-            initial_guess=(px0, ax0, bx0),
-            manual_axis_names=("phi",),
-        )
+        def owner_solve(_):
+            local_inputs = JaxFieldInputs(
+                co_qn=co_qn,
+                b_qn=b_qn,
+                b_amps_law=b_amps_law,
+                b_bpar=b_bpar,
+            )
+            phi_owner, apar_owner, bpar_owner, info = _solve_fields(
+                None,
+                static,
+                local_inputs,
+                solver_state,
+                initial_guess=(px0, ax0, bx0),
+                manual_axis_names=("phi",),
+            )
+            if not collect_diagnostics:
+                return (
+                    phi_owner,
+                    apar_owner,
+                    bpar_owner,
+                    jnp.asarray(0.0, dtype=jnp.float64),
+                    jnp.asarray(0.0, dtype=jnp.float64),
+                    jnp.asarray(0, dtype=jnp.int32),
+                )
+            return (
+                phi_owner,
+                apar_owner,
+                bpar_owner,
+                lax.pmax(info.max_residual_norm, axis_name="phi"),
+                lax.pmax(info.max_relative_residual, axis_name="phi"),
+                lax.pmax(info.iterations, axis_name="phi"),
+            )
+
+        def skipped_solve(_):
+            return (
+                jnp.zeros_like(px0),
+                jnp.zeros_like(ax0),
+                jnp.zeros_like(bx0),
+                jnp.asarray(0.0, dtype=jnp.float64),
+                jnp.asarray(0.0, dtype=jnp.float64),
+                jnp.asarray(0, dtype=jnp.int32),
+            )
+
+        if sp_partitions > 1:
+            phi_out, apar_out, bpar_out, residual, relative, iterations = lax.cond(
+                lax.axis_index("sp") == 0,
+                owner_solve,
+                skipped_solve,
+                operand=None,
+            )
+            phi_out = lax.psum(phi_out, axis_name="sp")
+            apar_out = lax.psum(apar_out, axis_name="sp")
+            bpar_out = lax.psum(bpar_out, axis_name="sp")
+        else:
+            phi_out, apar_out, bpar_out, residual, relative, iterations = owner_solve(None)
         if not collect_diagnostics:
             return (
                 phi_out,
@@ -1733,13 +1776,17 @@ def _solve_fields_phi_sharded_spmd(
                 jnp.asarray(0.0, dtype=jnp.float64),
                 jnp.asarray(0, dtype=jnp.int32),
             )
+        if sp_partitions > 1:
+            residual = lax.pmax(residual, axis_name="sp")
+            relative = lax.pmax(relative, axis_name="sp")
+            iterations = lax.pmax(iterations, axis_name="sp")
         return (
             phi_out,
             apar_out,
             bpar_out,
-            lax.pmax(info.max_residual_norm, axis_name="phi"),
-            lax.pmax(info.max_relative_residual, axis_name="phi"),
-            lax.pmax(info.iterations, axis_name="phi"),
+            lax.pmax(residual, axis_name="phi"),
+            lax.pmax(relative, axis_name="phi"),
+            lax.pmax(iterations, axis_name="phi"),
         )
 
     phi, apar, bpar, residual, relative, iterations = solve_local(
@@ -1817,7 +1864,7 @@ def _solve_ohms_phi_sharded_spmd(
 
     if initial_guess is None:
         initial_guess = jnp.zeros_like(b_ohm)
-    if _is_single_phi_partition(mesh):
+    if _is_single_runtime_partition(mesh):
         return _solve_ohms(
             state,
             static,
@@ -1827,22 +1874,58 @@ def _solve_ohms_phi_sharded_spmd(
             initial_guess=initial_guess,
         )
 
+    sp_partitions = int(mesh.shape.get("sp", 1))
+    axis_names = {"phi", "sp"} if sp_partitions > 1 else {"phi"}
+
     @jax.shard_map(
         mesh=mesh,
         in_specs=(P("phi", None), P("phi", None), P("phi", None)),
         out_specs=(P("phi", None), P(), P(), P()),
-        axis_names={"phi"},
+        axis_names=axis_names,
     )
     def solve_local(lambda_local, b_local, x0_local):
-        epar, info = _solve_ohms(
-            None,
-            static,
-            lambda_local,
-            b_local,
-            solver_state,
-            initial_guess=x0_local,
-            manual_axis_names=("phi",),
-        )
+        def owner_solve(_):
+            epar_owner, info = _solve_ohms(
+                None,
+                static,
+                lambda_local,
+                b_local,
+                solver_state,
+                initial_guess=x0_local,
+                manual_axis_names=("phi",),
+            )
+            if not collect_diagnostics:
+                return (
+                    epar_owner,
+                    jnp.asarray(0.0, dtype=jnp.float64),
+                    jnp.asarray(0.0, dtype=jnp.float64),
+                    jnp.asarray(0, dtype=jnp.int32),
+                )
+            return (
+                epar_owner,
+                lax.pmax(info.max_residual_norm, axis_name="phi"),
+                lax.pmax(info.max_relative_residual, axis_name="phi"),
+                lax.pmax(info.iterations, axis_name="phi"),
+            )
+
+        def skipped_solve(_):
+            return (
+                jnp.zeros_like(x0_local),
+                jnp.asarray(0.0, dtype=jnp.float64),
+                jnp.asarray(0.0, dtype=jnp.float64),
+                jnp.asarray(0, dtype=jnp.int32),
+            )
+
+        if sp_partitions > 1:
+            epar, residual, relative, iterations = lax.cond(
+                lax.axis_index("sp") == 0,
+                owner_solve,
+                skipped_solve,
+                operand=None,
+            )
+            epar = lax.psum(epar, axis_name="sp")
+        else:
+            epar, residual, relative, iterations = owner_solve(None)
         if not collect_diagnostics:
             return (
                 epar,
@@ -1850,11 +1933,15 @@ def _solve_ohms_phi_sharded_spmd(
                 jnp.asarray(0.0, dtype=jnp.float64),
                 jnp.asarray(0, dtype=jnp.int32),
             )
+        if sp_partitions > 1:
+            residual = lax.pmax(residual, axis_name="sp")
+            relative = lax.pmax(relative, axis_name="sp")
+            iterations = lax.pmax(iterations, axis_name="sp")
         return (
             epar,
-            lax.pmax(info.max_residual_norm, axis_name="phi"),
-            lax.pmax(info.max_relative_residual, axis_name="phi"),
-            lax.pmax(info.iterations, axis_name="phi"),
+            lax.pmax(residual, axis_name="phi"),
+            lax.pmax(relative, axis_name="phi"),
+            lax.pmax(iterations, axis_name="phi"),
         )
 
     epar, residual, relative, iterations = solve_local(lambda_ohm, b_ohm, initial_guess)

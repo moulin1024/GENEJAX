@@ -60,12 +60,26 @@ def collision_cache(context: StaticContext, jnp: Any) -> dict[str, object]:
         relx_type = 1
     else:
         raise ValueError(f"unsupported BGK relx_type: {context.run.collisions.relx_type!r}")
+    rho_over_l = float(context.run.normalization.rho_ref) / float(context.run.normalization.l_ref)
+    coll_ref = float(context.run.normalization.coll_ref)
+    arrays.update(
+        {
+            "prefac_bps": jnp.asarray(np.sqrt(2.0 * mass * temp_scaling) * rho_over_l / charge, dtype=jnp.float64),
+            **{
+                key: jnp.asarray(value, dtype=jnp.float64)
+                for key, value in _bgk_pair_prefactor_cache(
+                    mass,
+                    charge,
+                    temp_scaling,
+                    coll_ref=coll_ref,
+                    relx_type=relx_type,
+                ).items()
+            },
+        }
+    )
     params = {
-        "rho_over_l": jnp.asarray(
-            float(context.run.normalization.rho_ref) / float(context.run.normalization.l_ref),
-            dtype=jnp.float64,
-        ),
-        "coll_ref": jnp.asarray(float(context.run.normalization.coll_ref), dtype=jnp.float64),
+        "rho_over_l": jnp.asarray(rho_over_l, dtype=jnp.float64),
+        "coll_ref": jnp.asarray(coll_ref, dtype=jnp.float64),
         "dens_floor": jnp.asarray(float(context.run.collisions.dens_floor), dtype=jnp.float64),
         "temp_floor": jnp.asarray(float(context.run.collisions.temp_floor), dtype=jnp.float64),
         "relx_type": jnp.asarray(relx_type, dtype=jnp.int32),
@@ -85,6 +99,51 @@ def collision_cache(context: StaticContext, jnp: Any) -> dict[str, object]:
         }
     )
     return cache
+
+
+def _bgk_pair_prefactor_cache(
+    mass: np.ndarray,
+    charge: np.ndarray,
+    temp_scaling: np.ndarray,
+    *,
+    coll_ref: float,
+    relx_type: int,
+) -> dict[str, np.ndarray]:
+    mass_alpha = mass[:, None]
+    mass_beta = mass[None, :]
+    charge_alpha = charge[:, None]
+    charge_beta = charge[None, :]
+    temp_alpha = temp_scaling[:, None]
+    temp_beta = temp_scaling[None, :]
+    sum_m = mass_alpha + mass_beta
+    prod_m = mass_alpha * mass_beta
+    prefac_full_base = coll_ref * np.sqrt(prod_m) * (charge_alpha * charge_beta) ** 2
+    prefac_velpart_t = (1.0 / 3.0) * (prod_m / sum_m) / temp_alpha
+
+    if int(relx_type) == 0:
+        prefac_full_nu = prefac_full_base
+        prefac_relx_u_a = mass_alpha / sum_m
+        prefac_relx_u_b = mass_beta / sum_m
+        prefac_relx_t_a = np.full_like(prefac_full_base, 0.5)
+        prefac_relx_t_b = np.full_like(prefac_full_base, 0.5)
+    else:
+        prefac_full_nu = 0.5 * prefac_full_base * sum_m / mass_alpha
+        prefac_relx_u_a = np.full_like(prefac_full_base, 0.5)
+        prefac_relx_u_b = np.full_like(prefac_full_base, 0.5)
+        prefac_relx_t_a = mass_beta / sum_m
+        prefac_relx_t_b = mass_alpha / sum_m
+
+    prefac_vth = np.sqrt(temp_scaling / mass)
+    prefac_relx_u_b = prefac_relx_u_b * prefac_vth[None, :] / prefac_vth[:, None]
+    prefac_relx_t_b = prefac_relx_t_b * temp_beta / temp_alpha
+    return {
+        "bgk_prefac_full_nu": prefac_full_nu,
+        "bgk_prefac_velpart_t": prefac_velpart_t,
+        "bgk_prefac_relx_u_a": prefac_relx_u_a,
+        "bgk_prefac_relx_u_b": prefac_relx_u_b,
+        "bgk_prefac_relx_t_a": prefac_relx_t_a,
+        "bgk_prefac_relx_t_b": prefac_relx_t_b,
+    }
 
 
 def _jax_bgk_collision_kernel(f_stack, collog_values, arrays, params):
@@ -122,16 +181,17 @@ def _jax_bgk_collision_kernel_from_moments(
         else collog_values
     )
     mass = arrays["mass"]
-    charge = arrays["charge"]
     temp_scaling = arrays["temp_scaling"]
-    rho_over_l = params["rho_over_l"]
-    coll_ref = params["coll_ref"]
+    prefac_bps_all = arrays.get(
+        "prefac_bps",
+        jnp.sqrt(2.0 * mass * temp_scaling) * params["rho_over_l"] / arrays["charge"],
+    )
+    pair = _bgk_pair_prefactors(arrays, params)
     abs_b = arrays["abs_b"]
     curl_normb_y = arrays["curl_normb_y"]
     is_compute = arrays["is_compute"]
     vp = arrays["vp"]
     mu = arrays["mu"]
-    relx_type = params["relx_type"]
     n_sp = f_stack.shape[0]
     structured = f_stack.ndim == 5
     if structured:
@@ -140,78 +200,113 @@ def _jax_bgk_collision_kernel_from_moments(
         curl_normb_y = _mesh_array_to_tile(curl_normb_y, arrays, tile_shape=tile_shape)
         is_compute = _mesh_array_to_tile(is_compute, arrays, tile_shape=tile_shape)
     field_rank = f_stack.ndim - 3
-    vp_grid = vp.reshape((1,) * field_rank + (vp.shape[0], 1))
-    mu_grid = mu.reshape((1,) * field_rank + (1, mu.shape[0]))
-    abs_b_grid = abs_b.reshape(abs_b.shape + (1, 1))
-    curl_grid = curl_normb_y.reshape(curl_normb_y.shape + (1, 1))
-    is_compute_grid = is_compute.reshape(is_compute.shape + (1, 1))
+    vp_grid = vp.reshape((1,) * field_rank + (1, vp.shape[0], 1))
+    mu_grid = mu.reshape((1,) * field_rank + (1, 1, mu.shape[0]))
+    abs_b_grid = abs_b.reshape(abs_b.shape + (1, 1, 1))
+    curl_grid = curl_normb_y.reshape(curl_normb_y.shape + (1, 1, 1))
+    is_compute_grid = is_compute.reshape(is_compute.shape + (1, 1, 1))
     global_n_sp = int(mass.shape[0])
+    beta_shape = (1,) * field_rank + (global_n_sp,)
+    density_beta = moments[..., 0, :]
+    flow_beta = moments[..., 1, :]
+    temp_beta_moment = moments[..., 2, :]
+    mass_beta = mass.reshape(beta_shape)
+    temp_scaling_beta = temp_scaling.reshape(beta_shape)
+    prefac_vth_beta = jnp.sqrt(temp_scaling / mass).reshape(beta_shape)
+    collog_beta = collog[..., None]
     outputs = []
     for alpha in range(n_sp):
         alpha_global = species_offset + alpha
         m_alpha = mass[alpha_global]
-        q_alpha = charge[alpha_global]
         temp_alpha = temp_scaling[alpha_global]
-        prefac_bps = jnp.sqrt(2.0 * m_alpha * temp_alpha) * rho_over_l / q_alpha
-        rhs = jnp.zeros_like(f_stack[alpha])
-        for beta in range(global_n_sp):
-            m_beta = mass[beta]
-            q_beta = charge[beta]
-            temp_beta = temp_scaling[beta]
-            sum_m = m_alpha + m_beta
-            prod_m = m_alpha * m_beta
-            prefac_full_base = coll_ref * jnp.sqrt(prod_m) * (q_alpha * q_beta) ** 2
-            prefac_full_nu = jnp.where(
-                relx_type == 0,
-                prefac_full_base,
-                0.5 * prefac_full_base * sum_m / m_alpha,
-            )
-            prefac_velpart_t = (1.0 / 3.0) * (prod_m / sum_m) / temp_alpha
-            prefac_relx_u_a = jnp.where(relx_type == 0, m_alpha / sum_m, 0.5)
-            prefac_relx_u_b = jnp.where(relx_type == 0, m_beta / sum_m, 0.5)
-            prefac_relx_t_a = jnp.where(relx_type == 0, 0.5, m_beta / sum_m)
-            prefac_relx_t_b = jnp.where(relx_type == 0, 0.5, m_alpha / sum_m)
-            prefac_vth_alpha = jnp.sqrt(temp_alpha / m_alpha)
-            prefac_vth_beta = jnp.sqrt(temp_beta / m_beta)
-            prefac_relx_u_b = prefac_relx_u_b * prefac_vth_beta / prefac_vth_alpha
-            prefac_relx_t_b = prefac_relx_t_b * temp_beta / temp_alpha
-            nu = (
-                prefac_full_nu
-                * collog
-                * moments[..., 0, beta]
-                * (
-                    m_alpha * moments[..., 2, beta] * temp_beta
-                    + m_beta * moments[..., 2, alpha_global] * temp_alpha
+        prefac_bps = prefac_bps_all[alpha_global]
+        prefac_vth_alpha = jnp.sqrt(temp_alpha / m_alpha)
+        prefac_full_nu = pair["full_nu"][alpha_global].reshape(beta_shape)
+        prefac_velpart_t = pair["velpart_t"][alpha_global].reshape(beta_shape)
+        prefac_relx_u_a = pair["relx_u_a"][alpha_global].reshape(beta_shape)
+        prefac_relx_u_b = pair["relx_u_b"][alpha_global].reshape(beta_shape)
+        prefac_relx_t_a = pair["relx_t_a"][alpha_global].reshape(beta_shape)
+        prefac_relx_t_b = pair["relx_t_b"][alpha_global].reshape(beta_shape)
+
+        density_alpha = moments[..., 0, alpha_global][..., None]
+        flow_alpha = moments[..., 1, alpha_global][..., None]
+        temp_alpha_moment = moments[..., 2, alpha_global][..., None]
+        nu = (
+            prefac_full_nu
+            * collog_beta
+            * density_beta
+            * (m_alpha * temp_beta_moment * temp_scaling_beta + mass_beta * temp_alpha_moment * temp_alpha) ** (-1.5)
+        )
+        u_ab = prefac_relx_u_a * flow_alpha + prefac_relx_u_b * flow_beta
+        t_ab = (
+            prefac_relx_t_a * temp_alpha_moment
+            + prefac_relx_t_b * temp_beta_moment
+            + prefac_velpart_t * (flow_beta * prefac_vth_beta - flow_alpha * prefac_vth_alpha) ** 2
+        )
+        mfac_ab = density_alpha * (jnp.pi * t_ab) ** (-1.5)
+        bps = abs_b_grid + prefac_bps * vp_grid * curl_grid
+        maxw = (
+            mfac_ab[..., None, None]
+            * (abs_b_grid / bps)
+            * jnp.exp(
+                -(
+                    (vp_grid - u_ab[..., None, None]) ** 2
+                    + abs_b_grid * mu_grid
                 )
-                ** (-1.5)
+                / t_ab[..., None, None]
             )
-            u_ab = prefac_relx_u_a * moments[..., 1, alpha_global] + prefac_relx_u_b * moments[..., 1, beta]
-            t_ab = (
-                prefac_relx_t_a * moments[..., 2, alpha_global]
-                + prefac_relx_t_b * moments[..., 2, beta]
-                + prefac_velpart_t
-                * (
-                    moments[..., 1, beta] * prefac_vth_beta
-                    - moments[..., 1, alpha_global] * prefac_vth_alpha
-                )
-                ** 2
-            )
-            mfac_ab = moments[..., 0, alpha_global] * (jnp.pi * t_ab) ** (-1.5)
-            bps = abs_b_grid + prefac_bps * vp_grid * curl_grid
-            maxw = (
-                mfac_ab[..., None, None]
-                * (abs_b_grid / bps)
-                * jnp.exp(
-                    -(
-                        (vp_grid - u_ab[..., None, None]) ** 2
-                        + abs_b_grid * mu_grid
-                    )
-                    / t_ab[..., None, None]
-                )
-            )
-            rhs = rhs + nu[..., None, None] * (maxw - f_stack[alpha]) * is_compute_grid
+        )
+        rhs_beta = nu[..., None, None] * (maxw - f_stack[alpha][..., None, :, :]) * is_compute_grid
+        rhs = jnp.sum(rhs_beta, axis=field_rank)
         outputs.append(rhs)
     return jnp.stack(outputs, axis=0)
+
+
+def _bgk_pair_prefactors(arrays, params):
+    keys = {
+        "full_nu": "bgk_prefac_full_nu",
+        "velpart_t": "bgk_prefac_velpart_t",
+        "relx_u_a": "bgk_prefac_relx_u_a",
+        "relx_u_b": "bgk_prefac_relx_u_b",
+        "relx_t_a": "bgk_prefac_relx_t_a",
+        "relx_t_b": "bgk_prefac_relx_t_b",
+    }
+    if all(key in arrays for key in keys.values()):
+        return {name: arrays[key] for name, key in keys.items()}
+
+    mass = arrays["mass"]
+    charge = arrays["charge"]
+    temp_scaling = arrays["temp_scaling"]
+    mass_alpha = mass[:, None]
+    mass_beta = mass[None, :]
+    charge_alpha = charge[:, None]
+    charge_beta = charge[None, :]
+    temp_alpha = temp_scaling[:, None]
+    temp_beta = temp_scaling[None, :]
+    sum_m = mass_alpha + mass_beta
+    prod_m = mass_alpha * mass_beta
+    prefac_full_base = params["coll_ref"] * jnp.sqrt(prod_m) * (charge_alpha * charge_beta) ** 2
+    prefac_full_nu = jnp.where(
+        params["relx_type"] == 0,
+        prefac_full_base,
+        0.5 * prefac_full_base * sum_m / mass_alpha,
+    )
+    prefac_velpart_t = (1.0 / 3.0) * (prod_m / sum_m) / temp_alpha
+    prefac_relx_u_a = jnp.where(params["relx_type"] == 0, mass_alpha / sum_m, 0.5)
+    prefac_relx_u_b = jnp.where(params["relx_type"] == 0, mass_beta / sum_m, 0.5)
+    prefac_relx_t_a = jnp.where(params["relx_type"] == 0, 0.5, mass_beta / sum_m)
+    prefac_relx_t_b = jnp.where(params["relx_type"] == 0, 0.5, mass_alpha / sum_m)
+    prefac_vth = jnp.sqrt(temp_scaling / mass)
+    prefac_relx_u_b = prefac_relx_u_b * prefac_vth[None, :] / prefac_vth[:, None]
+    prefac_relx_t_b = prefac_relx_t_b * temp_beta / temp_alpha
+    return {
+        "full_nu": prefac_full_nu,
+        "velpart_t": prefac_velpart_t,
+        "relx_u_a": prefac_relx_u_a,
+        "relx_u_b": prefac_relx_u_b,
+        "relx_t_a": prefac_relx_t_a,
+        "relx_t_b": prefac_relx_t_b,
+    }
 
 
 def _jax_collision_moments(f_stack, arrays, params):
@@ -219,7 +314,7 @@ def _jax_collision_moments(f_stack, arrays, params):
     mass = arrays["mass"]
     charge = arrays["charge"]
     temp_scaling = arrays["temp_scaling"]
-    prefac_bps = jnp.sqrt(2.0 * mass * temp_scaling) * params["rho_over_l"] / charge
+    prefac_bps = arrays.get("prefac_bps", jnp.sqrt(2.0 * mass * temp_scaling) * params["rho_over_l"] / charge)
     abs_b = arrays["abs_b"]
     curl_normb_y = arrays["curl_normb_y"]
     vp = arrays["vp"]
