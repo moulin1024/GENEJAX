@@ -6,6 +6,7 @@ from pathlib import Path
 
 from genejax.workflows import memory_profile_cli, profile_cli, run_cli
 from genejax.workflows.build_restart import cli as init_cli
+from genejax.jax.sharding import RuntimeShardingConfig
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -36,12 +37,16 @@ def test_user_facing_runtime_clis_default_to_jax_gmg(monkeypatch) -> None:
     assert memory_args.field_solver == "jax_gmg"
     assert memory_args.ohms_law_backend is None
 
+    assert run_args.jit_mode == "sectioned"
+
 
 def test_run_cli_sharded_fast_jit_defaults(monkeypatch) -> None:
     monkeypatch.setattr(sys, "argv", ["genejax.run", "params_in.txt"])
     args = run_cli.parse_args()
 
     assert args.step_diagnostics is False
+    assert args.section_blocking is False
+    assert args.section_static_ohm_b_mode == "split"
     assert args.skip_initial_field_solve is False
     assert args.precompile is True
     assert args.precompile_only is False
@@ -55,6 +60,9 @@ def test_run_cli_sharded_fast_jit_flags(monkeypatch) -> None:
             "genejax.run",
             "params_in.txt",
             "--step-diagnostics",
+            "--section-blocking",
+            "--section-static-ohm-b-mode",
+            "components",
             "--skip-initial-field-solve",
             "--no-precompile",
             "--precompile-only",
@@ -63,9 +71,29 @@ def test_run_cli_sharded_fast_jit_flags(monkeypatch) -> None:
     args = run_cli.parse_args()
 
     assert args.step_diagnostics is True
+    assert args.section_blocking is True
+    assert args.section_static_ohm_b_mode == "components"
     assert args.skip_initial_field_solve is True
     assert args.precompile is False
     assert args.precompile_only is True
+
+
+def test_run_cli_uses_sharded_runtime_for_active_parallelization(monkeypatch) -> None:
+    monkeypatch.setattr(sys, "argv", ["genejax.run", "params_in.txt"])
+    args = run_cli.parse_args()
+
+    assert run_cli._should_use_sharded_runtime(args, RuntimeShardingConfig()) is False
+    assert run_cli._should_use_sharded_runtime(args, RuntimeShardingConfig(phi=2)) is True
+    assert run_cli._should_use_sharded_runtime(args, RuntimeShardingConfig(sp=2)) is True
+    assert run_cli._should_use_sharded_runtime(args, RuntimeShardingConfig(vp=2, mu=2)) is True
+
+
+def test_run_cli_sharded_restart_dir_forces_sharded_runtime(monkeypatch, tmp_path) -> None:
+    restart_dir = tmp_path / "restart_initial_sharded"
+    monkeypatch.setattr(sys, "argv", ["genejax.run", "params_in.txt", "--sharded-restart-dir", str(restart_dir)])
+    args = run_cli.parse_args()
+
+    assert run_cli._should_use_sharded_runtime(args, RuntimeShardingConfig()) is True
 
 
 def test_init_defaults_to_jax_gmg_initial_field_solver(monkeypatch) -> None:

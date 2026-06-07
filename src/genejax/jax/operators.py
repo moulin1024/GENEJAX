@@ -25,6 +25,7 @@ from .array_ops import (
     centered_derivative_4th,
     hyperdiffusion_4th,
     shifted_derivative_reduction,
+    shifted_hyperdiffusion_reduction,
     vp_shift_slices,
 )
 from .phi_sharding import PHI_STATIC_RHS_HALO_WIDTH, PhiShardRange, partition_phi
@@ -1564,9 +1565,8 @@ def static_rhs_mu_chunk_sharded_spmd(stage_state, static: JaxStaticContext, layo
 
     mesh = _runtime_mesh_from_layout(layout)
     _require_supported_runtime_layout(layout, context="static_rhs_mu_chunk_sharded_spmd")
-    if _runtime_axis_size(mesh, "vp") > 1:
-        raise NotImplementedError("static_rhs_mu_chunk_sharded_spmd currently supports vp_partitions=1 only")
     _require_divisible_species(stage_state.f, mesh, context="static_rhs_mu_chunk_sharded_spmd")
+    _require_divisible_vp(stage_state.f, mesh, context="static_rhs_mu_chunk_sharded_spmd")
     _require_divisible_mu(stage_state.f, mesh, context="static_rhs_mu_chunk_sharded_spmd")
 
     f = stage_state.f
@@ -1574,6 +1574,7 @@ def static_rhs_mu_chunk_sharded_spmd(stage_state, static: JaxStaticContext, layo
     apar = _field_state_to_compressed(stage_state.apar, static)
     bpar = _field_state_to_compressed(stage_state.bpar, static)
     phi_partitions = _runtime_axis_size(mesh, "phi")
+    vp_partitions = _runtime_axis_size(mesh, "vp")
     sp_partitions = _runtime_axis_size(mesh, "sp")
     n_phi = int(f.shape[0])
     if n_phi % phi_partitions != 0:
@@ -1620,6 +1621,19 @@ def static_rhs_mu_chunk_sharded_spmd(stage_state, static: JaxStaticContext, layo
         static_arrays = _local_velocity_arrays(static.static_arrays, mesh, local_vp, local_mu)
         static_arrays = _local_mu_arrays(static_arrays, mu_start_local, 1)
         static_mu = static._replace(static_arrays=static_arrays)
+        f_mu_local = lax.dynamic_slice_in_dim(f_local, mu_start_local, 1, axis=-1)
+
+        dfdvp_mu_local = None
+        hyp_vp_mu_local = None
+        if vp_partitions > 1:
+            f_vp_window = _with_vp_halos(f_mu_local, vp_partitions=vp_partitions)
+            vp_spacing = static.ohms_arrays["vp"][1] - static.ohms_arrays["vp"][0]
+            vp_pair = jnp.asarray([0.0, vp_spacing], dtype=f_local.dtype)
+            dfdvp_window = centered_derivative_4th(f_vp_window, vp_pair)
+            hyp_window = hyperdiffusion_4th(f_vp_window, static.static_prefactors["prefac_hyp_vp"])
+            vp_slice = slice(VP_STENCIL_HALO_WIDTH, VP_STENCIL_HALO_WIDTH + local_vp)
+            dfdvp_mu_local = dfdvp_window[..., vp_slice, :]
+            hyp_vp_mu_local = hyp_window[..., vp_slice, :]
 
         if phi_partitions > 1:
             prev_perm = tuple((source, (source + 1) % phi_partitions) for source in range(phi_partitions))
@@ -1638,6 +1652,14 @@ def static_rhs_mu_chunk_sharded_spmd(stage_state, static: JaxStaticContext, layo
             phi_window = jnp.concatenate([prev_halos[1], phi_local, next_halos[1]], axis=0)
             apar_window = jnp.concatenate([prev_halos[2], apar_local, next_halos[2]], axis=0)
             bpar_window = jnp.concatenate([prev_halos[3], bpar_local, next_halos[3]], axis=0)
+            kwargs = {}
+            if dfdvp_mu_local is not None:
+                dummy_halo = jnp.zeros_like(dfdvp_mu_local[:halo])
+                kwargs["dfdvp_window"] = jnp.concatenate([dummy_halo, dfdvp_mu_local, dummy_halo], axis=0)
+                kwargs["hyp_vp_window"] = jnp.concatenate(
+                    [jnp.zeros_like(hyp_vp_mu_local[:halo]), hyp_vp_mu_local, jnp.zeros_like(hyp_vp_mu_local[:halo])],
+                    axis=0,
+                )
             return static_rhs_phi_window(
                 lax.dynamic_slice_in_dim(f_window, mu_start_local, 1, axis=-1),
                 phi_window,
@@ -1646,15 +1668,21 @@ def static_rhs_mu_chunk_sharded_spmd(stage_state, static: JaxStaticContext, layo
                 static_mu,
                 local_size=local_phi_size,
                 static_species_params=static_species_params,
+                **kwargs,
             )
 
+        kwargs = {}
+        if dfdvp_mu_local is not None:
+            kwargs["dfdvp"] = dfdvp_mu_local
+            kwargs["hyp_vp"] = hyp_vp_mu_local
         return static_rhs(
-            lax.dynamic_slice_in_dim(f_local, mu_start_local, 1, axis=-1),
+            f_mu_local,
             phi_local,
             apar_local,
             bpar_local,
             static_mu,
             static_species_params=static_species_params,
+            **kwargs,
         )
 
     return static_mu_body(f, phi, apar, bpar, mu_start)
@@ -1669,8 +1697,17 @@ def ohm_b_project_mu_chunk_sharded_spmd(df_mu, static: JaxStaticContext, layout,
     mesh = _runtime_mesh_from_layout(layout)
     _require_supported_runtime_layout(layout, context="ohm_b_project_mu_chunk_sharded_spmd")
     sp_partitions = _runtime_axis_size(mesh, "sp")
+    vp_partitions = _runtime_axis_size(mesh, "vp")
+    mu_partitions = _runtime_axis_size(mesh, "mu")
     _require_divisible_species(df_mu, mesh, context="ohm_b_project_mu_chunk_sharded_spmd")
     _require_divisible_vp(df_mu, mesh, context="ohm_b_project_mu_chunk_sharded_spmd")
+    global_mu_size = int(static.ohms_arrays["mu_weights"].shape[0])
+    if global_mu_size % mu_partitions != 0:
+        raise ValueError(
+            "ohm_b_project_mu_chunk_sharded_spmd requires mu grid divisible by mu_partitions; "
+            f"got n_mu={global_mu_size}, mu_partitions={mu_partitions}"
+        )
+    local_mu_shard_size = global_mu_size // mu_partitions
 
     mu_chunk_spec = P("phi", "sp", None, "vp", None)
     field_spec = _field_partition_spec_for_rank(df_mu.ndim - 3)
@@ -1685,7 +1722,6 @@ def ohm_b_project_mu_chunk_sharded_spmd(df_mu, static: JaxStaticContext, layout,
     def project_body(df_local, mu_start_local):
         local_sp = int(df_local.shape[1])
         local_vp = int(df_local.shape[-2])
-        local_mu = int(df_local.shape[-1])
         if sp_partitions > 1:
             species_start = lax.axis_index("sp") * local_sp
             arrays_local = _local_species_arrays(
@@ -1696,7 +1732,14 @@ def ohm_b_project_mu_chunk_sharded_spmd(df_mu, static: JaxStaticContext, layout,
             )
         else:
             arrays_local = static.ohms_arrays
-        arrays_local = _local_velocity_arrays(arrays_local, mesh, local_vp, local_mu)
+        if vp_partitions > 1:
+            arrays_local = _local_vp_arrays(arrays_local, lax.axis_index("vp") * local_vp, local_vp)
+        mu_start_local = jnp.asarray(mu_start_local, dtype=jnp.int32)
+        if mu_partitions > 1:
+            mu_start_global = lax.axis_index("mu") * local_mu_shard_size + mu_start_local
+        else:
+            mu_start_global = mu_start_local
+        arrays_local = _local_mu_arrays(arrays_local, mu_start_global, 1)
         b_prefactors = arrays_local["b_prefactors"]
         prefac_bps = arrays_local["prefac_bps"]
         vp = arrays_local["vp"]
@@ -1705,18 +1748,15 @@ def ohm_b_project_mu_chunk_sharded_spmd(df_mu, static: JaxStaticContext, layout,
         quadrature = make_velocity_quadrature(vp, jnp.ones_like(mu_weights), vp_weights, mu_weights)
         velocity_area_vp = velocity_moment_weights(quadrature, GYRO_VP_MOMENT_BASIS)[0]
         velocity_area_vp2 = velocity_area_vp * vp[:, None]
-        mu_start_local = jnp.asarray(mu_start_local, dtype=jnp.int32)
-        weights_mu = lax.dynamic_slice_in_dim(velocity_area_vp, mu_start_local, 1, axis=1)
-        weights_vp_mu = lax.dynamic_slice_in_dim(velocity_area_vp2, mu_start_local, 1, axis=1)
         b_base = _reduce_species_velocity_layout(
             df_local,
             b_prefactors,
-            weights_mu,
+            velocity_area_vp,
         )
         b_curl = _reduce_species_velocity_layout(
             df_local,
             b_prefactors,
-            weights_vp_mu,
+            velocity_area_vp2,
             species_factor=prefac_bps,
         )
         b_ohm = _finish_ohm_b_input(
@@ -1729,6 +1769,765 @@ def ohm_b_project_mu_chunk_sharded_spmd(df_mu, static: JaxStaticContext, layout,
         return _psum_over_active_reduction_axes(b_ohm, mesh)
 
     return project_body(df_mu, mu_start)
+
+
+def static_ohm_b_local_components_sharded_spmd(stage_state, static: JaxStaticContext, layout):
+    """Project static RHS to low-dimensional Ohm-b components without a collective.
+
+    This is the sectioned-runtime fast path for the static Ohm RHS.  It keeps
+    the phi halo exchange inside the static RHS executable, but returns local
+    ``b_base``/``b_curl`` contributions with explicit runtime reduction axes.
+    The cross-axis reduction is performed by
+    ``finish_static_ohm_b_components_sharded_spmd`` in a separate executable.
+    """
+
+    from jax import lax
+    from jax.sharding import PartitionSpec as P
+
+    mesh = _runtime_mesh_from_layout(layout)
+    _require_supported_runtime_layout(layout, context="static_ohm_b_local_components_sharded_spmd")
+    if _runtime_axis_size(mesh, "vp") > 1:
+        raise NotImplementedError("static_ohm_b_local_components_sharded_spmd currently supports vp_partitions=1 only")
+    _require_divisible_species(stage_state.f, mesh, context="static_ohm_b_local_components_sharded_spmd")
+    _require_divisible_mu(stage_state.f, mesh, context="static_ohm_b_local_components_sharded_spmd")
+
+    f = stage_state.f
+    phi = _field_state_to_compressed(stage_state.phi, static)
+    apar = _field_state_to_compressed(stage_state.apar, static)
+    bpar = _field_state_to_compressed(stage_state.bpar, static)
+    phi_partitions = _runtime_axis_size(mesh, "phi")
+    sp_partitions = _runtime_axis_size(mesh, "sp")
+    n_phi = int(f.shape[0])
+    if n_phi % phi_partitions != 0:
+        raise ValueError(
+            "static_ohm_b_local_components_sharded_spmd requires n_phi divisible by phi_partitions; "
+            f"got n_phi={n_phi}, phi_partitions={phi_partitions}"
+        )
+    local_phi_size = n_phi // phi_partitions
+    halo = PHI_STATIC_RHS_HALO_WIDTH
+    if phi_partitions > 1 and local_phi_size < halo:
+        raise ValueError(
+            "static_ohm_b_local_components_sharded_spmd requires at least "
+            f"{halo} local phi planes per shard; got local_size={local_phi_size}"
+        )
+
+    f_spec = _runtime_f_partition_spec(mesh)
+    component_spec = P("sp", "vp", "mu", "phi", None)
+    axis_names = _runtime_axis_names(mesh)
+
+    @jax.shard_map(
+        mesh=mesh,
+        in_specs=(f_spec, P("phi", None), P("phi", None), P("phi", None)),
+        out_specs=(component_spec, component_spec),
+        axis_names=axis_names,
+        check_vma=False,
+    )
+    def component_body(f_local, phi_local, apar_local, bpar_local):
+        local_sp = int(f_local.shape[1])
+        local_vp = int(f_local.shape[-2])
+        local_mu = int(f_local.shape[-1])
+        if sp_partitions > 1:
+            species_start = lax.axis_index("sp") * local_sp
+            ohms_arrays = _local_species_arrays(
+                static.ohms_arrays,
+                species_start,
+                local_sp,
+                _OHMS_SPECIES_ARRAY_KEYS,
+            )
+            static_species_params = lax.dynamic_slice_in_dim(
+                static.static_species_params,
+                species_start,
+                local_sp,
+                axis=0,
+            )
+        else:
+            ohms_arrays = static.ohms_arrays
+            static_species_params = static.static_species_params
+
+        ohms_arrays = _local_velocity_arrays(ohms_arrays, mesh, local_vp, local_mu)
+        static_arrays = _local_velocity_arrays(static.static_arrays, mesh, local_vp, local_mu)
+        b_prefactors = ohms_arrays["b_prefactors"]
+        prefac_bps = ohms_arrays["prefac_bps"]
+        vp = ohms_arrays["vp"]
+        vp_weights = ohms_arrays["vp_weights"]
+        mu_weights = ohms_arrays["mu_weights"]
+        quadrature = make_velocity_quadrature(vp, jnp.ones_like(mu_weights), vp_weights, mu_weights)
+        velocity_area_vp = velocity_moment_weights(quadrature, GYRO_VP_MOMENT_BASIS)[0]
+        velocity_area_vp2 = velocity_area_vp * vp[:, None]
+
+        if phi_partitions > 1:
+            prev_perm = tuple((source, (source + 1) % phi_partitions) for source in range(phi_partitions))
+            next_perm = tuple((source, (source - 1) % phi_partitions) for source in range(phi_partitions))
+            prev_halos = lax.ppermute(
+                (f_local[-halo:], phi_local[-halo:], apar_local[-halo:], bpar_local[-halo:]),
+                axis_name="phi",
+                perm=prev_perm,
+            )
+            next_halos = lax.ppermute(
+                (f_local[:halo], phi_local[:halo], apar_local[:halo], bpar_local[:halo]),
+                axis_name="phi",
+                perm=next_perm,
+            )
+            f_window = jnp.concatenate([prev_halos[0], f_local, next_halos[0]], axis=0)
+            phi_window = jnp.concatenate([prev_halos[1], phi_local, next_halos[1]], axis=0)
+            apar_window = jnp.concatenate([prev_halos[2], apar_local, next_halos[2]], axis=0)
+            bpar_window = jnp.concatenate([prev_halos[3], bpar_local, next_halos[3]], axis=0)
+        else:
+            f_window = f_local
+            phi_window = phi_local
+            apar_window = apar_local
+            bpar_window = bpar_local
+
+        def static_mu_rhs(mu_index):
+            arrays_mu = _local_mu_arrays(static_arrays, mu_index, 1)
+            static_mu = static._replace(static_arrays=arrays_mu)
+            if phi_partitions > 1:
+                return static_rhs_phi_window(
+                    lax.dynamic_slice_in_dim(f_window, mu_index, 1, axis=-1),
+                    phi_window,
+                    apar_window,
+                    bpar_window,
+                    static_mu,
+                    local_size=local_phi_size,
+                    static_species_params=static_species_params,
+                )
+            return static_rhs(
+                lax.dynamic_slice_in_dim(f_local, mu_index, 1, axis=-1),
+                phi_local,
+                apar_local,
+                bpar_local,
+                static_mu,
+                static_species_params=static_species_params,
+            )
+
+        def body(mu_index, carry):
+            b_base_acc, b_curl_acc = carry
+            df_mu = static_mu_rhs(mu_index)
+            weights_mu = lax.dynamic_slice_in_dim(velocity_area_vp, mu_index, 1, axis=1)
+            weights_vp_mu = lax.dynamic_slice_in_dim(velocity_area_vp2, mu_index, 1, axis=1)
+            b_base_mu = _reduce_species_velocity_layout(
+                df_mu,
+                b_prefactors,
+                weights_mu,
+            )
+            b_curl_mu = _reduce_species_velocity_layout(
+                df_mu,
+                b_prefactors,
+                weights_vp_mu,
+                species_factor=prefac_bps,
+            )
+            return b_base_acc + b_base_mu, b_curl_acc + b_curl_mu
+
+        zero_df_mu = jnp.zeros_like(lax.dynamic_slice_in_dim(f_local, 0, 1, axis=-1))
+        zero_weights_mu = lax.dynamic_slice_in_dim(velocity_area_vp, 0, 1, axis=1)
+        zero_weights_vp_mu = lax.dynamic_slice_in_dim(velocity_area_vp2, 0, 1, axis=1)
+        zero_b_base = _reduce_species_velocity_layout(
+            zero_df_mu,
+            b_prefactors,
+            zero_weights_mu,
+        )
+        zero_b_curl = _reduce_species_velocity_layout(
+            zero_df_mu,
+            b_prefactors,
+            zero_weights_vp_mu,
+            species_factor=prefac_bps,
+        )
+        b_base, b_curl = lax.fori_loop(
+            jnp.asarray(0, dtype=jnp.int32),
+            jnp.asarray(local_mu, dtype=jnp.int32),
+            body,
+            (zero_b_base, zero_b_curl),
+        )
+        return b_base[None, None, None, ...], b_curl[None, None, None, ...]
+
+    return component_body(f, phi, apar, bpar)
+
+
+def finish_static_ohm_b_components_sharded_spmd(b_base_parts, b_curl_parts, static: JaxStaticContext, layout):
+    """Reduce local static Ohm-b components and finish the physical RHS buffer."""
+
+    from jax.sharding import PartitionSpec as P
+
+    mesh = _runtime_mesh_from_layout(layout)
+    _require_supported_runtime_layout(layout, context="finish_static_ohm_b_components_sharded_spmd")
+    component_spec = P("sp", "vp", "mu", "phi", None)
+    field_spec = _field_partition_spec_for_rank(b_base_parts.ndim - 3)
+
+    @jax.shard_map(
+        mesh=mesh,
+        in_specs=(component_spec, component_spec),
+        out_specs=field_spec,
+        axis_names=_runtime_axis_names(mesh),
+        check_vma=False,
+    )
+    def finish_body(b_base_local, b_curl_local):
+        b_base = jnp.sum(b_base_local, axis=(0, 1, 2))
+        b_curl = jnp.sum(b_curl_local, axis=(0, 1, 2))
+        b_ohm = _finish_ohm_b_input(
+            b_base,
+            b_curl,
+            static.ohms_arrays["abs_b"],
+            static.ohms_arrays["curl_normb_y"],
+            static.ohms_arrays["is_compute"],
+        )
+        return _psum_over_active_reduction_axes(b_ohm, mesh)
+
+    return finish_body(b_base_parts, b_curl_parts)
+
+
+def static_ohm_b_vp_terms_reduced(f, phi, apar, bpar, static: JaxStaticContext):
+    """Reduce the static Ohm-b ``vp_adv * dfdvp + hyp_vp`` contribution.
+
+    This is the first analytic-moment component for static Ohm-b.  It applies
+    the exact discrete adjoints of the zero-padded ``vp`` derivative and
+    hyperdiffusion stencils, so the output matches projecting the materialized
+    ``vp_adv`` and ``hyp_vp`` terms but avoids constructing those 5D arrays.
+    """
+
+    from .static_operator import prepare_field_terms_toroidal
+
+    phi = _field_state_to_compressed(phi, static)
+    apar = _field_state_to_compressed(apar, static)
+    bpar = _field_state_to_compressed(bpar, static)
+    arrays = static.static_arrays
+    prefactors = static.static_prefactors
+    ohms_arrays = static.ohms_arrays
+    vp = arrays["vp"]
+    mu = arrays["mu"]
+    vp_weights = ohms_arrays["vp_weights"]
+    mu_weights = ohms_arrays["mu_weights"]
+    quadrature = make_velocity_quadrature(vp, jnp.ones_like(mu_weights), vp_weights, mu_weights)
+    velocity_area_vp = velocity_moment_weights(quadrature, GYRO_VP_MOMENT_BASIS)[0]
+    velocity_area_vp2 = velocity_area_vp * vp[:, None]
+
+    species_params_stack = static.static_species_params
+    b_prefactors = ohms_arrays["b_prefactors"]
+    ohm_prefac_bps = ohms_arrays["prefac_bps"]
+
+    def species_body(species_index, species_params):
+        mass, charge, temp_scaling, prefac_bpar, with_em_flutter_param = species_params
+        prefac_bps = jnp.sqrt(2.0 * mass * temp_scaling) * prefactors["rho_over_l"] / charge
+        prefac_orth = prefactors["rho_over_l"] / charge
+        prefac_par = 1.0 / jnp.sqrt(2.0 * mass * temp_scaling)
+        prefac_flutter_vp = with_em_flutter_param * prefactors["rho_over_l"] / jnp.sqrt(
+            2.0 * mass * temp_scaling
+        )
+        f_species = f[:, species_index]
+
+        def phi_body(phi_index):
+            field_terms = prepare_field_terms_toroidal(
+                phi,
+                apar,
+                bpar,
+                phi_index,
+                arrays,
+                prefactors,
+                with_bpar=True,
+                with_nlin_polarization=True,
+            )
+            grad_h_x = (
+                temp_scaling * mu[None, :] * arrays["dabs_bdx"][:, None]
+                + charge * field_terms["dphidx"][:, None]
+                + mass * field_terms["dh2dx"][:, None]
+                + prefac_bpar * mu[None, :] * field_terms["dbpdx"][:, None]
+            )
+            grad_h_y = (
+                temp_scaling * mu[None, :] * arrays["dabs_bdy"][:, None]
+                + charge * field_terms["dphidy"][:, None]
+                + mass * field_terms["dh2dy"][:, None]
+                + prefac_bpar * mu[None, :] * field_terms["dbpdy"][:, None]
+            )
+            grad_h_z = (
+                temp_scaling * mu[None, :] * arrays["dabs_bdz"][:, None]
+                + charge * field_terms["dphidz"][:, None]
+                + mass * field_terms["dh2dz"][:, None]
+                + prefac_bpar * mu[None, :] * field_terms["dbpdz"][:, None]
+            )
+            curvature_grad = (
+                -arrays["dgyzdy_over_g"][:, None] * grad_h_x
+                + (arrays["dgyzdx_over_g"] - arrays["dgyxdz_over_g"])[:, None] * grad_h_y
+                + arrays["dgyxdy_over_g"][:, None] * grad_h_z
+            )
+            flutter_grad = (
+                grad_h_x * (field_terms["dadz"] - arrays["gyz"] * field_terms["dady"])[:, None]
+                + grad_h_z * (arrays["gyx"] * field_terms["dady"] - field_terms["dadx"])[:, None]
+                + grad_h_y * (arrays["gyz"] * field_terms["dadx"] - arrays["gyx"] * field_terms["dadz"])[:, None]
+            )
+            vp_adv_coeff = (
+                prefac_par * arrays["abs_b"][:, None, None] * grad_h_y[:, None, :]
+                - prefac_orth * curvature_grad[:, None, :] * vp[None, :, None]
+                - prefac_flutter_vp * arrays["inv_g"][:, None, None] * flutter_grad[:, None, :]
+            )
+            bps = arrays["abs_b"][:, None, None] + prefac_bps * arrays["curl_normb_y"][:, None, None] * vp[
+                None, :, None
+            ]
+            is_compute = arrays["is_compute"][:, None, None]
+            base_adv_weight = (
+                b_prefactors[species_index]
+                * velocity_area_vp[None, :, :]
+                * is_compute
+                * vp_adv_coeff
+                / bps
+            )
+            curl_adv_weight = (
+                b_prefactors[species_index]
+                * ohm_prefac_bps[species_index]
+                * velocity_area_vp2[None, :, :]
+                * is_compute
+                * vp_adv_coeff
+                / bps
+            )
+            base_hyp_weight = b_prefactors[species_index] * velocity_area_vp[None, :, :] * is_compute
+            curl_hyp_weight = (
+                b_prefactors[species_index]
+                * ohm_prefac_bps[species_index]
+                * velocity_area_vp2[None, :, :]
+                * is_compute
+            )
+            f_plane = f_species[phi_index]
+
+            def reduce_with(weight):
+                return lambda target_v, source: jnp.einsum("mvl,mvl->m", source, weight[:, target_v, :])
+
+            base_adv = shifted_derivative_reduction(
+                f_plane,
+                vp,
+                reduce_with(base_adv_weight),
+            )
+            curl_adv = shifted_derivative_reduction(
+                f_plane,
+                vp,
+                reduce_with(curl_adv_weight),
+            )
+            base_hyp = shifted_hyperdiffusion_reduction(
+                f_plane,
+                prefactors["prefac_hyp_vp"],
+                reduce_with(base_hyp_weight),
+            )
+            curl_hyp = shifted_hyperdiffusion_reduction(
+                f_plane,
+                prefactors["prefac_hyp_vp"],
+                reduce_with(curl_hyp_weight),
+            )
+            return base_adv + base_hyp, curl_adv + curl_hyp
+
+        return jax.vmap(phi_body)(jnp.arange(f.shape[0]))
+
+    base_by_species, curl_by_species = jax.vmap(species_body)(jnp.arange(f.shape[1]), species_params_stack)
+    return jnp.sum(base_by_species, axis=0), jnp.sum(curl_by_species, axis=0)
+
+
+def static_ohm_b_spatial_derivative_terms_reduced(f, phi, apar, bpar, static: JaxStaticContext):
+    """Reduce static Ohm-b terms proportional to ``dfdx``, ``dfdy`` and ``dfdz``.
+
+    This covers the linear spatial-derivative pieces of ``bx_adv`` and
+    ``bs_adv`` in ``static_species_kernel``.  It intentionally excludes the
+    Arakawa bracket and hyperdiffusion/buffer terms, which are separate
+    analytic-moment blocks.
+    """
+
+    from .static_operator import prepare_field_terms_toroidal
+
+    phi = _field_state_to_compressed(phi, static)
+    apar = _field_state_to_compressed(apar, static)
+    bpar = _field_state_to_compressed(bpar, static)
+    arrays = static.static_arrays
+    prefactors = static.static_prefactors
+    ohms_arrays = static.ohms_arrays
+    vp = arrays["vp"]
+    mu = arrays["mu"]
+    vp_weights = ohms_arrays["vp_weights"]
+    mu_weights = ohms_arrays["mu_weights"]
+    quadrature = make_velocity_quadrature(vp, jnp.ones_like(mu_weights), vp_weights, mu_weights)
+    velocity_area_vp = velocity_moment_weights(quadrature, GYRO_VP_MOMENT_BASIS)[0]
+    velocity_area_vp2 = velocity_area_vp * vp[:, None]
+
+    species_params_stack = static.static_species_params
+    b_prefactors = ohms_arrays["b_prefactors"]
+    ohm_prefac_bps = ohms_arrays["prefac_bps"]
+    xz_offsets = (
+        (2, -1.0 / 12.0),
+        (1, 2.0 / 3.0),
+        (-1, -2.0 / 3.0),
+        (-2, 1.0 / 12.0),
+    )
+    y_terms = (
+        ("mm", "cd_mm", -2),
+        ("m", "cd_m", -1),
+        ("p", "cd_p", 1),
+        ("pp", "cd_pp", 2),
+    )
+
+    def map_apply_plane(values, mapping):
+        gathered = values[mapping["indices"]]
+        return jnp.sum(mapping["data"][:, :, None, None] * gathered, axis=1)
+
+    def reduce_with(weight):
+        return lambda source: jnp.einsum("mvl,mvl->m", source, weight)
+
+    def xz_reduce(f_plane, weight_x, weight_z):
+        base_x = None
+        base_z = None
+        for offset, coefficient in xz_offsets:
+            x_source = f_plane[arrays["neighbor"][(offset, 0)]]
+            z_source = f_plane[arrays["neighbor"][(0, offset)]]
+            x_term = prefactors["prefac_cd_xz"] * coefficient * reduce_with(weight_x)(x_source)
+            z_term = prefactors["prefac_cd_xz"] * coefficient * reduce_with(weight_z)(z_source)
+            base_x = x_term if base_x is None else base_x + x_term
+            base_z = z_term if base_z is None else base_z + z_term
+        return base_x, base_z
+
+    def y_reduce(f_species, phi_index, weight_y):
+        out = reduce_with(weight_y * arrays["y_prefac"]["cd_o"][:, None, None])(f_species[phi_index])
+        for map_name, prefac_name, phi_offset in y_terms:
+            source_phi = f_species[(phi_index + phi_offset) % f.shape[0]]
+            mapped = map_apply_plane(source_phi, arrays["maps"][map_name])
+            out = out + reduce_with(weight_y * arrays["y_prefac"][prefac_name][:, None, None])(mapped)
+        return out
+
+    def species_body(species_index, species_params):
+        mass, charge, temp_scaling, prefac_bpar, with_em_flutter_param = species_params
+        prefac_bps = jnp.sqrt(2.0 * mass * temp_scaling) * prefactors["rho_over_l"] / charge
+        prefac_orth = prefactors["rho_over_l"] / charge
+        prefac_par = 1.0 / jnp.sqrt(2.0 * mass * temp_scaling)
+        prefac_flutter_xyz = with_em_flutter_param * jnp.sqrt(2.0 * temp_scaling / mass) * charge
+        f_species = f[:, species_index]
+
+        def phi_body(phi_index):
+            field_terms = prepare_field_terms_toroidal(
+                phi,
+                apar,
+                bpar,
+                phi_index,
+                arrays,
+                prefactors,
+                with_bpar=True,
+                with_nlin_polarization=True,
+            )
+            grad_h_x = (
+                temp_scaling * mu[None, :] * arrays["dabs_bdx"][:, None]
+                + charge * field_terms["dphidx"][:, None]
+                + mass * field_terms["dh2dx"][:, None]
+                + prefac_bpar * mu[None, :] * field_terms["dbpdx"][:, None]
+            )
+            grad_h_y = (
+                temp_scaling * mu[None, :] * arrays["dabs_bdy"][:, None]
+                + charge * field_terms["dphidy"][:, None]
+                + mass * field_terms["dh2dy"][:, None]
+                + prefac_bpar * mu[None, :] * field_terms["dbpdy"][:, None]
+            )
+            grad_h_z = (
+                temp_scaling * mu[None, :] * arrays["dabs_bdz"][:, None]
+                + charge * field_terms["dphidz"][:, None]
+                + mass * field_terms["dh2dz"][:, None]
+                + prefac_bpar * mu[None, :] * field_terms["dbpdz"][:, None]
+            )
+            vp_grid = vp[None, :, None]
+            grad_h_y_flutter = grad_h_y[:, None, :] - prefac_flutter_xyz * field_terms["dady"][
+                :, None, None
+            ] * vp_grid
+            bx_x_coeff = -(
+                temp_scaling * mu[None, None, :] * arrays["dabs_bdz"][:, None, None]
+                - arrays["gyz"][:, None, None] * grad_h_y_flutter
+            )
+            bx_z_coeff = -(
+                -temp_scaling * mu[None, None, :] * arrays["dabs_bdx"][:, None, None]
+                + arrays["gyx"][:, None, None] * grad_h_y_flutter
+            )
+            bx_y_coeff = -(
+                -arrays["gyx"][:, None, None]
+                * (grad_h_z[:, None, :] - prefac_flutter_xyz * field_terms["dadz"][:, None, None] * vp_grid)
+                + arrays["gyz"][:, None, None]
+                * (grad_h_x[:, None, :] - prefac_flutter_xyz * field_terms["dadx"][:, None, None] * vp_grid)
+            )
+            bx_x_coeff = prefac_orth * arrays["inv_g"][:, None, None] * bx_x_coeff
+            bx_y_coeff = prefac_orth * arrays["inv_g"][:, None, None] * bx_y_coeff
+            bx_z_coeff = prefac_orth * arrays["inv_g"][:, None, None] * bx_z_coeff
+            bs_x_coeff = (
+                2.0
+                * temp_scaling
+                * prefac_orth
+                * vp_grid
+                * vp_grid
+                * (-arrays["dgyzdy_over_g"][:, None, None])
+            )
+            bs_y_coeff = temp_scaling * (
+                -2.0 * prefac_par * arrays["abs_b"][:, None, None] * vp_grid
+                + 2.0
+                * prefac_orth
+                * vp_grid
+                * vp_grid
+                * (arrays["dgyzdx_over_g"] - arrays["dgyxdz_over_g"])[:, None, None]
+            )
+            bs_z_coeff = (
+                2.0
+                * temp_scaling
+                * prefac_orth
+                * vp_grid
+                * vp_grid
+                * arrays["dgyxdy_over_g"][:, None, None]
+            )
+            bps = arrays["abs_b"][:, None, None] + prefac_bps * arrays["curl_normb_y"][:, None, None] * vp_grid
+            scale = arrays["is_compute"][:, None, None] / bps
+            coeff_x = scale * (bx_x_coeff + bs_x_coeff)
+            coeff_y = scale * (bx_y_coeff + bs_y_coeff)
+            coeff_z = scale * (bx_z_coeff + bs_z_coeff)
+            base_prefactor = b_prefactors[species_index] * velocity_area_vp[None, :, :]
+            curl_prefactor = (
+                b_prefactors[species_index] * ohm_prefac_bps[species_index] * velocity_area_vp2[None, :, :]
+            )
+            base_weight_x = base_prefactor * coeff_x
+            base_weight_y = base_prefactor * coeff_y
+            base_weight_z = base_prefactor * coeff_z
+            curl_weight_x = curl_prefactor * coeff_x
+            curl_weight_y = curl_prefactor * coeff_y
+            curl_weight_z = curl_prefactor * coeff_z
+            f_plane = f_species[phi_index]
+            base_x, base_z = xz_reduce(f_plane, base_weight_x, base_weight_z)
+            curl_x, curl_z = xz_reduce(f_plane, curl_weight_x, curl_weight_z)
+            base_y = y_reduce(f_species, phi_index, base_weight_y)
+            curl_y = y_reduce(f_species, phi_index, curl_weight_y)
+            return base_x + base_y + base_z, curl_x + curl_y + curl_z
+
+        return jax.vmap(phi_body)(jnp.arange(f.shape[0]))
+
+    base_by_species, curl_by_species = jax.vmap(species_body)(jnp.arange(f.shape[1]), species_params_stack)
+    return jnp.sum(base_by_species, axis=0), jnp.sum(curl_by_species, axis=0)
+
+
+def static_ohm_b_diffusion_terms_reduced(f, static: JaxStaticContext):
+    """Reduce static Ohm-b ``hyp_xz + hyp_y + buffer diffusion`` contributions."""
+
+    arrays = static.static_arrays
+    prefactors = static.static_prefactors
+    ohms_arrays = static.ohms_arrays
+    vp = arrays["vp"]
+    vp_weights = ohms_arrays["vp_weights"]
+    mu_weights = ohms_arrays["mu_weights"]
+    quadrature = make_velocity_quadrature(vp, jnp.ones_like(mu_weights), vp_weights, mu_weights)
+    velocity_area_vp = velocity_moment_weights(quadrature, GYRO_VP_MOMENT_BASIS)[0]
+    velocity_area_vp2 = velocity_area_vp * vp[:, None]
+    b_prefactors = ohms_arrays["b_prefactors"]
+    prefac_bps = ohms_arrays["prefac_bps"]
+    hyp_xz_terms = (
+        ((-2, 0), 1.0),
+        ((-1, 0), -8.0),
+        ((-1, 1), 2.0),
+        ((0, 0), 20.0),
+        ((1, -1), 2.0),
+        ((1, 0), -8.0),
+        ((2, 0), 1.0),
+        ((0, -2), 1.0),
+        ((0, -1), -8.0),
+        ((-1, -1), 2.0),
+        ((1, 1), 2.0),
+        ((0, 1), -8.0),
+        ((0, 2), 1.0),
+    )
+    buffer_terms = (
+        ((-1, 0), 1.0),
+        ((1, 0), 1.0),
+        ((0, -1), 1.0),
+        ((0, 1), 1.0),
+        ((0, 0), -4.0),
+    )
+    y_terms = (
+        ("mm", "hyp_mm", -2),
+        ("m", "hyp_m", -1),
+        ("p", "hyp_p", 1),
+        ("pp", "hyp_pp", 2),
+    )
+
+    def map_apply_plane(values, mapping):
+        gathered = values[mapping["indices"]]
+        return jnp.sum(mapping["data"][:, :, None, None] * gathered, axis=1)
+
+    def reduce_with(weight):
+        return lambda source: jnp.einsum("mvl,mvl->m", source, weight)
+
+    def neighbor_source(f_plane, offset):
+        if offset == (0, 0):
+            return f_plane
+        return f_plane[arrays["neighbor"][offset]]
+
+    def xz_diffusion_reduce(f_plane, weight):
+        out = None
+        for offset, coefficient in hyp_xz_terms:
+            source = neighbor_source(f_plane, offset)
+            term = -prefactors["prefac_hyp_xz"] * coefficient * reduce_with(weight)(source)
+            out = term if out is None else out + term
+        buffer_weight = arrays["prefac_buffer"][:, None, None] * weight
+        for offset, coefficient in buffer_terms:
+            source = neighbor_source(f_plane, offset)
+            term = coefficient * reduce_with(buffer_weight)(source)
+            out = term if out is None else out + term
+        return out
+
+    def y_hyper_reduce(f_species, phi_index, weight):
+        out = reduce_with(-weight * arrays["y_prefac"]["hyp_o"][:, None, None])(f_species[phi_index])
+        for map_name, prefac_name, phi_offset in y_terms:
+            source_phi = f_species[(phi_index + phi_offset) % f.shape[0]]
+            mapped = map_apply_plane(source_phi, arrays["maps"][map_name])
+            out = out + reduce_with(-weight * arrays["y_prefac"][prefac_name][:, None, None])(mapped)
+        return out
+
+    def species_body(species_index):
+        f_species = f[:, species_index]
+        base_weight = b_prefactors[species_index] * velocity_area_vp[None, :, :] * arrays["is_compute"][:, None, None]
+        curl_weight = (
+            b_prefactors[species_index]
+            * prefac_bps[species_index]
+            * velocity_area_vp2[None, :, :]
+            * arrays["is_compute"][:, None, None]
+        )
+
+        def phi_body(phi_index):
+            f_plane = f_species[phi_index]
+            base = xz_diffusion_reduce(f_plane, base_weight)
+            curl = xz_diffusion_reduce(f_plane, curl_weight)
+            base = base + y_hyper_reduce(f_species, phi_index, base_weight)
+            curl = curl + y_hyper_reduce(f_species, phi_index, curl_weight)
+            return base, curl
+
+        return jax.vmap(phi_body)(jnp.arange(f.shape[0]))
+
+    base_by_species, curl_by_species = jax.vmap(species_body)(jnp.arange(f.shape[1]))
+    return jnp.sum(base_by_species, axis=0), jnp.sum(curl_by_species, axis=0)
+
+
+def static_ohm_b_arakawa_terms_reduced(f, phi, apar, bpar, static: JaxStaticContext):
+    """Reduce the static Ohm-b Arakawa bracket contribution."""
+
+    from .static_operator import prepare_field_terms_toroidal
+
+    phi = _field_state_to_compressed(phi, static)
+    apar = _field_state_to_compressed(apar, static)
+    bpar = _field_state_to_compressed(bpar, static)
+    arrays = static.static_arrays
+    prefactors = static.static_prefactors
+    ohms_arrays = static.ohms_arrays
+    vp = arrays["vp"]
+    mu = arrays["mu"]
+    vp_weights = ohms_arrays["vp_weights"]
+    mu_weights = ohms_arrays["mu_weights"]
+    quadrature = make_velocity_quadrature(vp, jnp.ones_like(mu_weights), vp_weights, mu_weights)
+    velocity_area_vp = velocity_moment_weights(quadrature, GYRO_VP_MOMENT_BASIS)[0]
+    velocity_area_vp2 = velocity_area_vp * vp[:, None]
+    species_params_stack = static.static_species_params
+    b_prefactors = ohms_arrays["b_prefactors"]
+    ohm_prefac_bps = ohms_arrays["prefac_bps"]
+    arakawa_offsets = (
+        (0, 1),
+        (0, -1),
+        (1, 0),
+        (-1, 0),
+        (1, 1),
+        (1, -1),
+        (-1, 1),
+        (-1, -1),
+    )
+
+    def reduce_with(weight):
+        return lambda source: jnp.einsum("mvl,mvl->m", source, weight)
+
+    def arakawa_coefficients(zeta_base):
+        z = {(ox, oz): zeta_base[arrays["neighbor"][(ox, oz)]] for ox in (-1, 0, 1) for oz in (-1, 0, 1)}
+        return {
+            (0, 1): (z[(1, 0)] - z[(-1, 0)]) + (z[(1, 1)] - z[(-1, 1)]),
+            (0, -1): -(z[(1, 0)] - z[(-1, 0)]) + (z[(-1, -1)] - z[(1, -1)]),
+            (1, 0): -(z[(0, 1)] - z[(0, -1)]) - z[(1, 1)] + z[(1, -1)],
+            (-1, 0): (z[(0, 1)] - z[(0, -1)]) - z[(-1, -1)] + z[(-1, 1)],
+            (1, 1): z[(1, 0)] - z[(0, 1)],
+            (1, -1): -z[(1, 0)] + z[(0, -1)],
+            (-1, 1): -z[(-1, 0)] + z[(0, 1)],
+            (-1, -1): z[(-1, 0)] - z[(0, -1)],
+        }
+
+    def species_body(species_index, species_params):
+        mass, charge, _temp_scaling, prefac_bpar, with_em_flutter_param = species_params
+        prefac_bps = ohm_prefac_bps[species_index]
+        prefac_orth = prefactors["rho_over_l"] / charge
+        prefac_flutter_xyz = with_em_flutter_param * jnp.sqrt(2.0 * species_params[2] / mass) * charge
+        f_species = f[:, species_index]
+
+        def phi_body(phi_index):
+            field_terms = prepare_field_terms_toroidal(
+                phi,
+                apar,
+                bpar,
+                phi_index,
+                arrays,
+                prefactors,
+                with_bpar=True,
+                with_nlin_polarization=True,
+            )
+            zeta_base = (
+                charge * phi[phi_index, :, None, None]
+                - prefac_flutter_xyz * apar[phi_index, :, None, None] * vp[None, :, None]
+                + mass * field_terms["h2"][:, None, None]
+                + prefac_bpar * bpar[phi_index, :, None, None] * mu[None, None, :]
+            )
+            coefficients = arakawa_coefficients(zeta_base)
+            bps = arrays["abs_b"][:, None, None] + prefac_bps * arrays["curl_normb_y"][:, None, None] * vp[
+                None, :, None
+            ]
+            common = (
+                prefactors["prefac_arakawa"]
+                * prefac_orth
+                * arrays["inv_g"][:, None, None]
+                * arrays["is_compute"][:, None, None]
+                / bps
+            )
+            base_common = b_prefactors[species_index] * velocity_area_vp[None, :, :] * common
+            curl_common = (
+                b_prefactors[species_index] * prefac_bps * velocity_area_vp2[None, :, :] * common
+            )
+            f_plane = f_species[phi_index]
+            base = None
+            curl = None
+            for offset in arakawa_offsets:
+                source = f_plane[arrays["neighbor"][offset]]
+                base_term = reduce_with(base_common * coefficients[offset])(source)
+                curl_term = reduce_with(curl_common * coefficients[offset])(source)
+                base = base_term if base is None else base + base_term
+                curl = curl_term if curl is None else curl + curl_term
+            return base, curl
+
+        return jax.vmap(phi_body)(jnp.arange(f.shape[0]))
+
+    base_by_species, curl_by_species = jax.vmap(species_body)(jnp.arange(f.shape[1]), species_params_stack)
+    return jnp.sum(base_by_species, axis=0), jnp.sum(curl_by_species, axis=0)
+
+
+def static_ohm_b_analytic_terms_reduced(f, phi, apar, bpar, static: JaxStaticContext):
+    """Compute the full static Ohm-b input from analytic moment reductions."""
+
+    vp_base, vp_curl = static_ohm_b_vp_terms_reduced(f, phi, apar, bpar, static)
+    spatial_base, spatial_curl = static_ohm_b_spatial_derivative_terms_reduced(f, phi, apar, bpar, static)
+    diffusion_base, diffusion_curl = static_ohm_b_diffusion_terms_reduced(f, static)
+    arakawa_base, arakawa_curl = static_ohm_b_arakawa_terms_reduced(f, phi, apar, bpar, static)
+    b_base = vp_base + spatial_base + diffusion_base + arakawa_base
+    b_curl = vp_curl + spatial_curl + diffusion_curl + arakawa_curl
+    return _finish_ohm_b_input(
+        b_base,
+        b_curl,
+        static.ohms_arrays["abs_b"],
+        static.ohms_arrays["curl_normb_y"],
+        static.ohms_arrays["is_compute"],
+    )
+
+
+def static_ohm_b_analytic_terms_sharded_spmd(stage_state, static: JaxStaticContext, layout):
+    """Sharded section entrypoint for analytic static Ohm-b reductions."""
+
+    _require_supported_runtime_layout(layout, context="static_ohm_b_analytic_terms_sharded_spmd")
+    return static_ohm_b_analytic_terms_reduced(
+        stage_state.f,
+        stage_state.phi,
+        stage_state.apar,
+        stage_state.bpar,
+        static,
+    )
 
 
 def _get_ohms_inputs_from_f_kernel():

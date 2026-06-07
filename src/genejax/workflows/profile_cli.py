@@ -223,6 +223,7 @@ def main() -> int:
         compile_production_runner,
         make_solver_state,
         make_stage_fused_runner,
+        prepare_cached_coulomb_logarithm,
         run_steps_sectioned,
     )
     from genejax.workflows.jax_runtime import build_jax_static_context, to_jax_state
@@ -256,6 +257,10 @@ def main() -> int:
         context,
         field_layout=_jax_mesh_layout(str(args.field_solver), ohms_law_backend),
     )
+    _override_gmg_sweeps(static, args)
+    cached_collog = prepare_cached_coulomb_logarithm(state, static)
+    if cached_collog is not None:
+        _profile_tools()._block(cached_collog)
     solver = make_solver_state(
         field_solver=str(args.field_solver),
         ohms_law_backend=ohms_law_backend,
@@ -264,8 +269,8 @@ def main() -> int:
         iterative_maxiter=int(args.iterative_maxiter),
         gmg_preconditioner_precision=str(args.gmg_preconditioner_precision),
         field_solve_distribution=str(args.field_solve_distribution),
+        cached_collog=cached_collog,
     )
-    _override_gmg_sweeps(static, args)
     _profile_tools()._block(state)
     setup_s = perf_counter() - setup_t0
 
@@ -423,6 +428,7 @@ def _profile_runtime_sharded(
         from genejax.jax.integrator import (
             make_solver_state,
             make_stage_fused_sharded_runner,
+            prepare_cached_coulomb_logarithm,
             solve_fields_for_state_sharded_spmd,
         )
         from genejax.jax.sharding import make_runtime_layout
@@ -474,6 +480,9 @@ def _profile_runtime_sharded(
         state = make_phi_sharded_initial_jax_state(args.sharded_restart_dir, context, runtime_mesh)
         validate_runtime_sharding_ready(state, sharding_config)
         shards = addressable_phi_shards(state.f)
+        cached_collog = prepare_cached_coulomb_logarithm(state, static, layout=runtime_layout)
+        if cached_collog is not None:
+            _profile_tools()._block(cached_collog)
         solver = make_solver_state(
             field_solver=str(args.field_solver),
             ohms_law_backend=ohms_law_backend,
@@ -482,6 +491,7 @@ def _profile_runtime_sharded(
             iterative_maxiter=int(args.iterative_maxiter),
             gmg_preconditioner_precision=str(args.gmg_preconditioner_precision),
             field_solve_distribution=str(args.field_solve_distribution),
+            cached_collog=cached_collog,
         )
         runner = make_stage_fused_sharded_runner(
             static,

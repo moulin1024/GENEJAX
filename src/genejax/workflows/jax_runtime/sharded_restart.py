@@ -18,6 +18,8 @@ from genejax.jax.types import JaxState
 from genejax.workflows.build_restart.sharded import (
     SHARDED_INITIAL_RESTART_SCHEMA,
     ParallelizationConfig,
+    ShardSpec,
+    build_initial_distribution_shard,
 )
 
 
@@ -168,6 +170,53 @@ def make_phi_sharded_initial_jax_state(directory: Path, context: StaticContext, 
     )
 
 
+def make_sharded_initial_jax_state_from_context(
+    context: StaticContext,
+    mesh,
+    config: RuntimeShardingConfig,
+    *,
+    backend: str = "numpy",
+) -> JaxState:
+    """Construct a sharded initial JAX state directly from the namelist context.
+
+    This is the in-memory equivalent of ``genejax.init --sharded`` for runs that
+    start from analytic/maxwellian initial conditions instead of a checkpoint.
+    Each JAX array callback materializes only the requested addressable shard.
+    """
+
+    import jax
+
+    parallel = ParallelizationConfig(
+        n_procs_phi=int(config.phi),
+        n_procs_sp=int(config.sp),
+        n_procs_vp=int(config.vp),
+        n_procs_mu=int(config.mu),
+    )
+    global_shape = _global_shape_from_context(context)
+    shardings = runtime_shardings(mesh, RuntimeShardingConfig.from_parallelization(parallel))
+
+    def distribution_callback(index):
+        spec = _shard_spec_from_distribution_index(index, global_shape)
+        return np.asarray(build_initial_distribution_shard(context, spec, backend=backend), dtype=np.float64)
+
+    field_shape = (global_shape[0], global_shape[2])
+
+    def zero_field_callback(index):
+        return np.zeros(
+            tuple(_slice_extent_from_index(index[axis], field_shape[axis]) for axis in range(2)),
+            dtype=np.float64,
+        )
+
+    return JaxState(
+        time=jnp.asarray(0.0, dtype=jnp.float64),
+        step_index=jnp.asarray(0, dtype=jnp.int32),
+        f=jax.make_array_from_callback(global_shape, shardings["f"], distribution_callback),
+        phi=jax.make_array_from_callback(field_shape, shardings["field"], zero_field_callback),
+        apar=jax.make_array_from_callback(field_shape, shardings["field"], zero_field_callback),
+        bpar=jax.make_array_from_callback(field_shape, shardings["field"], zero_field_callback),
+    )
+
+
 def phi_sharded_initial_report(shard: PhiShardedInitialShard) -> dict[str, Any]:
     """Return compact serializable metadata for pre-timestep checks."""
 
@@ -279,6 +328,29 @@ def _distribution_index_key(
         _index_pair(index[3], global_shape[3]),
         _index_pair(index[4], global_shape[4]),
     )
+
+
+def _shard_spec_from_distribution_index(
+    index,
+    global_shape: tuple[int, int, int, int, int],
+) -> ShardSpec:
+    phi = _slice_from_index(index[0], global_shape[0])
+    sp = _slice_from_index(index[1], global_shape[1])
+    vp = _slice_from_index(index[3], global_shape[3])
+    mu = _slice_from_index(index[4], global_shape[4])
+    return ShardSpec(
+        rank=-1,
+        coords=(-1, -1, -1, -1),
+        phi=phi,
+        sp=sp,
+        vp=vp,
+        mu=mu,
+    )
+
+
+def _slice_from_index(index, size: int) -> slice:
+    start, stop = _index_pair(index, size)
+    return slice(start, stop)
 
 
 def _index_pair(index, size: int) -> tuple[int, int]:

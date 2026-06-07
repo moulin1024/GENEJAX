@@ -15,6 +15,7 @@ from .runner import step_jax_first
 from .sharded_restart import (
     PhiShardedInitialShard,
     make_phi_sharded_initial_jax_state,
+    make_sharded_initial_jax_state_from_context,
     phi_sharded_initial_report,
     phi_sharded_initial_shard_to_jax_state,
     read_phi_sharded_initial_shard,
@@ -30,6 +31,7 @@ __all__ = [
     "from_jax_state",
     "initialize_jax_state",
     "make_phi_sharded_initial_jax_state",
+    "make_sharded_initial_jax_state_from_context",
     "PhiShardedInitialShard",
     "phi_sharded_initial_report",
     "phi_sharded_initial_shard_to_jax_state",

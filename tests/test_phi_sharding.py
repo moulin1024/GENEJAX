@@ -14,9 +14,13 @@ from genejax.jax.operators import (
     field_inputs,
     field_inputs_kernel,
     field_inputs_sharded_spmd,
+    finish_static_ohm_b_components_sharded_spmd,
+    ohm_b_project_mu_chunk_sharded_spmd,
     ohms_inputs,
     ohms_inputs_from_state_components_sharded_spmd,
     ohms_inputs_sharded_spmd,
+    static_ohm_b_local_components_sharded_spmd,
+    static_rhs_mu_chunk_sharded_spmd,
     static_rhs,
     static_rhs_phi_sharded_simulated,
     static_rhs_phi_sharded_spmd,
@@ -642,9 +646,18 @@ def test_component_ohm_buffers_match_full_pre_dynamic_path_when_four_devices_ava
     full_pre_dynamic = static_rhs_sharded_spmd(state.f, state.phi, state.apar, state.bpar, static, layout)
     expected = ohms_inputs_sharded_spmd(state.f, full_pre_dynamic, static, layout)
     actual = ohms_inputs_from_state_components_sharded_spmd(state, static, layout)
+    static_components = static_ohm_b_local_components_sharded_spmd(state, static, layout)
+    projected_static = finish_static_ohm_b_components_sharded_spmd(
+        static_components[0],
+        static_components[1],
+        static,
+        layout,
+    )
+    expected_static = ohms_inputs_sharded_spmd(state.f, full_pre_dynamic, static, layout)[1]
 
     assert jnp.allclose(actual[0], expected[0], rtol=1.0e-6, atol=1.0e-7)
     assert jnp.allclose(actual[1], expected[1], rtol=1.0e-6, atol=1.0e-7)
+    assert jnp.allclose(projected_static, expected_static, rtol=1.0e-6, atol=1.0e-7)
 
 
 def test_field_and_ohms_mu_sharding_match_unsharded_when_two_devices_available():
@@ -992,3 +1005,131 @@ def test_field_and_ohms_vp_sharding_match_unsharded_when_two_devices_available()
     sharded_ohms = ohms_inputs_sharded_spmd(f_sharded, df_sharded, static, layout)
     assert jnp.allclose(sharded_ohms[0], reference_ohms[0], rtol=1.0e-12, atol=1.0e-12)
     assert jnp.allclose(sharded_ohms[1], reference_ohms[1], rtol=1.0e-12, atol=1.0e-12)
+
+
+def test_split_static_ohm_b_supports_vp_mu_sharding_when_four_devices_available():
+    import jax
+    from jax.sharding import Mesh, NamedSharding
+    from jax.sharding import PartitionSpec as P
+
+    devices = jax.devices()
+    if len(devices) < 4:
+        pytest.skip("requires at least four JAX devices for 2x2 vp/mu sharding")
+
+    vp = jnp.linspace(-1.0, 1.0, 8, dtype=jnp.float64)
+    mu = jnp.linspace(0.1, 0.7, 4, dtype=jnp.float64)
+    vp_weights = jnp.ones((8,), dtype=jnp.float64) * 0.125
+    mu_weights = jnp.ones((4,), dtype=jnp.float64) * 0.15
+    abs_b = jnp.asarray([1.0, 1.1, 1.2], dtype=jnp.float64)
+    curl = jnp.asarray([0.01, -0.02, 0.03], dtype=jnp.float64)
+    is_compute = jnp.ones((3,), dtype=jnp.float64)
+
+    class _Static:
+        field_solver_arrays = {}
+        static_species_params = jnp.asarray([0.2, -0.1], dtype=jnp.float64)
+        static_prefactors = {
+            "prefac_hyp_vp": jnp.asarray(0.025, dtype=jnp.float64),
+        }
+
+        def __init__(self, static_arrays=None):
+            self.static_arrays = {
+                "vp": vp,
+                "mu": mu,
+                "vp_weights": vp_weights,
+                "mu_weights": mu_weights,
+            } if static_arrays is None else static_arrays
+            self.ohms_arrays = {
+                "lambda_prefactors": jnp.asarray([0.6, 0.7], dtype=jnp.float64),
+                "b_prefactors": jnp.asarray([-0.3, 0.4], dtype=jnp.float64),
+                "prefac_bps": jnp.asarray([0.01, -0.02], dtype=jnp.float64),
+                "abs_b": abs_b,
+                "curl_normb_y": curl,
+                "is_compute": is_compute,
+                "not_in_target": jnp.zeros((3,), dtype=jnp.float64),
+                "vp": vp,
+                "mu": mu,
+                "vp_weights": vp_weights,
+                "mu_weights": mu_weights,
+            }
+
+        def _replace(self, **kwargs):
+            return _Static(static_arrays=kwargs.get("static_arrays", self.static_arrays))
+
+        def static_toroidal_kernel(self, f, phi, apar, bpar, species_params, arrays, prefactors):
+            dfdvp, hyp_vp = centered_vp_terms(f, self)
+            return self.static_toroidal_kernel_with_vp_terms(
+                f,
+                phi,
+                apar,
+                bpar,
+                dfdvp,
+                hyp_vp,
+                species_params,
+                arrays,
+                prefactors,
+            )
+
+        def static_toroidal_kernel_with_vp_terms(
+            self,
+            f,
+            phi,
+            apar,
+            bpar,
+            dfdvp,
+            hyp_vp,
+            species_params,
+            arrays,
+            prefactors,
+        ):
+            field_term = (0.01 * phi + 0.02 * apar - 0.005 * bpar)[:, None, :, None, None]
+            species_term = species_params[None, :, None, None, None]
+            vp_term = 0.02 * arrays["vp"][None, None, None, :, None]
+            mu_term = 0.03 * arrays["mu"][None, None, None, None, :]
+            return (
+                0.125 * f
+                + field_term
+                + species_term
+                + vp_term
+                + mu_term
+                + 0.2 * dfdvp
+                - 0.1 * hyp_vp
+                + 0.01 * prefactors["prefac_hyp_vp"] * f
+            )
+
+    mesh = Mesh(np.asarray(devices[:4], dtype=object).reshape((1, 1, 2, 2)), ("phi", "sp", "vp", "mu"))
+    layout = make_runtime_layout(RuntimeShardingConfig(vp=2, mu=2), mesh)
+    raw = jnp.arange(4 * 2 * 3 * 8 * 4, dtype=jnp.float64).reshape((4, 2, 3, 8, 4))
+    f = 0.5 + raw * 1.0e-3
+    phi = jnp.arange(4 * 3, dtype=jnp.float64).reshape((4, 3)) * 0.01
+    apar = phi + 0.2
+    bpar = phi - 0.1
+    f_sharded = jax.device_put(f, NamedSharding(mesh, P("phi", "sp", None, "vp", "mu")))
+    field_sharding = NamedSharding(mesh, P("phi", None))
+    state = JaxState(
+        time=jnp.asarray(0.0),
+        step_index=jnp.asarray(0),
+        phi=jax.device_put(phi, field_sharding),
+        apar=jax.device_put(apar, field_sharding),
+        bpar=jax.device_put(bpar, field_sharding),
+        f=f_sharded,
+    )
+    static = _Static()
+
+    full_static = static_rhs_sharded_spmd(state.f, state.phi, state.apar, state.bpar, static, layout)
+    expected_static_b = ohms_inputs_sharded_spmd(state.f, full_static, static, layout)[1]
+    actual_static_b = jnp.zeros_like(expected_static_b)
+    for mu_start in range(2):
+        static_mu = static_rhs_mu_chunk_sharded_spmd(
+            state,
+            static,
+            layout,
+            jnp.asarray(mu_start, dtype=jnp.int32),
+        )
+        actual_static_b = actual_static_b + ohm_b_project_mu_chunk_sharded_spmd(
+            static_mu,
+            static,
+            layout,
+            jnp.asarray(mu_start, dtype=jnp.int32),
+        )
+
+    assert jnp.allclose(actual_static_b, expected_static_b, rtol=1.0e-12, atol=1.0e-12)
