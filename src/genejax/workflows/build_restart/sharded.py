@@ -7,9 +7,9 @@ each of which writes only its local shard file.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import json
 import os
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -17,15 +17,16 @@ import h5py
 import numpy as np
 
 from genejax.io.params import read_namelist_subset
+from genejax.io.state import StaticContext
 from genejax.workflows.initial_conditions import (
+    _maxwellian_distribution_cupy,
+    _profile_values_cupy,
     canonical_rho_for_species,
     maxwellian_distribution,
     profile_values,
     uses_deterministic_initial_noise,
     velocity_area_weights_for_species,
 )
-from genejax.io.state import StaticContext
-
 
 SHARDED_INITIAL_RESTART_SCHEMA = "genejax.workflows.build_restart.sharded.v1"
 
@@ -121,8 +122,8 @@ def generate_sharded_initial_restart(
     """
 
     selected_backend = str(backend).lower()
-    if selected_backend != "numpy":
-        raise ValueError("sharded initial restart currently supports backend='numpy' only")
+    if selected_backend not in {"numpy", "cupy"}:
+        raise ValueError("sharded initial restart currently supports backend='numpy' or backend='cupy'")
     selected_reduction = str(reduction_backend).lower()
     if selected_reduction not in {"host", "jax"}:
         raise ValueError(f"unknown sharded reduction backend: {reduction_backend!r}")
@@ -152,9 +153,10 @@ def generate_sharded_initial_restart(
         generated_shards = [
             (
                 shard_spec_for_rank(rank, parallel, global_shape),
-                build_initial_distribution_shard_host(
+                build_initial_distribution_shard(
                     context,
                     shard_spec_for_rank(rank, parallel, global_shape),
+                    backend=selected_backend,
                 ),
             )
             for rank in ranks
@@ -263,6 +265,79 @@ def build_initial_distribution_shard_host(context: StaticContext, spec: ShardSpe
     return f
 
 
+def build_initial_distribution_shard(
+    context: StaticContext,
+    spec: ShardSpec,
+    *,
+    backend: str = "numpy",
+) -> np.ndarray:
+    selected = str(backend).lower()
+    if selected == "numpy":
+        return build_initial_distribution_shard_host(context, spec)
+    if selected == "cupy":
+        return build_initial_distribution_shard_cupy(context, spec)
+    raise ValueError(f"unknown sharded initial distribution backend: {backend!r}")
+
+
+def build_initial_distribution_shard_cupy(context: StaticContext, spec: ShardSpec) -> np.ndarray:
+    """Build one local distribution shard on a CuPy device, then copy to host."""
+
+    try:
+        import cupy as cp
+    except ImportError as exc:
+        raise RuntimeError("sharded distribution backend 'cupy' requires cupy to be installed") from exc
+
+    try:
+        ratio = cp.asarray(_quasineutrality_ratio_host(context), dtype=cp.float64)
+        species = tuple(context.run.species)
+        profile_rho_host = _profile_rho(context)
+        profile_rho = cp.asarray(profile_rho_host, dtype=cp.float64)
+        abs_b = cp.asarray(context.equilibrium.fields["absB"], dtype=cp.float64)
+        vp = cp.asarray(context.velocity.vp[spec.vp], dtype=cp.float64)
+        mu = cp.asarray(context.velocity.mu[spec.mu], dtype=cp.float64)
+
+        local_species = []
+        for species_index in range(spec.sp.start, spec.sp.stop):
+            item = species[species_index]
+            if item.dist_initial_type not in {"maxw", "maxwellian"}:
+                raise ValueError(f"unsupported initial distribution type: {item.dist_initial_type!r}")
+            if not item.is_isotropic:
+                raise ValueError("sharded initialization only supports isotropic Maxwellians")
+            if context.run.initial_condition.use_canonical_maxw:
+                rho_host = canonical_rho_for_species(context, item.name)[:, spec.vp, spec.mu]
+                rho = cp.asarray(rho_host, dtype=cp.float64)
+                density = _profile_values_cupy(item.profile, rho, kind="density", cp=cp)
+                temperature = _profile_values_cupy(item.profile, rho, kind="temperature", cp=cp)
+            else:
+                density = _profile_values_cupy(item.profile, profile_rho, kind="density", cp=cp)
+                temperature = _profile_values_cupy(item.profile, profile_rho, kind="temperature", cp=cp)
+            dist = _maxwellian_distribution_cupy(
+                density=density,
+                temperature=temperature,
+                abs_b=abs_b,
+                vp=vp,
+                mu=mu,
+                temp_scaling=float(item.temp_scaling),
+                cp=cp,
+            )
+            if float(item.charge) == -1.0:
+                dist = dist * ratio[:, None, None]
+            local_species.append(dist)
+
+        f_plane = cp.stack(local_species, axis=0)
+        n_phi = spec.phi.stop - spec.phi.start
+        f = cp.broadcast_to(f_plane[None, ...], (n_phi,) + tuple(f_plane.shape)).copy()
+        if uses_deterministic_initial_noise(context):
+            _apply_sharded_deterministic_noise_cupy(f, context, spec, cp=cp)
+        return cp.asnumpy(f)
+    finally:
+        try:
+            cp.get_default_memory_pool().free_all_blocks()
+            cp.get_default_pinned_memory_pool().free_all_blocks()
+        except Exception:
+            pass
+
+
 def _quasineutrality_ratio_host(context: StaticContext) -> np.ndarray:
     species = tuple(context.run.species)
     n_mesh = int(context.equilibrium.mesh_plane.r.size)
@@ -329,6 +404,34 @@ def _apply_sharded_deterministic_noise_inplace(
     )
     random_int = np.mod(key * np.int64(1103515245) + np.int64(12345), np.int64(2147483648))
     noise = random_int.astype(np.float64) / 2147483648.0
+    if f.shape != (n_phi, n_sp, n_mesh, n_vp, n_mu):
+        raise ValueError("unexpected local distribution shard shape")
+    f *= 1.0 + noise_level * noise * is_compute[None, None, :, None, None]
+
+
+def _apply_sharded_deterministic_noise_cupy(f, context: StaticContext, spec: ShardSpec, *, cp) -> None:
+    noise_level = float(context.run.initial_condition.noise_level)
+    if noise_level == 0.0:
+        return
+    seed = np.int64(context.run.initial_condition.noise_seed)
+    n_phi, n_sp, n_mesh, n_vp, n_mu = f.shape
+    mesh_masks = context.metadata.get("mesh_masks", {})
+    is_compute = cp.asarray(mesh_masks.get("is_compute", np.ones(n_mesh)), dtype=cp.float64)
+    species_axis = cp.arange(spec.sp.start + 1, spec.sp.stop + 1, dtype=cp.int64)[None, :, None, None, None]
+    point_axis = cp.arange(1, n_mesh + 1, dtype=cp.int64)[None, None, :, None, None]
+    vp_axis = cp.arange(spec.vp.start + 1, spec.vp.stop + 1, dtype=cp.int64)[None, None, None, :, None]
+    mu_axis = cp.arange(spec.mu.start + 1, spec.mu.stop + 1, dtype=cp.int64)[None, None, None, None, :]
+    phi_axis = cp.arange(spec.phi.start + 1, spec.phi.stop + 1, dtype=cp.int64)[:, None, None, None, None]
+    key = (
+        seed
+        + species_axis * np.int64(1000003)
+        + phi_axis * np.int64(10007)
+        + point_axis * np.int64(101)
+        + vp_axis * np.int64(17)
+        + mu_axis
+    )
+    random_int = cp.mod(key * np.int64(1103515245) + np.int64(12345), np.int64(2147483648))
+    noise = random_int.astype(cp.float64) / 2147483648.0
     if f.shape != (n_phi, n_sp, n_mesh, n_vp, n_mu):
         raise ValueError("unexpected local distribution shard shape")
     f *= 1.0 + noise_level * noise * is_compute[None, None, :, None, None]
