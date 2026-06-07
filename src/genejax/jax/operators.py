@@ -1571,8 +1571,8 @@ def ohm_b_from_state_components_sharded_spmd(
     return ohms_body(f, phi, apar, bpar, collog_dummy, moments_dummy)
 
 
-def static_rhs_mu_chunk_sharded_spmd(stage_state, static: JaxStaticContext, layout, mu_start):
-    """Compute one local-mu static RHS chunk for instrumentation/low-memory execution."""
+def static_rhs_mu_chunk_sharded_spmd(stage_state, static: JaxStaticContext, layout, mu_start, *, mu_size: int | None = None):
+    """Compute a local-mu static RHS chunk for instrumentation/low-memory execution."""
 
     from jax import lax
     from jax.sharding import PartitionSpec as P
@@ -1584,6 +1584,13 @@ def static_rhs_mu_chunk_sharded_spmd(stage_state, static: JaxStaticContext, layo
     _require_divisible_mu(stage_state.f, mesh, context="static_rhs_mu_chunk_sharded_spmd")
 
     f = stage_state.f
+    mu_partitions = _runtime_axis_size(mesh, "mu")
+    local_mu_size = int(f.shape[-1]) // mu_partitions
+    mu_size = local_mu_size if mu_size is None else int(mu_size)
+    if mu_size <= 0:
+        raise ValueError(f"mu_size must be positive; got {mu_size}")
+    if mu_size > local_mu_size:
+        raise ValueError(f"mu_size cannot exceed local mu size; got mu_size={mu_size}, local_mu_size={local_mu_size}")
     phi = _field_state_to_compressed(stage_state.phi, static)
     apar = _field_state_to_compressed(stage_state.apar, static)
     bpar = _field_state_to_compressed(stage_state.bpar, static)
@@ -1633,9 +1640,9 @@ def static_rhs_mu_chunk_sharded_spmd(stage_state, static: JaxStaticContext, layo
             static_species_params = static.static_species_params
 
         static_arrays = _local_velocity_arrays(static.static_arrays, mesh, local_vp, local_mu)
-        static_arrays = _local_mu_arrays(static_arrays, mu_start_local, 1)
+        static_arrays = _local_mu_arrays(static_arrays, mu_start_local, mu_size)
         static_mu = static._replace(static_arrays=static_arrays)
-        f_mu_local = lax.dynamic_slice_in_dim(f_local, mu_start_local, 1, axis=-1)
+        f_mu_local = lax.dynamic_slice_in_dim(f_local, mu_start_local, mu_size, axis=-1)
 
         dfdvp_mu_local = None
         hyp_vp_mu_local = None
@@ -1675,7 +1682,7 @@ def static_rhs_mu_chunk_sharded_spmd(stage_state, static: JaxStaticContext, layo
                     axis=0,
                 )
             return static_rhs_phi_window(
-                lax.dynamic_slice_in_dim(f_window, mu_start_local, 1, axis=-1),
+                lax.dynamic_slice_in_dim(f_window, mu_start_local, mu_size, axis=-1),
                 phi_window,
                 apar_window,
                 bpar_window,
@@ -1736,6 +1743,7 @@ def ohm_b_project_mu_chunk_sharded_spmd(df_mu, static: JaxStaticContext, layout,
     def project_body(df_local, mu_start_local):
         local_sp = int(df_local.shape[1])
         local_vp = int(df_local.shape[-2])
+        local_mu = int(df_local.shape[-1])
         if sp_partitions > 1:
             species_start = lax.axis_index("sp") * local_sp
             arrays_local = _local_species_arrays(
@@ -1753,7 +1761,7 @@ def ohm_b_project_mu_chunk_sharded_spmd(df_mu, static: JaxStaticContext, layout,
             mu_start_global = lax.axis_index("mu") * local_mu_shard_size + mu_start_local
         else:
             mu_start_global = mu_start_local
-        arrays_local = _local_mu_arrays(arrays_local, mu_start_global, 1)
+        arrays_local = _local_mu_arrays(arrays_local, mu_start_global, local_mu)
         b_prefactors = arrays_local["b_prefactors"]
         prefac_bps = arrays_local["prefac_bps"]
         vp = arrays_local["vp"]
