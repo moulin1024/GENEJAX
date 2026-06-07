@@ -137,6 +137,15 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--section-mu-chunk-size",
+        type=int,
+        default=None,
+        help=(
+            "Local mu planes per split static Ohm-b section in sharded --jit-mode sectioned. "
+            "Defaults to local mu size. Must divide local mu size; larger values reduce launch overhead at higher peak memory."
+        ),
+    )
+    parser.add_argument(
         "--skip-initial-field-solve",
         action="store_true",
         help="Trust fields from the sharded restart and skip the initial sharded field solve compile/execute.",
@@ -602,6 +611,7 @@ def _run_phi_sharded(
             field_solve_distribution=str(args.field_solve_distribution),
             cached_collog=cached_collog,
         )
+        section_mu_chunk_size = _resolve_section_mu_chunk_size(args.section_mu_chunk_size, state, runtime_layout)
         if str(args.jit_mode) == "sectioned":
             runner = make_sectioned_sharded_runner(
                 static,
@@ -611,6 +621,7 @@ def _run_phi_sharded(
                 collect_diagnostics=bool(args.step_diagnostics),
                 section_progress=_run_section_progress if is_primary and bool(args.section_blocking) else None,
                 static_ohm_b_mode=str(args.section_static_ohm_b_mode),
+                section_mu_chunk_size=section_mu_chunk_size,
             )
         else:
             runner = make_stage_fused_sharded_runner(
@@ -640,6 +651,7 @@ def _run_phi_sharded(
         if str(args.jit_mode) == "sectioned":
             _run_primary_print(is_primary, f"[run] section blocking: {bool(args.section_blocking)}")
             _run_primary_print(is_primary, f"[run] section static Ohm-b mode: {args.section_static_ohm_b_mode}")
+            _run_primary_print(is_primary, f"[run] section mu chunk size: {section_mu_chunk_size}")
 
         if bool(args.skip_initial_field_solve):
             _run_primary_print(
@@ -786,6 +798,7 @@ def _run_phi_sharded(
             "step_diagnostics": bool(args.step_diagnostics),
             "section_blocking": bool(args.section_blocking),
             "section_static_ohm_b_mode": str(args.section_static_ohm_b_mode),
+            "section_mu_chunk_size": int(section_mu_chunk_size),
             "skip_initial_field_solve": bool(args.skip_initial_field_solve),
             "precompile_enabled": bool(args.precompile),
             "precompile_only": bool(args.precompile_only),
@@ -910,6 +923,35 @@ def _aggregate_run_all_finite(local_finite: bool) -> bool:
 def _run_primary_print(is_primary: bool, message: str) -> None:
     if is_primary:
         print(message, flush=True)
+
+
+def _resolve_section_mu_chunk_size(value: int | None, state, layout) -> int:
+    kinetic = getattr(layout, "kinetic", None)
+    if kinetic is not None:
+        mu_partitions = int(kinetic.mu)
+    else:
+        mesh = getattr(layout, "mesh", layout)
+        mu_partitions = int(getattr(mesh, "shape", {}).get("mu", 1))
+    if int(state.f.shape[-1]) % mu_partitions != 0:
+        raise ValueError(
+            "section_mu_chunk_size resolution requires global mu size divisible by mu partitions; "
+            f"got mu_size={int(state.f.shape[-1])}, mu_partitions={mu_partitions}"
+        )
+    local_mu_size = int(state.f.shape[-1]) // mu_partitions
+    chunk_size = local_mu_size if value is None else int(value)
+    if chunk_size <= 0:
+        raise ValueError(f"section_mu_chunk_size must be positive; got {chunk_size}")
+    if chunk_size > local_mu_size:
+        raise ValueError(
+            "section_mu_chunk_size cannot exceed local mu size; "
+            f"got section_mu_chunk_size={chunk_size}, local_mu_size={local_mu_size}"
+        )
+    if local_mu_size % chunk_size != 0:
+        raise ValueError(
+            "section_mu_chunk_size must divide local mu size to keep a single compiled chunk shape; "
+            f"got section_mu_chunk_size={chunk_size}, local_mu_size={local_mu_size}"
+        )
+    return chunk_size
 
 
 def _run_gmg_config_report(static) -> dict[str, object]:

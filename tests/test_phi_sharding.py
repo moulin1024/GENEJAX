@@ -1125,6 +1125,7 @@ def test_split_static_ohm_b_supports_vp_mu_sharding_when_four_devices_available(
             static,
             layout,
             jnp.asarray(mu_start, dtype=jnp.int32),
+            mu_size=1,
         )
         actual_static_b = actual_static_b + ohm_b_project_mu_chunk_sharded_spmd(
             static_mu,
@@ -1134,6 +1135,22 @@ def test_split_static_ohm_b_supports_vp_mu_sharding_when_four_devices_available(
         )
 
     assert jnp.allclose(actual_static_b, expected_static_b, rtol=1.0e-12, atol=1.0e-12)
+
+    static_mu_chunk = static_rhs_mu_chunk_sharded_spmd(
+        state,
+        static,
+        layout,
+        jnp.asarray(0, dtype=jnp.int32),
+        mu_size=2,
+    )
+    actual_chunked_static_b = ohm_b_project_mu_chunk_sharded_spmd(
+        static_mu_chunk,
+        static,
+        layout,
+        jnp.asarray(0, dtype=jnp.int32),
+    )
+
+    assert jnp.allclose(actual_chunked_static_b, expected_static_b, rtol=1.0e-12, atol=1.0e-12)
 
 
 def test_collision_ohm_b_component_supports_vp_mu_sharding_when_four_devices_available():

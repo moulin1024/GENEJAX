@@ -531,6 +531,7 @@ def make_sectioned_sharded_runner(
     collect_diagnostics: bool = False,
     section_progress=None,
     static_ohm_b_mode: str = "split",
+    section_mu_chunk_size: int | None = None,
 ):
     """Create a reusable sectioned runner for sharded global arrays."""
 
@@ -543,6 +544,10 @@ def make_sectioned_sharded_runner(
             "sharded sectioned runner static_ohm_b_mode must be 'analytic', 'split', or 'components'; "
             f"got {static_ohm_b_mode!r}"
         )
+    if section_mu_chunk_size is not None:
+        section_mu_chunk_size = int(section_mu_chunk_size)
+        if section_mu_chunk_size <= 0:
+            raise ValueError(f"section_mu_chunk_size must be positive; got {section_mu_chunk_size}")
     if solver_state is None:
         solver_state = make_solver_state()
     _require_supported_solver(solver_state.field_solver, name="field_solver")
@@ -560,6 +565,7 @@ def make_sectioned_sharded_runner(
             layout=layout,
             block_between_sections=block_between_sections,
             static_ohm_b_mode=str(static_ohm_b_mode),
+            section_mu_chunk_size=section_mu_chunk_size,
             progress=section_progress,
         )
 
@@ -1600,6 +1606,7 @@ class _ShardedSectionedStepKernels:
         layout,
         block_between_sections: bool,
         static_ohm_b_mode: str,
+        section_mu_chunk_size: int | None,
         progress=None,
     ):
         self.static = static
@@ -1608,6 +1615,7 @@ class _ShardedSectionedStepKernels:
         self.mesh = _runtime_mesh_from_layout(layout)
         self.block_between_sections = bool(block_between_sections)
         self.static_ohm_b_mode = str(static_ohm_b_mode)
+        self.section_mu_chunk_size = None if section_mu_chunk_size is None else int(section_mu_chunk_size)
         self.progress = progress
         self.precompile_report: list[dict[str, object]] = []
 
@@ -1666,7 +1674,13 @@ class _ShardedSectionedStepKernels:
             return finish_static_ohm_b_components_sharded_spmd(b_base_arg, b_curl_arg, static, self.mesh)
 
         def static_rhs_mu_chunk_from_state(state_arg, mu_start_arg):
-            return static_rhs_mu_chunk_sharded_spmd(state_arg, static, self.mesh, mu_start_arg)
+            return static_rhs_mu_chunk_sharded_spmd(
+                state_arg,
+                static,
+                self.mesh,
+                mu_start_arg,
+                mu_size=self.section_mu_chunk_size,
+            )
 
         def ohm_b_project_mu_chunk(df_mu_arg, mu_start_arg):
             return ohm_b_project_mu_chunk_sharded_spmd(df_mu_arg, static, self.mesh, mu_start_arg)
@@ -1765,6 +1779,23 @@ class _ShardedSectionedStepKernels:
                 step_index=step_index_arg,
             )
         )
+
+    def _section_mu_plan(self, state: JaxState) -> tuple[int, int]:
+        local_mu_size = int(state.f.shape[-1]) // int(getattr(self.mesh, "shape", {}).get("mu", 1))
+        chunk_size = local_mu_size if self.section_mu_chunk_size is None else int(self.section_mu_chunk_size)
+        if chunk_size <= 0:
+            raise ValueError(f"section_mu_chunk_size must be positive; got {chunk_size}")
+        if chunk_size > local_mu_size:
+            raise ValueError(
+                "section_mu_chunk_size cannot exceed local mu size; "
+                f"got section_mu_chunk_size={chunk_size}, local_mu_size={local_mu_size}"
+            )
+        if local_mu_size % chunk_size != 0:
+            raise ValueError(
+                "section_mu_chunk_size must divide local mu size to keep a single compiled chunk shape; "
+                f"got section_mu_chunk_size={chunk_size}, local_mu_size={local_mu_size}"
+            )
+        return local_mu_size, chunk_size
 
     def precompile(self, state: JaxState, progress=None):
         self.precompile_report = []
@@ -1886,6 +1917,7 @@ class _ShardedSectionedStepKernels:
                     lambda: self.finish_static_ohm_b_components_fn.lower(static_components).compile(),
                 )
             else:
+                self._section_mu_plan(stage_state)
                 mu_start = jnp.asarray(0, dtype=jnp.int32)
                 static_mu = jax.eval_shape(self.static_rhs_mu_chunk_from_state_fn, stage_state, mu_start)
                 self.static_rhs_mu_chunk_from_state_fn = compile_component(
@@ -2114,10 +2146,12 @@ class _ShardedSectionedStepKernels:
                 self._block(b_static)
                 self._section_done("ohm_b_static_finish", stage_index, section_t0)
             else:
-                local_mu_size = int(stage_state.f.shape[-1]) // int(getattr(self.mesh, "shape", {}).get("mu", 1))
+                local_mu_size, mu_chunk_size = self._section_mu_plan(stage_state)
+                n_mu_chunks = local_mu_size // mu_chunk_size
                 b_static = None
-                for mu_start in range(local_mu_size):
-                    section_name = f"ohm_b_static_rhs_mu {mu_start + 1}/{local_mu_size}"
+                for chunk_index, mu_start in enumerate(range(0, local_mu_size, mu_chunk_size), start=1):
+                    mu_stop = mu_start + mu_chunk_size
+                    section_name = f"ohm_b_static_rhs_mu {chunk_index}/{n_mu_chunks} [{mu_start}:{mu_stop}]"
                     section_t0 = self._section_start(section_name, stage_index)
                     static_mu = self.static_rhs_mu_chunk_from_state_fn(
                         stage_state,
@@ -2125,7 +2159,7 @@ class _ShardedSectionedStepKernels:
                     )
                     self._block(static_mu)
                     self._section_done(section_name, stage_index, section_t0)
-                    section_name = f"ohm_b_project_mu {mu_start + 1}/{local_mu_size}"
+                    section_name = f"ohm_b_project_mu {chunk_index}/{n_mu_chunks} [{mu_start}:{mu_stop}]"
                     section_t0 = self._section_start(section_name, stage_index)
                     b_chunk = self.ohm_b_project_mu_chunk_fn(static_mu, jnp.asarray(mu_start, dtype=jnp.int32))
                     self._block(b_chunk)
