@@ -612,9 +612,15 @@ def _run_phi_sharded(
         step_timing_reports = []
         time_loop_t0 = perf_counter()
         for step in range(1, int(n_timesteps) + 1):
+            if is_primary:
+                print(f"[run] sharded step {step}/{n_timesteps}: barrier start", flush=True)
             _sync_global_run(f"genejax_run_phi_step_{step}_start")
+            if is_primary:
+                print(f"[run] sharded step {step}/{n_timesteps}: execute start", flush=True)
             step_t0 = perf_counter()
             state, diagnostics = runner(state, n_steps=1)
+            if is_primary:
+                print(f"[run] sharded step {step}/{n_timesteps}: execute returned; blocking outputs", flush=True)
             _block_jax((state, diagnostics))
             step_s = perf_counter() - step_t0
             step_timing = _aggregate_run_timing(step_s)
