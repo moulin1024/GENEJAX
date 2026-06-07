@@ -1304,24 +1304,6 @@ def ohm_b_from_state_components_sharded_spmd(
     _require_supported_runtime_layout(layout, context="ohm_b_from_state_components_sharded_spmd")
     sp_partitions = _runtime_axis_size(mesh, "sp")
     vp_partitions = _runtime_axis_size(mesh, "vp")
-    if vp_partitions > 1:
-        static_df = static_rhs_sharded_spmd(
-            stage_state.f,
-            stage_state.phi,
-            stage_state.apar,
-            stage_state.bpar,
-            static,
-            layout,
-        )
-        collision_df = collision_rhs_sharded_spmd(
-            stage_state.f,
-            collog,
-            static,
-            layout,
-            moments=collision_moments,
-        )
-        return ohms_inputs_sharded_spmd(stage_state.f, static_df + collision_df, static, layout)[1]
-
     _require_divisible_species(stage_state.f, mesh, context="ohm_b_from_state_components_sharded_spmd")
     _require_divisible_vp(stage_state.f, mesh, context="ohm_b_from_state_components_sharded_spmd")
     _require_divisible_mu(stage_state.f, mesh, context="ohm_b_from_state_components_sharded_spmd")
@@ -1373,20 +1355,23 @@ def ohm_b_from_state_components_sharded_spmd(
                 local_sp,
                 _OHMS_SPECIES_ARRAY_KEYS,
             )
-            static_species_params = lax.dynamic_slice_in_dim(
-                static.static_species_params,
-                species_start,
-                local_sp,
-                axis=0,
-            )
+            if include_static:
+                static_species_params = lax.dynamic_slice_in_dim(
+                    static.static_species_params,
+                    species_start,
+                    local_sp,
+                    axis=0,
+                )
+            else:
+                static_species_params = None
         else:
             species_start = 0
             ohms_arrays = static.ohms_arrays
-            static_species_params = static.static_species_params
+            static_species_params = static.static_species_params if include_static else None
 
         ohms_arrays = _local_velocity_arrays(ohms_arrays, mesh, local_vp, local_mu)
-        static_arrays = _local_velocity_arrays(static.static_arrays, mesh, local_vp, local_mu)
-        collision_arrays = _local_velocity_arrays(static.collision_arrays, mesh, local_vp, local_mu)
+        static_arrays = _local_velocity_arrays(static.static_arrays, mesh, local_vp, local_mu) if include_static else None
+        collision_arrays = _local_velocity_arrays(static.collision_arrays, mesh, local_vp, local_mu) if coll_active else None
 
         b_prefactors = ohms_arrays["b_prefactors"]
         prefac_bps = ohms_arrays["prefac_bps"]
@@ -1421,8 +1406,35 @@ def ohm_b_from_state_components_sharded_spmd(
             bpar_window = bpar_local
 
         def static_mu_rhs(mu_index):
+            if static_arrays is None:
+                return jnp.zeros_like(lax.dynamic_slice_in_dim(f_local, mu_index, 1, axis=-1))
             arrays_mu = _local_mu_arrays(static_arrays, mu_index, 1)
             static_mu = static._replace(static_arrays=arrays_mu)
+            f_mu_local = lax.dynamic_slice_in_dim(f_local, mu_index, 1, axis=-1)
+            kwargs = {}
+            if vp_partitions > 1:
+                f_vp_window = _with_vp_halos(f_mu_local, vp_partitions=vp_partitions)
+                vp_spacing = static.ohms_arrays["vp"][1] - static.ohms_arrays["vp"][0]
+                vp_pair = jnp.asarray([0.0, vp_spacing], dtype=f_local.dtype)
+                dfdvp_window = centered_derivative_4th(f_vp_window, vp_pair)
+                hyp_window = hyperdiffusion_4th(f_vp_window, static.static_prefactors["prefac_hyp_vp"])
+                vp_slice = slice(VP_STENCIL_HALO_WIDTH, VP_STENCIL_HALO_WIDTH + local_vp)
+                dfdvp_mu_local = dfdvp_window[..., vp_slice, :]
+                hyp_vp_mu_local = hyp_window[..., vp_slice, :]
+                if phi_partitions > 1:
+                    dummy_halo = jnp.zeros_like(dfdvp_mu_local[:halo])
+                    kwargs["dfdvp_window"] = jnp.concatenate([dummy_halo, dfdvp_mu_local, dummy_halo], axis=0)
+                    kwargs["hyp_vp_window"] = jnp.concatenate(
+                        [
+                            jnp.zeros_like(hyp_vp_mu_local[:halo]),
+                            hyp_vp_mu_local,
+                            jnp.zeros_like(hyp_vp_mu_local[:halo]),
+                        ],
+                        axis=0,
+                    )
+                else:
+                    kwargs["dfdvp"] = dfdvp_mu_local
+                    kwargs["hyp_vp"] = hyp_vp_mu_local
             if phi_partitions > 1:
                 return static_rhs_phi_window(
                     lax.dynamic_slice_in_dim(f_window, mu_index, 1, axis=-1),
@@ -1432,14 +1444,16 @@ def ohm_b_from_state_components_sharded_spmd(
                     static_mu,
                     local_size=local_phi_size,
                     static_species_params=static_species_params,
+                    **kwargs,
                 )
             return static_rhs(
-                lax.dynamic_slice_in_dim(f_local, mu_index, 1, axis=-1),
+                f_mu_local,
                 phi_local,
                 apar_local,
                 bpar_local,
                 static_mu,
                 static_species_params=static_species_params,
+                **kwargs,
             )
 
         def collision_mu_rhs(mu_index):
