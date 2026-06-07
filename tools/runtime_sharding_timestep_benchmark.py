@@ -71,6 +71,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--iterative-atol", type=float, default=1.0e-12)
     parser.add_argument("--iterative-maxiter", type=int, default=15)
     parser.add_argument("--gmg-preconditioner-precision", choices=("fp64", "fp32"), default="fp32")
+    parser.add_argument(
+        "--field-solve-distribution",
+        choices=("owner_broadcast", "equation_split"),
+        default="owner_broadcast",
+        help="How sharded field solves use non-phi lanes.",
+    )
     parser.add_argument("--phi", type=int, default=1, help="Runtime phi partitions.")
     parser.add_argument("--sp", type=int, default=1, help="Runtime species partitions.")
     parser.add_argument("--vp", type=int, default=1, help="Runtime vp partitions; currently unsupported if >1.")
@@ -154,6 +160,7 @@ def main() -> int:
     print(f"[runtime-bench] mesh: {mesh_path}", flush=True)
     print(f"[runtime-bench] equilibrium: {equilibrium_path}", flush=True)
     print(f"[runtime-bench] runtime config: {runtime_config.to_parallelization_dict()}", flush=True)
+    print(f"[runtime-bench] field solve distribution: {args.field_solve_distribution}", flush=True)
     print(f"[runtime-bench] step diagnostics fast path: {bool(args.step_diagnostics)}", flush=True)
     print(f"[runtime-bench] diagnostics compare: {bool(args.diagnostics_compare)}", flush=True)
     print(f"[runtime-bench] device backend hint: {device_backend_hint}", flush=True)
@@ -178,6 +185,7 @@ def main() -> int:
         iterative_atol=float(args.iterative_atol),
         iterative_maxiter=int(args.iterative_maxiter),
         gmg_preconditioner_precision=str(args.gmg_preconditioner_precision),
+        field_solve_distribution=str(args.field_solve_distribution),
     )
     runtime_mesh = make_runtime_mesh(runtime_config)
     layout = make_runtime_layout(runtime_config, runtime_mesh)

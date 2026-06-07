@@ -103,6 +103,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--iterative-atol", type=float, default=1.0e-12)
     parser.add_argument("--iterative-maxiter", type=int, default=15)
     parser.add_argument("--gmg-preconditioner-precision", choices=("fp64", "fp32"), default="fp32")
+    parser.add_argument(
+        "--field-solve-distribution",
+        choices=("owner_broadcast", "equation_split"),
+        default="owner_broadcast",
+        help="How sharded field solves use non-phi lanes.",
+    )
     parser.add_argument("--gmg-presweeps", type=int, default=None)
     parser.add_argument("--gmg-postsweeps", type=int, default=None)
     parser.add_argument("--gmg-coarsest-sweeps", type=int, default=None)
@@ -440,7 +446,10 @@ def _run_phi_sharded(
     distributed_config = None
     shutdown_jax_distributed = None
     if bool(args.jax_distributed):
-        from genejax.jax.distributed import initialize_jax_distributed_from_environment, shutdown_jax_distributed
+        from genejax.jax.distributed import (
+            initialize_jax_distributed_from_environment,
+            shutdown_jax_distributed,
+        )
 
         distributed_config = initialize_jax_distributed_from_environment(coordinator_port=args.coordinator_port)
         distributed_initialized = True
@@ -455,8 +464,8 @@ def _run_phi_sharded(
             validate_runtime_sharding_ready,
         )
         from genejax.jax.integrator import (
-            make_stage_fused_sharded_runner,
             make_solver_state,
+            make_stage_fused_sharded_runner,
             solve_fields_for_state_sharded_spmd,
         )
         from genejax.jax.sharding import make_runtime_layout
@@ -527,6 +536,7 @@ def _run_phi_sharded(
             iterative_atol=float(args.iterative_atol),
             iterative_maxiter=int(args.iterative_maxiter),
             gmg_preconditioner_precision=str(args.gmg_preconditioner_precision),
+            field_solve_distribution=str(args.field_solve_distribution),
         )
         runner = make_stage_fused_sharded_runner(
             static,
@@ -855,8 +865,8 @@ def _json_safe(value):
 
 
 def _resolve_runtime_sharding_from_params(args: argparse.Namespace, params_path: Path):
-    from genejax.workflows.build_restart.sharded import read_parallelization_config
     from genejax.jax.sharding import RuntimeShardingConfig
+    from genejax.workflows.build_restart.sharded import read_parallelization_config
 
     parallel = read_parallelization_config(params_path)
     config = RuntimeShardingConfig.from_parallelization(parallel)
@@ -992,8 +1002,8 @@ def _precompile_run_stage_fused(
     if str(jit_mode) not in {"stage-fused", "stage-fused-lowmem"}:
         return {"enabled": False, "reason": f"jit_mode={jit_mode!r} does not use stage-fused precompile"}
 
-    from genejax.jax.operators import collision_moments, coulomb_logarithm
     from genejax.jax.integrator import make_solver_state, make_stage_fused_runner
+    from genejax.jax.operators import collision_moments, coulomb_logarithm
     from genejax.workflows.jax_runtime import build_jax_static_context, to_jax_state
 
     cache = context.metadata.setdefault("_genejax_run_cache", {})
@@ -1087,13 +1097,13 @@ def _advance_interval(
     jit_mode: str,
     materialize_full_state: bool,
 ) -> tuple[SimulationState, list[dict[str, object]], float]:
-    from genejax.jax.operators import collision_moments, coulomb_logarithm
     from genejax.jax.integrator import (
         compile_production_runner,
-        make_stage_fused_runner,
         make_solver_state,
+        make_stage_fused_runner,
         run_steps_sectioned,
     )
+    from genejax.jax.operators import collision_moments, coulomb_logarithm
     from genejax.workflows.jax_runtime import build_jax_static_context, from_jax_state, to_jax_state
     from genejax.workflows.jax_runtime.diagnostics import scan_diagnostics_to_dict_list
 

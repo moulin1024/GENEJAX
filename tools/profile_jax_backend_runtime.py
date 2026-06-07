@@ -1642,6 +1642,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--iterative-tol", type=float, default=1.0e-10)
     parser.add_argument("--iterative-atol", type=float, default=1.0e-12)
     parser.add_argument("--iterative-maxiter", type=int, default=15)
+    parser.add_argument(
+        "--field-solve-distribution",
+        choices=("owner_broadcast", "equation_split"),
+        default="owner_broadcast",
+        help="How sharded field solves use non-phi lanes.",
+    )
     parser.add_argument("--gmg-presweeps", type=int, default=None)
     parser.add_argument("--gmg-postsweeps", type=int, default=None)
     parser.add_argument("--gmg-coarsest-sweeps", type=int, default=None)
@@ -1707,6 +1713,7 @@ def main() -> int:
         iterative_tol=args.iterative_tol,
         iterative_atol=args.iterative_atol,
         iterative_maxiter=args.iterative_maxiter,
+        field_solve_distribution=str(args.field_solve_distribution),
     )
     _block(state)
     setup_s = time.perf_counter() - t0

@@ -90,9 +90,8 @@ def resolve_jax_distributed_config(*, coordinator_port: int | None = None) -> Ja
 def make_runtime_mesh(config: RuntimeShardingConfig):
     """Create a JAX mesh for the canonical runtime sharding config.
 
-    The public runtime layout has four kinetic axes.  ``phi`` and ``sp`` are
-    implemented today; ``vp/mu`` remain size-one mesh axes until their halo and
-    reduction semantics are implemented.
+    The public runtime layout has four kinetic axes.  ``phi``, ``sp``, ``vp``,
+    and ``mu`` are implemented for the JAX sharded runtime.
     """
 
     import jax
@@ -102,15 +101,24 @@ def make_runtime_mesh(config: RuntimeShardingConfig):
     devices = jax.devices()
     phi_partitions = int(config.phi)
     sp_partitions = int(config.sp)
-    size = int(config.phi) * int(config.sp)
+    vp_partitions = int(config.vp)
+    mu_partitions = int(config.mu)
+    size = int(config.phi) * int(config.sp) * int(config.vp) * int(config.mu)
     if phi_partitions <= 0:
         raise ValueError(f"phi_partitions must be positive; got {phi_partitions}")
     if sp_partitions <= 0:
         raise ValueError(f"sp_partitions must be positive; got {sp_partitions}")
+    if vp_partitions <= 0:
+        raise ValueError(f"vp_partitions must be positive; got {vp_partitions}")
+    if mu_partitions <= 0:
+        raise ValueError(f"mu_partitions must be positive; got {mu_partitions}")
     if len(devices) < size:
         raise ValueError(f"runtime mesh needs {size} devices, got {len(devices)}")
     selected = np.asarray(devices[:size], dtype=object)
-    return Mesh(selected.reshape((phi_partitions, sp_partitions, 1, 1)), ("phi", "sp", "vp", "mu"))
+    return Mesh(
+        selected.reshape((phi_partitions, sp_partitions, vp_partitions, mu_partitions)),
+        ("phi", "sp", "vp", "mu"),
+    )
 
 
 def make_phi_mesh(*, phi_partitions: int | None = None):
@@ -250,13 +258,31 @@ def validate_runtime_sharding_ready(state: JaxState, config: RuntimeShardingConf
 
     config.require_supported_runtime()
     n_sp = int(state.f.shape[1])
+    n_vp = int(state.f.shape[-2])
+    n_mu = int(state.f.shape[-1])
     sp_partitions = int(config.sp)
+    vp_partitions = int(config.vp)
+    mu_partitions = int(config.mu)
     if sp_partitions <= 0:
         raise ValueError(f"sp_partitions must be positive; got {sp_partitions}")
     if n_sp % sp_partitions != 0:
         raise ValueError(
             f"current JAX distributed sp sharding requires n_sp divisible by sp_partitions; "
             f"got n_sp={n_sp}, sp_partitions={sp_partitions}"
+        )
+    if vp_partitions <= 0:
+        raise ValueError(f"vp_partitions must be positive; got {vp_partitions}")
+    if n_vp % vp_partitions != 0:
+        raise ValueError(
+            f"current JAX distributed vp sharding requires n_vp divisible by vp_partitions; "
+            f"got n_vp={n_vp}, vp_partitions={vp_partitions}"
+        )
+    if mu_partitions <= 0:
+        raise ValueError(f"mu_partitions must be positive; got {mu_partitions}")
+    if n_mu % mu_partitions != 0:
+        raise ValueError(
+            f"current JAX distributed mu sharding requires n_mu divisible by mu_partitions; "
+            f"got n_mu={n_mu}, mu_partitions={mu_partitions}"
         )
     validate_phi_sharding_ready(state, phi_partitions=int(config.phi))
 

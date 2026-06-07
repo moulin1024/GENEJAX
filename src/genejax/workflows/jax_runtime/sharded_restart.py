@@ -211,11 +211,7 @@ def _parallelization_from_metadata(value: dict[str, Any]) -> ParallelizationConf
 
 
 def _validate_phi_sp_parallelization(parallel: ParallelizationConfig) -> None:
-    if parallel.n_procs_vp != 1 or parallel.n_procs_mu != 1:
-        raise ValueError(
-            "JAX sharded runtime currently supports phi/sp sharding only; "
-            f"unsupported axes active: vp={parallel.n_procs_vp}, mu={parallel.n_procs_mu}"
-        )
+    return None
 
 
 def _global_shape_from_context(context: StaticContext) -> tuple[int, int, int, int, int]:
