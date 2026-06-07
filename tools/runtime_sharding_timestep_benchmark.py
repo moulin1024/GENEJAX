@@ -32,6 +32,7 @@ from genejax.jax.integrator import (  # noqa: E402
     make_solver_state,
     make_stage_fused_runner,
     make_stage_fused_sharded_runner,
+    prepare_cached_coulomb_logarithm,
     rk4_step,
     rk4_step_sharded_spmd,
     solve_fields_for_state,
@@ -103,6 +104,18 @@ def parse_args() -> argparse.Namespace:
         help="Collect per-step diagnostics. Disabled by default for benchmark fast path timing.",
     )
     parser.add_argument(
+        "--section-blocking",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="In sectioned mode, block after every section and report section-level execution timings.",
+    )
+    parser.add_argument(
+        "--section-static-ohm-b-mode",
+        choices=("analytic", "split", "components"),
+        default="split",
+        help="Static Ohm-b implementation for sharded sectioned mode.",
+    )
+    parser.add_argument(
         "--diagnostics-compare",
         action=argparse.BooleanOptionalAction,
         default=False,
@@ -163,6 +176,8 @@ def main() -> int:
     print(f"[runtime-bench] runtime config: {runtime_config.to_parallelization_dict()}", flush=True)
     print(f"[runtime-bench] field solve distribution: {args.field_solve_distribution}", flush=True)
     print(f"[runtime-bench] step diagnostics fast path: {bool(args.step_diagnostics)}", flush=True)
+    print(f"[runtime-bench] section blocking: {bool(args.section_blocking)}", flush=True)
+    print(f"[runtime-bench] section static Ohm-b mode: {args.section_static_ohm_b_mode}", flush=True)
     print(f"[runtime-bench] diagnostics compare: {bool(args.diagnostics_compare)}", flush=True)
     print(f"[runtime-bench] device backend hint: {device_backend_hint}", flush=True)
     print(f"[runtime-bench] jax backend: {jax.default_backend()}", flush=True)
@@ -179,7 +194,13 @@ def main() -> int:
     context = _with_n_levels(context, args.n_levels)
     static = build_jax_static_context(context, n_phi=int(context.run.mesh.n_points_phi))
     base_state = initialize_jax_state(context, static)
-    solver_state = make_solver_state(
+    runtime_mesh = make_runtime_mesh(runtime_config)
+    layout = make_runtime_layout(runtime_config, runtime_mesh)
+    validate_runtime_sharding_ready(base_state, runtime_config)
+    unsharded_cached_collog = prepare_cached_coulomb_logarithm(base_state, static)
+    if unsharded_cached_collog is not None:
+        _block(unsharded_cached_collog)
+    unsharded_solver_state = make_solver_state(
         field_solver=str(args.field_solver),
         ohms_law_backend=str(args.ohms_law_backend or args.field_solver),
         iterative_tol=float(args.iterative_tol),
@@ -187,10 +208,22 @@ def main() -> int:
         iterative_maxiter=int(args.iterative_maxiter),
         gmg_preconditioner_precision=str(args.gmg_preconditioner_precision),
         field_solve_distribution=str(args.field_solve_distribution),
+        cached_collog=unsharded_cached_collog,
     )
-    runtime_mesh = make_runtime_mesh(runtime_config)
-    layout = make_runtime_layout(runtime_config, runtime_mesh)
-    validate_runtime_sharding_ready(base_state, runtime_config)
+    sharded_base = device_put_sharded_state(base_state, runtime_mesh, runtime_config)
+    sharded_cached_collog = prepare_cached_coulomb_logarithm(sharded_base, static, layout=layout)
+    if sharded_cached_collog is not None:
+        _block(sharded_cached_collog)
+    sharded_solver_state = make_solver_state(
+        field_solver=str(args.field_solver),
+        ohms_law_backend=str(args.ohms_law_backend or args.field_solver),
+        iterative_tol=float(args.iterative_tol),
+        iterative_atol=float(args.iterative_atol),
+        iterative_maxiter=int(args.iterative_maxiter),
+        gmg_preconditioner_precision=str(args.gmg_preconditioner_precision),
+        field_solve_distribution=str(args.field_solve_distribution),
+        cached_collog=sharded_cached_collog,
+    )
     setup_s = perf_counter() - setup_t0
 
     print(
@@ -211,7 +244,7 @@ def main() -> int:
         if bool(args.solve_initial_fields):
             unsharded_state, unsharded_solve = _time_initial_solve(
                 "unsharded",
-                lambda state_arg: solve_fields_for_state(state_arg, static, solver_state),
+                lambda state_arg: solve_fields_for_state(state_arg, static, unsharded_solver_state),
                 unsharded_state,
             )
         else:
@@ -220,10 +253,12 @@ def main() -> int:
             "unsharded",
             unsharded_state,
             static,
-            solver_state,
+            unsharded_solver_state,
             layout=None,
             step_mode=str(args.step_mode),
             collect_diagnostics=True,
+            section_blocking=bool(args.section_blocking),
+            static_ohm_b_mode=str(args.section_static_ohm_b_mode),
             warmup_steps=int(args.warmup_steps),
             timed_steps=int(args.timed_steps),
             precompile=bool(args.precompile),
@@ -231,11 +266,10 @@ def main() -> int:
         unsharded_report["initial_field_solve"] = unsharded_solve
         reports["unsharded"] = unsharded_report
 
-    sharded_base = device_put_sharded_state(base_state, runtime_mesh, runtime_config)
     if bool(args.solve_initial_fields):
         sharded_base, sharded_solve = _time_initial_solve(
             "sharded",
-            lambda state_arg: solve_fields_for_state_sharded_spmd(state_arg, static, solver_state, layout),
+            lambda state_arg: solve_fields_for_state_sharded_spmd(state_arg, static, sharded_solver_state, layout),
             sharded_base,
         )
     else:
@@ -244,10 +278,12 @@ def main() -> int:
         "sharded",
         sharded_base,
         static,
-        solver_state,
+        sharded_solver_state,
         layout=layout,
         step_mode=str(args.step_mode),
         collect_diagnostics=bool(args.step_diagnostics),
+        section_blocking=bool(args.section_blocking),
+        static_ohm_b_mode=str(args.section_static_ohm_b_mode),
         warmup_steps=int(args.warmup_steps),
         timed_steps=int(args.timed_steps),
         precompile=bool(args.precompile),
@@ -266,7 +302,7 @@ def main() -> int:
         if bool(args.solve_initial_fields):
             compare_state, compare_solve = _time_initial_solve(
                 "sharded_diagnostics_on",
-                lambda state_arg: solve_fields_for_state_sharded_spmd(state_arg, static, solver_state, layout),
+                lambda state_arg: solve_fields_for_state_sharded_spmd(state_arg, static, sharded_solver_state, layout),
                 compare_state,
             )
         else:
@@ -275,10 +311,12 @@ def main() -> int:
             "sharded_diagnostics_on",
             compare_state,
             static,
-            solver_state,
+            sharded_solver_state,
             layout=layout,
             step_mode=str(args.step_mode),
             collect_diagnostics=True,
+            section_blocking=bool(args.section_blocking),
+            static_ohm_b_mode=str(args.section_static_ohm_b_mode),
             warmup_steps=int(args.warmup_steps),
             timed_steps=int(args.timed_steps),
             precompile=bool(args.precompile),
@@ -309,6 +347,8 @@ def main() -> int:
         "runtime_layout": layout.report(),
         "step_mode": str(args.step_mode),
         "step_diagnostics": bool(args.step_diagnostics),
+        "section_blocking": bool(args.section_blocking),
+        "section_static_ohm_b_mode": str(args.section_static_ohm_b_mode),
         "diagnostics_compare": bool(args.diagnostics_compare),
         "warmup_steps": int(args.warmup_steps),
         "timed_steps": int(args.timed_steps),
@@ -373,6 +413,8 @@ def _run_case(
     layout,
     step_mode: str,
     collect_diagnostics: bool,
+    section_blocking: bool,
+    static_ohm_b_mode: str,
     warmup_steps: int,
     timed_steps: int,
     precompile: bool,
@@ -387,6 +429,8 @@ def _run_case(
         layout=layout,
         step_mode=step_mode,
         collect_diagnostics=collect_diagnostics,
+        section_blocking=section_blocking,
+        static_ohm_b_mode=static_ohm_b_mode,
     )
     compile_s = 0.0
     if bool(precompile) and hasattr(runner, "precompile"):
@@ -433,7 +477,16 @@ def _run_case(
     )
 
 
-def _make_runner(static, solver_state, *, layout, step_mode: str, collect_diagnostics: bool):
+def _make_runner(
+    static,
+    solver_state,
+    *,
+    layout,
+    step_mode: str,
+    collect_diagnostics: bool,
+    section_blocking: bool,
+    static_ohm_b_mode: str,
+):
     if step_mode in {"stage-fused", "stage-fused-lowmem"}:
         lowmem = step_mode == "stage-fused-lowmem"
         if layout is None:
@@ -471,8 +524,9 @@ def _make_runner(static, solver_state, *, layout, step_mode: str, collect_diagno
             static,
             layout,
             solver_state=solver_state,
-            block_between_sections=True,
+            block_between_sections=bool(section_blocking),
             collect_diagnostics=collect_diagnostics,
+            static_ohm_b_mode=str(static_ohm_b_mode),
         )
 
         def step(state):
