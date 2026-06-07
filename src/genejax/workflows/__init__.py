@@ -82,6 +82,7 @@ _EXPORTS = {
     "make_phi_mesh": "genejax.jax",
     "make_runtime_layout": "genejax.jax",
     "make_runtime_mesh": "genejax.jax",
+    "make_sectioned_sharded_runner": "genejax.jax",
     "make_solver_state": "genejax.jax",
     "make_stage_fused_sharded_runner": "genejax.jax",
     "ohms_inputs": "genejax.jax",

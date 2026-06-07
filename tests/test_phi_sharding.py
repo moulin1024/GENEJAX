@@ -15,6 +15,7 @@ from genejax.jax.operators import (
     field_inputs_kernel,
     field_inputs_sharded_spmd,
     ohms_inputs,
+    ohms_inputs_from_state_components_sharded_spmd,
     ohms_inputs_sharded_spmd,
     static_rhs,
     static_rhs_phi_sharded_simulated,
@@ -29,6 +30,7 @@ from genejax.jax.phi_sharding import (
     phi_window_indices,
 )
 from genejax.jax.sharding import RuntimeShardingConfig, make_runtime_layout
+from genejax.jax.types import JaxState
 
 
 def test_phi_window_indices_wrap_periodically():
@@ -533,6 +535,116 @@ def test_field_and_ohms_species_sharding_match_unsharded_when_four_devices_avail
     sharded_ohms = ohms_inputs_sharded_spmd(f_sharded, df_sharded, static, layout)
     assert jnp.allclose(sharded_ohms[0], reference_ohms[0], rtol=1.0e-12, atol=1.0e-12)
     assert jnp.allclose(sharded_ohms[1], reference_ohms[1], rtol=1.0e-12, atol=1.0e-12)
+
+
+def test_component_ohm_buffers_match_full_pre_dynamic_path_when_four_devices_available():
+    import jax
+    from jax.sharding import Mesh, NamedSharding
+    from jax.sharding import PartitionSpec as P
+
+    devices = jax.devices()
+    if len(devices) < 4:
+        pytest.skip("requires at least four JAX devices for 2x2 phi/species sharding")
+
+    vp = jnp.linspace(-1.0, 1.0, 5, dtype=jnp.float64)
+    mu = jnp.linspace(0.1, 0.7, 4, dtype=jnp.float64)
+    vp_weights = jnp.ones((5,), dtype=jnp.float64) * 0.2
+    mu_weights = jnp.ones((4,), dtype=jnp.float64) * 0.15
+    abs_b = jnp.asarray([1.0, 1.1, 1.2], dtype=jnp.float64)
+    curl = jnp.asarray([0.01, -0.02, 0.03], dtype=jnp.float64)
+    is_compute = jnp.ones((3,), dtype=jnp.float64)
+
+    class _Config:
+        coll_type_id = 0
+
+    class _Static:
+        config = _Config()
+        field_solver_arrays = {}
+        static_prefactors = {}
+        static_species_params = jnp.asarray([0.2, -0.1], dtype=jnp.float64)
+        _base_static_arrays = {
+            "vp": vp,
+            "mu": mu,
+            "vp_weights": vp_weights,
+            "mu_weights": mu_weights,
+        }
+        collision_arrays = _base_static_arrays
+        ohms_arrays = {
+            "lambda_prefactors": jnp.asarray([0.6, 0.7], dtype=jnp.float64),
+            "b_prefactors": jnp.asarray([-0.3, 0.4], dtype=jnp.float64),
+            "prefac_bps": jnp.asarray([0.01, -0.02], dtype=jnp.float64),
+            "abs_b": abs_b,
+            "curl_normb_y": curl,
+            "is_compute": is_compute,
+            "not_in_target": jnp.zeros((3,), dtype=jnp.float64),
+            "vp": vp,
+            "vp_weights": vp_weights,
+            "mu_weights": mu_weights,
+        }
+
+        def __init__(self, *, static_arrays=None):
+            self.static_arrays = self._base_static_arrays if static_arrays is None else static_arrays
+
+        def _replace(self, **kwargs):
+            return _Static(static_arrays=kwargs.get("static_arrays", self.static_arrays))
+
+        def static_toroidal_kernel(self, f, phi, apar, bpar, species_params, arrays, _prefactors):
+            field_term = (0.01 * phi + 0.02 * apar - 0.005 * bpar)[:, None, :, None, None]
+            species_term = species_params[None, :, None, None, None]
+            vp_term = 0.02 * arrays["vp"][None, None, None, :, None]
+            mu_term = 0.03 * arrays["mu"][None, None, None, None, :]
+            return 0.125 * f + field_term + species_term + vp_term + mu_term
+
+        def static_toroidal_center_kernel(
+            self,
+            f_window,
+            phi_window,
+            apar_window,
+            bpar_window,
+            species_params,
+            arrays,
+            prefactors,
+            *,
+            local_start,
+            local_size,
+        ):
+            start = int(local_start)
+            stop = start + int(local_size)
+            return self.static_toroidal_kernel(
+                f_window[start:stop],
+                phi_window[start:stop],
+                apar_window[start:stop],
+                bpar_window[start:stop],
+                species_params,
+                arrays,
+                prefactors,
+            )
+
+    mesh = Mesh(np.asarray(devices[:4], dtype=object).reshape((2, 2, 1, 1)), ("phi", "sp", "vp", "mu"))
+    layout = make_runtime_layout(RuntimeShardingConfig(phi=2, sp=2), mesh)
+    raw = jnp.arange(4 * 2 * 3 * 5 * 4, dtype=jnp.float64).reshape((4, 2, 3, 5, 4))
+    f = 0.5 + raw * 1.0e-3
+    phi = jnp.arange(4 * 3, dtype=jnp.float64).reshape((4, 3)) * 0.01
+    apar = phi + 0.2
+    bpar = phi - 0.1
+    f_sharded = jax.device_put(f, NamedSharding(mesh, P("phi", "sp", None, "vp", "mu")))
+    field_sharding = NamedSharding(mesh, P("phi", None))
+    state = JaxState(
+        time=jnp.asarray(0.0),
+        step_index=jnp.asarray(0),
+        phi=jax.device_put(phi, field_sharding),
+        apar=jax.device_put(apar, field_sharding),
+        bpar=jax.device_put(bpar, field_sharding),
+        f=f_sharded,
+    )
+    static = _Static()
+
+    full_pre_dynamic = static_rhs_sharded_spmd(state.f, state.phi, state.apar, state.bpar, static, layout)
+    expected = ohms_inputs_sharded_spmd(state.f, full_pre_dynamic, static, layout)
+    actual = ohms_inputs_from_state_components_sharded_spmd(state, static, layout)
+
+    assert jnp.allclose(actual[0], expected[0], rtol=1.0e-6, atol=1.0e-7)
+    assert jnp.allclose(actual[1], expected[1], rtol=1.0e-6, atol=1.0e-7)
 
 
 def test_field_and_ohms_mu_sharding_match_unsharded_when_two_devices_available():

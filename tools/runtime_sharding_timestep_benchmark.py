@@ -28,6 +28,7 @@ from genejax.jax.distributed import (  # noqa: E402
     validate_runtime_sharding_ready,
 )
 from genejax.jax.integrator import (  # noqa: E402
+    make_sectioned_sharded_runner,
     make_solver_state,
     make_stage_fused_runner,
     make_stage_fused_sharded_runner,
@@ -85,7 +86,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--timed-steps", type=int, default=5)
     parser.add_argument(
         "--step-mode",
-        choices=("jit", "stage-fused", "stage-fused-lowmem", "eager"),
+        choices=("jit", "stage-fused", "stage-fused-lowmem", "sectioned", "eager"),
         default="jit",
         help="Default jit mode is the cleanest diagnostics on/off comparison.",
     )
@@ -393,6 +394,7 @@ def _run_case(
         runner.precompile(state)
         compile_s = perf_counter() - t0
         print(f"[runtime-bench] {name} precompile elapsed: {compile_s:.6f}s", flush=True)
+    precompile_report = list(getattr(runner, "precompile_report", []))
 
     warmup = []
     for index in range(int(warmup_steps)):
@@ -421,6 +423,7 @@ def _run_case(
         {
             "collect_diagnostics": bool(collect_diagnostics),
             "compile_s": compile_s,
+            "precompile_report": precompile_report,
             "warmup": warmup,
             "timed": timed,
             "timing_summary": summary,
@@ -453,7 +456,34 @@ def _make_runner(static, solver_state, *, layout, step_mode: str, collect_diagno
         def step(state):
             return runner(state, n_steps=1)
 
-        step.precompile = runner.precompile
+        def precompile(state):
+            runner.precompile(state)
+            step.precompile_report = list(getattr(runner, "precompile_report", []))
+
+        step.precompile = precompile
+        step.precompile_report = []
+        return step
+
+    if step_mode == "sectioned":
+        if layout is None:
+            raise ValueError("runtime sharding benchmark sectioned mode is currently sharded-only")
+        runner = make_sectioned_sharded_runner(
+            static,
+            layout,
+            solver_state=solver_state,
+            block_between_sections=True,
+            collect_diagnostics=collect_diagnostics,
+        )
+
+        def step(state):
+            return runner(state, n_steps=1)
+
+        def precompile(state):
+            runner.precompile(state)
+            step.precompile_report = list(getattr(runner, "precompile_report", []))
+
+        step.precompile = precompile
+        step.precompile_report = []
         return step
 
     if step_mode == "eager":

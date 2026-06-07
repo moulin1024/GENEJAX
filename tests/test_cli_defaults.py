@@ -7,7 +7,6 @@ from pathlib import Path
 from genejax.workflows import memory_profile_cli, profile_cli, run_cli
 from genejax.workflows.build_restart import cli as init_cli
 
-
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -38,10 +37,67 @@ def test_user_facing_runtime_clis_default_to_jax_gmg(monkeypatch) -> None:
     assert memory_args.ohms_law_backend is None
 
 
+def test_run_cli_sharded_fast_jit_defaults(monkeypatch) -> None:
+    monkeypatch.setattr(sys, "argv", ["genejax.run", "params_in.txt"])
+    args = run_cli.parse_args()
+
+    assert args.step_diagnostics is False
+    assert args.skip_initial_field_solve is False
+    assert args.precompile is True
+    assert args.precompile_only is False
+
+
+def test_run_cli_sharded_fast_jit_flags(monkeypatch) -> None:
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "genejax.run",
+            "params_in.txt",
+            "--step-diagnostics",
+            "--skip-initial-field-solve",
+            "--no-precompile",
+            "--precompile-only",
+        ],
+    )
+    args = run_cli.parse_args()
+
+    assert args.step_diagnostics is True
+    assert args.skip_initial_field_solve is True
+    assert args.precompile is False
+    assert args.precompile_only is True
+
+
 def test_init_defaults_to_jax_gmg_initial_field_solver(monkeypatch) -> None:
     monkeypatch.setattr(sys, "argv", ["genejax.init", "params_in.txt"])
     args = init_cli.parse_args()
     assert args.initial_field_solver == "jax_gmg"
+
+
+def test_init_allows_legacy_sharded_cupy_host_reduction(monkeypatch) -> None:
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "genejax.init",
+            "params_in.txt",
+            "--layout",
+            "sharded",
+            "--backend",
+            "cupy",
+            "--sharded-reduction",
+            "host",
+            "--serial-all-ranks",
+        ],
+    )
+    args = init_cli.parse_args()
+    implementation = init_cli._resolve_implementation(args)
+
+    assert implementation.name == "sharded-host"
+    assert implementation.backend == "cupy"
+    assert implementation.layout == "sharded"
+    assert implementation.sharded_reduction == "host"
+    assert implementation.jax_distributed is False
 
 
 def test_audit_tools_default_to_jax_gmg(monkeypatch) -> None:

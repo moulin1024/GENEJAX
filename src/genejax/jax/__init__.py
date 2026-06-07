@@ -43,6 +43,7 @@ _EXPORTS = {
     "make_phi_mesh": ".distributed",
     "make_runtime_layout": ".sharding",
     "make_runtime_mesh": ".distributed",
+    "make_sectioned_sharded_runner": ".integrator",
     "make_solver_state": ".integrator",
     "make_stage_fused_phi_sharded_runner": ".integrator",
     "make_stage_fused_sharded_runner": ".integrator",
