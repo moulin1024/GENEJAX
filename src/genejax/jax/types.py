@@ -114,4 +114,5 @@ class JaxSolverState(NamedTuple):
     iterative_atol: float
     iterative_maxiter: int
     gmg_preconditioner_precision: str
+    field_solve_distribution: str = "owner_broadcast"
     cached_collog: Any = None

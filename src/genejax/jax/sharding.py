@@ -16,7 +16,7 @@ import numpy as np
 
 KINETIC_AXIS_NAMES = ("phi", "sp", "vp", "mu")
 FIELD_AXIS_NAMES = ("phi", "mesh")
-UNSUPPORTED_RUNTIME_AXES = ("vp", "mu")
+UNSUPPORTED_RUNTIME_AXES: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -81,9 +81,9 @@ class RuntimeShardingConfig:
         if unsupported:
             details = ", ".join(f"{axis}={getattr(self, axis)}" for axis in unsupported)
             raise ValueError(
-                f"{context} currently supports phi/sp sharding only; "
+                f"{context} currently supports phi/sp/vp/mu sharding only; "
                 f"unsupported axes active: {details}. "
-                "vp/mu decomposition is represented in the layout API but not implemented yet."
+                "All public kinetic axes are represented in the runtime layout API."
             )
 
     def to_parallelization_dict(self) -> dict[str, int]:
@@ -184,7 +184,7 @@ def sharding_report(config: RuntimeShardingConfig) -> dict[str, Any]:
         "field_axes": list(FIELD_AXIS_NAMES),
         "field_shape": list(field.shape),
         "field_active_axes": list(field.active_axes),
-        "supported_runtime_axes": ["phi", "sp"],
+        "supported_runtime_axes": ["phi", "sp", "vp", "mu"],
         "placeholder_axes": list(UNSUPPORTED_RUNTIME_AXES),
         "f_partition_spec": ["phi", "sp", None, "vp", "mu"],
         "field_partition_spec": ["phi", None],

@@ -26,8 +26,11 @@ from .stage import (
     compute_pre_dynamic_rhs,
     compute_pre_dynamic_rhs_sharded_spmd,
     field_operator_hierarchies_for_stage,
+    field_operator_hierarchy_for_stage_equation,
+    field_system_for_stage_equation,
     field_systems_for_stage,
     finish_rhs_with_epar,
+    finish_rhs_with_epar_sharded_spmd,
     ohm_operator_hierarchy_for_stage,
     ohm_system_for_stage,
 )
@@ -41,6 +44,8 @@ from .types import (
     JaxStepDiagnostics,
 )
 
+_FIELD_SOLVE_DISTRIBUTIONS = frozenset(("owner_broadcast", "equation_split"))
+
 
 def make_solver_state(
     *,
@@ -50,12 +55,14 @@ def make_solver_state(
     iterative_atol: float = 1.0e-12,
     iterative_maxiter: int = 15,
     gmg_preconditioner_precision: str = "fp32",
+    field_solve_distribution: str = "owner_broadcast",
     cached_collog=None,
 ) -> JaxSolverState:
     """Create solver state for the JAX runtime."""
 
     _require_supported_solver(field_solver, name="field_solver")
     _require_supported_solver(ohms_law_backend, name="ohms_law_backend")
+    _require_supported_field_solve_distribution(field_solve_distribution)
     if gmg_preconditioner_precision not in {"fp64", "fp32"}:
         raise ValueError(
             f"gmg_preconditioner_precision={gmg_preconditioner_precision!r} is not supported; use 'fp64' or 'fp32'."
@@ -67,6 +74,7 @@ def make_solver_state(
         iterative_atol=float(iterative_atol),
         iterative_maxiter=int(iterative_maxiter),
         gmg_preconditioner_precision=str(gmg_preconditioner_precision),
+        field_solve_distribution=str(field_solve_distribution),
         cached_collog=cached_collog,
     )
 
@@ -1561,11 +1569,12 @@ def _evolve_stage_phi_sharded_spmd(
             collect_diagnostics=collect_diagnostics,
         )
     with jax.named_scope("finish_rhs"):
-        rhs, _finish_metrics = finish_rhs_with_epar(
+        rhs, _finish_metrics = finish_rhs_with_epar_sharded_spmd(
             stage_state,
             pre_dynamic_df,
             e_parallel,
             static,
+            mesh,
             dfdvp=dfdvp,
             collect_metrics=False,
         )
@@ -1670,6 +1679,67 @@ def _solve_fields(
     )
 
 
+def _field_bpar_planes(field_inputs: JaxFieldInputs, static: JaxStaticContext):
+    if static.config.with_bpar:
+        return field_inputs.b_bpar
+    return jnp.zeros_like(field_inputs.b_bpar)
+
+
+def _solve_field_equation(
+    field_inputs: JaxFieldInputs,
+    static: JaxStaticContext,
+    solver_state: JaxSolverState,
+    *,
+    equation: str,
+    x0,
+    manual_axis_names: tuple[str, ...] = (),
+):
+    if equation not in {"quasineutrality", "ampere"}:
+        raise ValueError(f"unsupported field equation {equation!r}")
+    n_phi = int(field_inputs.co_qn.shape[0])
+    if _uses_matrix_free_solver(solver_state.field_solver, static):
+        def assemble_plane_iterative(phi_index):
+            return field_operator_hierarchy_for_stage_equation(
+                field_inputs,
+                static,
+                phi_index,
+                equation=equation,
+            )
+
+        with jax.named_scope(f"{equation}_field_assembly"):
+            coeffs, rhs, diag, levels = jax.vmap(assemble_plane_iterative)(jnp.arange(n_phi, dtype=jnp.int32))
+        with jax.named_scope(f"{equation}_solve"):
+            return _map_matrix_free_solves(
+                coeffs,
+                rhs,
+                diag,
+                static,
+                solver_state,
+                backend=solver_state.field_solver,
+                level_operators=levels,
+                x0=x0,
+                manual_axis_names=manual_axis_names,
+            )
+
+    def assemble_plane(phi_index):
+        return field_system_for_stage_equation(
+            field_inputs,
+            static,
+            phi_index,
+            equation=equation,
+        )
+
+    with jax.named_scope(f"{equation}_field_assembly"):
+        data, rhs = jax.vmap(assemble_plane)(jnp.arange(n_phi, dtype=jnp.int32))
+    with jax.named_scope(f"{equation}_solve"):
+        solution, info = _map_direct_solves(data, rhs, static)
+    return solution, _compact_solver_arrays(
+        info.max_residual_norm,
+        info.max_relative_residual,
+        info.iterations,
+    )
+
+
 def _solve_fields_phi_sharded_spmd(
     state: JaxState,
     static: JaxStaticContext,
@@ -1693,7 +1763,11 @@ def _solve_fields_phi_sharded_spmd(
         )
 
     sp_partitions = int(mesh.shape.get("sp", 1))
-    axis_names = {"phi", "sp"} if sp_partitions > 1 else {"phi"}
+    vp_partitions = int(mesh.shape.get("vp", 1))
+    mu_partitions = int(mesh.shape.get("mu", 1))
+    active_field_lanes = sp_partitions * vp_partitions * mu_partitions
+    split_field_equations = _field_solve_distribution(solver_state) == "equation_split" and active_field_lanes >= 2
+    axis_names = set(str(axis) for axis in getattr(mesh, "axis_names", ("phi",)))
     field_specs = (P("phi", None), P("phi", None), P("phi", None), P("phi", None))
     if initial_guess is None:
         phi_x0, apar_x0, bpar_x0 = state.phi, state.apar, state.bpar
@@ -1755,16 +1829,146 @@ def _solve_fields_phi_sharded_spmd(
                 jnp.asarray(0, dtype=jnp.int32),
             )
 
-        if sp_partitions > 1:
-            phi_out, apar_out, bpar_out, residual, relative, iterations = lax.cond(
-                lax.axis_index("sp") == 0,
-                owner_solve,
-                skipped_solve,
+        def velocity_lane_index():
+            lane = jnp.asarray(0, dtype=jnp.int32)
+            stride = 1
+            if mu_partitions > 1:
+                lane = lane + lax.axis_index("mu") * stride
+                stride *= mu_partitions
+            if vp_partitions > 1:
+                lane = lane + lax.axis_index("vp") * stride
+                stride *= vp_partitions
+            if sp_partitions > 1:
+                lane = lane + lax.axis_index("sp") * stride
+            return lane
+
+        def equation_split_solve():
+            local_inputs = JaxFieldInputs(
+                co_qn=co_qn,
+                b_qn=b_qn,
+                b_amps_law=b_amps_law,
+                b_bpar=b_bpar,
+            )
+            lane = velocity_lane_index()
+
+            def solve_quasineutrality(_):
+                phi_lane, info = _solve_field_equation(
+                    local_inputs,
+                    static,
+                    solver_state,
+                    equation="quasineutrality",
+                    x0=px0,
+                    manual_axis_names=("phi",),
+                )
+                if not collect_diagnostics:
+                    return (
+                        phi_lane,
+                        jnp.asarray(0.0, dtype=jnp.float64),
+                        jnp.asarray(0.0, dtype=jnp.float64),
+                        jnp.asarray(0, dtype=jnp.int32),
+                    )
+                return (
+                    phi_lane,
+                    lax.pmax(info.max_residual_norm, axis_name="phi"),
+                    lax.pmax(info.max_relative_residual, axis_name="phi"),
+                    lax.pmax(info.iterations, axis_name="phi"),
+                )
+
+            def skip_phi(_):
+                return (
+                    jnp.zeros_like(px0),
+                    jnp.asarray(0.0, dtype=jnp.float64),
+                    jnp.asarray(0.0, dtype=jnp.float64),
+                    jnp.asarray(0, dtype=jnp.int32),
+                )
+
+            def solve_ampere(_):
+                apar_lane, info = _solve_field_equation(
+                    local_inputs,
+                    static,
+                    solver_state,
+                    equation="ampere",
+                    x0=ax0,
+                    manual_axis_names=("phi",),
+                )
+                if not collect_diagnostics:
+                    return (
+                        apar_lane,
+                        jnp.asarray(0.0, dtype=jnp.float64),
+                        jnp.asarray(0.0, dtype=jnp.float64),
+                        jnp.asarray(0, dtype=jnp.int32),
+                    )
+                return (
+                    apar_lane,
+                    lax.pmax(info.max_residual_norm, axis_name="phi"),
+                    lax.pmax(info.max_relative_residual, axis_name="phi"),
+                    lax.pmax(info.iterations, axis_name="phi"),
+                )
+
+            def skip_apar(_):
+                return (
+                    jnp.zeros_like(ax0),
+                    jnp.asarray(0.0, dtype=jnp.float64),
+                    jnp.asarray(0.0, dtype=jnp.float64),
+                    jnp.asarray(0, dtype=jnp.int32),
+                )
+
+            phi_lane, qn_residual, qn_relative, qn_iterations = lax.cond(
+                lane == 0,
+                solve_quasineutrality,
+                skip_phi,
                 operand=None,
             )
-            phi_out = lax.psum(phi_out, axis_name="sp")
-            apar_out = lax.psum(apar_out, axis_name="sp")
-            bpar_out = lax.psum(bpar_out, axis_name="sp")
+            apar_lane, amp_residual, amp_relative, amp_iterations = lax.cond(
+                lane == 1,
+                solve_ampere,
+                skip_apar,
+                operand=None,
+            )
+            bpar_lane = lax.cond(
+                lane == 0,
+                lambda _: _field_bpar_planes(local_inputs, static),
+                lambda _: jnp.zeros_like(bx0),
+                operand=None,
+            )
+            return (
+                phi_lane,
+                apar_lane,
+                bpar_lane,
+                jnp.maximum(qn_residual, amp_residual),
+                jnp.maximum(qn_relative, amp_relative),
+                jnp.maximum(qn_iterations, amp_iterations),
+            )
+
+        if sp_partitions > 1 or vp_partitions > 1 or mu_partitions > 1:
+            if split_field_equations:
+                phi_out, apar_out, bpar_out, residual, relative, iterations = equation_split_solve()
+            else:
+                is_owner = jnp.asarray(True)
+                if sp_partitions > 1:
+                    is_owner = is_owner & (lax.axis_index("sp") == 0)
+                if vp_partitions > 1:
+                    is_owner = is_owner & (lax.axis_index("vp") == 0)
+                if mu_partitions > 1:
+                    is_owner = is_owner & (lax.axis_index("mu") == 0)
+                phi_out, apar_out, bpar_out, residual, relative, iterations = lax.cond(
+                    is_owner,
+                    owner_solve,
+                    skipped_solve,
+                    operand=None,
+                )
+            if sp_partitions > 1:
+                phi_out = lax.psum(phi_out, axis_name="sp")
+                apar_out = lax.psum(apar_out, axis_name="sp")
+                bpar_out = lax.psum(bpar_out, axis_name="sp")
+            if vp_partitions > 1:
+                phi_out = lax.psum(phi_out, axis_name="vp")
+                apar_out = lax.psum(apar_out, axis_name="vp")
+                bpar_out = lax.psum(bpar_out, axis_name="vp")
+            if mu_partitions > 1:
+                phi_out = lax.psum(phi_out, axis_name="mu")
+                apar_out = lax.psum(apar_out, axis_name="mu")
+                bpar_out = lax.psum(bpar_out, axis_name="mu")
         else:
             phi_out, apar_out, bpar_out, residual, relative, iterations = owner_solve(None)
         if not collect_diagnostics:
@@ -1780,6 +1984,14 @@ def _solve_fields_phi_sharded_spmd(
             residual = lax.pmax(residual, axis_name="sp")
             relative = lax.pmax(relative, axis_name="sp")
             iterations = lax.pmax(iterations, axis_name="sp")
+        if vp_partitions > 1:
+            residual = lax.pmax(residual, axis_name="vp")
+            relative = lax.pmax(relative, axis_name="vp")
+            iterations = lax.pmax(iterations, axis_name="vp")
+        if mu_partitions > 1:
+            residual = lax.pmax(residual, axis_name="mu")
+            relative = lax.pmax(relative, axis_name="mu")
+            iterations = lax.pmax(iterations, axis_name="mu")
         return (
             phi_out,
             apar_out,
@@ -1875,7 +2087,9 @@ def _solve_ohms_phi_sharded_spmd(
         )
 
     sp_partitions = int(mesh.shape.get("sp", 1))
-    axis_names = {"phi", "sp"} if sp_partitions > 1 else {"phi"}
+    vp_partitions = int(mesh.shape.get("vp", 1))
+    mu_partitions = int(mesh.shape.get("mu", 1))
+    axis_names = set(str(axis) for axis in getattr(mesh, "axis_names", ("phi",)))
 
     @jax.shard_map(
         mesh=mesh,
@@ -1916,14 +2130,26 @@ def _solve_ohms_phi_sharded_spmd(
                 jnp.asarray(0, dtype=jnp.int32),
             )
 
-        if sp_partitions > 1:
+        if sp_partitions > 1 or vp_partitions > 1 or mu_partitions > 1:
+            is_owner = jnp.asarray(True)
+            if sp_partitions > 1:
+                is_owner = is_owner & (lax.axis_index("sp") == 0)
+            if vp_partitions > 1:
+                is_owner = is_owner & (lax.axis_index("vp") == 0)
+            if mu_partitions > 1:
+                is_owner = is_owner & (lax.axis_index("mu") == 0)
             epar, residual, relative, iterations = lax.cond(
-                lax.axis_index("sp") == 0,
+                is_owner,
                 owner_solve,
                 skipped_solve,
                 operand=None,
             )
-            epar = lax.psum(epar, axis_name="sp")
+            if sp_partitions > 1:
+                epar = lax.psum(epar, axis_name="sp")
+            if vp_partitions > 1:
+                epar = lax.psum(epar, axis_name="vp")
+            if mu_partitions > 1:
+                epar = lax.psum(epar, axis_name="mu")
         else:
             epar, residual, relative, iterations = owner_solve(None)
         if not collect_diagnostics:
@@ -1937,6 +2163,14 @@ def _solve_ohms_phi_sharded_spmd(
             residual = lax.pmax(residual, axis_name="sp")
             relative = lax.pmax(relative, axis_name="sp")
             iterations = lax.pmax(iterations, axis_name="sp")
+        if vp_partitions > 1:
+            residual = lax.pmax(residual, axis_name="vp")
+            relative = lax.pmax(relative, axis_name="vp")
+            iterations = lax.pmax(iterations, axis_name="vp")
+        if mu_partitions > 1:
+            residual = lax.pmax(residual, axis_name="mu")
+            relative = lax.pmax(relative, axis_name="mu")
+            iterations = lax.pmax(iterations, axis_name="mu")
         return (
             epar,
             lax.pmax(residual, axis_name="phi"),
@@ -2085,6 +2319,10 @@ def _uses_matrix_free_solver(backend: str, static: JaxStaticContext) -> bool:
             return False
         return True
     return False
+
+
+def _field_solve_distribution(solver_state: JaxSolverState) -> str:
+    return str(getattr(solver_state, "field_solve_distribution", "owner_broadcast"))
 
 
 def _ensure_field_state_layout(
@@ -2259,4 +2497,12 @@ def _require_supported_solver(value: str, *, name: str) -> None:
     if value not in {"jax_direct", "jax_gmg"}:
         raise ValueError(
             f"{name}={value!r} is not supported; use 'jax_direct' or 'jax_gmg'."
+        )
+
+
+def _require_supported_field_solve_distribution(value: str) -> None:
+    if value not in _FIELD_SOLVE_DISTRIBUTIONS:
+        supported_s = ", ".join(sorted(_FIELD_SOLVE_DISTRIBUTIONS))
+        raise ValueError(
+            f"field_solve_distribution={value!r} is not supported; choose one of: {supported_s}"
         )

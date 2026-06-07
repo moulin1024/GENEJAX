@@ -117,6 +117,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--iterative-atol", type=float, default=1.0e-12)
     parser.add_argument("--iterative-maxiter", type=int, default=15)
     parser.add_argument("--gmg-preconditioner-precision", choices=("fp64", "fp32"), default="fp32")
+    parser.add_argument(
+        "--field-solve-distribution",
+        choices=("owner_broadcast", "equation_split"),
+        default="owner_broadcast",
+        help="How sharded field solves use non-phi lanes.",
+    )
     parser.add_argument("--gmg-presweeps", type=int, default=None)
     parser.add_argument("--gmg-postsweeps", type=int, default=None)
     parser.add_argument("--gmg-coarsest-sweeps", type=int, default=None)
@@ -257,6 +263,7 @@ def main() -> int:
         iterative_atol=float(args.iterative_atol),
         iterative_maxiter=int(args.iterative_maxiter),
         gmg_preconditioner_precision=str(args.gmg_preconditioner_precision),
+        field_solve_distribution=str(args.field_solve_distribution),
     )
     _override_gmg_sweeps(static, args)
     _profile_tools()._block(state)
@@ -474,6 +481,7 @@ def _profile_runtime_sharded(
             iterative_atol=float(args.iterative_atol),
             iterative_maxiter=int(args.iterative_maxiter),
             gmg_preconditioner_precision=str(args.gmg_preconditioner_precision),
+            field_solve_distribution=str(args.field_solve_distribution),
         )
         runner = make_stage_fused_sharded_runner(
             static,

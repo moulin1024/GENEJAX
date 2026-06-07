@@ -1,13 +1,17 @@
 from types import SimpleNamespace
 
+import jax
+import jax.numpy as jnp
+import numpy as np
 import pytest
+from jax.sharding import Mesh, NamedSharding
+from jax.sharding import PartitionSpec as P
 
 import genejax.jax.integrator as integrator
 import genejax.jax.operators as operators
 from genejax.jax.distributed import addressable_phi_shards, validate_phi_sharding_ready
 from genejax.jax.operators import static_rhs_phi_sharded_spmd
-from genejax.jax.types import JaxFieldInputs
-from genejax.jax.types import JaxState
+from genejax.jax.types import JaxFieldInputs, JaxSolveDiagnostics, JaxState
 
 
 class _Shard:
@@ -194,6 +198,74 @@ def test_phi_sharded_field_solve_uses_regular_solve_for_single_phi_partition(mon
 
     assert out == ("phi", "apar", "bpar", "info")
     assert calls == [("state", "static", inputs, "solver", "guess")]
+
+
+def test_runtime_field_solve_equation_split_broadcasts_two_equations(monkeypatch):
+    if len(jax.devices()) < 2:
+        pytest.skip("requires at least two JAX devices")
+
+    devices = np.asarray(jax.devices()[:2]).reshape((1, 2, 1, 1))
+    mesh = Mesh(devices, ("phi", "sp", "vp", "mu"))
+    field_sharding = NamedSharding(mesh, P("phi", None))
+    field_shape = (4, 3)
+    co_qn = jax.device_put(jnp.ones(field_shape), field_sharding)
+    b_qn = jax.device_put(jnp.arange(12.0).reshape(field_shape), field_sharding)
+    b_amps_law = jax.device_put(jnp.arange(12.0).reshape(field_shape) + 100.0, field_sharding)
+    b_bpar = jax.device_put(jnp.arange(12.0).reshape(field_shape) + 200.0, field_sharding)
+    zeros = jax.device_put(jnp.zeros(field_shape), field_sharding)
+    state = JaxState(
+        time=jnp.asarray(0.0),
+        step_index=jnp.asarray(0),
+        phi=zeros,
+        apar=zeros,
+        bpar=zeros,
+        f=jnp.zeros((1,)),
+    )
+    static = SimpleNamespace(config=SimpleNamespace(with_bpar=True))
+    solver = SimpleNamespace(
+        field_solver="jax_direct",
+        ohms_law_backend="jax_direct",
+        field_solve_distribution="equation_split",
+    )
+
+    def fake_solve_field_equation(field_inputs, static, solver_state, *, equation, x0, manual_axis_names=()):
+        del static, solver_state, x0, manual_axis_names
+        if equation == "quasineutrality":
+            return (
+                field_inputs.b_qn + 10.0,
+                JaxSolveDiagnostics(
+                    max_residual_norm=jnp.asarray(1.0),
+                    max_relative_residual=jnp.asarray(0.1),
+                    iterations=jnp.asarray(3, dtype=jnp.int32),
+                ),
+            )
+        if equation == "ampere":
+            return (
+                field_inputs.b_amps_law + 20.0,
+                JaxSolveDiagnostics(
+                    max_residual_norm=jnp.asarray(2.0),
+                    max_relative_residual=jnp.asarray(0.2),
+                    iterations=jnp.asarray(5, dtype=jnp.int32),
+                ),
+            )
+        raise AssertionError(equation)
+
+    monkeypatch.setattr(integrator, "_solve_field_equation", fake_solve_field_equation)
+
+    phi, apar, bpar, info = integrator._solve_fields_phi_sharded_spmd(
+        state,
+        static,
+        JaxFieldInputs(co_qn=co_qn, b_qn=b_qn, b_amps_law=b_amps_law, b_bpar=b_bpar),
+        solver,
+        mesh,
+    )
+
+    np.testing.assert_allclose(np.asarray(phi), np.asarray(b_qn + 10.0))
+    np.testing.assert_allclose(np.asarray(apar), np.asarray(b_amps_law + 20.0))
+    np.testing.assert_allclose(np.asarray(bpar), np.asarray(b_bpar))
+    assert float(info.max_residual_norm) == pytest.approx(2.0)
+    assert float(info.max_relative_residual) == pytest.approx(0.2)
+    assert int(info.iterations) == 5
 
 
 def test_phi_sharded_ohm_solve_uses_regular_solve_for_single_phi_partition(monkeypatch):
