@@ -28,9 +28,11 @@ from genejax.jax.distributed import (  # noqa: E402
     validate_runtime_sharding_ready,
 )
 from genejax.jax.integrator import (  # noqa: E402
+    make_sectioned_sharded_runner,
     make_solver_state,
     make_stage_fused_runner,
     make_stage_fused_sharded_runner,
+    prepare_cached_coulomb_logarithm,
     rk4_step,
     rk4_step_sharded_spmd,
     solve_fields_for_state,
@@ -79,13 +81,13 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--phi", type=int, default=1, help="Runtime phi partitions.")
     parser.add_argument("--sp", type=int, default=1, help="Runtime species partitions.")
-    parser.add_argument("--vp", type=int, default=1, help="Runtime vp partitions; currently unsupported if >1.")
-    parser.add_argument("--mu", type=int, default=1, help="Runtime mu partitions; currently unsupported if >1.")
+    parser.add_argument("--vp", type=int, default=1, help="Runtime vp partitions.")
+    parser.add_argument("--mu", type=int, default=1, help="Runtime mu partitions.")
     parser.add_argument("--warmup-steps", type=int, default=1)
     parser.add_argument("--timed-steps", type=int, default=5)
     parser.add_argument(
         "--step-mode",
-        choices=("jit", "stage-fused", "stage-fused-lowmem", "eager"),
+        choices=("jit", "stage-fused", "stage-fused-lowmem", "sectioned", "eager"),
         default="jit",
         help="Default jit mode is the cleanest diagnostics on/off comparison.",
     )
@@ -100,6 +102,18 @@ def parse_args() -> argparse.Namespace:
         action=argparse.BooleanOptionalAction,
         default=False,
         help="Collect per-step diagnostics. Disabled by default for benchmark fast path timing.",
+    )
+    parser.add_argument(
+        "--section-blocking",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="In sectioned mode, block after every section and report section-level execution timings.",
+    )
+    parser.add_argument(
+        "--section-mu-chunk-size",
+        type=int,
+        default=None,
+        help="Local mu planes per split static Ohm-b section; defaults to local mu size and must divide it.",
     )
     parser.add_argument(
         "--diagnostics-compare",
@@ -162,6 +176,10 @@ def main() -> int:
     print(f"[runtime-bench] runtime config: {runtime_config.to_parallelization_dict()}", flush=True)
     print(f"[runtime-bench] field solve distribution: {args.field_solve_distribution}", flush=True)
     print(f"[runtime-bench] step diagnostics fast path: {bool(args.step_diagnostics)}", flush=True)
+    print(f"[runtime-bench] section blocking: {bool(args.section_blocking)}", flush=True)
+    print("[runtime-bench] section static Ohm-b mode: split", flush=True)
+    requested_section_mu_chunk_size = "local_mu" if args.section_mu_chunk_size is None else str(int(args.section_mu_chunk_size))
+    print(f"[runtime-bench] section mu chunk size: {requested_section_mu_chunk_size}", flush=True)
     print(f"[runtime-bench] diagnostics compare: {bool(args.diagnostics_compare)}", flush=True)
     print(f"[runtime-bench] device backend hint: {device_backend_hint}", flush=True)
     print(f"[runtime-bench] jax backend: {jax.default_backend()}", flush=True)
@@ -178,7 +196,13 @@ def main() -> int:
     context = _with_n_levels(context, args.n_levels)
     static = build_jax_static_context(context, n_phi=int(context.run.mesh.n_points_phi))
     base_state = initialize_jax_state(context, static)
-    solver_state = make_solver_state(
+    runtime_mesh = make_runtime_mesh(runtime_config)
+    layout = make_runtime_layout(runtime_config, runtime_mesh)
+    validate_runtime_sharding_ready(base_state, runtime_config)
+    unsharded_cached_collog = prepare_cached_coulomb_logarithm(base_state, static)
+    if unsharded_cached_collog is not None:
+        _block(unsharded_cached_collog)
+    unsharded_solver_state = make_solver_state(
         field_solver=str(args.field_solver),
         ohms_law_backend=str(args.ohms_law_backend or args.field_solver),
         iterative_tol=float(args.iterative_tol),
@@ -186,10 +210,24 @@ def main() -> int:
         iterative_maxiter=int(args.iterative_maxiter),
         gmg_preconditioner_precision=str(args.gmg_preconditioner_precision),
         field_solve_distribution=str(args.field_solve_distribution),
+        cached_collog=unsharded_cached_collog,
     )
-    runtime_mesh = make_runtime_mesh(runtime_config)
-    layout = make_runtime_layout(runtime_config, runtime_mesh)
-    validate_runtime_sharding_ready(base_state, runtime_config)
+    sharded_base = device_put_sharded_state(base_state, runtime_mesh, runtime_config)
+    section_mu_chunk_size = _resolve_section_mu_chunk_size(args.section_mu_chunk_size, sharded_base, layout)
+    print(f"[runtime-bench] effective section mu chunk size: {section_mu_chunk_size}", flush=True)
+    sharded_cached_collog = prepare_cached_coulomb_logarithm(sharded_base, static, layout=layout)
+    if sharded_cached_collog is not None:
+        _block(sharded_cached_collog)
+    sharded_solver_state = make_solver_state(
+        field_solver=str(args.field_solver),
+        ohms_law_backend=str(args.ohms_law_backend or args.field_solver),
+        iterative_tol=float(args.iterative_tol),
+        iterative_atol=float(args.iterative_atol),
+        iterative_maxiter=int(args.iterative_maxiter),
+        gmg_preconditioner_precision=str(args.gmg_preconditioner_precision),
+        field_solve_distribution=str(args.field_solve_distribution),
+        cached_collog=sharded_cached_collog,
+    )
     setup_s = perf_counter() - setup_t0
 
     print(
@@ -210,7 +248,7 @@ def main() -> int:
         if bool(args.solve_initial_fields):
             unsharded_state, unsharded_solve = _time_initial_solve(
                 "unsharded",
-                lambda state_arg: solve_fields_for_state(state_arg, static, solver_state),
+                lambda state_arg: solve_fields_for_state(state_arg, static, unsharded_solver_state),
                 unsharded_state,
             )
         else:
@@ -219,10 +257,12 @@ def main() -> int:
             "unsharded",
             unsharded_state,
             static,
-            solver_state,
+            unsharded_solver_state,
             layout=None,
             step_mode=str(args.step_mode),
             collect_diagnostics=True,
+            section_blocking=bool(args.section_blocking),
+            section_mu_chunk_size=section_mu_chunk_size,
             warmup_steps=int(args.warmup_steps),
             timed_steps=int(args.timed_steps),
             precompile=bool(args.precompile),
@@ -230,11 +270,10 @@ def main() -> int:
         unsharded_report["initial_field_solve"] = unsharded_solve
         reports["unsharded"] = unsharded_report
 
-    sharded_base = device_put_sharded_state(base_state, runtime_mesh, runtime_config)
     if bool(args.solve_initial_fields):
         sharded_base, sharded_solve = _time_initial_solve(
             "sharded",
-            lambda state_arg: solve_fields_for_state_sharded_spmd(state_arg, static, solver_state, layout),
+            lambda state_arg: solve_fields_for_state_sharded_spmd(state_arg, static, sharded_solver_state, layout),
             sharded_base,
         )
     else:
@@ -243,10 +282,12 @@ def main() -> int:
         "sharded",
         sharded_base,
         static,
-        solver_state,
+        sharded_solver_state,
         layout=layout,
         step_mode=str(args.step_mode),
         collect_diagnostics=bool(args.step_diagnostics),
+        section_blocking=bool(args.section_blocking),
+        section_mu_chunk_size=section_mu_chunk_size,
         warmup_steps=int(args.warmup_steps),
         timed_steps=int(args.timed_steps),
         precompile=bool(args.precompile),
@@ -265,7 +306,7 @@ def main() -> int:
         if bool(args.solve_initial_fields):
             compare_state, compare_solve = _time_initial_solve(
                 "sharded_diagnostics_on",
-                lambda state_arg: solve_fields_for_state_sharded_spmd(state_arg, static, solver_state, layout),
+                lambda state_arg: solve_fields_for_state_sharded_spmd(state_arg, static, sharded_solver_state, layout),
                 compare_state,
             )
         else:
@@ -274,10 +315,12 @@ def main() -> int:
             "sharded_diagnostics_on",
             compare_state,
             static,
-            solver_state,
+            sharded_solver_state,
             layout=layout,
             step_mode=str(args.step_mode),
             collect_diagnostics=True,
+            section_blocking=bool(args.section_blocking),
+            section_mu_chunk_size=section_mu_chunk_size,
             warmup_steps=int(args.warmup_steps),
             timed_steps=int(args.timed_steps),
             precompile=bool(args.precompile),
@@ -308,6 +351,9 @@ def main() -> int:
         "runtime_layout": layout.report(),
         "step_mode": str(args.step_mode),
         "step_diagnostics": bool(args.step_diagnostics),
+        "section_blocking": bool(args.section_blocking),
+        "section_static_ohm_b_mode": "split",
+        "section_mu_chunk_size": int(section_mu_chunk_size),
         "diagnostics_compare": bool(args.diagnostics_compare),
         "warmup_steps": int(args.warmup_steps),
         "timed_steps": int(args.timed_steps),
@@ -372,6 +418,8 @@ def _run_case(
     layout,
     step_mode: str,
     collect_diagnostics: bool,
+    section_blocking: bool,
+    section_mu_chunk_size: int,
     warmup_steps: int,
     timed_steps: int,
     precompile: bool,
@@ -386,6 +434,8 @@ def _run_case(
         layout=layout,
         step_mode=step_mode,
         collect_diagnostics=collect_diagnostics,
+        section_blocking=section_blocking,
+        section_mu_chunk_size=section_mu_chunk_size,
     )
     compile_s = 0.0
     if bool(precompile) and hasattr(runner, "precompile"):
@@ -393,6 +443,7 @@ def _run_case(
         runner.precompile(state)
         compile_s = perf_counter() - t0
         print(f"[runtime-bench] {name} precompile elapsed: {compile_s:.6f}s", flush=True)
+    precompile_report = list(getattr(runner, "precompile_report", []))
 
     warmup = []
     for index in range(int(warmup_steps)):
@@ -421,6 +472,7 @@ def _run_case(
         {
             "collect_diagnostics": bool(collect_diagnostics),
             "compile_s": compile_s,
+            "precompile_report": precompile_report,
             "warmup": warmup,
             "timed": timed,
             "timing_summary": summary,
@@ -430,7 +482,16 @@ def _run_case(
     )
 
 
-def _make_runner(static, solver_state, *, layout, step_mode: str, collect_diagnostics: bool):
+def _make_runner(
+    static,
+    solver_state,
+    *,
+    layout,
+    step_mode: str,
+    collect_diagnostics: bool,
+    section_blocking: bool,
+    section_mu_chunk_size: int,
+):
     if step_mode in {"stage-fused", "stage-fused-lowmem"}:
         lowmem = step_mode == "stage-fused-lowmem"
         if layout is None:
@@ -453,7 +514,35 @@ def _make_runner(static, solver_state, *, layout, step_mode: str, collect_diagno
         def step(state):
             return runner(state, n_steps=1)
 
-        step.precompile = runner.precompile
+        def precompile(state):
+            runner.precompile(state)
+            step.precompile_report = list(getattr(runner, "precompile_report", []))
+
+        step.precompile = precompile
+        step.precompile_report = []
+        return step
+
+    if step_mode == "sectioned":
+        if layout is None:
+            raise ValueError("runtime sharding benchmark sectioned mode is currently sharded-only")
+        runner = make_sectioned_sharded_runner(
+            static,
+            layout,
+            solver_state=solver_state,
+            block_between_sections=bool(section_blocking),
+            collect_diagnostics=collect_diagnostics,
+            section_mu_chunk_size=section_mu_chunk_size,
+        )
+
+        def step(state):
+            return runner(state, n_steps=1)
+
+        def precompile(state):
+            runner.precompile(state)
+            step.precompile_report = list(getattr(runner, "precompile_report", []))
+
+        step.precompile = precompile
+        step.precompile_report = []
         return step
 
     if step_mode == "eager":
@@ -525,6 +614,35 @@ def _overhead(fast: dict[str, Any], diagnostics: dict[str, Any]) -> dict[str, fl
         "median_ratio": float(diagnostics["median_s"]) / float(fast["median_s"]),
         "median_extra_s": float(diagnostics["median_s"]) - float(fast["median_s"]),
     }
+
+
+def _resolve_section_mu_chunk_size(value: int | None, state, layout) -> int:
+    kinetic = getattr(layout, "kinetic", None)
+    if kinetic is not None:
+        mu_partitions = int(kinetic.mu)
+    else:
+        mesh = getattr(layout, "mesh", layout)
+        mu_partitions = int(getattr(mesh, "shape", {}).get("mu", 1))
+    if int(state.f.shape[-1]) % mu_partitions != 0:
+        raise ValueError(
+            "section_mu_chunk_size resolution requires global mu size divisible by mu partitions; "
+            f"got mu_size={int(state.f.shape[-1])}, mu_partitions={mu_partitions}"
+        )
+    local_mu_size = int(state.f.shape[-1]) // mu_partitions
+    chunk_size = local_mu_size if value is None else int(value)
+    if chunk_size <= 0:
+        raise ValueError(f"section_mu_chunk_size must be positive; got {chunk_size}")
+    if chunk_size > local_mu_size:
+        raise ValueError(
+            "section_mu_chunk_size cannot exceed local mu size; "
+            f"got section_mu_chunk_size={chunk_size}, local_mu_size={local_mu_size}"
+        )
+    if local_mu_size % chunk_size != 0:
+        raise ValueError(
+            "section_mu_chunk_size must divide local mu size to keep a single compiled chunk shape; "
+            f"got section_mu_chunk_size={chunk_size}, local_mu_size={local_mu_size}"
+        )
+    return chunk_size
 
 
 def _state_error_report(reference, candidate) -> dict[str, float]:

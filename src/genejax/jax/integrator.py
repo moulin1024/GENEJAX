@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from math import prod
+from time import perf_counter
 
 import jax
 import jax.numpy as jnp
@@ -19,6 +20,10 @@ from .operators import (
     coulomb_logarithm,
     field_inputs,
     field_inputs_sharded_spmd,
+    ohm_b_from_state_components_sharded_spmd,
+    ohm_b_project_mu_chunk_sharded_spmd,
+    ohm_lambda_from_f_sharded_spmd,
+    static_rhs_mu_chunk_sharded_spmd,
 )
 from .stage import (
     compute_ohm_buffers,
@@ -77,6 +82,18 @@ def make_solver_state(
         field_solve_distribution=str(field_solve_distribution),
         cached_collog=cached_collog,
     )
+
+
+def prepare_cached_coulomb_logarithm(state: JaxState, static: JaxStaticContext, layout=None):
+    """Compute the fixed BGK Coulomb logarithm used by production runners."""
+
+    if int(static.config.coll_type_id) != 1:
+        return None
+    if layout is None:
+        moments = collision_moments(state.f, static)
+    else:
+        moments = collision_moments_sharded_spmd(state.f, static, layout)
+    return coulomb_logarithm(moments, static)
 
 
 def rk4_step(
@@ -361,6 +378,28 @@ def run_steps_sectioned(
     return current, _stack_step_diagnostics(diagnostics)
 
 
+def run_steps_sectioned_sharded(
+    state: JaxState,
+    static: JaxStaticContext,
+    layout,
+    *,
+    solver_state: JaxSolverState | None = None,
+    n_steps: int,
+    block_between_sections: bool = True,
+    collect_diagnostics: bool = False,
+) -> tuple[JaxState, JaxStepDiagnostics]:
+    """Run sharded timesteps through smaller JIT sections."""
+
+    runner = make_sectioned_sharded_runner(
+        static,
+        layout,
+        solver_state=solver_state,
+        block_between_sections=block_between_sections,
+        collect_diagnostics=collect_diagnostics,
+    )
+    return runner(state, n_steps=int(n_steps))
+
+
 def run_steps_stage_fused(
     state: JaxState,
     static: JaxStaticContext,
@@ -418,7 +457,13 @@ def make_stage_fused_runner(
             diagnostics.append(step_diagnostics)
         return current, _stack_step_diagnostics(diagnostics)
 
-    run.precompile = kernels.precompile
+    def precompile(state: JaxState, progress=None):
+        kernels.precompile(state, progress=progress)
+        run.precompile_report = list(getattr(kernels, "precompile_report", []))
+        return run
+
+    run.precompile = precompile
+    run.precompile_report = []
     return run
 
 
@@ -464,7 +509,71 @@ def make_stage_fused_sharded_runner(
             diagnostics.append(step_diagnostics)
         return current, _stack_step_diagnostics(diagnostics)
 
-    run.precompile = kernels.precompile
+    def precompile(state: JaxState, progress=None):
+        kernels.precompile(state, progress=progress)
+        run.precompile_report = list(getattr(kernels, "precompile_report", []))
+        return run
+
+    run.precompile = precompile
+    run.precompile_report = []
+    return run
+
+
+def make_sectioned_sharded_runner(
+    static: JaxStaticContext,
+    layout,
+    *,
+    solver_state: JaxSolverState | None = None,
+    block_between_sections: bool = True,
+    collect_diagnostics: bool = False,
+    section_progress=None,
+    section_mu_chunk_size: int | None = None,
+):
+    """Create a reusable sectioned runner for sharded global arrays."""
+
+    mesh = _runtime_mesh_from_layout(layout)
+    _require_supported_runtime_layout(layout, context="make_sectioned_sharded_runner")
+    if bool(collect_diagnostics):
+        raise ValueError("sharded sectioned runner currently supports collect_diagnostics=False only")
+    if section_mu_chunk_size is not None:
+        section_mu_chunk_size = int(section_mu_chunk_size)
+        if section_mu_chunk_size <= 0:
+            raise ValueError(f"section_mu_chunk_size must be positive; got {section_mu_chunk_size}")
+    if solver_state is None:
+        solver_state = make_solver_state()
+    _require_supported_solver(solver_state.field_solver, name="field_solver")
+    _require_supported_solver(solver_state.ohms_law_backend, name="ohms_law_backend")
+    if _is_single_runtime_partition(mesh):
+        kernels = _SectionedStepKernels(
+            static,
+            solver_state,
+            block_between_sections=block_between_sections,
+        )
+    else:
+        kernels = _ShardedSectionedStepKernels(
+            static,
+            solver_state,
+            layout=layout,
+            block_between_sections=block_between_sections,
+            section_mu_chunk_size=section_mu_chunk_size,
+            progress=section_progress,
+        )
+
+    def run(state: JaxState, *, n_steps: int) -> tuple[JaxState, JaxStepDiagnostics]:
+        diagnostics = []
+        current = state
+        for _ in range(int(n_steps)):
+            current, step_diagnostics = kernels.step(current)
+            diagnostics.append(step_diagnostics)
+        return current, _stack_step_diagnostics(diagnostics)
+
+    def precompile(state: JaxState, progress=None):
+        kernels.precompile(state, progress=progress)
+        run.precompile_report = list(getattr(kernels, "precompile_report", []))
+        return run
+
+    run.precompile = precompile
+    run.precompile_report = []
     return run
 
 
@@ -517,6 +626,11 @@ def _emit_precompile_progress(progress, event: str, name: str, index: int, total
         progress(event, name, int(index), int(total))
 
 
+def _emit_section_progress(progress, event: str, name: str, stage: int, elapsed_s: float | None = None) -> None:
+    if progress is not None:
+        progress(event, name, int(stage), elapsed_s)
+
+
 class _StageFusedStepKernels:
     def __init__(
         self,
@@ -548,13 +662,12 @@ class _StageFusedStepKernels:
 
         self.collog_fn = jax.jit(collog_fn)
         self.accumulate_fn = jax.jit(accumulate_fn)
-        self.stage_fns = tuple(
-            self._make_stage_fn(stage_index, node, weight)
-            for stage_index, (node, weight) in enumerate(
-                zip((0.0, 0.5, 0.5, 1.0), (1.0 / 6.0, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 6.0), strict=True),
-                start=1,
-            )
-        )
+        stage_1 = self._make_stage_fn(1, 0.0, 1.0 / 6.0)
+        half_stage = self._make_stage_fn(2, 0.5, 1.0 / 3.0)
+        stage_4 = self._make_stage_fn(4, 1.0, 1.0 / 6.0)
+        self.stage_fns = (stage_1, half_stage, half_stage, stage_4)
+        self.stage_compile_aliases = (0, 1, 1, 3)
+        self.precompile_report: list[dict[str, object]] = []
         self.final_fn = jax.jit(
             lambda initial_arg, accumulated_arg, rhs_max_abs_arg, phi_x0, apar_x0, bpar_x0: self._finalize_step(
                 initial_arg,
@@ -565,105 +678,169 @@ class _StageFusedStepKernels:
         )
 
     def precompile(self, state: JaxState, progress=None):
+        self.precompile_report = []
+
+        def compile_component(name: str, index: int, total: int, lower_compile):
+            _emit_precompile_progress(progress, "start", name, index, total)
+            start = perf_counter()
+            compiled = lower_compile()
+            elapsed = perf_counter() - start
+            self.precompile_report.append(
+                {
+                    "event": "compile",
+                    "name": str(name),
+                    "index": int(index),
+                    "total": int(total),
+                    "elapsed_s": float(elapsed),
+                }
+            )
+            _emit_precompile_progress(progress, "done", name, index, total)
+            return compiled
+
+        def reuse_component(name: str, index: int, total: int, source_index: int):
+            self.precompile_report.append(
+                {
+                    "event": "reuse",
+                    "name": str(name),
+                    "index": int(index),
+                    "total": int(total),
+                    "source_index": int(source_index),
+                    "elapsed_s": 0.0,
+                }
+            )
+            _emit_precompile_progress(progress, "reuse", name, index, total)
+
         initial = _ensure_field_state_layout(state, self.static, self.solver_state)
-        initial_abstract = _abstract_like(initial)
+        use_concrete_layout = hasattr(self, "mesh") and not _is_single_runtime_partition(self.mesh)
+        abstract_like = (lambda value: value) if use_concrete_layout else _abstract_like
+        initial_abstract = abstract_like(initial)
         if int(self.static.config.coll_type_id) == 1 and self.solver_state.cached_collog is None:
-            _emit_precompile_progress(progress, "start", "collog", 0, 0)
             collog = jax.eval_shape(self.collog_fn, initial_abstract)
-            self.collog_fn = self.collog_fn.lower(initial_abstract).compile()
-            _emit_precompile_progress(progress, "done", "collog", 0, 0)
+            self.collog_fn = compile_component(
+                "collog",
+                0,
+                0,
+                lambda: self.collog_fn.lower(initial_abstract).compile(),
+            )
         else:
-            collog = None if self.solver_state.cached_collog is None else _abstract_like(self.solver_state.cached_collog)
+            collog = None if self.solver_state.cached_collog is None else abstract_like(self.solver_state.cached_collog)
 
         accumulated = initial_abstract
         previous_df = None
-        phi_x0 = _abstract_like(initial.phi)
-        apar_x0 = _abstract_like(initial.apar)
-        bpar_x0 = _abstract_like(initial.bpar)
-        epar_x0 = _abstract_like(initial.phi)
-        time = _abstract_like(initial.time)
-        step_index_value = _abstract_like(initial.step_index)
-        scale = _abstract_scalar_like(jnp.asarray(0.0, dtype=jnp.float64), time)
-        rhs_max_abs = _abstract_scalar_like(jnp.asarray(0.0, dtype=jnp.float64), time)
+        phi_x0 = abstract_like(initial.phi)
+        apar_x0 = abstract_like(initial.apar)
+        bpar_x0 = abstract_like(initial.bpar)
+        epar_x0 = abstract_like(initial.phi)
+        time = abstract_like(initial.time)
+        step_index_value = abstract_like(initial.step_index)
+        if use_concrete_layout:
+            scale = jnp.asarray(0.0, dtype=jnp.float64)
+            rhs_max_abs = jnp.asarray(0.0, dtype=jnp.float64)
+        else:
+            scale = _abstract_scalar_like(jnp.asarray(0.0, dtype=jnp.float64), time)
+            rhs_max_abs = _abstract_scalar_like(jnp.asarray(0.0, dtype=jnp.float64), time)
 
         compiled_stage_fns = []
         for stage_index, stage_fn in enumerate(self.stage_fns):
             stage_number = int(stage_index) + 1
+            alias_index = int(self.stage_compile_aliases[stage_index])
+            if alias_index != stage_index:
+                compiled_stage_fns.append(compiled_stage_fns[alias_index])
+                reuse_component("stage", stage_number, 4, alias_index + 1)
+                continue
             if self.split_accumulate:
                 if stage_index == 0:
-                    _emit_precompile_progress(progress, "start", "stage", stage_number, 4)
-                    compiled_stage = stage_fn.lower(
-                        initial_abstract,
-                        phi_x0,
-                        apar_x0,
-                        bpar_x0,
-                        epar_x0,
-                        collog,
-                    ).compile()
-                    _emit_precompile_progress(progress, "done", "stage", stage_number, 4)
-                    previous_df = _abstract_like(initial.f)
+                    compiled_stage = compile_component(
+                        "stage",
+                        stage_number,
+                        4,
+                        lambda stage_fn=stage_fn: stage_fn.lower(
+                            initial_abstract,
+                            phi_x0,
+                            apar_x0,
+                            bpar_x0,
+                            epar_x0,
+                            collog,
+                        ).compile(),
+                    )
+                    previous_df = abstract_like(initial.f)
                 else:
-                    _emit_precompile_progress(progress, "start", "stage", stage_number, 4)
-                    compiled_stage = stage_fn.lower(
-                        initial_abstract,
-                        previous_df,
-                        phi_x0,
-                        apar_x0,
-                        bpar_x0,
-                        epar_x0,
-                        collog,
-                    ).compile()
-                    _emit_precompile_progress(progress, "done", "stage", stage_number, 4)
+                    compiled_stage = compile_component(
+                        "stage",
+                        stage_number,
+                        4,
+                        lambda stage_fn=stage_fn, previous_df=previous_df: stage_fn.lower(
+                            initial_abstract,
+                            previous_df,
+                            phi_x0,
+                            apar_x0,
+                            bpar_x0,
+                            epar_x0,
+                            collog,
+                        ).compile(),
+                    )
                 if stage_index == 0:
-                    _emit_precompile_progress(progress, "start", "accumulate", 0, 0)
-                    self.accumulate_fn = self.accumulate_fn.lower(
-                        accumulated,
-                        previous_df,
-                        scale,
-                        time,
-                        step_index_value,
-                    ).compile()
-                    _emit_precompile_progress(progress, "done", "accumulate", 0, 0)
+                    self.accumulate_fn = compile_component(
+                        "accumulate",
+                        0,
+                        0,
+                        lambda previous_df=previous_df: self.accumulate_fn.lower(
+                            accumulated,
+                            previous_df,
+                            scale,
+                            time,
+                            step_index_value,
+                        ).compile(),
+                    )
             else:
                 if stage_index == 0:
-                    _emit_precompile_progress(progress, "start", "stage", stage_number, 4)
-                    compiled_stage = stage_fn.lower(
-                        initial_abstract,
-                        accumulated,
-                        phi_x0,
-                        apar_x0,
-                        bpar_x0,
-                        epar_x0,
-                        collog,
-                    ).compile()
-                    _emit_precompile_progress(progress, "done", "stage", stage_number, 4)
-                    previous_df = _abstract_like(initial.f)
+                    compiled_stage = compile_component(
+                        "stage",
+                        stage_number,
+                        4,
+                        lambda stage_fn=stage_fn: stage_fn.lower(
+                            initial_abstract,
+                            accumulated,
+                            phi_x0,
+                            apar_x0,
+                            bpar_x0,
+                            epar_x0,
+                            collog,
+                        ).compile(),
+                    )
+                    previous_df = abstract_like(initial.f)
                 else:
-                    _emit_precompile_progress(progress, "start", "stage", stage_number, 4)
-                    compiled_stage = stage_fn.lower(
-                        initial_abstract,
-                        accumulated,
-                        previous_df,
-                        phi_x0,
-                        apar_x0,
-                        bpar_x0,
-                        epar_x0,
-                        collog,
-                    ).compile()
-                    _emit_precompile_progress(progress, "done", "stage", stage_number, 4)
+                    compiled_stage = compile_component(
+                        "stage",
+                        stage_number,
+                        4,
+                        lambda stage_fn=stage_fn, previous_df=previous_df: stage_fn.lower(
+                            initial_abstract,
+                            accumulated,
+                            previous_df,
+                            phi_x0,
+                            apar_x0,
+                            bpar_x0,
+                            epar_x0,
+                            collog,
+                        ).compile(),
+                    )
             compiled_stage_fns.append(compiled_stage)
 
         self.stage_fns = tuple(compiled_stage_fns)
-        _emit_precompile_progress(progress, "start", "final", 0, 0)
-        self.final_fn = self.final_fn.lower(
-            initial_abstract,
-            accumulated,
-            rhs_max_abs,
-            phi_x0,
-            apar_x0,
-            bpar_x0,
-        ).compile()
-        _emit_precompile_progress(progress, "done", "final", 0, 0)
+        self.final_fn = compile_component(
+            "final",
+            0,
+            0,
+            lambda: self.final_fn.lower(
+                initial_abstract,
+                accumulated,
+                rhs_max_abs,
+                phi_x0,
+                apar_x0,
+                bpar_x0,
+            ).compile(),
+        )
         return self
 
     def _make_stage_fn(self, stage_index: int, node: float, weight: float):
@@ -1230,6 +1407,25 @@ class _SectionedStepKernels:
             )
         )
         self.max_abs_fn = jax.jit(lambda value: _max_abs(value))
+        self.precompile_report: list[dict[str, object]] = []
+
+    def precompile(self, state: JaxState, progress=None):
+        from jax.sharding import NamedSharding
+        from jax.sharding import PartitionSpec as P
+
+        self.precompile_report = []
+        _emit_precompile_progress(progress, "skip", "sectioned-unsharded", 0, 0)
+        self.precompile_report.append(
+            {
+                "event": "skip",
+                "name": "sectioned-unsharded",
+                "index": 0,
+                "total": 0,
+                "elapsed_s": 0.0,
+                "reason": "unsharded sectioned kernels compile lazily",
+            }
+        )
+        return self
 
     def step(self, state: JaxState) -> tuple[JaxState, JaxStepDiagnostics]:
         static = self.static
@@ -1389,6 +1585,564 @@ class _SectionedStepKernels:
     def _block(self, value) -> None:
         if self.block_between_sections:
             _block_until_ready(value)
+
+
+class _ShardedSectionedStepKernels:
+    def __init__(
+        self,
+        static: JaxStaticContext,
+        solver_state: JaxSolverState,
+        *,
+        layout,
+        block_between_sections: bool,
+        section_mu_chunk_size: int | None,
+        progress=None,
+    ):
+        self.static = static
+        self.solver_state = solver_state
+        self.layout = layout
+        self.mesh = _runtime_mesh_from_layout(layout)
+        self.block_between_sections = bool(block_between_sections)
+        self.section_mu_chunk_size = None if section_mu_chunk_size is None else int(section_mu_chunk_size)
+        self.progress = progress
+        self.precompile_report: list[dict[str, object]] = []
+
+        def collog_fn(state_arg):
+            with jax.named_scope("collision_coulomb_logarithm"):
+                with jax.named_scope("collision_moments"):
+                    moments = collision_moments_sharded_spmd(state_arg.f, static, self.mesh)
+                return coulomb_logarithm(moments, static), moments
+
+        self.collog_fn = jax.jit(collog_fn)
+        self.collision_moments_fn = jax.jit(
+            lambda state_arg: collision_moments_sharded_spmd(state_arg.f, static, self.mesh)
+        )
+        self.field_inputs_fn = jax.jit(lambda state_arg: field_inputs_sharded_spmd(state_arg.f, static, self.mesh))
+        self.field_solve_fn = jax.jit(
+            lambda state_arg, inputs_arg, phi_x0, apar_x0, bpar_x0: _solve_fields_phi_sharded_spmd(
+                state_arg,
+                static,
+                inputs_arg,
+                solver_state,
+                self.mesh,
+                initial_guess=(phi_x0, apar_x0, bpar_x0),
+                collect_diagnostics=False,
+            )
+        )
+        self.ohm_lambda_from_state_fn = jax.jit(
+            lambda state_arg: ohm_lambda_from_f_sharded_spmd(state_arg.f, static, self.mesh)
+        )
+
+        def ohm_b_from_state(state_arg, collog_arg):
+            b_ohm = ohm_b_from_state_components_sharded_spmd(
+                state_arg,
+                static,
+                self.mesh,
+                collog=collog_arg,
+                component="both",
+            )
+            return b_ohm
+
+        def ohm_b_static_from_state(state_arg):
+            return ohm_b_from_state_components_sharded_spmd(
+                state_arg,
+                static,
+                self.mesh,
+                component="static",
+            )
+
+        def static_rhs_mu_chunk_from_state(state_arg, mu_start_arg):
+            return static_rhs_mu_chunk_sharded_spmd(
+                state_arg,
+                static,
+                self.mesh,
+                mu_start_arg,
+                mu_size=self.section_mu_chunk_size,
+            )
+
+        def ohm_b_project_mu_chunk(df_mu_arg, mu_start_arg):
+            return ohm_b_project_mu_chunk_sharded_spmd(df_mu_arg, static, self.mesh, mu_start_arg)
+
+        def ohm_b_collision_from_state_with_moments(state_arg, collog_arg, moments_arg):
+            b_ohm = ohm_b_from_state_components_sharded_spmd(
+                state_arg,
+                static,
+                self.mesh,
+                collog=collog_arg,
+                collision_moments=moments_arg,
+                component="collision",
+            )
+            return b_ohm
+
+        self.ohm_b_from_state_fn = jax.jit(ohm_b_from_state)
+        self.ohm_b_static_from_state_fn = jax.jit(ohm_b_static_from_state)
+        self.static_rhs_mu_chunk_from_state_fn = jax.jit(static_rhs_mu_chunk_from_state)
+        self.ohm_b_project_mu_chunk_fn = jax.jit(ohm_b_project_mu_chunk)
+        self.ohm_b_collision_from_state_with_moments_fn = jax.jit(ohm_b_collision_from_state_with_moments)
+        self.ohm_solve_fn = jax.jit(
+            lambda state_arg, lambda_arg, b_arg, epar_x0: _solve_ohms_phi_sharded_spmd(
+                state_arg,
+                static,
+                lambda_arg,
+                b_arg,
+                solver_state,
+                self.mesh,
+                initial_guess=epar_x0,
+                collect_diagnostics=False,
+            )
+        )
+        def finish_rhs_from_state(state_arg, collog_arg, e_parallel_arg):
+            pre_dynamic_df, _metrics = compute_pre_dynamic_rhs_sharded_spmd(
+                state_arg,
+                static,
+                collog_arg,
+                self.mesh,
+                collect_metrics=False,
+            )
+            rhs, _finish_metrics = finish_rhs_with_epar_sharded_spmd(
+                state_arg,
+                pre_dynamic_df,
+                e_parallel_arg,
+                static,
+                self.mesh,
+                collect_metrics=False,
+            )
+            return rhs
+
+        def finish_rhs_from_state_with_moments(state_arg, collog_arg, moments_arg, e_parallel_arg):
+            pre_dynamic_df, _metrics = compute_pre_dynamic_rhs_sharded_spmd(
+                state_arg,
+                static,
+                collog_arg,
+                self.mesh,
+                collision_moments=moments_arg,
+                collect_metrics=False,
+            )
+            rhs, _finish_metrics = finish_rhs_with_epar_sharded_spmd(
+                state_arg,
+                pre_dynamic_df,
+                e_parallel_arg,
+                static,
+                self.mesh,
+                collect_metrics=False,
+            )
+            return rhs
+
+        self.finish_rhs_from_state_fn = jax.jit(finish_rhs_from_state)
+        self.finish_rhs_from_state_with_moments_fn = jax.jit(finish_rhs_from_state_with_moments)
+        self.finish_rhs_fn = self.finish_rhs_from_state_fn
+        self.state_plus_df_fn = jax.jit(
+            lambda state_arg, df_arg, scale_arg, time_arg, step_index_arg: _state_plus_df(
+                state_arg,
+                df_arg,
+                scale=scale_arg,
+                time=time_arg,
+                step_index=step_index_arg,
+            )
+        )
+        self.replace_fields_fn = jax.jit(
+            lambda state_arg, phi_arg, apar_arg, bpar_arg: replace_jax_fields(
+                state_arg,
+                phi=phi_arg,
+                apar=apar_arg,
+                bpar=bpar_arg,
+            )
+        )
+        self.finalize_input_fn = jax.jit(
+            lambda state_arg, time_arg, step_index_arg: state_arg._replace(
+                time=time_arg,
+                step_index=step_index_arg,
+            )
+        )
+
+    def _section_mu_plan(self, state: JaxState) -> tuple[int, int]:
+        local_mu_size = int(state.f.shape[-1]) // int(getattr(self.mesh, "shape", {}).get("mu", 1))
+        chunk_size = local_mu_size if self.section_mu_chunk_size is None else int(self.section_mu_chunk_size)
+        if chunk_size <= 0:
+            raise ValueError(f"section_mu_chunk_size must be positive; got {chunk_size}")
+        if chunk_size > local_mu_size:
+            raise ValueError(
+                "section_mu_chunk_size cannot exceed local mu size; "
+                f"got section_mu_chunk_size={chunk_size}, local_mu_size={local_mu_size}"
+            )
+        if local_mu_size % chunk_size != 0:
+            raise ValueError(
+                "section_mu_chunk_size must divide local mu size to keep a single compiled chunk shape; "
+                f"got section_mu_chunk_size={chunk_size}, local_mu_size={local_mu_size}"
+            )
+        return local_mu_size, chunk_size
+
+    def precompile(self, state: JaxState, progress=None):
+        self.precompile_report = []
+
+        def compile_component(name: str, index: int, total: int, lower_compile):
+            _emit_precompile_progress(progress, "start", name, index, total)
+            start = perf_counter()
+            compiled = lower_compile()
+            elapsed = perf_counter() - start
+            self.precompile_report.append(
+                {
+                    "event": "compile",
+                    "name": str(name),
+                    "index": int(index),
+                    "total": int(total),
+                    "elapsed_s": float(elapsed),
+                }
+            )
+            _emit_precompile_progress(progress, "done", name, index, total)
+            return compiled
+
+        initial = state
+        phi_x0 = state.phi
+        apar_x0 = state.apar
+        bpar_x0 = state.bpar
+        epar_x0 = state.phi
+        previous_df = state.f
+        time = state.time
+        step_index = state.step_index
+        scale = jnp.asarray(0.0, dtype=jnp.float64)
+
+        collog = self.solver_state.cached_collog
+        moments = None
+        collision_active = int(self.static.config.coll_type_id) == 1
+        if collision_active and self.solver_state.cached_collog is None:
+            collog_aux = jax.eval_shape(self.collog_fn, initial)
+            collog, moments = _collision_aux_parts(collog_aux)
+            self.collog_fn = compile_component(
+                "section-collog",
+                0,
+                0,
+                lambda: self.collog_fn.lower(initial).compile(),
+            )
+        if collision_active:
+            if moments is None:
+                moments = jax.eval_shape(self.collision_moments_fn, initial)
+            self.collision_moments_fn = compile_component(
+                "section-collision-moments",
+                0,
+                0,
+                lambda: self.collision_moments_fn.lower(initial).compile(),
+            )
+
+        self.state_plus_df_fn = compile_component(
+            "section-state-plus-df",
+            0,
+            0,
+            lambda: self.state_plus_df_fn.lower(initial, previous_df, scale, time, step_index).compile(),
+        )
+        stage_state = initial
+
+        inputs = jax.eval_shape(self.field_inputs_fn, stage_state)
+        self.field_inputs_fn = compile_component(
+            "section-field-inputs",
+            0,
+            0,
+            lambda: self.field_inputs_fn.lower(stage_state).compile(),
+        )
+        _phi_out, _apar_out, _bpar_out, field_info = jax.eval_shape(
+            self.field_solve_fn,
+            stage_state,
+            inputs,
+            phi_x0,
+            apar_x0,
+            bpar_x0,
+        )
+        self.field_solve_fn = compile_component(
+            "section-field-solve",
+            0,
+            0,
+            lambda: self.field_solve_fn.lower(stage_state, inputs, phi_x0, apar_x0, bpar_x0).compile(),
+        )
+        self.replace_fields_fn = compile_component(
+            "section-replace-fields",
+            0,
+            0,
+            lambda: self.replace_fields_fn.lower(stage_state, phi_x0, apar_x0, bpar_x0).compile(),
+        )
+
+        lambda_ohm = jax.eval_shape(self.ohm_lambda_from_state_fn, stage_state)
+        self.ohm_lambda_from_state_fn = compile_component(
+            "section-ohm-lambda-from-state",
+            0,
+            0,
+            lambda: self.ohm_lambda_from_state_fn.lower(stage_state).compile(),
+        )
+        if collision_active:
+            self._section_mu_plan(stage_state)
+            mu_start = jnp.asarray(0, dtype=jnp.int32)
+            static_mu = jax.eval_shape(self.static_rhs_mu_chunk_from_state_fn, stage_state, mu_start)
+            self.static_rhs_mu_chunk_from_state_fn = compile_component(
+                "section-static-rhs-mu-chunk-from-state",
+                0,
+                0,
+                lambda: self.static_rhs_mu_chunk_from_state_fn.lower(stage_state, mu_start).compile(),
+            )
+            b_static = jax.eval_shape(self.ohm_b_project_mu_chunk_fn, static_mu, mu_start)
+            self.ohm_b_project_mu_chunk_fn = compile_component(
+                "section-ohm-b-project-mu-chunk",
+                0,
+                0,
+                lambda: self.ohm_b_project_mu_chunk_fn.lower(static_mu, mu_start).compile(),
+            )
+            jax.eval_shape(
+                self.ohm_b_collision_from_state_with_moments_fn,
+                stage_state,
+                collog,
+                moments,
+            )
+            self.ohm_b_collision_from_state_with_moments_fn = compile_component(
+                "section-ohm-b-collision-from-state-with-moments",
+                0,
+                0,
+                lambda: self.ohm_b_collision_from_state_with_moments_fn.lower(stage_state, collog, moments).compile(),
+            )
+            b_ohm = b_static
+        else:
+            b_ohm = jax.eval_shape(self.ohm_b_from_state_fn, stage_state, collog)
+            self.ohm_b_from_state_fn = compile_component(
+                "section-ohm-b-from-state",
+                0,
+                0,
+                lambda: self.ohm_b_from_state_fn.lower(stage_state, collog).compile(),
+            )
+
+        epar_x0, ohm_info = jax.eval_shape(self.ohm_solve_fn, stage_state, lambda_ohm, b_ohm, epar_x0)
+        self.ohm_solve_fn = compile_component(
+            "section-ohm-solve",
+            0,
+            0,
+            lambda: self.ohm_solve_fn.lower(stage_state, lambda_ohm, b_ohm, epar_x0).compile(),
+        )
+        if collision_active:
+            rhs = jax.eval_shape(self.finish_rhs_from_state_with_moments_fn, stage_state, collog, moments, epar_x0)
+            self.finish_rhs_from_state_with_moments_fn = compile_component(
+                "section-finish-rhs-from-state-with-moments",
+                0,
+                0,
+                lambda: self.finish_rhs_from_state_with_moments_fn.lower(stage_state, collog, moments, epar_x0).compile(),
+            )
+        else:
+            rhs = jax.eval_shape(self.finish_rhs_from_state_fn, stage_state, collog, epar_x0)
+            self.finish_rhs_from_state_fn = compile_component(
+                "section-finish-rhs-from-state",
+                0,
+                0,
+                lambda: self.finish_rhs_from_state_fn.lower(stage_state, collog, epar_x0).compile(),
+            )
+        self.finalize_input_fn = compile_component(
+            "section-finalize-input",
+            0,
+            0,
+            lambda: self.finalize_input_fn.lower(initial, time, step_index).compile(),
+        )
+        # Keep the abstract values live so eval_shape validates all section signatures.
+        _ = (field_info, ohm_info, rhs)
+        return self
+
+    def step(self, state: JaxState) -> tuple[JaxState, JaxStepDiagnostics]:
+        static = self.static
+        dt = static.config.dt
+        initial = state
+        collog_aux = self.solver_state.cached_collog
+        if int(static.config.coll_type_id) == 1 and collog_aux is None:
+            with jax.profiler.TraceAnnotation("genejax.physics.collision_coulomb_logarithm"):
+                section_t0 = self._section_start("collog", 0)
+                collog_aux = self.collog_fn(initial)
+                self._block(collog_aux)
+                self._section_done("collog", 0, section_t0)
+        collog, initial_collision_moments = _collision_aux_parts(collog_aux)
+
+        nodes = (0.0, 0.5, 0.5, 1.0)
+        weights = (1.0 / 6.0, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 6.0)
+        accumulated = initial
+        previous_df = None
+        previous_stage_fields = (initial.phi, initial.apar, initial.bpar)
+        previous_e_parallel = jnp.zeros_like(initial.phi)
+        stage_metrics = []
+
+        for stage_index, (node, weight) in enumerate(zip(nodes, weights, strict=True), start=1):
+            with jax.profiler.TraceAnnotation("genejax.physics.rk4_stage", stage=int(stage_index)):
+                if stage_index == 1:
+                    stage_state = initial
+                else:
+                    section_t0 = self._section_start("state_plus_df", stage_index)
+                    stage_state = self.state_plus_df_fn(
+                        initial,
+                        previous_df,
+                        jnp.asarray(node * dt, dtype=jnp.float64),
+                        initial.time + node * dt,
+                        initial.step_index,
+                    )
+                    self._block(stage_state)
+                    self._section_done("state_plus_df", stage_index, section_t0)
+
+                derivative, diagnostics, stage_fields, e_parallel = self._evolve_stage(
+                    stage_state,
+                    solve_fields_before_rhs=stage_index != 1,
+                    collog=collog,
+                    collision_moments=initial_collision_moments if stage_index == 1 else None,
+                    field_initial_guess=previous_stage_fields,
+                    ohm_initial_guess=previous_e_parallel,
+                    stage_index=int(stage_index),
+                )
+                section_t0 = self._section_start("accumulate", stage_index)
+                accumulated = self.state_plus_df_fn(
+                    accumulated,
+                    derivative,
+                    jnp.asarray(weight * dt, dtype=jnp.float64),
+                    initial.time,
+                    initial.step_index,
+                )
+                self._block(accumulated)
+                self._section_done("accumulate", stage_index, section_t0)
+            previous_df = derivative
+            previous_stage_fields = stage_fields
+            previous_e_parallel = e_parallel
+            stage_metrics.append(diagnostics)
+
+        section_t0 = self._section_start("finalize_input", 0)
+        finished_input = self.finalize_input_fn(accumulated, initial.time + dt, initial.step_index + 1)
+        self._block(finished_input)
+        self._section_done("finalize_input", 0, section_t0)
+        section_t0 = self._section_start("final_field_inputs", 0)
+        final_inputs = self.field_inputs_fn(finished_input)
+        self._block(final_inputs)
+        self._section_done("final_field_inputs", 0, section_t0)
+        section_t0 = self._section_start("final_field_solve", 0)
+        phi, apar, bpar, final_info = self.field_solve_fn(
+            finished_input,
+            final_inputs,
+            previous_stage_fields[0],
+            previous_stage_fields[1],
+            previous_stage_fields[2],
+        )
+        self._block((phi, apar, bpar, final_info))
+        self._section_done("final_field_solve", 0, section_t0)
+        section_t0 = self._section_start("final_replace_fields", 0)
+        finished = self.replace_fields_fn(finished_input, phi, apar, bpar)
+        self._block(finished)
+        self._section_done("final_replace_fields", 0, section_t0)
+        zero = jnp.asarray(0.0, dtype=jnp.float64)
+        return (
+            finished,
+            JaxStepDiagnostics(
+                dt=jnp.asarray(dt, dtype=jnp.float64),
+                stages=_stack_stage_diagnostics(stage_metrics),
+                final_field_solve=final_info,
+                rhs_max_abs=zero,
+            ),
+        )
+
+    def _evolve_stage(
+        self,
+        stage_state: JaxState,
+        *,
+        solve_fields_before_rhs: bool,
+        collog,
+        collision_moments,
+        field_initial_guess,
+        ohm_initial_guess,
+        stage_index: int,
+    ):
+        with jax.profiler.TraceAnnotation("genejax.physics.field_inputs", stage=int(stage_index)):
+            section_t0 = self._section_start("field_inputs", stage_index)
+            inputs = self.field_inputs_fn(stage_state)
+            self._block(inputs)
+            self._section_done("field_inputs", stage_index, section_t0)
+        with jax.profiler.TraceAnnotation("genejax.physics.field_solve_qn_ampere", stage=int(stage_index)):
+            section_t0 = self._section_start("field_solve", stage_index)
+            phi, apar, bpar, field_info = self.field_solve_fn(
+                stage_state,
+                inputs,
+                field_initial_guess[0],
+                field_initial_guess[1],
+                field_initial_guess[2],
+            )
+            self._block((phi, apar, bpar, field_info))
+            self._section_done("field_solve", stage_index, section_t0)
+        if solve_fields_before_rhs:
+            section_t0 = self._section_start("replace_fields", stage_index)
+            stage_state = self.replace_fields_fn(stage_state, phi, apar, bpar)
+            self._block(stage_state)
+            self._section_done("replace_fields", stage_index, section_t0)
+
+        if collision_moments is None and int(self.static.config.coll_type_id) == 1:
+            section_t0 = self._section_start("collision_moments", stage_index)
+            collision_moments = self.collision_moments_fn(stage_state)
+            self._block(collision_moments)
+            self._section_done("collision_moments", stage_index, section_t0)
+
+        section_t0 = self._section_start("ohm_lambda", stage_index)
+        lambda_ohm = self.ohm_lambda_from_state_fn(stage_state)
+        self._block(lambda_ohm)
+        self._section_done("ohm_lambda", stage_index, section_t0)
+        if collision_moments is None:
+            section_t0 = self._section_start("ohm_b", stage_index)
+            b_ohm = self.ohm_b_from_state_fn(stage_state, collog)
+            self._block(b_ohm)
+            self._section_done("ohm_b", stage_index, section_t0)
+        else:
+            local_mu_size, mu_chunk_size = self._section_mu_plan(stage_state)
+            n_mu_chunks = local_mu_size // mu_chunk_size
+            b_static = None
+            for chunk_index, mu_start in enumerate(range(0, local_mu_size, mu_chunk_size), start=1):
+                mu_stop = mu_start + mu_chunk_size
+                section_name = f"ohm_b_static_rhs_mu {chunk_index}/{n_mu_chunks} [{mu_start}:{mu_stop}]"
+                section_t0 = self._section_start(section_name, stage_index)
+                static_mu = self.static_rhs_mu_chunk_from_state_fn(
+                    stage_state,
+                    jnp.asarray(mu_start, dtype=jnp.int32),
+                )
+                self._block(static_mu)
+                self._section_done(section_name, stage_index, section_t0)
+                section_name = f"ohm_b_project_mu {chunk_index}/{n_mu_chunks} [{mu_start}:{mu_stop}]"
+                section_t0 = self._section_start(section_name, stage_index)
+                b_chunk = self.ohm_b_project_mu_chunk_fn(static_mu, jnp.asarray(mu_start, dtype=jnp.int32))
+                self._block(b_chunk)
+                b_static = b_chunk if b_static is None else b_static + b_chunk
+                self._block(b_static)
+                self._section_done(section_name, stage_index, section_t0)
+            section_t0 = self._section_start("ohm_b_collision", stage_index)
+            b_collision = self.ohm_b_collision_from_state_with_moments_fn(stage_state, collog, collision_moments)
+            self._block(b_collision)
+            self._section_done("ohm_b_collision", stage_index, section_t0)
+            section_t0 = self._section_start("ohm_b_add", stage_index)
+            b_ohm = b_static + b_collision
+            self._block(b_ohm)
+            self._section_done("ohm_b_add", stage_index, section_t0)
+        section_t0 = self._section_start("ohm_solve", stage_index)
+        e_parallel, ohms_info = self.ohm_solve_fn(stage_state, lambda_ohm, b_ohm, ohm_initial_guess)
+        self._block((e_parallel, ohms_info))
+        self._section_done("ohm_solve", stage_index, section_t0)
+        section_t0 = self._section_start("finish_rhs", stage_index)
+        if collision_moments is None:
+            rhs = self.finish_rhs_from_state_fn(stage_state, collog, e_parallel)
+        else:
+            rhs = self.finish_rhs_from_state_with_moments_fn(stage_state, collog, collision_moments, e_parallel)
+        self._block(rhs)
+        self._section_done("finish_rhs", stage_index, section_t0)
+        zero = jnp.asarray(0.0, dtype=jnp.float64)
+        return (
+            rhs,
+            JaxStageDiagnostics(
+                rhs_max_abs=zero,
+                field_solve=field_info,
+                ohms_law=ohms_info,
+            ),
+            (phi, apar, bpar),
+            e_parallel,
+        )
+
+    def _block(self, value) -> None:
+        if self.block_between_sections:
+            _block_until_ready(value)
+
+    def _section_start(self, name: str, stage: int) -> float:
+        _emit_section_progress(self.progress, "start", name, stage)
+        return perf_counter()
+
+    def _section_done(self, name: str, stage: int, start: float) -> None:
+        _emit_section_progress(self.progress, "done", name, stage, perf_counter() - start)
 
 
 def solve_fields_for_state(

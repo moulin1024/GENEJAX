@@ -144,21 +144,26 @@ function(_genejax_patch_genex_runtime_audit)
   set(_static_source "${_GENEJAX_AUDIT_DIR}/genex-public/src/operators/op_rhs_vlasov_eq_static_cpu_s.f90")
   set(_initial_source "${_GENEJAX_AUDIT_DIR}/genex-public/src/operators/op_set_initial_condition_s.f90")
   set(_params_source "${_GENEJAX_AUDIT_DIR}/genex-public/src/parameters/params_initial_condition_m.f90")
+  set(_timestep_source "${_GENEJAX_AUDIT_DIR}/genex-public/src/timestep/timestep_s.f90")
 
   file(READ "${_static_source}" _genex_static_source)
   file(READ "${_initial_source}" _genex_initial_source)
   file(READ "${_params_source}" _genex_params_source)
+  file(READ "${_timestep_source}" _genex_timestep_source)
   string(FIND "${_genex_static_source}" "GENEX_STATIC_AUDIT" _static_marker_index)
   string(FIND "${_genex_initial_source}" "deterministic_noise" _initial_marker_index)
   string(FIND "${_genex_params_source}" "get_noise_level" _params_marker_index)
+  string(FIND "${_genex_timestep_source}" "get_use_parallax_gpu_data_explicit" _timestep_marker_index)
   if(NOT _static_marker_index EQUAL -1 AND
      NOT _initial_marker_index EQUAL -1 AND
-     NOT _params_marker_index EQUAL -1)
+     NOT _params_marker_index EQUAL -1 AND
+     NOT _timestep_marker_index EQUAL -1)
     return()
   endif()
   if(NOT _static_marker_index EQUAL -1 OR
      NOT _initial_marker_index EQUAL -1 OR
-     NOT _params_marker_index EQUAL -1)
+     NOT _params_marker_index EQUAL -1 OR
+     NOT _timestep_marker_index EQUAL -1)
     message(FATAL_ERROR
       "GENEX runtime audit patch is only partially applied. Remove the GENEX "
       "source/build tree or restore audit/genex-public before reconfiguring."
