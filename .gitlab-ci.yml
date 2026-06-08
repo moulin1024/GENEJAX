@@ -139,6 +139,7 @@ test-genejax-cuda-performance:
     GENEJAX_CI_PERF_OUTPUT_DIR: "audit/output/cuda-performance-audit"
     GENEJAX_CI_PYTHON_VENV: "audit/build/genejax-perf-python-venv-cuda"
     GENEJAX_CI_PIP_PACKAGES: "jax[cuda12] cupy-cuda12x netCDF4"
+    GENEJAX_CI_GENEX_BIN: "audit/build/genex-public-mpcdf_image-gpu-gnu_cuda/bin/genex"
     GENEJAX_CI_PERF_MESH_LEVELS: "3"
     GENEJAX_CI_PERF_N_TIMESTEPS: "10"
     GENEJAX_CI_PERF_CONSISTENCY_ATOL: "1e-10"
@@ -152,7 +153,7 @@ test-genejax-cuda-performance:
       - audit/build/genejax-perf-python-venv-cuda/
     policy: pull-push
   script:
-    - bash audit/build_genex_gpu.sh
+    - bash audit/ci/build_genex_public_mpcdf_image_gpu_gnu_cuda.sh
     - bash audit/ci/run_cuda_performance_audit.sh
   artifacts:
     when: always

@@ -159,6 +159,10 @@ build_signature="$(
     printf 'genex-public/reax=%s\n' "$(git_revision "${audit_dir}/genex-public/reax")"
     printf 'build-script=%s\n' "$(file_digest "${BASH_SOURCE[0]}")"
     printf 'audit-cmake-hook=%s\n' "$(file_digest "${audit_dir}/cmake/use_audit_repositories.cmake")"
+    printf 'genex-direct-solver-patch=%s\n' "$(file_digest "${repo_root}/cmake/genex_parallax_direct_solver.patch")"
+    printf 'genex-static-rhs-gpu-patch=%s\n' "$(file_digest "${repo_root}/cmake/genex_static_rhs_gpu_consistency.patch")"
+    printf 'genex-runtime-audit-patch=%s\n' "$(file_digest "${repo_root}/cmake/genex_runtime_audit.patch")"
+    printf 'parallax-rk4-patch=%s\n' "$(file_digest "${repo_root}/cmake/parallax_rk4_trace.patch")"
     printf 'cmake-args:\n'
     printf '%s\n' "${cmake_args[@]}"
   } | sha256sum | awk '{print $1}'
