@@ -1,0 +1,62 @@
+diff --git a/src/cxx/operators/op_rhs_vlasov_eq_static.cxx b/src/cxx/operators/op_rhs_vlasov_eq_static.cxx
+index 853276e..8f5004d 100644
+--- a/src/cxx/operators/op_rhs_vlasov_eq_static.cxx
++++ b/src/cxx/operators/op_rhs_vlasov_eq_static.cxx
+@@ -411,7 +411,7 @@ inline void op_rhs_vlasov_eq_static_gpu_t::comp_kernel(
+           + this->prefac_cd_y_p(i, k)  * H2_p
+           + this->prefac_cd_y_pp(i, k) * H2_pp;
+ 
+-    hyp_y = this->prefac_hyp_y_mm(i, k) * f_mm
++    hyp_y = -this->prefac_hyp_y_mm(i, k) * f_mm
+           - this->prefac_hyp_y_m(i, k)  * f_m
+           - this->prefac_hyp_y_o(i, k)  * f_in(i, k, l, m, n)
+           - this->prefac_hyp_y_p(i, k)  * f_p
+@@ -641,6 +641,6 @@ inline void op_rhs_vlasov_eq_static_gpu_t::comp_kernel(
+ 
+     // Collect all terms
+     f_out(i, k, l, m, n) = mesh.is_compute(i, k)
+-                         * (bs_adv + bx_adv + vp_adv) / bps
+-                         + hyp_xz + hyp_vp + hyp_y + dif_xz;
++                         * ((bs_adv + bx_adv + vp_adv) / bps
++                            + hyp_xz + hyp_vp + hyp_y + dif_xz);
+ }
+diff --git a/src/cxx/operators/op_rhs_vlasov_eq_static_acc.hxx b/src/cxx/operators/op_rhs_vlasov_eq_static_acc.hxx
+index 96eaabc..52e781f 100644
+--- a/src/cxx/operators/op_rhs_vlasov_eq_static_acc.hxx
++++ b/src/cxx/operators/op_rhs_vlasov_eq_static_acc.hxx
+@@ -27,6 +27,7 @@ public:
+                    this->prefac_cd_vp, \
+                    this->prefac_hyp_xz, \
+                    this->prefac_hyp_vp, \
++                   this->prefac_H2, \
+                    this->prefac_bps_ptr[:this->size_sp], \
+                    this->prefac_orth_ptr[:this->size_sp], \
+                    this->prefac_par_ptr[:this->size_sp], \
+@@ -79,6 +80,7 @@ public:
+                    this->prefac_bps_ptr[:this->size_sp], \
+                    this->prefac_hyp_vp, \
+                    this->prefac_hyp_xz, \
++                   this->prefac_H2, \
+                    this->prefac_cd_vp, \
+                    this->prefac_cd_xz, \
+                    this->prefac_arakawa, \
+diff --git a/src/cxx/operators/op_rhs_vlasov_eq_static_ompx.hxx b/src/cxx/operators/op_rhs_vlasov_eq_static_ompx.hxx
+index 2aac443..228c27a 100644
+--- a/src/cxx/operators/op_rhs_vlasov_eq_static_ompx.hxx
++++ b/src/cxx/operators/op_rhs_vlasov_eq_static_ompx.hxx
+@@ -28,6 +28,7 @@ public:
+                     this->prefac_cd_vp, \
+                     this->prefac_hyp_xz, \
+                     this->prefac_hyp_vp, \
++                    this->prefac_H2, \
+                     this->prefac_bps_ptr[:this->size_sp], \
+                     this->prefac_orth_ptr[:this->size_sp], \
+                     this->prefac_par_ptr[:this->size_sp], \
+@@ -80,6 +81,7 @@ public:
+                         this->prefac_bps_ptr[:this->size_sp], \
+                         this->prefac_hyp_vp, \
+                         this->prefac_hyp_xz, \
++                        this->prefac_H2, \
+                         this->prefac_cd_vp, \
+                         this->prefac_cd_xz, \
+                         this->prefac_arakawa, \
