@@ -404,9 +404,59 @@ index 6ab87d5..59a3e65 100644
          class(state_vector_t), target, intent(inout) :: this
          type(checkpoint_file_t), intent(inout) :: diag_file
 diff --git a/src/timestep/timestep_s.f90 b/src/timestep/timestep_s.f90
-index c871c55..03869b0 100644
+index c871c55..d3ceab1 100644
 --- a/src/timestep/timestep_s.f90
 +++ b/src/timestep/timestep_s.f90
+@@ -4,6 +4,7 @@ submodule (timestep_m) timestep_s
+     use params_gyrokinetic_system_m, only: get_with_bpar
+     use params_bnd_cond_m, only: get_bnd_cond_type
+     use params_gpu_offload_m, only: get_parallax_gpu_offload_backend, &
++                                    get_use_parallax_gpu_data_explicit, &
+                                     PARALLAX_BACKEND_CPU
+     use params_diagnostics_m, only: get_diagnose_tpc
+     use genex_status_codes_m, only: GENEX_ERR_FIELD_SOLVE, &
+@@ -469,8 +470,9 @@ contains
+             call profiler_stop("op_mms_source", ierr)
+         endif
+ 
+-        if(get_parallax_gpu_offload_backend() == PARALLAX_BACKEND_CPU &
+-           .and. .not. this%run_mms) then
++        if((get_parallax_gpu_offload_backend() == PARALLAX_BACKEND_CPU .or. &
++            .not. get_use_parallax_gpu_data_explicit()) .and. &
++           .not. this%run_mms) then
+             call s_inout%update_host_maxwells_buffers()
+         endif
+ 
+@@ -494,7 +496,8 @@ contains
+         call s_inout%apply(this%op_solve_amps_law, residuum)
+         call profiler_stop("op_solve_amps_law", ierr, set_path=.true.)
+ 
+-        if(get_parallax_gpu_offload_backend() == PARALLAX_BACKEND_CPU) then
++        if(get_parallax_gpu_offload_backend() == PARALLAX_BACKEND_CPU .or. &
++           .not. get_use_parallax_gpu_data_explicit()) then
+             call s_inout%update_device_em_fields()
+         endif
+ 
+@@ -582,7 +585,8 @@ contains
+         call s_inout%apply(this%op_mom_ohms_law, dsdt_in)
+         call profiler_stop("op_mom_ohms_law", ierr, set_path=.true.)
+ 
+-        if(get_parallax_gpu_offload_backend() == PARALLAX_BACKEND_CPU) then
++        if(get_parallax_gpu_offload_backend() == PARALLAX_BACKEND_CPU .or. &
++           .not. get_use_parallax_gpu_data_explicit()) then
+             call s_inout%update_host_ohms_buffers()
+         endif
+ 
+@@ -597,7 +601,8 @@ contains
+         call s_inout%apply(this%op_solve_ohms_law, residuum)
+         call profiler_stop("op_solve_ohms_law", ierr, set_path=.true.)
+ 
+-        if(get_parallax_gpu_offload_backend() == PARALLAX_BACKEND_CPU) then
++        if(get_parallax_gpu_offload_backend() == PARALLAX_BACKEND_CPU .or. &
++           .not. get_use_parallax_gpu_data_explicit()) then
+             call s_inout%update_device_E_par()
+         endif
+ 
 @@ -694,7 +694,11 @@ contains
              endif
              if(ierr /= GENEX_SUCCESS) return
