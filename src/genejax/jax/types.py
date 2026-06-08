@@ -91,6 +91,8 @@ class JaxStaticContext(NamedTuple):
     static_species_params: Any
     static_toroidal_kernel: Any
     static_toroidal_kernel_with_vp_terms: Any
+    static_toroidal_center_kernel: Any
+    static_toroidal_center_kernel_with_vp_terms: Any
     collision_arrays: dict[str, Any]
     collision_params: dict[str, Any]
     collision_kernel: Any
@@ -112,4 +114,5 @@ class JaxSolverState(NamedTuple):
     iterative_atol: float
     iterative_maxiter: int
     gmg_preconditioner_precision: str
+    field_solve_distribution: str = "owner_broadcast"
     cached_collog: Any = None

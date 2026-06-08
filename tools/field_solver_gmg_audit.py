@@ -36,8 +36,6 @@ from genejax.jax.stage import (  # noqa: E402
 from genejax.numerics.gmg_linear_solves import (  # noqa: E402
     field_operator_residual,
     solve_field_operator_gmg,
-    solve_field_operator_gmg_structured_batched,
-    structured_field_operator_residual_batched,
 )
 from genejax.workflows.jax_runtime import build_jax_static_context, initialize_jax_state  # noqa: E402
 from genejax.workflows.context import build_static_context_from_ref  # noqa: E402
@@ -51,12 +49,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--equation", choices=("quasineutrality", "ampere", "ohm"), default="quasineutrality")
     parser.add_argument(
         "--solver",
-        choices=("jax_gmg", "jax_gmg_structured"),
-        default="jax_gmg_structured",
+        choices=("jax_gmg",),
+        default="jax_gmg",
     )
     parser.add_argument(
         "--compare-solver",
-        choices=("jax_gmg", "jax_gmg_structured"),
+        choices=("jax_gmg",),
         default=None,
         help="Optional second solver timed on the same assembled equation for direct performance comparison.",
     )
@@ -175,35 +173,8 @@ def main() -> int:
     if compare_solution is not None:
         compare_solution.block_until_ready()
     diff = gmg_solution - direct_solution
-    if args.solver == "jax_gmg_structured":
-        gmg_residual = structured_field_operator_residual_batched(
-            coeffs[None, ...],
-            gmg_solution[None, ...],
-            rhs[None, ...],
-            static,
-            level_operators=None if coeffs.ndim >= 3 else _batch_levels(levels),
-        )[0]
-    else:
-        gmg_residual = field_operator_residual(coeffs, gmg_solution, rhs, static)
-    structured_residual = None
-    if args.solver == "jax_gmg_structured" and int(args.n_levels) > 1:
-        structured_residual = structured_field_operator_residual_batched(
-            coeffs[None, ...],
-            gmg_solution[None, ...],
-            rhs[None, ...],
-            static,
-            level_operators=None if coeffs.ndim >= 3 else _batch_levels(levels),
-        )[0]
-    if args.solver == "jax_gmg_structured":
-        direct_mf_residual = structured_field_operator_residual_batched(
-            coeffs[None, ...],
-            direct_solution[None, ...],
-            rhs[None, ...],
-            static,
-            level_operators=None if coeffs.ndim >= 3 else _batch_levels(levels),
-        )[0]
-    else:
-        direct_mf_residual = field_operator_residual(coeffs, direct_solution, rhs, static)
+    gmg_residual = field_operator_residual(coeffs, gmg_solution, rhs, static)
+    direct_mf_residual = field_operator_residual(coeffs, direct_solution, rhs, static)
     rhs_norm = jnp.linalg.norm(rhs)
     diff_norm = jnp.linalg.norm(diff)
     direct_norm = jnp.linalg.norm(direct_solution)
@@ -232,8 +203,6 @@ def main() -> int:
         "gmg_residual_norm": float(_diag_get(gmg_diag, "max_residual_norm")),
         "gmg_relative_residual": float(_diag_get(gmg_diag, "max_relative_residual")),
         "gmg_residual_linf": float(jnp.max(jnp.abs(gmg_residual))),
-        "structured_residual_norm": None if structured_residual is None else float(jnp.linalg.norm(structured_residual)),
-        "structured_residual_linf": None if structured_residual is None else float(jnp.max(jnp.abs(structured_residual))),
         "solution_l2_error": float(diff_norm),
         "solution_relative_l2_error": float(diff_norm / jnp.maximum(direct_norm, jnp.asarray(1.0e-300, dtype=jnp.float64))),
         "solution_linf_error": float(jnp.max(jnp.abs(diff))),
@@ -276,32 +245,6 @@ def main() -> int:
     print(f"wrote {args.output}")
     print(json.dumps(_json_value(report), indent=2, sort_keys=True))
     return 0 if report["passed"] else 1
-
-
-def _solve_structured_one(
-    coeffs,
-    rhs,
-    diag,
-    static,
-    *,
-    levels,
-    tol: float,
-    atol: float,
-    maxiter: int,
-    preconditioner_precision: str,
-):
-    solution, diagnostics = solve_field_operator_gmg_structured_batched(
-        coeffs[None, :],
-        rhs[None, :],
-        diag[None, :],
-        static,
-        level_operators=_batch_levels(levels),
-        tol=tol,
-        atol=atol,
-        maxiter=maxiter,
-        preconditioner_precision=preconditioner_precision,
-    )
-    return solution[0], diagnostics
 
 
 def _time_solver(
@@ -370,18 +313,6 @@ def _solve_backend_one(
     maxiter: int,
     preconditioner_precision: str,
 ):
-    if solver == "jax_gmg_structured":
-        return _solve_structured_one(
-            coeffs,
-            rhs,
-            diag,
-            static,
-            levels=levels,
-            tol=tol,
-            atol=atol,
-            maxiter=maxiter,
-            preconditioner_precision=preconditioner_precision,
-        )
     if solver == "jax_gmg":
         return solve_field_operator_gmg(
             coeffs,
@@ -397,7 +328,7 @@ def _solve_backend_one(
 
 
 def _effective_solver_name(solver: str) -> str:
-    return "structured_bicgstab_gmg" if solver == "jax_gmg_structured" else "bicgstab_gmg"
+    return "bicgstab_gmg"
 
 
 def _block_until_ready(value) -> None:

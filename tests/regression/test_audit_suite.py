@@ -107,15 +107,21 @@ def test_direct_ten_step_genex_genejax_checkpoint_audit(
     final_checkpoint_path = _checkpoint_file(ref, 2)
     _require_files(checkpoint_path, final_checkpoint_path)
 
+    field_solver = _audit_solver_from_env("GENEJAX_AUDIT_FIELD_SOLVER", "jax_direct")
+    ohms_law_backend = _audit_solver_from_env("GENEJAX_AUDIT_OHMS_LAW_BACKEND", field_solver)
+    initial_field_solver = _audit_solver_from_env("GENEJAX_AUDIT_INITIAL_FIELD_SOLVER", field_solver)
     report = _direct_ten_step_genex_genejax_checkpoint_audit(
         params_path=ref / "params_in.txt",
         mesh_path=ref / "mesh.nc",
         equilibrium_path=ref / "TCV-X21.nc",
         checkpoint_path=checkpoint_path,
         final_checkpoint_path=final_checkpoint_path,
-        genejax_output_dir=tmp_path / "genejax_direct_10step",
+        genejax_output_dir=tmp_path / f"genejax_{field_solver}_10step",
         spline_backend="parallax-numpy",
         rk4_substeps=1,
+        field_solver=field_solver,
+        ohms_law_backend=ohms_law_backend,
+        initial_field_solver=initial_field_solver,
         atol=1.0e-10,
     )
     _emit_audit_summary(
@@ -123,7 +129,12 @@ def test_direct_ten_step_genex_genejax_checkpoint_audit(
         "direct 10-step GenEx/GeneJAX checkpoint audit",
         _checkpoint_only_audit_summary(report),
     )
-    _write_optional_audit_report("direct_ten_step_genex_genejax_checkpoint_audit.json", report)
+    report_name = (
+        "direct_ten_step_genex_genejax_checkpoint_audit.json"
+        if report.get("solver") == "jax_direct"
+        else f"{report.get('solver')}_ten_step_genex_genejax_checkpoint_audit.json"
+    )
+    _write_optional_audit_report(report_name, report)
 
     assert report["passed"], _checkpoint_only_failure_summary(report)
 
@@ -139,6 +150,13 @@ def _write_optional_audit_report(name: str, report: dict[str, Any]) -> None:
     path = Path(output_dir) / name
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(_json_value(report), indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def _audit_solver_from_env(name: str, default: str) -> str:
+    value = os.environ.get(name, default)
+    if value not in {"jax_direct", "jax_gmg"}:
+        raise ValueError(f"{name}={value!r} is not supported; use 'jax_direct' or 'jax_gmg'.")
+    return value
 
 
 def _mesh_audit_summary(report: dict[str, Any], ref: Path) -> list[str]:
@@ -430,6 +448,9 @@ def _direct_ten_step_genex_genejax_checkpoint_audit(
     genejax_output_dir: Path,
     spline_backend: str,
     rk4_substeps: int,
+    field_solver: str,
+    ohms_law_backend: str,
+    initial_field_solver: str,
     atol: float,
 ) -> dict:
     context = build_static_context_from_ref(
@@ -451,14 +472,17 @@ def _direct_ten_step_genex_genejax_checkpoint_audit(
         mesh_path=mesh_path,
         equilibrium_path=equilibrium_path,
         output_dir=genejax_output_dir.parent / "genejax_initial_products",
+        initial_field_solver=initial_field_solver,
     )
-    genejax_checkpoint_path = _run_genejax_direct_checkpoint_audit(
+    genejax_checkpoint_path = _run_genejax_checkpoint_audit(
         params_path=params_path,
         mesh_path=mesh_path,
         equilibrium_path=equilibrium_path,
         input_restart_path=initial_products["restart_path"],
         output_dir=genejax_output_dir,
         n_steps=n_steps,
+        field_solver=field_solver,
+        ohms_law_backend=ohms_law_backend,
     )
     reference = _load_checkpoint_dist_func(final_checkpoint_path)
     genejax = _load_checkpoint_dist_func(genejax_checkpoint_path)
@@ -477,7 +501,9 @@ def _direct_ten_step_genex_genejax_checkpoint_audit(
             and abs(float(genejax["time"]) - expected_final_time) <= 1.0e-12
             and all(stats["allclose"] for stats in comparisons.values())
         ),
-        "solver": "jax_direct",
+        "solver": field_solver,
+        "ohms_law_backend": ohms_law_backend,
+        "initial_field_solver": initial_field_solver,
         "n_steps": int(n_steps),
         "initial_condition": _initial_condition_report(context),
         "tolerance": {"atol": float(atol), "rtol": 0.0},
@@ -618,6 +644,7 @@ def _run_genejax_initial_products(
     mesh_path: Path,
     equilibrium_path: Path,
     output_dir: Path,
+    initial_field_solver: str = "jax_direct",
 ) -> dict[str, Path]:
     output_dir.mkdir(parents=True, exist_ok=True)
     restart_path = output_dir / "restart_initial.h5"
@@ -643,7 +670,7 @@ def _run_genejax_initial_products(
         "--output-genex-dir",
         str(genex_output_dir.resolve()),
         "--initial-field-solver",
-        "jax_direct",
+        initial_field_solver,
     ]
     result = subprocess.run(
         command,
@@ -665,7 +692,7 @@ def _run_genejax_initial_products(
     }
 
 
-def _run_genejax_direct_checkpoint_audit(
+def _run_genejax_checkpoint_audit(
     *,
     params_path: Path,
     mesh_path: Path,
@@ -673,6 +700,8 @@ def _run_genejax_direct_checkpoint_audit(
     input_restart_path: Path,
     output_dir: Path,
     n_steps: int,
+    field_solver: str,
+    ohms_law_backend: str,
 ) -> Path:
     env = os.environ.copy()
     pythonpath_entries = [str(ROOT / "src"), str(ROOT / "legacy")]
@@ -695,9 +724,9 @@ def _run_genejax_direct_checkpoint_audit(
         "--n-timesteps",
         str(n_steps),
         "--field-solver",
-        "jax_direct",
+        field_solver,
         "--ohms-law-backend",
-        "jax_direct",
+        ohms_law_backend,
         "--jit-mode",
         "stage-fused-lowmem",
         "--overwrite",

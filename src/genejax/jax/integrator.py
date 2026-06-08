@@ -11,22 +11,26 @@ from .field_assembly import (
     solve_assembled_direct_arrays,
     solve_field_operator_gmg,
     solve_field_operator_gmg_batched,
-    solve_field_operator_gmg_structured_batched,
-    solve_field_operator_gmg_structured_tile_batched,
     solve_field_operator_gmg_vcycle_batched,
 )
-from genejax.numerics.gmg_linear_solves import (
-    compressed_fields_to_structured_tiles,
-    is_structured_field_tiles,
-    structured_tiles_to_compressed_fields,
+from .operators import (
+    collision_moments,
+    collision_moments_sharded_spmd,
+    coulomb_logarithm,
+    field_inputs,
+    field_inputs_sharded_spmd,
 )
-from .operators import collision_moments, coulomb_logarithm, field_inputs
 from .stage import (
     compute_ohm_buffers,
+    compute_ohm_buffers_sharded_spmd,
     compute_pre_dynamic_rhs,
+    compute_pre_dynamic_rhs_sharded_spmd,
     field_operator_hierarchies_for_stage,
+    field_operator_hierarchy_for_stage_equation,
+    field_system_for_stage_equation,
     field_systems_for_stage,
     finish_rhs_with_epar,
+    finish_rhs_with_epar_sharded_spmd,
     ohm_operator_hierarchy_for_stage,
     ohm_system_for_stage,
 )
@@ -40,6 +44,8 @@ from .types import (
     JaxStepDiagnostics,
 )
 
+_FIELD_SOLVE_DISTRIBUTIONS = frozenset(("owner_broadcast", "equation_split"))
+
 
 def make_solver_state(
     *,
@@ -49,12 +55,14 @@ def make_solver_state(
     iterative_atol: float = 1.0e-12,
     iterative_maxiter: int = 15,
     gmg_preconditioner_precision: str = "fp32",
+    field_solve_distribution: str = "owner_broadcast",
     cached_collog=None,
 ) -> JaxSolverState:
     """Create solver state for the JAX runtime."""
 
     _require_supported_solver(field_solver, name="field_solver")
     _require_supported_solver(ohms_law_backend, name="ohms_law_backend")
+    _require_supported_field_solve_distribution(field_solve_distribution)
     if gmg_preconditioner_precision not in {"fp64", "fp32"}:
         raise ValueError(
             f"gmg_preconditioner_precision={gmg_preconditioner_precision!r} is not supported; use 'fp64' or 'fp32'."
@@ -66,6 +74,7 @@ def make_solver_state(
         iterative_atol=float(iterative_atol),
         iterative_maxiter=int(iterative_maxiter),
         gmg_preconditioner_precision=str(gmg_preconditioner_precision),
+        field_solve_distribution=str(field_solve_distribution),
         cached_collog=cached_collog,
     )
 
@@ -160,6 +169,136 @@ def rk4_step(
         rhs_max_abs=jnp.max(jnp.abs(previous_df)) if previous_df is not None else jnp.asarray(0.0, dtype=jnp.float64),
     )
     return finished, diagnostics
+
+
+def rk4_step_sharded_spmd(
+    state: JaxState,
+    static: JaxStaticContext,
+    layout,
+    solver_state: JaxSolverState | None = None,
+    *,
+    collect_diagnostics: bool = True,
+) -> tuple[JaxState, JaxStepDiagnostics]:
+    """Advance one RK4 step on sharded global JAX arrays.
+
+    This keeps the existing per-plane field and Ohm solves, but replaces the
+    cross-phi static Vlasov term with the SPMD halo-exchange implementation.
+    """
+
+    mesh = _runtime_mesh_from_layout(layout)
+    _require_supported_runtime_layout(layout, context="rk4_step_sharded_spmd")
+    if solver_state is None:
+        solver_state = make_solver_state()
+    _require_supported_solver(solver_state.field_solver, name="field_solver")
+    _require_supported_solver(solver_state.ohms_law_backend, name="ohms_law_backend")
+    if _is_single_runtime_partition(mesh):
+        return rk4_step(state, static, solver_state)
+
+    dt = static.config.dt
+    initial = state
+    collog = None
+    initial_collision_moments = None
+    if static.config.coll_type_id == 1:
+        collog = solver_state.cached_collog
+        if collog is None:
+            with jax.named_scope("collision_coulomb_logarithm"):
+                with jax.named_scope("collision_moments"):
+                    initial_collision_moments = collision_moments_sharded_spmd(initial.f, static, mesh)
+                collog = coulomb_logarithm(initial_collision_moments, static)
+
+    nodes = (0.0, 0.5, 0.5, 1.0)
+    weights = (1.0 / 6.0, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 6.0)
+    accumulated = initial
+    previous_df = None
+    previous_stage_fields = None
+    previous_e_parallel = None
+    stage_metrics = []
+    for stage_index, (node, weight) in enumerate(zip(nodes, weights, strict=True), start=1):
+        with jax.named_scope(f"rk4_stage_{stage_index}"):
+            if stage_index == 1:
+                stage_state = initial
+            else:
+                if previous_df is None:
+                    raise RuntimeError("RK previous stage derivative is missing")
+                with jax.named_scope("build_stage_state"):
+                    stage_state = _state_plus_df(
+                        initial,
+                        previous_df,
+                        scale=node * dt,
+                        time=initial.time + node * dt,
+                        step_index=initial.step_index,
+                    )
+            derivative, diagnostics, stage_fields, e_parallel = _evolve_stage_phi_sharded_spmd(
+                stage_state,
+                static,
+                mesh=mesh,
+                solve_fields_before_rhs=stage_index != 1,
+                collog=collog,
+                solver_state=solver_state,
+                field_initial_guess=previous_stage_fields,
+                ohm_initial_guess=previous_e_parallel,
+                collision_moments=initial_collision_moments if stage_index == 1 else None,
+                collect_diagnostics=collect_diagnostics,
+            )
+            with jax.named_scope("rk_accumulate"):
+                accumulated = _state_plus_df(
+                    accumulated,
+                    derivative,
+                    scale=weight * dt,
+                    time=initial.time,
+                    step_index=initial.step_index,
+                )
+        previous_df = derivative
+        previous_stage_fields = stage_fields
+        previous_e_parallel = e_parallel
+        stage_metrics.append(diagnostics)
+
+    with jax.named_scope("rk4_final_field_solve"):
+        finished_input = accumulated._replace(
+            time=initial.time + dt,
+            step_index=initial.step_index + 1,
+        )
+        final_inputs = field_inputs_sharded_spmd(finished_input.f, static, mesh)
+        phi, apar, bpar, final_info = _solve_fields_phi_sharded_spmd(
+            finished_input,
+            static,
+            final_inputs,
+            solver_state,
+            mesh,
+            initial_guess=previous_stage_fields,
+            collect_diagnostics=collect_diagnostics,
+        )
+        finished = replace_jax_fields(finished_input, phi=phi, apar=apar, bpar=bpar)
+    diagnostics = JaxStepDiagnostics(
+        dt=jnp.asarray(dt, dtype=jnp.float64),
+        stages=_stack_stage_diagnostics(stage_metrics),
+        final_field_solve=final_info,
+        rhs_max_abs=(
+            jnp.max(jnp.abs(previous_df))
+            if collect_diagnostics and previous_df is not None
+            else jnp.asarray(0.0, dtype=jnp.float64)
+        ),
+    )
+    return finished, diagnostics
+
+
+def rk4_step_phi_sharded_spmd(
+    state: JaxState,
+    static: JaxStaticContext,
+    mesh,
+    solver_state: JaxSolverState | None = None,
+    *,
+    collect_diagnostics: bool = True,
+) -> tuple[JaxState, JaxStepDiagnostics]:
+    """Advance one RK4 step on legacy phi-sharded global JAX arrays."""
+
+    return rk4_step_sharded_spmd(
+        state,
+        static,
+        mesh,
+        solver_state=solver_state,
+        collect_diagnostics=collect_diagnostics,
+    )
 
 
 def run_steps(
@@ -283,6 +422,73 @@ def make_stage_fused_runner(
     return run
 
 
+def make_stage_fused_sharded_runner(
+    static: JaxStaticContext,
+    layout,
+    *,
+    solver_state: JaxSolverState | None = None,
+    block_between_stages: bool = False,
+    split_accumulate: bool = False,
+    collect_diagnostics: bool = True,
+):
+    """Create a reusable stage-fused runner for sharded global arrays."""
+
+    mesh = _runtime_mesh_from_layout(layout)
+    _require_supported_runtime_layout(layout, context="make_stage_fused_sharded_runner")
+    if solver_state is None:
+        solver_state = make_solver_state()
+    _require_supported_solver(solver_state.field_solver, name="field_solver")
+    _require_supported_solver(solver_state.ohms_law_backend, name="ohms_law_backend")
+    if _is_single_runtime_partition(mesh):
+        return make_stage_fused_runner(
+            static,
+            solver_state=solver_state,
+            block_between_stages=block_between_stages,
+            split_accumulate=split_accumulate,
+        )
+
+    kernels = _PhiShardedStageFusedStepKernels(
+        static,
+        solver_state,
+        mesh=mesh,
+        block_between_stages=block_between_stages,
+        split_accumulate=split_accumulate,
+        collect_diagnostics=collect_diagnostics,
+    )
+
+    def run(state: JaxState, *, n_steps: int) -> tuple[JaxState, JaxStepDiagnostics]:
+        diagnostics = []
+        current = state
+        for _ in range(int(n_steps)):
+            current, step_diagnostics = kernels.step(current)
+            diagnostics.append(step_diagnostics)
+        return current, _stack_step_diagnostics(diagnostics)
+
+    run.precompile = kernels.precompile
+    return run
+
+
+def make_stage_fused_phi_sharded_runner(
+    static: JaxStaticContext,
+    mesh,
+    *,
+    solver_state: JaxSolverState | None = None,
+    block_between_stages: bool = False,
+    split_accumulate: bool = False,
+    collect_diagnostics: bool = True,
+):
+    """Create a reusable stage-fused runner for legacy phi-sharded global arrays."""
+
+    return make_stage_fused_sharded_runner(
+        static,
+        mesh,
+        solver_state=solver_state,
+        block_between_stages=block_between_stages,
+        split_accumulate=split_accumulate,
+        collect_diagnostics=collect_diagnostics,
+    )
+
+
 def compile_production_runner(
     state: JaxState,
     static: JaxStaticContext,
@@ -360,22 +566,25 @@ class _StageFusedStepKernels:
 
     def precompile(self, state: JaxState, progress=None):
         initial = _ensure_field_state_layout(state, self.static, self.solver_state)
+        initial_abstract = _abstract_like(initial)
         if int(self.static.config.coll_type_id) == 1 and self.solver_state.cached_collog is None:
             _emit_precompile_progress(progress, "start", "collog", 0, 0)
-            self.collog_fn = self.collog_fn.lower(initial).compile()
+            collog = jax.eval_shape(self.collog_fn, initial_abstract)
+            self.collog_fn = self.collog_fn.lower(initial_abstract).compile()
             _emit_precompile_progress(progress, "done", "collog", 0, 0)
-            collog = self.collog_fn(initial)
-            _block_until_ready(collog)
         else:
-            collog = self.solver_state.cached_collog
+            collog = None if self.solver_state.cached_collog is None else _abstract_like(self.solver_state.cached_collog)
 
-        accumulated = initial
+        accumulated = initial_abstract
         previous_df = None
-        rhs_max_abs = jnp.asarray(0.0, dtype=jnp.float64)
-        phi_x0 = initial.phi
-        apar_x0 = initial.apar
-        bpar_x0 = initial.bpar
-        epar_x0 = jnp.zeros_like(initial.phi)
+        phi_x0 = _abstract_like(initial.phi)
+        apar_x0 = _abstract_like(initial.apar)
+        bpar_x0 = _abstract_like(initial.bpar)
+        epar_x0 = _abstract_like(initial.phi)
+        time = _abstract_like(initial.time)
+        step_index_value = _abstract_like(initial.step_index)
+        scale = _abstract_scalar_like(jnp.asarray(0.0, dtype=jnp.float64), time)
+        rhs_max_abs = _abstract_scalar_like(jnp.asarray(0.0, dtype=jnp.float64), time)
 
         compiled_stage_fns = []
         for stage_index, stage_fn in enumerate(self.stage_fns):
@@ -384,7 +593,7 @@ class _StageFusedStepKernels:
                 if stage_index == 0:
                     _emit_precompile_progress(progress, "start", "stage", stage_number, 4)
                     compiled_stage = stage_fn.lower(
-                        initial,
+                        initial_abstract,
                         phi_x0,
                         apar_x0,
                         bpar_x0,
@@ -392,18 +601,11 @@ class _StageFusedStepKernels:
                         collog,
                     ).compile()
                     _emit_precompile_progress(progress, "done", "stage", stage_number, 4)
-                    previous_df, diagnostics, phi_x0, apar_x0, bpar_x0, epar_x0 = compiled_stage(
-                        initial,
-                        phi_x0,
-                        apar_x0,
-                        bpar_x0,
-                        epar_x0,
-                        collog,
-                    )
+                    previous_df = _abstract_like(initial.f)
                 else:
                     _emit_precompile_progress(progress, "start", "stage", stage_number, 4)
                     compiled_stage = stage_fn.lower(
-                        initial,
+                        initial_abstract,
                         previous_df,
                         phi_x0,
                         apar_x0,
@@ -412,36 +614,21 @@ class _StageFusedStepKernels:
                         collog,
                     ).compile()
                     _emit_precompile_progress(progress, "done", "stage", stage_number, 4)
-                    previous_df, diagnostics, phi_x0, apar_x0, bpar_x0, epar_x0 = compiled_stage(
-                        initial,
-                        previous_df,
-                        phi_x0,
-                        apar_x0,
-                        bpar_x0,
-                        epar_x0,
-                        collog,
-                    )
-                rhs_max_abs = diagnostics.rhs_max_abs
-                scale = jnp.asarray(
-                    (1.0 / 6.0, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 6.0)[stage_index] * self.static.config.dt,
-                    dtype=jnp.float64,
-                )
                 if stage_index == 0:
                     _emit_precompile_progress(progress, "start", "accumulate", 0, 0)
                     self.accumulate_fn = self.accumulate_fn.lower(
                         accumulated,
                         previous_df,
                         scale,
-                        initial.time,
-                        initial.step_index,
+                        time,
+                        step_index_value,
                     ).compile()
                     _emit_precompile_progress(progress, "done", "accumulate", 0, 0)
-                accumulated = self.accumulate_fn(accumulated, previous_df, scale, initial.time, initial.step_index)
             else:
                 if stage_index == 0:
                     _emit_precompile_progress(progress, "start", "stage", stage_number, 4)
                     compiled_stage = stage_fn.lower(
-                        initial,
+                        initial_abstract,
                         accumulated,
                         phi_x0,
                         apar_x0,
@@ -450,19 +637,11 @@ class _StageFusedStepKernels:
                         collog,
                     ).compile()
                     _emit_precompile_progress(progress, "done", "stage", stage_number, 4)
-                    accumulated, previous_df, diagnostics, phi_x0, apar_x0, bpar_x0, epar_x0 = compiled_stage(
-                        initial,
-                        accumulated,
-                        phi_x0,
-                        apar_x0,
-                        bpar_x0,
-                        epar_x0,
-                        collog,
-                    )
+                    previous_df = _abstract_like(initial.f)
                 else:
                     _emit_precompile_progress(progress, "start", "stage", stage_number, 4)
                     compiled_stage = stage_fn.lower(
-                        initial,
+                        initial_abstract,
                         accumulated,
                         previous_df,
                         phi_x0,
@@ -472,24 +651,12 @@ class _StageFusedStepKernels:
                         collog,
                     ).compile()
                     _emit_precompile_progress(progress, "done", "stage", stage_number, 4)
-                    accumulated, previous_df, diagnostics, phi_x0, apar_x0, bpar_x0, epar_x0 = compiled_stage(
-                        initial,
-                        accumulated,
-                        previous_df,
-                        phi_x0,
-                        apar_x0,
-                        bpar_x0,
-                        epar_x0,
-                        collog,
-                    )
-                rhs_max_abs = diagnostics.rhs_max_abs
-            _block_until_ready((accumulated, previous_df, phi_x0, apar_x0, bpar_x0, epar_x0))
             compiled_stage_fns.append(compiled_stage)
 
         self.stage_fns = tuple(compiled_stage_fns)
         _emit_precompile_progress(progress, "start", "final", 0, 0)
         self.final_fn = self.final_fn.lower(
-            initial,
+            initial_abstract,
             accumulated,
             rhs_max_abs,
             phi_x0,
@@ -746,7 +913,7 @@ class _StageFusedStepKernels:
                             epar_x0,
                             collog,
                         )
-                self._block((accumulated, previous_df, diagnostics, phi_x0, apar_x0, bpar_x0, epar_x0))
+                self._block(_stage_barrier_value(accumulated, previous_df, diagnostics, phi_x0, apar_x0, bpar_x0, epar_x0))
             rhs_max_abs = diagnostics.rhs_max_abs
             stage_metrics.append(diagnostics)
 
@@ -793,6 +960,188 @@ class _StageFusedStepKernels:
     def _block(self, value) -> None:
         if self.block_between_stages:
             _block_until_ready(value)
+
+
+class _PhiShardedStageFusedStepKernels(_StageFusedStepKernels):
+    def __init__(
+        self,
+        static: JaxStaticContext,
+        solver_state: JaxSolverState,
+        *,
+        mesh,
+        block_between_stages: bool,
+        split_accumulate: bool = False,
+        collect_diagnostics: bool = True,
+    ):
+        self.mesh = mesh
+        self.collect_diagnostics = bool(collect_diagnostics)
+        super().__init__(
+            static,
+            solver_state,
+            block_between_stages=block_between_stages,
+            split_accumulate=split_accumulate,
+        )
+        def collog_fn(state_arg):
+            with jax.named_scope("collision_coulomb_logarithm"):
+                with jax.named_scope("collision_moments"):
+                    moments = collision_moments_sharded_spmd(state_arg.f, static, self.mesh)
+                return coulomb_logarithm(moments, static), moments
+
+        self.collog_fn = jax.jit(collog_fn)
+
+    def _make_stage_fn(self, stage_index: int, node: float, weight: float):
+        solve_fields_before_rhs = bool(stage_index != 1)
+        node_value = float(node)
+        weight_value = float(weight)
+
+        if self.split_accumulate:
+            if stage_index == 1:
+                def first_stage_fn(initial, phi_x0, apar_x0, bpar_x0, epar_x0, collog):
+                    collog_value, collision_moments = _collision_aux_parts(collog)
+                    with jax.named_scope("rk4_stage_1"):
+                        derivative, diagnostics, stage_fields, e_parallel = _evolve_stage_phi_sharded_spmd(
+                            initial,
+                            self.static,
+                            mesh=self.mesh,
+                            solve_fields_before_rhs=False,
+                            collog=collog_value,
+                            solver_state=self.solver_state,
+                            field_initial_guess=(phi_x0, apar_x0, bpar_x0),
+                            ohm_initial_guess=epar_x0,
+                            collision_moments=collision_moments,
+                            collect_diagnostics=self.collect_diagnostics,
+                        )
+                    return derivative, diagnostics, stage_fields[0], stage_fields[1], stage_fields[2], e_parallel
+
+                return jax.jit(first_stage_fn)
+
+            def stage_fn(initial, previous_df, phi_x0, apar_x0, bpar_x0, epar_x0, collog):
+                collog_value, _collision_moments = _collision_aux_parts(collog)
+                dt = self.static.config.dt
+                with jax.named_scope(f"rk4_stage_{stage_index}"):
+                    with jax.named_scope("build_stage_state"):
+                        stage_state = _state_plus_df(
+                            initial,
+                            previous_df,
+                            scale=node_value * dt,
+                            time=initial.time + node_value * dt,
+                            step_index=initial.step_index,
+                        )
+                    derivative, diagnostics, stage_fields, e_parallel = _evolve_stage_phi_sharded_spmd(
+                        stage_state,
+                        self.static,
+                        mesh=self.mesh,
+                        solve_fields_before_rhs=solve_fields_before_rhs,
+                        collog=collog_value,
+                        solver_state=self.solver_state,
+                        field_initial_guess=(phi_x0, apar_x0, bpar_x0),
+                        ohm_initial_guess=epar_x0,
+                        collect_diagnostics=self.collect_diagnostics,
+                    )
+                return derivative, diagnostics, stage_fields[0], stage_fields[1], stage_fields[2], e_parallel
+
+            return jax.jit(stage_fn)
+
+        if stage_index == 1:
+            def first_stage_fn(initial, accumulated, phi_x0, apar_x0, bpar_x0, epar_x0, collog):
+                collog_value, collision_moments = _collision_aux_parts(collog)
+                with jax.named_scope("rk4_stage_1"):
+                    derivative, diagnostics, stage_fields, e_parallel = _evolve_stage_phi_sharded_spmd(
+                        initial,
+                        self.static,
+                        mesh=self.mesh,
+                        solve_fields_before_rhs=False,
+                        collog=collog_value,
+                        solver_state=self.solver_state,
+                        field_initial_guess=(phi_x0, apar_x0, bpar_x0),
+                        ohm_initial_guess=epar_x0,
+                        collision_moments=collision_moments,
+                        collect_diagnostics=self.collect_diagnostics,
+                    )
+                    with jax.named_scope("rk_accumulate"):
+                        next_accumulated = _state_plus_df(
+                            accumulated,
+                            derivative,
+                            scale=weight_value * self.static.config.dt,
+                            time=initial.time,
+                            step_index=initial.step_index,
+                        )
+                return (
+                    next_accumulated,
+                    derivative,
+                    diagnostics,
+                    stage_fields[0],
+                    stage_fields[1],
+                    stage_fields[2],
+                    e_parallel,
+                )
+
+            return jax.jit(first_stage_fn)
+
+        def stage_fn(initial, accumulated, previous_df, phi_x0, apar_x0, bpar_x0, epar_x0, collog):
+            collog_value, _collision_moments = _collision_aux_parts(collog)
+            dt = self.static.config.dt
+            with jax.named_scope(f"rk4_stage_{stage_index}"):
+                with jax.named_scope("build_stage_state"):
+                    stage_state = _state_plus_df(
+                        initial,
+                        previous_df,
+                        scale=node_value * dt,
+                        time=initial.time + node_value * dt,
+                        step_index=initial.step_index,
+                    )
+                derivative, diagnostics, stage_fields, e_parallel = _evolve_stage_phi_sharded_spmd(
+                    stage_state,
+                    self.static,
+                    mesh=self.mesh,
+                    solve_fields_before_rhs=solve_fields_before_rhs,
+                    collog=collog_value,
+                    solver_state=self.solver_state,
+                    field_initial_guess=(phi_x0, apar_x0, bpar_x0),
+                    ohm_initial_guess=epar_x0,
+                    collect_diagnostics=self.collect_diagnostics,
+                )
+                with jax.named_scope("rk_accumulate"):
+                    next_accumulated = _state_plus_df(
+                        accumulated,
+                        derivative,
+                        scale=weight_value * dt,
+                        time=initial.time,
+                        step_index=initial.step_index,
+                    )
+            return (
+                next_accumulated,
+                derivative,
+                diagnostics,
+                stage_fields[0],
+                stage_fields[1],
+                stage_fields[2],
+                e_parallel,
+            )
+
+        return jax.jit(stage_fn)
+
+    def _finalize_step(self, initial, accumulated, rhs_max_abs, previous_stage_fields):
+        with jax.named_scope("rk4_final_field_solve"):
+            finished_input = accumulated._replace(
+                time=initial.time + self.static.config.dt,
+                step_index=initial.step_index + 1,
+            )
+            with jax.named_scope("field_inputs"):
+                final_inputs = field_inputs_sharded_spmd(finished_input.f, self.static, self.mesh)
+            with jax.named_scope("field_solve_phi_sharded"):
+                phi, apar, bpar, final_info = _solve_fields_phi_sharded_spmd(
+                    finished_input,
+                    self.static,
+                    final_inputs,
+                    self.solver_state,
+                    self.mesh,
+                    initial_guess=previous_stage_fields,
+                    collect_diagnostics=self.collect_diagnostics,
+                )
+            with jax.named_scope("replace_final_fields"):
+                finished = replace_jax_fields(finished_input, phi=phi, apar=apar, bpar=bpar)
+        return finished, final_info, rhs_max_abs
 
 
 class _SectionedStepKernels:
@@ -1062,6 +1411,40 @@ def solve_fields_for_state(
     return replace_jax_fields(state, phi=phi, apar=apar, bpar=bpar), info
 
 
+def solve_fields_for_state_sharded_spmd(
+    state: JaxState,
+    static: JaxStaticContext,
+    solver_state: JaxSolverState,
+    layout,
+) -> tuple[JaxState, JaxSolveDiagnostics]:
+    """Return ``state`` with fields solved locally on each sharded phi block."""
+
+    mesh = _runtime_mesh_from_layout(layout)
+    _require_supported_runtime_layout(layout, context="solve_fields_for_state_sharded_spmd")
+    _require_supported_solver(solver_state.field_solver, name="field_solver")
+    inputs = field_inputs_sharded_spmd(state.f, static, mesh)
+    phi, apar, bpar, info = _solve_fields_phi_sharded_spmd(
+        state,
+        static,
+        inputs,
+        solver_state,
+        mesh,
+        initial_guess=(state.phi, state.apar, state.bpar),
+    )
+    return replace_jax_fields(state, phi=phi, apar=apar, bpar=bpar), info
+
+
+def solve_fields_for_state_phi_sharded_spmd(
+    state: JaxState,
+    static: JaxStaticContext,
+    solver_state: JaxSolverState,
+    mesh,
+) -> tuple[JaxState, JaxSolveDiagnostics]:
+    """Return ``state`` with fields solved locally through the legacy phi entrypoint."""
+
+    return solve_fields_for_state_sharded_spmd(state, static, solver_state, mesh)
+
+
 def _evolve_stage(
     stage_state: JaxState,
     static: JaxStaticContext,
@@ -1071,7 +1454,7 @@ def _evolve_stage(
     solver_state: JaxSolverState,
     field_initial_guess=None,
     ohm_initial_guess=None,
-):
+    ):
     with jax.named_scope("field_inputs"):
         inputs = field_inputs(stage_state.f, static)
     with jax.named_scope("field_solve"):
@@ -1129,6 +1512,84 @@ def _evolve_stage(
     )
 
 
+def _evolve_stage_phi_sharded_spmd(
+    stage_state: JaxState,
+    static: JaxStaticContext,
+    *,
+    mesh,
+    solve_fields_before_rhs: bool,
+    collog,
+    solver_state: JaxSolverState,
+    field_initial_guess=None,
+    ohm_initial_guess=None,
+    collision_moments=None,
+    collect_diagnostics: bool = True,
+):
+    with jax.named_scope("field_inputs"):
+        inputs = field_inputs_sharded_spmd(stage_state.f, static, mesh)
+    with jax.named_scope("field_solve_phi_sharded"):
+        phi, apar, bpar, field_info = _solve_fields_phi_sharded_spmd(
+            stage_state,
+            static,
+            inputs,
+            solver_state,
+            mesh,
+            initial_guess=field_initial_guess,
+            collect_diagnostics=collect_diagnostics,
+        )
+    if solve_fields_before_rhs:
+        with jax.named_scope("replace_stage_fields"):
+            stage_state = replace_jax_fields(stage_state, phi=phi, apar=apar, bpar=bpar)
+
+    with jax.named_scope("pre_dynamic_rhs"):
+        pre_dynamic_df, _pre_dynamic_metrics = compute_pre_dynamic_rhs_sharded_spmd(
+            stage_state,
+            static,
+            collog,
+            mesh,
+            collision_moments=collision_moments,
+            collect_metrics=False,
+        )
+    with jax.named_scope("ohms_inputs"):
+        lambda_ohm, b_ohm, dfdvp = compute_ohm_buffers_sharded_spmd(
+            stage_state,
+            pre_dynamic_df,
+            static,
+            mesh,
+        )
+    with jax.named_scope("ohms_solve_phi_sharded"):
+        e_parallel, ohms_info = _solve_ohms_phi_sharded_spmd(
+            stage_state,
+            static,
+            lambda_ohm,
+            b_ohm,
+            solver_state,
+            mesh,
+            initial_guess=ohm_initial_guess,
+            collect_diagnostics=collect_diagnostics,
+        )
+    with jax.named_scope("finish_rhs"):
+        rhs, _finish_metrics = finish_rhs_with_epar_sharded_spmd(
+            stage_state,
+            pre_dynamic_df,
+            e_parallel,
+            static,
+            mesh,
+            dfdvp=dfdvp,
+            collect_metrics=False,
+        )
+    return (
+        rhs,
+        JaxStageDiagnostics(
+            rhs_max_abs=_max_abs(rhs) if collect_diagnostics else jnp.asarray(0.0, dtype=jnp.float64),
+            field_solve=field_info,
+            ohms_law=ohms_info,
+        ),
+        (phi, apar, bpar),
+        e_parallel,
+    )
+
+
 def replace_jax_fields(state: JaxState, *, phi, apar, bpar) -> JaxState:
     """Return ``state`` with field arrays replaced."""
 
@@ -1136,18 +1597,18 @@ def replace_jax_fields(state: JaxState, *, phi, apar, bpar) -> JaxState:
 
 
 def _solve_fields(
-    state: JaxState,
+    state: JaxState | None,
     static: JaxStaticContext,
     field_inputs: JaxFieldInputs,
     solver_state: JaxSolverState,
     *,
     initial_guess=None,
+    manual_axis_names: tuple[str, ...] = (),
 ):
-
-    n_phi = int(state.f.shape[0])
-    if solver_state.field_solver == "jax_gmg_structured":
-        field_inputs = _field_inputs_to_structured_tiles(field_inputs, static)
+    n_phi = int(field_inputs.co_qn.shape[0])
     if initial_guess is None:
+        if state is None:
+            raise ValueError("_solve_fields requires initial_guess when state is not provided")
         phi_x0, apar_x0 = state.phi, state.apar
     else:
         phi_x0, apar_x0, _bpar_x0 = initial_guess
@@ -1176,11 +1637,10 @@ def _solve_fields(
                 backend=solver_state.field_solver,
                 level_operators=_stack_level_operator_system_axis(qn_levels, amp_levels),
                 x0=_stack_field_solve_system_axis(phi_x0, apar_x0),
+                manual_axis_names=manual_axis_names,
             )
         phi_planes = field_solution_batch[0]
         apar_planes = field_solution_batch[1]
-        if solver_state.field_solver == "jax_gmg_structured":
-            bpar_planes = compressed_fields_to_structured_tiles(bpar_planes, static)
         return (
             phi_planes,
             apar_planes,
@@ -1219,23 +1679,352 @@ def _solve_fields(
     )
 
 
-def _solve_ohms(
+def _field_bpar_planes(field_inputs: JaxFieldInputs, static: JaxStaticContext):
+    if static.config.with_bpar:
+        return field_inputs.b_bpar
+    return jnp.zeros_like(field_inputs.b_bpar)
+
+
+def _solve_field_equation(
+    field_inputs: JaxFieldInputs,
+    static: JaxStaticContext,
+    solver_state: JaxSolverState,
+    *,
+    equation: str,
+    x0,
+    manual_axis_names: tuple[str, ...] = (),
+):
+    if equation not in {"quasineutrality", "ampere"}:
+        raise ValueError(f"unsupported field equation {equation!r}")
+    n_phi = int(field_inputs.co_qn.shape[0])
+    if _uses_matrix_free_solver(solver_state.field_solver, static):
+        def assemble_plane_iterative(phi_index):
+            return field_operator_hierarchy_for_stage_equation(
+                field_inputs,
+                static,
+                phi_index,
+                equation=equation,
+            )
+
+        with jax.named_scope(f"{equation}_field_assembly"):
+            coeffs, rhs, diag, levels = jax.vmap(assemble_plane_iterative)(jnp.arange(n_phi, dtype=jnp.int32))
+        with jax.named_scope(f"{equation}_solve"):
+            return _map_matrix_free_solves(
+                coeffs,
+                rhs,
+                diag,
+                static,
+                solver_state,
+                backend=solver_state.field_solver,
+                level_operators=levels,
+                x0=x0,
+                manual_axis_names=manual_axis_names,
+            )
+
+    def assemble_plane(phi_index):
+        return field_system_for_stage_equation(
+            field_inputs,
+            static,
+            phi_index,
+            equation=equation,
+        )
+
+    with jax.named_scope(f"{equation}_field_assembly"):
+        data, rhs = jax.vmap(assemble_plane)(jnp.arange(n_phi, dtype=jnp.int32))
+    with jax.named_scope(f"{equation}_solve"):
+        solution, info = _map_direct_solves(data, rhs, static)
+    return solution, _compact_solver_arrays(
+        info.max_residual_norm,
+        info.max_relative_residual,
+        info.iterations,
+    )
+
+
+def _solve_fields_phi_sharded_spmd(
     state: JaxState,
+    static: JaxStaticContext,
+    field_inputs: JaxFieldInputs,
+    solver_state: JaxSolverState,
+    mesh,
+    *,
+    initial_guess=None,
+    collect_diagnostics: bool = True,
+):
+    from jax import lax
+    from jax.sharding import PartitionSpec as P
+
+    if _is_single_runtime_partition(mesh):
+        return _solve_fields(
+            state,
+            static,
+            field_inputs,
+            solver_state,
+            initial_guess=initial_guess,
+        )
+
+    sp_partitions = int(mesh.shape.get("sp", 1))
+    vp_partitions = int(mesh.shape.get("vp", 1))
+    mu_partitions = int(mesh.shape.get("mu", 1))
+    active_field_lanes = sp_partitions * vp_partitions * mu_partitions
+    split_field_equations = _field_solve_distribution(solver_state) == "equation_split" and active_field_lanes >= 2
+    axis_names = set(str(axis) for axis in getattr(mesh, "axis_names", ("phi",)))
+    field_specs = (P("phi", None), P("phi", None), P("phi", None), P("phi", None))
+    if initial_guess is None:
+        phi_x0, apar_x0, bpar_x0 = state.phi, state.apar, state.bpar
+    else:
+        phi_x0, apar_x0, bpar_x0 = initial_guess
+
+    @jax.shard_map(
+        mesh=mesh,
+        in_specs=(
+            *field_specs,
+            P("phi", None),
+            P("phi", None),
+            P("phi", None),
+        ),
+        out_specs=(P("phi", None), P("phi", None), P("phi", None), P(), P(), P()),
+        axis_names=axis_names,
+    )
+    def solve_local(co_qn, b_qn, b_amps_law, b_bpar, px0, ax0, bx0):
+        def owner_solve(_):
+            local_inputs = JaxFieldInputs(
+                co_qn=co_qn,
+                b_qn=b_qn,
+                b_amps_law=b_amps_law,
+                b_bpar=b_bpar,
+            )
+            phi_owner, apar_owner, bpar_owner, info = _solve_fields(
+                None,
+                static,
+                local_inputs,
+                solver_state,
+                initial_guess=(px0, ax0, bx0),
+                manual_axis_names=("phi",),
+            )
+            if not collect_diagnostics:
+                return (
+                    phi_owner,
+                    apar_owner,
+                    bpar_owner,
+                    jnp.asarray(0.0, dtype=jnp.float64),
+                    jnp.asarray(0.0, dtype=jnp.float64),
+                    jnp.asarray(0, dtype=jnp.int32),
+                )
+            return (
+                phi_owner,
+                apar_owner,
+                bpar_owner,
+                lax.pmax(info.max_residual_norm, axis_name="phi"),
+                lax.pmax(info.max_relative_residual, axis_name="phi"),
+                lax.pmax(info.iterations, axis_name="phi"),
+            )
+
+        def skipped_solve(_):
+            return (
+                jnp.zeros_like(px0),
+                jnp.zeros_like(ax0),
+                jnp.zeros_like(bx0),
+                jnp.asarray(0.0, dtype=jnp.float64),
+                jnp.asarray(0.0, dtype=jnp.float64),
+                jnp.asarray(0, dtype=jnp.int32),
+            )
+
+        def velocity_lane_index():
+            lane = jnp.asarray(0, dtype=jnp.int32)
+            stride = 1
+            if mu_partitions > 1:
+                lane = lane + lax.axis_index("mu") * stride
+                stride *= mu_partitions
+            if vp_partitions > 1:
+                lane = lane + lax.axis_index("vp") * stride
+                stride *= vp_partitions
+            if sp_partitions > 1:
+                lane = lane + lax.axis_index("sp") * stride
+            return lane
+
+        def equation_split_solve():
+            local_inputs = JaxFieldInputs(
+                co_qn=co_qn,
+                b_qn=b_qn,
+                b_amps_law=b_amps_law,
+                b_bpar=b_bpar,
+            )
+            lane = velocity_lane_index()
+
+            def solve_quasineutrality(_):
+                phi_lane, info = _solve_field_equation(
+                    local_inputs,
+                    static,
+                    solver_state,
+                    equation="quasineutrality",
+                    x0=px0,
+                    manual_axis_names=("phi",),
+                )
+                if not collect_diagnostics:
+                    return (
+                        phi_lane,
+                        jnp.asarray(0.0, dtype=jnp.float64),
+                        jnp.asarray(0.0, dtype=jnp.float64),
+                        jnp.asarray(0, dtype=jnp.int32),
+                    )
+                return (
+                    phi_lane,
+                    lax.pmax(info.max_residual_norm, axis_name="phi"),
+                    lax.pmax(info.max_relative_residual, axis_name="phi"),
+                    lax.pmax(info.iterations, axis_name="phi"),
+                )
+
+            def skip_phi(_):
+                return (
+                    jnp.zeros_like(px0),
+                    jnp.asarray(0.0, dtype=jnp.float64),
+                    jnp.asarray(0.0, dtype=jnp.float64),
+                    jnp.asarray(0, dtype=jnp.int32),
+                )
+
+            def solve_ampere(_):
+                apar_lane, info = _solve_field_equation(
+                    local_inputs,
+                    static,
+                    solver_state,
+                    equation="ampere",
+                    x0=ax0,
+                    manual_axis_names=("phi",),
+                )
+                if not collect_diagnostics:
+                    return (
+                        apar_lane,
+                        jnp.asarray(0.0, dtype=jnp.float64),
+                        jnp.asarray(0.0, dtype=jnp.float64),
+                        jnp.asarray(0, dtype=jnp.int32),
+                    )
+                return (
+                    apar_lane,
+                    lax.pmax(info.max_residual_norm, axis_name="phi"),
+                    lax.pmax(info.max_relative_residual, axis_name="phi"),
+                    lax.pmax(info.iterations, axis_name="phi"),
+                )
+
+            def skip_apar(_):
+                return (
+                    jnp.zeros_like(ax0),
+                    jnp.asarray(0.0, dtype=jnp.float64),
+                    jnp.asarray(0.0, dtype=jnp.float64),
+                    jnp.asarray(0, dtype=jnp.int32),
+                )
+
+            phi_lane, qn_residual, qn_relative, qn_iterations = lax.cond(
+                lane == 0,
+                solve_quasineutrality,
+                skip_phi,
+                operand=None,
+            )
+            apar_lane, amp_residual, amp_relative, amp_iterations = lax.cond(
+                lane == 1,
+                solve_ampere,
+                skip_apar,
+                operand=None,
+            )
+            bpar_lane = lax.cond(
+                lane == 0,
+                lambda _: _field_bpar_planes(local_inputs, static),
+                lambda _: jnp.zeros_like(bx0),
+                operand=None,
+            )
+            return (
+                phi_lane,
+                apar_lane,
+                bpar_lane,
+                jnp.maximum(qn_residual, amp_residual),
+                jnp.maximum(qn_relative, amp_relative),
+                jnp.maximum(qn_iterations, amp_iterations),
+            )
+
+        if sp_partitions > 1 or vp_partitions > 1 or mu_partitions > 1:
+            if split_field_equations:
+                phi_out, apar_out, bpar_out, residual, relative, iterations = equation_split_solve()
+            else:
+                is_owner = jnp.asarray(True)
+                if sp_partitions > 1:
+                    is_owner = is_owner & (lax.axis_index("sp") == 0)
+                if vp_partitions > 1:
+                    is_owner = is_owner & (lax.axis_index("vp") == 0)
+                if mu_partitions > 1:
+                    is_owner = is_owner & (lax.axis_index("mu") == 0)
+                phi_out, apar_out, bpar_out, residual, relative, iterations = lax.cond(
+                    is_owner,
+                    owner_solve,
+                    skipped_solve,
+                    operand=None,
+                )
+            if sp_partitions > 1:
+                phi_out = lax.psum(phi_out, axis_name="sp")
+                apar_out = lax.psum(apar_out, axis_name="sp")
+                bpar_out = lax.psum(bpar_out, axis_name="sp")
+            if vp_partitions > 1:
+                phi_out = lax.psum(phi_out, axis_name="vp")
+                apar_out = lax.psum(apar_out, axis_name="vp")
+                bpar_out = lax.psum(bpar_out, axis_name="vp")
+            if mu_partitions > 1:
+                phi_out = lax.psum(phi_out, axis_name="mu")
+                apar_out = lax.psum(apar_out, axis_name="mu")
+                bpar_out = lax.psum(bpar_out, axis_name="mu")
+        else:
+            phi_out, apar_out, bpar_out, residual, relative, iterations = owner_solve(None)
+        if not collect_diagnostics:
+            return (
+                phi_out,
+                apar_out,
+                bpar_out,
+                jnp.asarray(0.0, dtype=jnp.float64),
+                jnp.asarray(0.0, dtype=jnp.float64),
+                jnp.asarray(0, dtype=jnp.int32),
+            )
+        if sp_partitions > 1:
+            residual = lax.pmax(residual, axis_name="sp")
+            relative = lax.pmax(relative, axis_name="sp")
+            iterations = lax.pmax(iterations, axis_name="sp")
+        if vp_partitions > 1:
+            residual = lax.pmax(residual, axis_name="vp")
+            relative = lax.pmax(relative, axis_name="vp")
+            iterations = lax.pmax(iterations, axis_name="vp")
+        if mu_partitions > 1:
+            residual = lax.pmax(residual, axis_name="mu")
+            relative = lax.pmax(relative, axis_name="mu")
+            iterations = lax.pmax(iterations, axis_name="mu")
+        return (
+            phi_out,
+            apar_out,
+            bpar_out,
+            lax.pmax(residual, axis_name="phi"),
+            lax.pmax(relative, axis_name="phi"),
+            lax.pmax(iterations, axis_name="phi"),
+        )
+
+    phi, apar, bpar, residual, relative, iterations = solve_local(
+        field_inputs.co_qn,
+        field_inputs.b_qn,
+        field_inputs.b_amps_law,
+        field_inputs.b_bpar,
+        phi_x0,
+        apar_x0,
+        bpar_x0,
+    )
+    return phi, apar, bpar, _compact_solver_arrays(residual, relative, iterations)
+
+
+def _solve_ohms(
+    state: JaxState | None,
     static: JaxStaticContext,
     lambda_ohm,
     b_ohm,
     solver_state: JaxSolverState,
     *,
     initial_guess=None,
+    manual_axis_names: tuple[str, ...] = (),
 ):
-
-    n_phi = int(state.f.shape[0])
+    n_phi = int(lambda_ohm.shape[0])
     if _uses_matrix_free_solver(solver_state.ohms_law_backend, static):
-        if solver_state.ohms_law_backend == "jax_gmg_structured":
-            lambda_ohm = _field_values_to_structured_tiles(lambda_ohm, static)
-            b_ohm = _field_values_to_structured_tiles(b_ohm, static)
-            if initial_guess is not None and not is_structured_field_tiles(initial_guess, static):
-                initial_guess = compressed_fields_to_structured_tiles(initial_guess, static)
         with jax.named_scope("ohms_assembly"):
             coeffs, rhs, diag, levels = jax.vmap(
                 lambda phi_index: ohm_operator_hierarchy_for_stage(lambda_ohm, b_ohm, static, phi_index)
@@ -1250,6 +2039,7 @@ def _solve_ohms(
                 backend=solver_state.ohms_law_backend,
                 level_operators=levels,
                 x0=initial_guess,
+                manual_axis_names=manual_axis_names,
             )
         return epar_planes, _compact_solver_arrays(
             solver_info.max_residual_norm,
@@ -1268,6 +2058,128 @@ def _solve_ohms(
         solver_info.max_relative_residual,
         solver_info.iterations,
     )
+
+
+def _solve_ohms_phi_sharded_spmd(
+    state: JaxState,
+    static: JaxStaticContext,
+    lambda_ohm,
+    b_ohm,
+    solver_state: JaxSolverState,
+    mesh,
+    *,
+    initial_guess=None,
+    collect_diagnostics: bool = True,
+):
+    from jax import lax
+    from jax.sharding import PartitionSpec as P
+
+    if initial_guess is None:
+        initial_guess = jnp.zeros_like(b_ohm)
+    if _is_single_runtime_partition(mesh):
+        return _solve_ohms(
+            state,
+            static,
+            lambda_ohm,
+            b_ohm,
+            solver_state,
+            initial_guess=initial_guess,
+        )
+
+    sp_partitions = int(mesh.shape.get("sp", 1))
+    vp_partitions = int(mesh.shape.get("vp", 1))
+    mu_partitions = int(mesh.shape.get("mu", 1))
+    axis_names = set(str(axis) for axis in getattr(mesh, "axis_names", ("phi",)))
+
+    @jax.shard_map(
+        mesh=mesh,
+        in_specs=(P("phi", None), P("phi", None), P("phi", None)),
+        out_specs=(P("phi", None), P(), P(), P()),
+        axis_names=axis_names,
+    )
+    def solve_local(lambda_local, b_local, x0_local):
+        def owner_solve(_):
+            epar_owner, info = _solve_ohms(
+                None,
+                static,
+                lambda_local,
+                b_local,
+                solver_state,
+                initial_guess=x0_local,
+                manual_axis_names=("phi",),
+            )
+            if not collect_diagnostics:
+                return (
+                    epar_owner,
+                    jnp.asarray(0.0, dtype=jnp.float64),
+                    jnp.asarray(0.0, dtype=jnp.float64),
+                    jnp.asarray(0, dtype=jnp.int32),
+                )
+            return (
+                epar_owner,
+                lax.pmax(info.max_residual_norm, axis_name="phi"),
+                lax.pmax(info.max_relative_residual, axis_name="phi"),
+                lax.pmax(info.iterations, axis_name="phi"),
+            )
+
+        def skipped_solve(_):
+            return (
+                jnp.zeros_like(x0_local),
+                jnp.asarray(0.0, dtype=jnp.float64),
+                jnp.asarray(0.0, dtype=jnp.float64),
+                jnp.asarray(0, dtype=jnp.int32),
+            )
+
+        if sp_partitions > 1 or vp_partitions > 1 or mu_partitions > 1:
+            is_owner = jnp.asarray(True)
+            if sp_partitions > 1:
+                is_owner = is_owner & (lax.axis_index("sp") == 0)
+            if vp_partitions > 1:
+                is_owner = is_owner & (lax.axis_index("vp") == 0)
+            if mu_partitions > 1:
+                is_owner = is_owner & (lax.axis_index("mu") == 0)
+            epar, residual, relative, iterations = lax.cond(
+                is_owner,
+                owner_solve,
+                skipped_solve,
+                operand=None,
+            )
+            if sp_partitions > 1:
+                epar = lax.psum(epar, axis_name="sp")
+            if vp_partitions > 1:
+                epar = lax.psum(epar, axis_name="vp")
+            if mu_partitions > 1:
+                epar = lax.psum(epar, axis_name="mu")
+        else:
+            epar, residual, relative, iterations = owner_solve(None)
+        if not collect_diagnostics:
+            return (
+                epar,
+                jnp.asarray(0.0, dtype=jnp.float64),
+                jnp.asarray(0.0, dtype=jnp.float64),
+                jnp.asarray(0, dtype=jnp.int32),
+            )
+        if sp_partitions > 1:
+            residual = lax.pmax(residual, axis_name="sp")
+            relative = lax.pmax(relative, axis_name="sp")
+            iterations = lax.pmax(iterations, axis_name="sp")
+        if vp_partitions > 1:
+            residual = lax.pmax(residual, axis_name="vp")
+            relative = lax.pmax(relative, axis_name="vp")
+            iterations = lax.pmax(iterations, axis_name="vp")
+        if mu_partitions > 1:
+            residual = lax.pmax(residual, axis_name="mu")
+            relative = lax.pmax(relative, axis_name="mu")
+            iterations = lax.pmax(iterations, axis_name="mu")
+        return (
+            epar,
+            lax.pmax(residual, axis_name="phi"),
+            lax.pmax(relative, axis_name="phi"),
+            lax.pmax(iterations, axis_name="phi"),
+        )
+
+    epar, residual, relative, iterations = solve_local(lambda_ohm, b_ohm, initial_guess)
+    return epar, _compact_solver_arrays(residual, relative, iterations)
 
 
 def _map_direct_solves(data, rhs, static: JaxStaticContext):
@@ -1293,40 +2205,11 @@ def _map_matrix_free_solves(
     gmg_presweeps: int | None = None,
     gmg_postsweeps: int | None = None,
     gmg_coarsest_sweeps: int | None = None,
+    manual_axis_names: tuple[str, ...] = (),
 ):
     if solver == "bicgstab":
-        if backend == "jax_gmg_structured":
-            batch_shape = rhs.shape[:-2] if is_structured_field_tiles(rhs, static) else rhs.shape[:-1]
-            flat_x0 = None
-            if x0 is not None:
-                if not is_structured_field_tiles(x0, static):
-                    x0 = compressed_fields_to_structured_tiles(x0, static)
-                flat_x0 = _flatten_structured_field_guess(x0, batch_shape)
-            solution, diagnostics = solve_field_operator_gmg_structured_tile_batched(
-                _flatten_field_solve_batch(coeffs, batch_shape),
-                _flatten_field_solve_batch(rhs, batch_shape),
-                _flatten_field_solve_batch(diag, batch_shape),
-                static,
-                level_operators=_flatten_level_operator_batch(level_operators, batch_shape),
-                x0=flat_x0,
-                tol=solver_state.iterative_tol,
-                atol=solver_state.iterative_atol,
-                maxiter=solver_state.iterative_maxiter,
-                preconditioner_precision=solver_state.gmg_preconditioner_precision,
-                gmg_presweeps=gmg_presweeps,
-                gmg_postsweeps=gmg_postsweeps,
-                gmg_coarsest_sweeps=gmg_coarsest_sweeps,
-            )
-            return _unflatten_field_solve_batch(solution, batch_shape), diagnostics
         batch_shape = rhs.shape[:-1]
-        solve_batched = (
-            solve_field_operator_gmg_structured_batched
-            if backend == "jax_gmg_structured"
-            else solve_field_operator_gmg_batched
-        )
-        if x0 is not None and backend != "jax_gmg_structured" and is_structured_field_tiles(x0, static):
-            x0 = structured_tiles_to_compressed_fields(x0, static)
-        solution, diagnostics = solve_batched(
+        solution, diagnostics = solve_field_operator_gmg_batched(
             _flatten_field_solve_batch(coeffs, batch_shape),
             _flatten_field_solve_batch(rhs, batch_shape),
             _flatten_field_solve_batch(diag, batch_shape),
@@ -1340,12 +2223,11 @@ def _map_matrix_free_solves(
             gmg_presweeps=gmg_presweeps,
             gmg_postsweeps=gmg_postsweeps,
             gmg_coarsest_sweeps=gmg_coarsest_sweeps,
+            manual_axis_names=manual_axis_names,
         )
         return _unflatten_field_solve_batch(solution, batch_shape), diagnostics
     if solver == "vcycle":
         batch_shape = rhs.shape[:-1]
-        if x0 is not None and is_structured_field_tiles(x0, static):
-            x0 = structured_tiles_to_compressed_fields(x0, static)
         solution, diagnostics = solve_field_operator_gmg_vcycle_batched(
             _flatten_field_solve_batch(coeffs, batch_shape),
             _flatten_field_solve_batch(rhs, batch_shape),
@@ -1356,6 +2238,7 @@ def _map_matrix_free_solves(
             tol=solver_state.iterative_tol,
             atol=solver_state.iterative_atol,
             maxiter=solver_state.iterative_maxiter,
+            manual_axis_names=manual_axis_names,
         )
         return _unflatten_field_solve_batch(solution, batch_shape), diagnostics
 
@@ -1413,11 +2296,6 @@ def _flatten_field_solve_batch(value, batch_shape):
     return value.reshape((flat_batch,) + value.shape[len(batch_shape):])
 
 
-def _flatten_structured_field_guess(value, batch_shape):
-    flat_batch = int(prod(batch_shape))
-    return value.reshape((flat_batch,) + value.shape[len(batch_shape):])
-
-
 def _unflatten_field_solve_batch(value, batch_shape):
     return value.reshape(tuple(batch_shape) + value.shape[1:])
 
@@ -1435,7 +2313,7 @@ def _flatten_level_operator_batch(level_operators, batch_shape):
 
 
 def _uses_matrix_free_solver(backend: str, static: JaxStaticContext) -> bool:
-    if backend in {"jax_gmg", "jax_gmg_structured"}:
+    if backend == "jax_gmg":
         n_levels = int(static.field_solver_arrays.get("gmg_n_levels", 1))
         if n_levels == 1:
             return False
@@ -1443,36 +2321,16 @@ def _uses_matrix_free_solver(backend: str, static: JaxStaticContext) -> bool:
     return False
 
 
+def _field_solve_distribution(solver_state: JaxSolverState) -> str:
+    return str(getattr(solver_state, "field_solve_distribution", "owner_broadcast"))
+
+
 def _ensure_field_state_layout(
     state: JaxState,
     static: JaxStaticContext,
     solver_state: JaxSolverState,
 ) -> JaxState:
-    if "jax_gmg_structured" not in {solver_state.field_solver, solver_state.ohms_law_backend}:
-        return state
-    fields_structured = is_structured_field_tiles(state.phi, static)
-    if fields_structured:
-        return state
-    return state._replace(
-        phi=state.phi if fields_structured else compressed_fields_to_structured_tiles(state.phi, static),
-        apar=state.apar if fields_structured else compressed_fields_to_structured_tiles(state.apar, static),
-        bpar=state.bpar if fields_structured else compressed_fields_to_structured_tiles(state.bpar, static),
-    )
-
-
-def _field_inputs_to_structured_tiles(inputs: JaxFieldInputs, static: JaxStaticContext) -> JaxFieldInputs:
-    return JaxFieldInputs(
-        co_qn=_field_values_to_structured_tiles(inputs.co_qn, static),
-        b_qn=_field_values_to_structured_tiles(inputs.b_qn, static),
-        b_amps_law=_field_values_to_structured_tiles(inputs.b_amps_law, static),
-        b_bpar=_field_values_to_structured_tiles(inputs.b_bpar, static),
-    )
-
-
-def _field_values_to_structured_tiles(values, static: JaxStaticContext):
-    if is_structured_field_tiles(values, static):
-        return values
-    return compressed_fields_to_structured_tiles(values, static)
+    return state
 
 
 def _compact_solver_arrays(residual_norms, relative_residuals, iterations) -> JaxSolveDiagnostics:
@@ -1543,6 +2401,49 @@ def _max_abs(value):
     return jnp.max(jnp.abs(value))
 
 
+def _abstract_like(value):
+    """Return a ShapeDtypeStruct tree matching ``value`` without device buffers."""
+
+    if value is None:
+        return None
+    if hasattr(value, "shape") and hasattr(value, "dtype"):
+        sharding = getattr(value, "sharding", None)
+        return jax.ShapeDtypeStruct(
+            tuple(value.shape),
+            value.dtype,
+            sharding=sharding,
+            weak_type=bool(getattr(value, "weak_type", False)),
+        )
+    if hasattr(value, "_fields"):
+        return type(value)(*(_abstract_like(item) for item in value))
+    if isinstance(value, tuple):
+        return tuple(_abstract_like(item) for item in value)
+    if isinstance(value, list):
+        return [_abstract_like(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _abstract_like(item) for key, item in value.items()}
+    arr = jnp.asarray(value)
+    return jax.ShapeDtypeStruct(tuple(arr.shape), arr.dtype, weak_type=bool(getattr(arr, "weak_type", False)))
+
+
+def _abstract_scalar_like(value, reference):
+    """Return a scalar abstract value with the sharding of ``reference``."""
+
+    dtype = getattr(value, "dtype", jnp.asarray(value).dtype)
+    return jax.ShapeDtypeStruct(
+        (),
+        dtype,
+        sharding=getattr(reference, "sharding", None),
+        weak_type=bool(getattr(value, "weak_type", False)),
+    )
+
+
+def _stage_barrier_value(accumulated, previous_df, diagnostics, phi_x0, apar_x0, bpar_x0, epar_x0):
+    """Return a stage barrier payload that avoids blocking duplicate full ``f`` buffers."""
+
+    return (diagnostics, phi_x0, apar_x0, bpar_x0, epar_x0)
+
+
 def _block_until_ready(value) -> None:
     if hasattr(value, "block_until_ready"):
         value.block_until_ready()
@@ -1568,8 +2469,40 @@ def _state_plus_df(state: JaxState, df, *, scale, time, step_index) -> JaxState:
     )
 
 
+def _is_single_phi_partition(mesh) -> bool:
+    return int(mesh.shape["phi"]) == 1
+
+
+def _is_single_runtime_partition(mesh) -> bool:
+    return all(int(size) == 1 for size in getattr(mesh, "shape", {}).values())
+
+
+def _collision_aux_parts(value):
+    if isinstance(value, tuple):
+        return value
+    return value, None
+
+
+def _runtime_mesh_from_layout(layout):
+    return getattr(layout, "mesh", layout)
+
+
+def _require_supported_runtime_layout(layout, *, context: str) -> None:
+    config = getattr(layout, "kinetic", None)
+    if config is not None:
+        config.require_supported_runtime(context=context)
+
+
 def _require_supported_solver(value: str, *, name: str) -> None:
-    if value not in {"jax_direct", "jax_gmg", "jax_gmg_structured"}:
+    if value not in {"jax_direct", "jax_gmg"}:
         raise ValueError(
-            f"{name}={value!r} is not supported; use 'jax_direct', 'jax_gmg', or 'jax_gmg_structured'."
+            f"{name}={value!r} is not supported; use 'jax_direct' or 'jax_gmg'."
+        )
+
+
+def _require_supported_field_solve_distribution(value: str) -> None:
+    if value not in _FIELD_SOLVE_DISTRIBUTIONS:
+        supported_s = ", ".join(sorted(_FIELD_SOLVE_DISTRIBUTIONS))
+        raise ValueError(
+            f"field_solve_distribution={value!r} is not supported; choose one of: {supported_s}"
         )

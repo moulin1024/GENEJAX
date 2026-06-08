@@ -87,6 +87,7 @@ test-genejax-audit-cuda:
   stage: audit
   image: gitlab-registry.mpcdf.mpg.de/mpcdf/ci-module-image/gcc_14-openmpi_5_0-cuda_12_8:latest
   tags:
+    - gpu-nvidia
     - gpu-nvidia-cc80
   needs:
     - job: build-genex-public-cpu-intel
@@ -96,13 +97,17 @@ test-genejax-audit-cuda:
     GIT_SUBMODULE_PATHS: "audit/genex-public audit/confix"
     GENEJAX_CI_TOOLCHAIN: "mpcdf_image-gpu-gnu_cuda"
     GENEJAX_CI_AUDIT_OUTPUT_DIR: "audit/output/genex-public-audit-config"
+    GENEJAX_CI_WORKFLOW_REPORT_DIR: "audit/output/genejax-workflows-audit-cuda"
     GENEJAX_CI_PYTHON_VENV: "audit/build/genejax-audit-python-venv-cuda"
     GENEJAX_CI_PIP_PACKAGES: "jax[cuda12] cupy-cuda12x"
     GENEJAX_CI_USE_GPU_OFFLOAD: "1"
+    GENEJAX_AUDIT_FIELD_SOLVER: "jax_gmg"
+    GENEJAX_AUDIT_OHMS_LAW_BACKEND: "jax_gmg"
+    GENEJAX_AUDIT_INITIAL_FIELD_SOLVER: "jax_gmg"
     JAX_PLATFORMS: "cuda"
     GENEJAX_CI_REQUIRE_JAX_PLATFORM: "cuda,gpu"
   cache:
-    key: "genejax-audit-python-cuda-${CI_COMMIT_REF_SLUG}"
+    key: "genejax-audit-cuda-${CI_COMMIT_REF_SLUG}"
     paths:
       - audit/build/genejax-audit-python-venv-cuda/
     policy: pull-push
@@ -112,7 +117,7 @@ test-genejax-audit-cuda:
     when: always
     expire_in: 1 week
     paths:
-      - audit/output/genejax-workflows-audit/
+      - audit/output/genejax-workflows-audit-cuda/
   rules:
     - if: $CI_COMMIT_TAG
       when: never

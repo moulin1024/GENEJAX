@@ -267,6 +267,7 @@ def solve_field_operator_gmg_batched(
     gmg_presweeps: int | None = None,
     gmg_postsweeps: int | None = None,
     gmg_coarsest_sweeps: int | None = None,
+    manual_axis_names: tuple[str, ...] = (),
 ):
     """Solve batched matrix-free field systems with BiCGSTAB and GMG preconditioning."""
 
@@ -328,6 +329,7 @@ def solve_field_operator_gmg_batched(
         atol=float(atol),
         maxiter=int(maxiter),
         M=precondition,
+        manual_axis_names=manual_axis_names,
     )
     full_solution = _full_field_from_inner_batched(solution, static, boundary_values=boundary_rhs)
     residual = _field_matvec_matrix_free_batched(coeffs, full_solution, static) - rhs
@@ -352,6 +354,7 @@ def solve_field_operator_gmg_vcycle_batched(
     tol: float = 1.0e-10,
     atol: float = 1.0e-12,
     maxiter: int = 200,
+    manual_axis_names: tuple[str, ...] = (),
 ):
     """Solve batched field systems by stationary GMG V-cycle correction iterations."""
 
@@ -373,6 +376,7 @@ def solve_field_operator_gmg_vcycle_batched(
         atol=float(atol),
         maxiter=int(maxiter),
         M=precondition,
+        manual_axis_names=manual_axis_names,
     )
     residual = matvec(solution) - rhs
     residual_norm = _batched_norm(residual)
@@ -453,7 +457,17 @@ def _bicgstab_while_loop(matvec, rhs, *, x0, tol: float, atol: float, maxiter: i
     return final[1], final[0]
 
 
-def _bicgstab_batched_while_loop(matvec, rhs, *, x0, tol: float, atol: float, maxiter: int, M):
+def _bicgstab_batched_while_loop(
+    matvec,
+    rhs,
+    *,
+    x0,
+    tol: float,
+    atol: float,
+    maxiter: int,
+    M,
+    manual_axis_names: tuple[str, ...] = (),
+):
     """Batched BiCGSTAB with per-plane convergence and a shared JAX while-loop."""
 
     x = x0
@@ -517,6 +531,11 @@ def _bicgstab_batched_while_loop(matvec, rhs, *, x0, tol: float, atol: float, ma
             counts + active.astype(jnp.int32),
         )
 
+    rho = _pcast_varying(rho, manual_axis_names)
+    alpha = _pcast_varying(alpha, manual_axis_names)
+    omega = _pcast_varying(omega, manual_axis_names)
+    counts = _pcast_varying(counts, manual_axis_names)
+
     initial = (
         jnp.asarray(0, dtype=jnp.int32),
         x,
@@ -534,7 +553,17 @@ def _bicgstab_batched_while_loop(matvec, rhs, *, x0, tol: float, atol: float, ma
     return final[1], final[10]
 
 
-def _vcycle_iteration_batched_while_loop(matvec, rhs, *, x0, tol: float, atol: float, maxiter: int, M):
+def _vcycle_iteration_batched_while_loop(
+    matvec,
+    rhs,
+    *,
+    x0,
+    tol: float,
+    atol: float,
+    maxiter: int,
+    M,
+    manual_axis_names: tuple[str, ...] = (),
+):
     """Batched stationary iteration using one GMG V-cycle as the correction."""
 
     x = x0
@@ -569,6 +598,8 @@ def _vcycle_iteration_batched_while_loop(matvec, rhs, *, x0, tol: float, atol: f
             counts + active.astype(jnp.int32),
         )
 
+    counts = _pcast_varying(counts, manual_axis_names)
+
     initial = (
         jnp.asarray(0, dtype=jnp.int32),
         x,
@@ -578,6 +609,12 @@ def _vcycle_iteration_batched_while_loop(matvec, rhs, *, x0, tol: float, atol: f
     )
     final = jax.lax.while_loop(keep_going, body, initial)
     return final[1], final[4]
+
+
+def _pcast_varying(value, manual_axis_names: tuple[str, ...]):
+    if not manual_axis_names:
+        return value
+    return jax.lax.pcast(value, manual_axis_names, to="varying")
 
 
 def _safe_divide(numerator, denominator, eps):
@@ -658,6 +695,37 @@ def _restrict_inner_to_coarse(fine_values, level: dict[str, object], next_level:
     coarse0 = level["inner_restriction_coarse0"]
     weights = level["inner_restriction_weights"].astype(fine_values.dtype)
     return jnp.zeros((coarse_n_inner,), dtype=fine_values.dtype).at[coarse0].add(fine_values[fine0] * weights)
+
+
+def _restrict_residual_to_coarse(fine_values, level: dict[str, object], next_level: dict[str, object]):
+    """Restrict full residuals while keeping coarse boundary rows pinned."""
+
+    fine_inner = fine_values[level["inner0"]]
+    coarse_inner = _restrict_inner_to_coarse(fine_inner, level, next_level)
+    return jnp.zeros((int(next_level["n_points"]),), dtype=fine_values.dtype).at[next_level["inner0"]].set(
+        coarse_inner,
+        unique_indices=True,
+    )
+
+
+def _restrict_residual_to_coarse_batched(fine_values, level: dict[str, object], next_level: dict[str, object]):
+    """Batched full-residual restriction with zero coarse boundary rows."""
+
+    fine_inner = fine_values[:, level["inner0"]]
+    if "restriction_inner" in level:
+        coarse_inner = _csr_matvec_batched(level["restriction_inner"], fine_inner)
+    else:
+        coarse_n_inner = int(next_level["inner0"].shape[0])
+        fine0 = level["inner_restriction_fine0"]
+        coarse0 = level["inner_restriction_coarse0"]
+        weights = level["inner_restriction_weights"].astype(fine_values.dtype)
+        coarse_inner = jnp.zeros((fine_values.shape[0], coarse_n_inner), dtype=fine_values.dtype).at[:, coarse0].add(
+            fine_inner[:, fine0] * weights[None, :]
+        )
+    return jnp.zeros((fine_values.shape[0], int(next_level["n_points"])), dtype=fine_values.dtype).at[
+        :,
+        next_level["inner0"],
+    ].set(coarse_inner, unique_indices=True)
 
 
 def _prolongate_to_fine(coarse_values, level: dict[str, object]):
@@ -802,7 +870,7 @@ def _gmg_vcycle_preconditioner(
             x,
             level_operators=level_operators,
         )
-        coarse_rhs = _restrict_to_coarse(residual, levels[int(level_index)])
+        coarse_rhs = _restrict_residual_to_coarse(residual, levels[int(level_index)], levels[int(level_index) + 1])
         coarse_diag = level_diag(diag_values, int(level_index) + 1)
         coarse_correction = vcycle(int(level_index) + 1, coarse_rhs, coarse_diag)
         fine_correction = _project_boundary_correction(
@@ -899,7 +967,11 @@ def _gmg_vcycle_preconditioner_batched(
             x,
             level_operators=level_operators,
         )
-        coarse_rhs = _restrict_to_coarse_batched(residual, levels[int(level_index)])
+        coarse_rhs = _restrict_residual_to_coarse_batched(
+            residual,
+            levels[int(level_index)],
+            levels[int(level_index) + 1],
+        )
         coarse_diag = level_diag(diag_values, int(level_index) + 1)
         coarse_correction = vcycle(int(level_index) + 1, coarse_rhs, coarse_diag)
         fine_correction = _project_boundary_correction_batched(
