@@ -128,15 +128,6 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
-        "--section-static-ohm-b-mode",
-        choices=("analytic", "split", "components"),
-        default="split",
-        help=(
-            "Static Ohm-b implementation for sharded --jit-mode sectioned. "
-            "split is the conservative production default; components and analytic are experimental fused modes."
-        ),
-    )
-    parser.add_argument(
         "--section-mu-chunk-size",
         type=int,
         default=None,
@@ -620,7 +611,6 @@ def _run_phi_sharded(
                 block_between_sections=bool(args.section_blocking),
                 collect_diagnostics=bool(args.step_diagnostics),
                 section_progress=_run_section_progress if is_primary and bool(args.section_blocking) else None,
-                static_ohm_b_mode=str(args.section_static_ohm_b_mode),
                 section_mu_chunk_size=section_mu_chunk_size,
             )
         else:
@@ -650,7 +640,7 @@ def _run_phi_sharded(
         _run_primary_print(is_primary, f"[run] step diagnostics: {bool(args.step_diagnostics)}")
         if str(args.jit_mode) == "sectioned":
             _run_primary_print(is_primary, f"[run] section blocking: {bool(args.section_blocking)}")
-            _run_primary_print(is_primary, f"[run] section static Ohm-b mode: {args.section_static_ohm_b_mode}")
+            _run_primary_print(is_primary, "[run] section static Ohm-b mode: split")
             _run_primary_print(is_primary, f"[run] section mu chunk size: {section_mu_chunk_size}")
 
         if bool(args.skip_initial_field_solve):
@@ -797,7 +787,7 @@ def _run_phi_sharded(
             "jit_mode": str(args.jit_mode),
             "step_diagnostics": bool(args.step_diagnostics),
             "section_blocking": bool(args.section_blocking),
-            "section_static_ohm_b_mode": str(args.section_static_ohm_b_mode),
+            "section_static_ohm_b_mode": "split",
             "section_mu_chunk_size": int(section_mu_chunk_size),
             "skip_initial_field_solve": bool(args.skip_initial_field_solve),
             "precompile_enabled": bool(args.precompile),

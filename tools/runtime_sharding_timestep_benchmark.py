@@ -110,12 +110,6 @@ def parse_args() -> argparse.Namespace:
         help="In sectioned mode, block after every section and report section-level execution timings.",
     )
     parser.add_argument(
-        "--section-static-ohm-b-mode",
-        choices=("analytic", "split", "components"),
-        default="split",
-        help="Static Ohm-b implementation for sharded sectioned mode.",
-    )
-    parser.add_argument(
         "--section-mu-chunk-size",
         type=int,
         default=None,
@@ -183,7 +177,7 @@ def main() -> int:
     print(f"[runtime-bench] field solve distribution: {args.field_solve_distribution}", flush=True)
     print(f"[runtime-bench] step diagnostics fast path: {bool(args.step_diagnostics)}", flush=True)
     print(f"[runtime-bench] section blocking: {bool(args.section_blocking)}", flush=True)
-    print(f"[runtime-bench] section static Ohm-b mode: {args.section_static_ohm_b_mode}", flush=True)
+    print("[runtime-bench] section static Ohm-b mode: split", flush=True)
     requested_section_mu_chunk_size = "local_mu" if args.section_mu_chunk_size is None else str(int(args.section_mu_chunk_size))
     print(f"[runtime-bench] section mu chunk size: {requested_section_mu_chunk_size}", flush=True)
     print(f"[runtime-bench] diagnostics compare: {bool(args.diagnostics_compare)}", flush=True)
@@ -268,7 +262,6 @@ def main() -> int:
             step_mode=str(args.step_mode),
             collect_diagnostics=True,
             section_blocking=bool(args.section_blocking),
-            static_ohm_b_mode=str(args.section_static_ohm_b_mode),
             section_mu_chunk_size=section_mu_chunk_size,
             warmup_steps=int(args.warmup_steps),
             timed_steps=int(args.timed_steps),
@@ -294,7 +287,6 @@ def main() -> int:
         step_mode=str(args.step_mode),
         collect_diagnostics=bool(args.step_diagnostics),
         section_blocking=bool(args.section_blocking),
-        static_ohm_b_mode=str(args.section_static_ohm_b_mode),
         section_mu_chunk_size=section_mu_chunk_size,
         warmup_steps=int(args.warmup_steps),
         timed_steps=int(args.timed_steps),
@@ -328,7 +320,6 @@ def main() -> int:
             step_mode=str(args.step_mode),
             collect_diagnostics=True,
             section_blocking=bool(args.section_blocking),
-            static_ohm_b_mode=str(args.section_static_ohm_b_mode),
             section_mu_chunk_size=section_mu_chunk_size,
             warmup_steps=int(args.warmup_steps),
             timed_steps=int(args.timed_steps),
@@ -361,7 +352,7 @@ def main() -> int:
         "step_mode": str(args.step_mode),
         "step_diagnostics": bool(args.step_diagnostics),
         "section_blocking": bool(args.section_blocking),
-        "section_static_ohm_b_mode": str(args.section_static_ohm_b_mode),
+        "section_static_ohm_b_mode": "split",
         "section_mu_chunk_size": int(section_mu_chunk_size),
         "diagnostics_compare": bool(args.diagnostics_compare),
         "warmup_steps": int(args.warmup_steps),
@@ -428,7 +419,6 @@ def _run_case(
     step_mode: str,
     collect_diagnostics: bool,
     section_blocking: bool,
-    static_ohm_b_mode: str,
     section_mu_chunk_size: int,
     warmup_steps: int,
     timed_steps: int,
@@ -445,7 +435,6 @@ def _run_case(
         step_mode=step_mode,
         collect_diagnostics=collect_diagnostics,
         section_blocking=section_blocking,
-        static_ohm_b_mode=static_ohm_b_mode,
         section_mu_chunk_size=section_mu_chunk_size,
     )
     compile_s = 0.0
@@ -501,7 +490,6 @@ def _make_runner(
     step_mode: str,
     collect_diagnostics: bool,
     section_blocking: bool,
-    static_ohm_b_mode: str,
     section_mu_chunk_size: int,
 ):
     if step_mode in {"stage-fused", "stage-fused-lowmem"}:
@@ -543,7 +531,6 @@ def _make_runner(
             solver_state=solver_state,
             block_between_sections=bool(section_blocking),
             collect_diagnostics=collect_diagnostics,
-            static_ohm_b_mode=str(static_ohm_b_mode),
             section_mu_chunk_size=section_mu_chunk_size,
         )
 
