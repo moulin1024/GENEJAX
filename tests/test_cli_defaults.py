@@ -4,6 +4,8 @@ import importlib.util
 import sys
 from pathlib import Path
 
+import pytest
+
 from genejax.workflows import memory_profile_cli, profile_cli, run_cli
 from genejax.jax.sharding import RuntimeShardingConfig
 
@@ -41,7 +43,6 @@ def test_run_cli_sharded_fast_jit_defaults(monkeypatch) -> None:
     monkeypatch.setattr(sys, "argv", ["genejax.run", "params_in.txt"])
     args = run_cli.parse_args()
 
-    assert args.step_diagnostics is False
     assert args.section_blocking is False
     assert args.section_mu_chunk_size is None
     assert args.skip_initial_field_solve is False
@@ -56,7 +57,6 @@ def test_run_cli_sharded_fast_jit_flags(monkeypatch) -> None:
         [
             "genejax.run",
             "params_in.txt",
-            "--step-diagnostics",
             "--section-blocking",
             "--section-mu-chunk-size",
             "5",
@@ -67,12 +67,18 @@ def test_run_cli_sharded_fast_jit_flags(monkeypatch) -> None:
     )
     args = run_cli.parse_args()
 
-    assert args.step_diagnostics is True
     assert args.section_blocking is True
     assert args.section_mu_chunk_size == 5
     assert args.skip_initial_field_solve is True
     assert args.precompile is False
     assert args.precompile_only is True
+
+
+def test_run_cli_rejects_removed_step_diagnostics(monkeypatch) -> None:
+    monkeypatch.setattr(sys, "argv", ["genejax.run", "params_in.txt", "--step-diagnostics"])
+
+    with pytest.raises(SystemExit):
+        run_cli.parse_args()
 
 
 def test_run_cli_uses_sharded_runtime_for_active_parallelization(monkeypatch) -> None:

@@ -393,7 +393,6 @@ def run_steps_sectioned_sharded(
     solver_state: JaxSolverState | None = None,
     n_steps: int,
     block_between_sections: bool = True,
-    collect_diagnostics: bool = False,
 ) -> tuple[JaxState, JaxStepDiagnostics]:
     """Run sharded timesteps through smaller JIT sections."""
 
@@ -402,7 +401,6 @@ def run_steps_sectioned_sharded(
         layout,
         solver_state=solver_state,
         block_between_sections=block_between_sections,
-        collect_diagnostics=collect_diagnostics,
     )
     return runner(state, n_steps=int(n_steps))
 
@@ -532,7 +530,6 @@ def make_sectioned_sharded_runner(
     *,
     solver_state: JaxSolverState | None = None,
     block_between_sections: bool = True,
-    collect_diagnostics: bool = False,
     section_progress=None,
     section_mu_chunk_size: int | None = None,
 ):
@@ -540,8 +537,6 @@ def make_sectioned_sharded_runner(
 
     mesh = _runtime_mesh_from_layout(layout)
     _require_supported_runtime_layout(layout, context="make_sectioned_sharded_runner")
-    if bool(collect_diagnostics):
-        raise ValueError("sharded sectioned runner currently supports collect_diagnostics=False only")
     if section_mu_chunk_size is not None:
         section_mu_chunk_size = int(section_mu_chunk_size)
         if section_mu_chunk_size <= 0:

@@ -104,12 +104,6 @@ def parse_args() -> argparse.Namespace:
         help="How sharded field solves use non-phi lanes.",
     )
     parser.add_argument(
-        "--step-diagnostics",
-        action=argparse.BooleanOptionalAction,
-        default=False,
-        help="Collect sharded step diagnostics. Disabled by default for the sectioned sharded path.",
-    )
-    parser.add_argument(
         "--section-blocking",
         action=argparse.BooleanOptionalAction,
         default=False,
@@ -585,7 +579,6 @@ def _run_phi_sharded(
             runtime_layout,
             solver_state=solver_state,
             block_between_sections=bool(args.section_blocking),
-            collect_diagnostics=bool(args.step_diagnostics),
             section_progress=_run_section_progress if is_primary and bool(args.section_blocking) else None,
             section_mu_chunk_size=section_mu_chunk_size,
         )
@@ -604,7 +597,6 @@ def _run_phi_sharded(
             f"local_phi={tuple(int(x) for x in state.phi.addressable_shards[0].data.shape)}",
         )
         _run_primary_print(is_primary, f"[run] GMG config: {_run_gmg_config_report(static)}")
-        _run_primary_print(is_primary, f"[run] step diagnostics: {bool(args.step_diagnostics)}")
         _run_primary_print(is_primary, f"[run] section blocking: {bool(args.section_blocking)}")
         _run_primary_print(is_primary, "[run] section static Ohm-b mode: split")
         _run_primary_print(is_primary, f"[run] section mu chunk size: {section_mu_chunk_size}")
@@ -751,7 +743,6 @@ def _run_phi_sharded(
             "phi_partitions": int(sharding_config.phi),
             "sharding": sharding_config.to_parallelization_dict(),
             "jit_mode": "sectioned",
-            "step_diagnostics": bool(args.step_diagnostics),
             "section_blocking": bool(args.section_blocking),
             "section_static_ohm_b_mode": "split",
             "section_mu_chunk_size": int(section_mu_chunk_size),
