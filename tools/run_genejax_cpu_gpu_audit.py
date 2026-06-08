@@ -33,7 +33,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--initial-field-solver", choices=("jax_direct", "jax_gmg"), default="jax_gmg")
     parser.add_argument("--field-solver", choices=("jax_direct", "jax_gmg"), default="jax_gmg")
     parser.add_argument("--ohms-law-backend", choices=("jax_direct", "jax_gmg"), default="jax_gmg")
-    parser.add_argument("--jit-mode", choices=("fused", "stage-fused", "stage-fused-lowmem", "sectioned"), default="stage-fused-lowmem")
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument("--skip-run", action="store_true", help="Only compare existing outputs in --work-dir.")
     parser.add_argument("--keep-going", action="store_true", help="Return success even when comparisons fail.")
@@ -215,8 +214,6 @@ def _run_lane(
             str(args.field_solver),
             "--ohms-law-backend",
             str(args.ohms_law_backend),
-            "--jit-mode",
-            str(args.jit_mode),
             "--overwrite",
         ],
         env=env,

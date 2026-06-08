@@ -52,6 +52,13 @@ from .types import (
 _FIELD_SOLVE_DISTRIBUTIONS = frozenset(("owner_broadcast", "equation_split"))
 
 
+def _manual_axis_varying(value, axis_name: str):
+    if hasattr(jax.lax, "pcast"):
+        del axis_name
+        return value
+    return jax.lax.pvary(value, axis_name)
+
+
 def make_solver_state(
     *,
     field_solver: str = "jax_direct",
@@ -2630,7 +2637,7 @@ def _solve_fields_phi_sharded_spmd(
 
             def skip_phi(_):
                 return (
-                    lax.pvary(jnp.zeros_like(px0), "phi"),
+                    _manual_axis_varying(jnp.zeros_like(px0), "phi"),
                     jnp.asarray(0.0, dtype=jnp.float64),
                     jnp.asarray(0.0, dtype=jnp.float64),
                     jnp.asarray(0, dtype=jnp.int32),
@@ -2661,7 +2668,7 @@ def _solve_fields_phi_sharded_spmd(
 
             def skip_apar(_):
                 return (
-                    lax.pvary(jnp.zeros_like(ax0), "phi"),
+                    _manual_axis_varying(jnp.zeros_like(ax0), "phi"),
                     jnp.asarray(0.0, dtype=jnp.float64),
                     jnp.asarray(0.0, dtype=jnp.float64),
                     jnp.asarray(0, dtype=jnp.int32),
@@ -2682,7 +2689,7 @@ def _solve_fields_phi_sharded_spmd(
             bpar_lane = lax.cond(
                 lane == 0,
                 lambda _: _field_bpar_planes(local_inputs, static),
-                lambda _: lax.pvary(jnp.zeros_like(bx0), "phi"),
+                lambda _: _manual_axis_varying(jnp.zeros_like(bx0), "phi"),
                 operand=None,
             )
             return (

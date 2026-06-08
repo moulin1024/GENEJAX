@@ -705,8 +705,6 @@ def _run_genejax_checkpoint_audit(
         field_solver,
         "--ohms-law-backend",
         ohms_law_backend,
-        "--jit-mode",
-        "stage-fused-lowmem",
         "--overwrite",
     ]
     result = subprocess.run(

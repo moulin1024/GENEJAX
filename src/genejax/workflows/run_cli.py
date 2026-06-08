@@ -93,15 +93,6 @@ def parse_args() -> argparse.Namespace:
         choices=("jax_direct", "jax_gmg"),
         default=None,
     )
-    parser.add_argument(
-        "--jit-mode",
-        choices=("fused", "stage-fused", "stage-fused-lowmem", "sectioned"),
-        default="sectioned",
-        help=(
-            "JIT execution policy. sectioned is the production default; "
-            "fused, stage-fused, and stage-fused-lowmem are fallback modes."
-        ),
-    )
     parser.add_argument("--iterative-tol", type=float, default=1.0e-10)
     parser.add_argument("--iterative-atol", type=float, default=1.0e-12)
     parser.add_argument("--iterative-maxiter", type=int, default=15)
@@ -116,14 +107,14 @@ def parse_args() -> argparse.Namespace:
         "--step-diagnostics",
         action=argparse.BooleanOptionalAction,
         default=False,
-        help="Collect sharded step diagnostics. Disabled by default for the fast-JIT sharded path.",
+        help="Collect sharded step diagnostics. Disabled by default for the sectioned sharded path.",
     )
     parser.add_argument(
         "--section-blocking",
         action=argparse.BooleanOptionalAction,
         default=False,
         help=(
-            "In sharded --jit-mode sectioned, block after every section and print per-section timings. "
+            "In sharded runs, block after every section and print per-section timings. "
             "Disabled by default because it substantially slows steady-state timesteps."
         ),
     )
@@ -132,7 +123,7 @@ def parse_args() -> argparse.Namespace:
         type=int,
         default=None,
         help=(
-            "Local mu planes per split static Ohm-b section in sharded --jit-mode sectioned. "
+            "Local mu planes per split static Ohm-b section in sharded runs. "
             "Defaults to local mu size. Must divide local mu size; larger values reduce launch overhead at higher peak memory."
         ),
     )
@@ -238,20 +229,10 @@ def main() -> int:
         diagnostics_written += 1
 
     if n_timesteps > 0:
-        precompile_report = _precompile_run_stage_fused(
-            state,
-            context,
-            field_solver=str(args.field_solver),
-            ohms_law_backend=ohms_law_backend,
-            iterative_tol=float(args.iterative_tol),
-            iterative_atol=float(args.iterative_atol),
-            iterative_maxiter=int(args.iterative_maxiter),
-            gmg_preconditioner_precision=str(args.gmg_preconditioner_precision),
-            gmg_presweeps=args.gmg_presweeps,
-            gmg_postsweeps=args.gmg_postsweeps,
-            gmg_coarsest_sweeps=args.gmg_coarsest_sweeps,
-            jit_mode=str(args.jit_mode),
-        )
+        precompile_report = {
+            "enabled": False,
+            "reason": "sectioned mode compiles lazily inside the time loop",
+        }
     else:
         precompile_report = {"enabled": False, "reason": "n_timesteps=0"}
 
@@ -294,7 +275,6 @@ def main() -> int:
             gmg_presweeps=args.gmg_presweeps,
             gmg_postsweeps=args.gmg_postsweeps,
             gmg_coarsest_sweeps=args.gmg_coarsest_sweeps,
-            jit_mode=str(args.jit_mode),
             materialize_full_state=bool(steps_checkpoint > 0 and target_step % steps_checkpoint == 0),
         )
         advance_wall_time_s = perf_counter() - advance_t0
@@ -388,7 +368,7 @@ def main() -> int:
         "gmg_presweeps": args.gmg_presweeps,
         "gmg_postsweeps": args.gmg_postsweeps,
         "gmg_coarsest_sweeps": args.gmg_coarsest_sweeps,
-        "jit_mode": str(args.jit_mode),
+        "jit_mode": "sectioned",
         "final_step": int(state.step_index),
         "final_time": float(state.time),
         "diagnostics_written": diagnostics_written,
@@ -483,8 +463,6 @@ def _run_phi_sharded(
 ) -> int:
     if args.input_restart is not None:
         raise SystemExit("--input-restart is not supported for sharded runtime; use --sharded-restart-dir with start_from_checkpoint=.true.")
-    if str(args.jit_mode) not in {"stage-fused", "stage-fused-lowmem", "sectioned"}:
-        raise SystemExit("sharded run currently supports --jit-mode stage-fused, stage-fused-lowmem, or sectioned")
     if bool(args.precompile_only) and not bool(args.precompile):
         raise SystemExit("--precompile-only requires --precompile")
 
@@ -512,7 +490,6 @@ def _run_phi_sharded(
         from genejax.jax.integrator import (
             make_sectioned_sharded_runner,
             make_solver_state,
-            make_stage_fused_sharded_runner,
             prepare_cached_coulomb_logarithm,
             solve_fields_for_state_sharded_spmd,
         )
@@ -544,7 +521,7 @@ def _run_phi_sharded(
             _run_primary_print(is_primary, f"[run] distributed: {asdict(distributed_config)}")
         _run_primary_print(is_primary, f"[run] field solver: {args.field_solver}")
         _run_primary_print(is_primary, f"[run] Ohm solver: {ohms_law_backend}")
-        _run_primary_print(is_primary, f"[run] JIT mode: {args.jit_mode}")
+        _run_primary_print(is_primary, "[run] JIT mode: sectioned")
 
         _preflight_output_dir(output_dir, params_path=params_path, overwrite=bool(args.overwrite))
         if is_primary:
@@ -603,25 +580,15 @@ def _run_phi_sharded(
             cached_collog=cached_collog,
         )
         section_mu_chunk_size = _resolve_section_mu_chunk_size(args.section_mu_chunk_size, state, runtime_layout)
-        if str(args.jit_mode) == "sectioned":
-            runner = make_sectioned_sharded_runner(
-                static,
-                runtime_layout,
-                solver_state=solver_state,
-                block_between_sections=bool(args.section_blocking),
-                collect_diagnostics=bool(args.step_diagnostics),
-                section_progress=_run_section_progress if is_primary and bool(args.section_blocking) else None,
-                section_mu_chunk_size=section_mu_chunk_size,
-            )
-        else:
-            runner = make_stage_fused_sharded_runner(
-                static,
-                runtime_layout,
-                solver_state=solver_state,
-                block_between_stages=str(args.jit_mode) == "stage-fused-lowmem",
-                split_accumulate=str(args.jit_mode) == "stage-fused-lowmem",
-                collect_diagnostics=bool(args.step_diagnostics),
-            )
+        runner = make_sectioned_sharded_runner(
+            static,
+            runtime_layout,
+            solver_state=solver_state,
+            block_between_sections=bool(args.section_blocking),
+            collect_diagnostics=bool(args.step_diagnostics),
+            section_progress=_run_section_progress if is_primary and bool(args.section_blocking) else None,
+            section_mu_chunk_size=section_mu_chunk_size,
+        )
         setup_s = perf_counter() - setup_t0
         setup_timing = _aggregate_run_timing(setup_s)
         _run_primary_print(is_primary, f"[run] sharding: {sharding_config.to_parallelization_dict()}")
@@ -638,10 +605,9 @@ def _run_phi_sharded(
         )
         _run_primary_print(is_primary, f"[run] GMG config: {_run_gmg_config_report(static)}")
         _run_primary_print(is_primary, f"[run] step diagnostics: {bool(args.step_diagnostics)}")
-        if str(args.jit_mode) == "sectioned":
-            _run_primary_print(is_primary, f"[run] section blocking: {bool(args.section_blocking)}")
-            _run_primary_print(is_primary, "[run] section static Ohm-b mode: split")
-            _run_primary_print(is_primary, f"[run] section mu chunk size: {section_mu_chunk_size}")
+        _run_primary_print(is_primary, f"[run] section blocking: {bool(args.section_blocking)}")
+        _run_primary_print(is_primary, "[run] section static Ohm-b mode: split")
+        _run_primary_print(is_primary, f"[run] section mu chunk size: {section_mu_chunk_size}")
 
         if bool(args.skip_initial_field_solve):
             _run_primary_print(
@@ -784,7 +750,7 @@ def _run_phi_sharded(
             "distributed": None if distributed_config is None else asdict(distributed_config),
             "phi_partitions": int(sharding_config.phi),
             "sharding": sharding_config.to_parallelization_dict(),
-            "jit_mode": str(args.jit_mode),
+            "jit_mode": "sectioned",
             "step_diagnostics": bool(args.step_diagnostics),
             "section_blocking": bool(args.section_blocking),
             "section_static_ohm_b_mode": "split",
@@ -1147,102 +1113,6 @@ def _solve_initial_fields(
     return from_jax_state(solved, context)
 
 
-def _precompile_run_stage_fused(
-    state: SimulationState,
-    context: StaticContext,
-    *,
-    field_solver: str,
-    ohms_law_backend: str,
-    iterative_tol: float,
-    iterative_atol: float,
-    iterative_maxiter: int,
-    gmg_preconditioner_precision: str,
-    gmg_presweeps: int | None,
-    gmg_postsweeps: int | None,
-    gmg_coarsest_sweeps: int | None,
-    jit_mode: str,
-) -> dict[str, object]:
-    if str(jit_mode) not in {"stage-fused", "stage-fused-lowmem"}:
-        return {"enabled": False, "reason": f"jit_mode={jit_mode!r} does not use stage-fused precompile"}
-
-    from genejax.jax.integrator import make_solver_state, make_stage_fused_runner
-    from genejax.jax.operators import collision_moments, coulomb_logarithm
-    from genejax.workflows.jax_runtime import build_jax_static_context, to_jax_state
-
-    cache = context.metadata.setdefault("_genejax_run_cache", {})
-    t0 = perf_counter()
-    static = cache.get("jax_static_context")
-    if static is None:
-        print("[run] preparing JAX static context", flush=True)
-        static = build_jax_static_context(context, n_phi=int(context.run.mesh.n_points_phi))
-        _override_gmg_sweeps(
-            static,
-            gmg_presweeps=gmg_presweeps,
-            gmg_postsweeps=gmg_postsweeps,
-            gmg_coarsest_sweeps=gmg_coarsest_sweeps,
-        )
-        cache["jax_static_context"] = static
-    jax_state = cache.get("jax_state")
-    if jax_state is None:
-        print("[run] transferring initial state to JAX device", flush=True)
-        jax_state = to_jax_state(
-            state,
-            context,
-            field_layout=_jax_mesh_layout(field_solver, ohms_law_backend),
-        )
-        cache["jax_state"] = jax_state
-
-    cached_collog = cache.get("cached_collog")
-    if cached_collog is None and int(static.config.coll_type_id) == 1:
-        print("[run] preparing cached Coulomb logarithm", flush=True)
-        cached_collog = coulomb_logarithm(collision_moments(jax_state.f, static), static)
-        _block_jax(cached_collog)
-        cache["cached_collog"] = cached_collog
-
-    runner_key = _stage_fused_runner_key(
-        field_solver=field_solver,
-        ohms_law_backend=ohms_law_backend,
-        iterative_tol=iterative_tol,
-        iterative_atol=iterative_atol,
-        iterative_maxiter=iterative_maxiter,
-        gmg_preconditioner_precision=gmg_preconditioner_precision,
-        gmg_presweeps=gmg_presweeps,
-        gmg_postsweeps=gmg_postsweeps,
-        gmg_coarsest_sweeps=gmg_coarsest_sweeps,
-        jit_mode=jit_mode,
-    )
-    runner_cache = cache.setdefault("stage_fused_runners", {})
-    if runner_key in runner_cache:
-        elapsed_s = perf_counter() - t0
-        return {"enabled": True, "already_cached": True, "elapsed_s": float(elapsed_s)}
-
-    solver_state = make_solver_state(
-        field_solver=field_solver,
-        ohms_law_backend=ohms_law_backend,
-        iterative_tol=float(iterative_tol),
-        iterative_atol=float(iterative_atol),
-        iterative_maxiter=int(iterative_maxiter),
-        gmg_preconditioner_precision=str(gmg_preconditioner_precision),
-        cached_collog=cached_collog,
-    )
-    runner = make_stage_fused_runner(
-        static,
-        solver_state=solver_state,
-        split_accumulate=str(jit_mode) == "stage-fused-lowmem",
-    )
-    print("[run] precompiling stage-fused production kernels", flush=True)
-    runner.precompile(jax_state, progress=_run_precompile_progress)
-    runner_cache[runner_key] = runner
-    elapsed_s = perf_counter() - t0
-    print(f"[run] precompile complete: {elapsed_s:.3f}s", flush=True)
-    return {
-        "enabled": True,
-        "already_cached": False,
-        "jit_mode": str(jit_mode),
-        "elapsed_s": float(elapsed_s),
-    }
-
-
 def _advance_interval(
     state: SimulationState,
     context: StaticContext,
@@ -1257,13 +1127,10 @@ def _advance_interval(
     gmg_presweeps: int | None,
     gmg_postsweeps: int | None,
     gmg_coarsest_sweeps: int | None,
-    jit_mode: str,
     materialize_full_state: bool,
 ) -> tuple[SimulationState, list[dict[str, object]], float]:
     from genejax.jax.integrator import (
-        compile_production_runner,
         make_solver_state,
-        make_stage_fused_runner,
         run_steps_sectioned,
     )
     from genejax.jax.operators import collision_moments, coulomb_logarithm
@@ -1318,92 +1185,18 @@ def _advance_interval(
         gmg_preconditioner_precision=str(gmg_preconditioner_precision),
         cached_collog=cached_collog,
     )
-    if str(jit_mode) == "sectioned":
-        next_jax_state, diagnostics = run_steps_sectioned(
-            jax_state,
-            static,
-            solver_state=solver_state,
-            n_steps=n_steps,
-        )
-        cache["jax_state"] = next_jax_state
-        if materialize_full_state:
-            host_state = from_jax_state(next_jax_state, context)
-        else:
-            host_state = _fields_only_host_state(next_jax_state, state, context)
-        return host_state, scan_diagnostics_to_dict_list(diagnostics), 0.0
-    if str(jit_mode) in {"stage-fused", "stage-fused-lowmem"}:
-        runner_key = _stage_fused_runner_key(
-            field_solver=field_solver,
-            ohms_law_backend=ohms_law_backend,
-            iterative_tol=iterative_tol,
-            iterative_atol=iterative_atol,
-            iterative_maxiter=iterative_maxiter,
-            gmg_preconditioner_precision=gmg_preconditioner_precision,
-            gmg_presweeps=gmg_presweeps,
-            gmg_postsweeps=gmg_postsweeps,
-            gmg_coarsest_sweeps=gmg_coarsest_sweeps,
-            jit_mode=jit_mode,
-        )
-        runner_cache = cache.setdefault("stage_fused_runners", {})
-        runner = runner_cache.get(runner_key)
-        compile_wall_time_s = 0.0
-        if runner is None:
-            print("[run] precompiling stage-fused production kernels", flush=True)
-            compile_t0 = perf_counter()
-            runner = make_stage_fused_runner(
-                static,
-                solver_state=solver_state,
-                split_accumulate=str(jit_mode) == "stage-fused-lowmem",
-            )
-            runner.precompile(jax_state, progress=_run_precompile_progress)
-            compile_wall_time_s = perf_counter() - compile_t0
-            print(f"[run] compiled kernels in {compile_wall_time_s:.3f}s", flush=True)
-            runner_cache[runner_key] = runner
-        next_jax_state, diagnostics = runner(jax_state, n_steps=n_steps)
-        cache["jax_state"] = next_jax_state
-        if materialize_full_state:
-            host_state = from_jax_state(next_jax_state, context)
-        else:
-            host_state = _fields_only_host_state(next_jax_state, state, context)
-        return host_state, scan_diagnostics_to_dict_list(diagnostics), compile_wall_time_s
-    if str(jit_mode) != "fused":
-        raise ValueError(f"unsupported jit_mode={jit_mode!r}")
-    runner_key = (
-        str(field_solver),
-        str(ohms_law_backend),
-        int(n_steps),
-        float(iterative_tol),
-        float(iterative_atol),
-        int(iterative_maxiter),
-        str(gmg_preconditioner_precision),
-        int(gmg_presweeps) if gmg_presweeps is not None else None,
-        int(gmg_postsweeps) if gmg_postsweeps is not None else None,
-        int(gmg_coarsest_sweeps) if gmg_coarsest_sweeps is not None else None,
-        str(jit_mode),
+    next_jax_state, diagnostics = run_steps_sectioned(
+        jax_state,
+        static,
+        solver_state=solver_state,
+        n_steps=n_steps,
     )
-    runner_cache = cache.setdefault("compiled_interval_runners", {})
-    runner = runner_cache.get(runner_key)
-    compile_wall_time_s = 0.0
-    if runner is None:
-        print("[run] compiling kernels...", flush=True)
-        compile_t0 = perf_counter()
-        runner = compile_production_runner(
-            jax_state,
-            static,
-            solver_state=solver_state,
-            n_steps=n_steps,
-            donate_state=True,
-        )
-        compile_wall_time_s = perf_counter() - compile_t0
-        print(f"[run] compiled kernels in {compile_wall_time_s:.3f}s", flush=True)
-        runner_cache[runner_key] = runner
-    next_jax_state, diagnostics = runner(jax_state)
     cache["jax_state"] = next_jax_state
     if materialize_full_state:
         host_state = from_jax_state(next_jax_state, context)
     else:
         host_state = _fields_only_host_state(next_jax_state, state, context)
-    return host_state, scan_diagnostics_to_dict_list(diagnostics), compile_wall_time_s
+    return host_state, scan_diagnostics_to_dict_list(diagnostics), 0.0
 
 
 def _fields_only_host_state(jax_state, previous_state: SimulationState, context: StaticContext) -> SimulationState:
@@ -1429,33 +1222,6 @@ def _fields_only_host_state(jax_state, previous_state: SimulationState, context:
             "n_phi": expected_n_phi,
             "distribution_location": "jax_run_cache",
         },
-    )
-
-
-def _stage_fused_runner_key(
-    *,
-    field_solver: str,
-    ohms_law_backend: str,
-    iterative_tol: float,
-    iterative_atol: float,
-    iterative_maxiter: int,
-    gmg_preconditioner_precision: str,
-    gmg_presweeps: int | None,
-    gmg_postsweeps: int | None,
-    gmg_coarsest_sweeps: int | None,
-    jit_mode: str,
-) -> tuple[object, ...]:
-    return (
-        str(field_solver),
-        str(ohms_law_backend),
-        float(iterative_tol),
-        float(iterative_atol),
-        int(iterative_maxiter),
-        str(gmg_preconditioner_precision),
-        int(gmg_presweeps) if gmg_presweeps is not None else None,
-        int(gmg_postsweeps) if gmg_postsweeps is not None else None,
-        int(gmg_coarsest_sweeps) if gmg_coarsest_sweeps is not None else None,
-        str(jit_mode),
     )
 
 

@@ -36,8 +36,6 @@ def test_user_facing_runtime_clis_default_to_jax_gmg(monkeypatch) -> None:
     assert memory_args.field_solver == "jax_gmg"
     assert memory_args.ohms_law_backend is None
 
-    assert run_args.jit_mode == "sectioned"
-
 
 def test_run_cli_sharded_fast_jit_defaults(monkeypatch) -> None:
     monkeypatch.setattr(sys, "argv", ["genejax.run", "params_in.txt"])
