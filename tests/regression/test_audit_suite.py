@@ -23,6 +23,7 @@ from genejax.genex.audit import (
     solve_fields_direct,
 )
 from genejax.workflows.context import build_static_context_from_ref
+from genejax.workflows.build_restart.initial_state import generate_initial_restart
 from genejax.io.layout import (
     slice_context_phi,
     slice_state_phi,
@@ -649,43 +650,20 @@ def _run_genejax_initial_products(
     output_dir.mkdir(parents=True, exist_ok=True)
     restart_path = output_dir / "restart_initial.h5"
     genex_output_dir = output_dir / "genex_layout"
-    env = os.environ.copy()
-    pythonpath_entries = [str(ROOT / "src"), str(ROOT / "legacy")]
-    if env.get("PYTHONPATH"):
-        pythonpath_entries.append(env["PYTHONPATH"])
-    env["PYTHONPATH"] = os.pathsep.join(pythonpath_entries)
-    command = [
-        sys.executable,
-        "-c",
-        "from genejax.workflows.build_restart.cli import main; raise SystemExit(main())",
-        str(params_path.resolve()),
-        "--mesh",
-        str(mesh_path.resolve()),
-        "--equilibrium",
-        str(equilibrium_path.resolve()),
-        "--implementation",
-        "numpy",
-        "--output-restart",
-        str(restart_path.resolve()),
-        "--output-genex-dir",
-        str(genex_output_dir.resolve()),
-        "--initial-field-solver",
-        initial_field_solver,
-    ]
-    result = subprocess.run(
-        command,
-        cwd=ROOT,
-        env=env,
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        check=False,
+    context = build_static_context_from_ref(
+        params_path=params_path,
+        mesh_path=mesh_path,
+        equilibrium_path=equilibrium_path,
+        spline_backend="parallax-numpy",
     )
-    if result.returncode != 0:
-        raise AssertionError(
-            "genejax.init direct initial checkpoint audit failed with exit code "
-            f"{result.returncode}\n{result.stdout[-8000:]}"
-        )
+    generate_initial_restart(
+        context,
+        restart_path,
+        genex_output_dir=genex_output_dir,
+        solve_initial_fields=True,
+        distribution_backend="numpy",
+        initial_field_solver=initial_field_solver,
+    )
     return {
         "restart_path": restart_path,
         "checkpoint_path": _checkpoint_file(genex_output_dir, 1),

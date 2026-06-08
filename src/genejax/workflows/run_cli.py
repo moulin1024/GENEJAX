@@ -40,14 +40,14 @@ def parse_args() -> argparse.Namespace:
         "--input-restart",
         type=Path,
         default=None,
-        help="Optional GeneJAX restart_initial.h5 input. If omitted, initialize from the namelist.",
+        help="Audit-only GeneJAX restart_initial.h5 input. If omitted, initialize from the namelist in memory.",
     )
     parser.add_argument(
         "--sharded-restart-dir",
         type=Path,
         default=None,
         help=(
-            "Sharded restart directory produced by genejax.init. Required only when "
+            "Precomputed sharded restart directory for checkpoint/audit starts. Required only when "
             "params_time_loop.start_from_checkpoint=.true.; analytic starts initialize in memory."
         ),
     )

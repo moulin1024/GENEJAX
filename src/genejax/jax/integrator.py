@@ -2630,7 +2630,7 @@ def _solve_fields_phi_sharded_spmd(
 
             def skip_phi(_):
                 return (
-                    jnp.zeros_like(px0),
+                    lax.pvary(jnp.zeros_like(px0), "phi"),
                     jnp.asarray(0.0, dtype=jnp.float64),
                     jnp.asarray(0.0, dtype=jnp.float64),
                     jnp.asarray(0, dtype=jnp.int32),
@@ -2661,7 +2661,7 @@ def _solve_fields_phi_sharded_spmd(
 
             def skip_apar(_):
                 return (
-                    jnp.zeros_like(ax0),
+                    lax.pvary(jnp.zeros_like(ax0), "phi"),
                     jnp.asarray(0.0, dtype=jnp.float64),
                     jnp.asarray(0.0, dtype=jnp.float64),
                     jnp.asarray(0, dtype=jnp.int32),
@@ -2682,7 +2682,7 @@ def _solve_fields_phi_sharded_spmd(
             bpar_lane = lax.cond(
                 lane == 0,
                 lambda _: _field_bpar_planes(local_inputs, static),
-                lambda _: jnp.zeros_like(bx0),
+                lambda _: lax.pvary(jnp.zeros_like(bx0), "phi"),
                 operand=None,
             )
             return (

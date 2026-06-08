@@ -86,7 +86,7 @@ def _small_params(source: Path, path: Path) -> Path:
     replacements = {
         "spacing_RZ": "0.02",
         "n_points_phi": "4",
-        "n_points_vp": "4",
+        "n_points_vp": "8",
         "n_points_mu": "3",
         "n_levels": "2",
     }

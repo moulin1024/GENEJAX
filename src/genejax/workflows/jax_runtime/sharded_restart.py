@@ -179,7 +179,7 @@ def make_sharded_initial_jax_state_from_context(
 ) -> JaxState:
     """Construct a sharded initial JAX state directly from the namelist context.
 
-    This is the in-memory equivalent of ``genejax.init --sharded`` for runs that
+    This is the in-memory sharded initialization path for runs that
     start from analytic/maxwellian initial conditions instead of a checkpoint.
     Each JAX array callback materializes only the requested addressable shard.
     """

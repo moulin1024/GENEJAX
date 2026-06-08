@@ -5,7 +5,6 @@ import sys
 from pathlib import Path
 
 from genejax.workflows import memory_profile_cli, profile_cli, run_cli
-from genejax.workflows.build_restart import cli as init_cli
 from genejax.jax.sharding import RuntimeShardingConfig
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -94,38 +93,6 @@ def test_run_cli_sharded_restart_dir_forces_sharded_runtime(monkeypatch, tmp_pat
     args = run_cli.parse_args()
 
     assert run_cli._should_use_sharded_runtime(args, RuntimeShardingConfig()) is True
-
-
-def test_init_defaults_to_jax_gmg_initial_field_solver(monkeypatch) -> None:
-    monkeypatch.setattr(sys, "argv", ["genejax.init", "params_in.txt"])
-    args = init_cli.parse_args()
-    assert args.initial_field_solver == "jax_gmg"
-
-
-def test_init_allows_legacy_sharded_cupy_host_reduction(monkeypatch) -> None:
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "genejax.init",
-            "params_in.txt",
-            "--layout",
-            "sharded",
-            "--backend",
-            "cupy",
-            "--sharded-reduction",
-            "host",
-            "--serial-all-ranks",
-        ],
-    )
-    args = init_cli.parse_args()
-    implementation = init_cli._resolve_implementation(args)
-
-    assert implementation.name == "sharded-host"
-    assert implementation.backend == "cupy"
-    assert implementation.layout == "sharded"
-    assert implementation.sharded_reduction == "host"
-    assert implementation.jax_distributed is False
 
 
 def test_audit_tools_default_to_jax_gmg(monkeypatch) -> None:

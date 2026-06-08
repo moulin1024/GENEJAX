@@ -28,11 +28,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--mesh-levels", type=int, default=3)
     parser.add_argument("--atol", type=float, default=1.0e-10)
     parser.add_argument("--rtol", type=float, default=0.0)
-    parser.add_argument("--cpu-init-implementation", choices=("numpy", "cupy"), default="numpy")
-    parser.add_argument("--gpu-init-implementation", choices=("numpy", "cupy"), default="numpy")
-    parser.add_argument("--initial-field-solver", choices=("jax_direct", "jax_gmg", "jax_gmg_structured"), default="jax_gmg_structured")
-    parser.add_argument("--field-solver", choices=("jax_direct", "jax_gmg", "jax_gmg_structured"), default="jax_gmg_structured")
-    parser.add_argument("--ohms-law-backend", choices=("jax_direct", "jax_gmg", "jax_gmg_structured"), default="jax_gmg_structured")
+    parser.add_argument("--cpu-restart-implementation", choices=("numpy", "cupy"), default="numpy")
+    parser.add_argument("--gpu-restart-implementation", choices=("numpy", "cupy"), default="numpy")
+    parser.add_argument("--initial-field-solver", choices=("jax_direct", "jax_gmg"), default="jax_gmg")
+    parser.add_argument("--field-solver", choices=("jax_direct", "jax_gmg"), default="jax_gmg")
+    parser.add_argument("--ohms-law-backend", choices=("jax_direct", "jax_gmg"), default="jax_gmg")
     parser.add_argument("--jit-mode", choices=("fused", "stage-fused", "stage-fused-lowmem", "sectioned"), default="stage-fused-lowmem")
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument("--skip-run", action="store_true", help="Only compare existing outputs in --work-dir.")
@@ -87,7 +87,7 @@ def main() -> int:
             args,
             name="cpu",
             case_dir=cpu_dir,
-            implementation=str(args.cpu_init_implementation),
+            implementation=str(args.cpu_restart_implementation),
             env_updates={
                 "JAX_PLATFORMS": "cpu",
                 "JAX_ENABLE_X64": "1",
@@ -98,7 +98,7 @@ def main() -> int:
             args,
             name="gpu",
             case_dir=gpu_dir,
-            implementation=str(args.gpu_init_implementation),
+            implementation=str(args.gpu_restart_implementation),
             env_updates={
                 "JAX_PLATFORMS": "cuda",
                 "JAX_ENABLE_X64": "1",
@@ -169,25 +169,30 @@ def _run_lane(
         [
             sys.executable,
             "-c",
-            "from genejax.workflows.build_restart.cli import main; raise SystemExit(main())",
+            (
+                "import sys; from pathlib import Path; "
+                "from time import perf_counter; "
+                "from genejax.workflows.context import build_static_context_from_ref; "
+                "from genejax.workflows.build_restart.initial_state import generate_initial_restart; "
+                "t0=perf_counter(); "
+                "ctx=build_static_context_from_ref(params_path=Path(sys.argv[1]), mesh_path=Path(sys.argv[2]), "
+                "equilibrium_path=Path(sys.argv[3]), spline_backend='parallax-numpy'); "
+                "generate_initial_restart(ctx, Path(sys.argv[4]), genex_output_dir=Path(sys.argv[5]), "
+                "solve_initial_fields=True, distribution_backend=sys.argv[6], initial_field_solver=sys.argv[7]); "
+                "print(f'initial restart generation done in {perf_counter() - t0:.3f}s', flush=True)"
+            ),
             str(params),
-            "--mesh",
             str(mesh),
-            "--equilibrium",
             str(equilibrium),
-            "--implementation",
-            implementation,
-            "--output-restart",
             str(restart),
-            "--output-genex-dir",
             str(run_dir),
-            "--initial-field-solver",
+            implementation,
             str(args.initial_field_solver),
         ],
         env=env,
         summary=summary,
         lane=name,
-        stage="init",
+        stage="restart",
     )
     print(f"[{name}] running {args.n_timesteps} direct timestep(s)", flush=True)
     _run(
@@ -359,7 +364,7 @@ def _parse_genejax_timings(output: str) -> dict[str, float | str]:
     timings: dict[str, float | str] = {}
     patterns = {
         "context_load_s": r"loaded runtime context in ([0-9.eE+-]+)s",
-        "initial_generation_s": r"initial state generation done in ([0-9.eE+-]+)s",
+        "initial_generation_s": r"initial restart generation done in ([0-9.eE+-]+)s",
         "compile_s": r"compiled kernels in ([0-9.eE+-]+)s",
         "avg_step_s": r"avg_step=([0-9.eE+-]+)s",
         "avg_advance_s": r"avg_advance=([0-9.eE+-]+)s",

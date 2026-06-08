@@ -34,8 +34,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--initial-perturbation", default="deterministic_noise")
     parser.add_argument("--spline-backend", choices=("scipy", "parallax-numpy"), default="parallax-numpy")
     parser.add_argument("--rk4-substeps", type=int, default=1)
-    parser.add_argument("--genejax-init-implementation", choices=("numpy", "cupy"), default="numpy")
-    parser.add_argument("--genejax-field-solver", choices=("jax_direct", "jax_gmg", "jax_gmg_structured"), default="jax_gmg_structured")
+    parser.add_argument("--genejax-restart-implementation", choices=("numpy", "cupy"), default="numpy")
+    parser.add_argument("--genejax-field-solver", choices=("jax_direct", "jax_gmg"), default="jax_gmg")
     parser.add_argument("--plot-phi-index", type=int, default=0)
     parser.add_argument("--plot-species", nargs="+", default=("ions", "electrons"))
     parser.add_argument("--overwrite", action="store_true")
@@ -157,18 +157,25 @@ def _run_genejax_pipeline(args: argparse.Namespace, case_dir: Path, summary: dic
     _run(
         [
             sys.executable,
-            "-m",
-            "genejax.init",
+            "-c",
+            (
+                "import sys; from pathlib import Path; "
+                "from time import perf_counter; "
+                "from genejax.workflows.context import build_static_context_from_ref; "
+                "from genejax.workflows.build_restart.initial_state import generate_initial_restart; "
+                "t0=perf_counter(); "
+                "ctx=build_static_context_from_ref(params_path=Path(sys.argv[1]), mesh_path=Path(sys.argv[2]), "
+                "equilibrium_path=Path(sys.argv[3]), spline_backend='parallax-numpy'); "
+                "generate_initial_restart(ctx, Path(sys.argv[4]), genex_output_dir=Path(sys.argv[5]), "
+                "solve_initial_fields=True, distribution_backend=sys.argv[6], initial_field_solver=sys.argv[7]); "
+                "print(f'initial restart generation done in {perf_counter() - t0:.3f}s', flush=True)"
+            ),
             str(params),
-            "--implementation",
-            str(args.genejax_init_implementation),
-            "--mesh",
             str(mesh),
-            "--output-restart",
+            str(case_dir / "TCV-X21.nc"),
             str(restart),
-            "--output-genex-dir",
             str(run_dir),
-            "--initial-field-solver",
+            str(args.genejax_restart_implementation),
             str(args.genejax_field_solver),
         ],
         summary=summary,

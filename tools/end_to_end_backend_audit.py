@@ -232,28 +232,29 @@ def _run_lane(
     report["steps"]["restart"] = _run(
         [
             sys.executable,
-            "-m",
-            "genejax.workflows.build_restart",
-            "--implementation",
-            lane.restart_implementation,
-            "--mesh",
-            str(mesh),
-            "--params",
+            "-c",
+            (
+                "import sys; from pathlib import Path; "
+                "from time import perf_counter; "
+                "from genejax.workflows.context import build_static_context_from_ref; "
+                "from genejax.workflows.build_restart.initial_state import generate_initial_restart; "
+                "t0=perf_counter(); "
+                "ctx=build_static_context_from_ref(params_path=Path(sys.argv[1]), mesh_path=Path(sys.argv[2]), "
+                "equilibrium_path=Path(sys.argv[3]), spline_backend='parallax-numpy'); "
+                "generate_initial_restart(ctx, Path(sys.argv[4]), solve_initial_fields=True, "
+                "distribution_backend=sys.argv[5], initial_field_solver=sys.argv[6], n_levels=int(sys.argv[7]), "
+                "iterative_tol=float(sys.argv[8]), iterative_atol=float(sys.argv[9]), iterative_maxiter=int(sys.argv[10])); "
+                "print(f'initial restart generation done in {perf_counter() - t0:.3f}s', flush=True)"
+            ),
             str(params),
-            "--equilibrium",
+            str(mesh),
             str(equilibrium),
-            "--output-restart",
             str(restart),
-            "--solve-initial-fields",
-            "--initial-field-solver",
+            lane.restart_implementation,
             args.field_solver,
-            "--n-levels",
             str(args.n_levels),
-            "--iterative-tol",
             str(args.iterative_tol),
-            "--iterative-atol",
             str(args.iterative_atol),
-            "--iterative-maxiter",
             str(args.iterative_maxiter),
         ],
         cwd=ROOT,

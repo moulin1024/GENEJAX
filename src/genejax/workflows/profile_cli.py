@@ -44,7 +44,7 @@ def parse_args() -> argparse.Namespace:
         "--sharded-restart-dir",
         type=Path,
         default=None,
-        help="Profile from a runtime-sharded initial restart directory produced by genejax.init.",
+        help="Profile from a precomputed runtime-sharded initial restart directory.",
     )
     parser.add_argument(
         "--phi-partitions",

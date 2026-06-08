@@ -14,12 +14,10 @@ src/genejax/
   gyrokinetics/    GK state, system, moments, RHS, RK stage semantics
   equilibrium/     magnetic-equilibrium interfaces and NetCDF readers
   mesh/            equilibrium-derived geometry and mesh products
-  init/            user-facing initial state command entrypoint
-  run/             user-facing time-loop command entrypoint
   numerics/         discretization, field linear solves, solver structures
   jax/              JAX device execution and hot-path implementation
   io/               params, restart, host state records, layout helpers
-  workflows/        orchestration, build-mesh/build-restart/runtime CLIs
+  workflows/        orchestration, mesh preprocessing, in-memory init, runtime CLIs
   genex/            GENEX/PARALLAX compatibility and audit boundary
 
 tests/              unit, integration, and regression tests
@@ -49,7 +47,6 @@ and then install `.[dev]`.
 pytest
 python -m genejax.workflows.runtime_cli
 python -m genejax.mesh params_in.txt
-python -m genejax.init params_in.txt
 python -m genejax.run params_in.txt
 ```
 
@@ -63,17 +60,6 @@ This reads `equi_numerical_params.path_to_netcdf` from the namelist, resolves it
 relative to the namelist directory, and writes `mesh.nc` next to the namelist by
 default. Use `--output-mesh` or `--equilibrium` to override those paths.
 
-Initial state generation follows the same case-directory convention:
-
-```bash
-python -m genejax.init params_in.txt
-```
-
-It reads `mesh.nc` next to the namelist, infers the equilibrium file from the
-same namelist block, and writes `restart_initial.h5` next to the namelist by
-default. Use `--mesh`, `--equilibrium`, or `--output-restart` to override those
-paths. Installed environments also provide `genejax.init` and `genejax-init`.
-
 Time stepping reads `params_time_loop` from the same namelist:
 
 ```bash
@@ -82,7 +68,9 @@ python -m genejax.run params_in.txt
 
 By default this writes GENEX-style `part_*` diagnostics and checkpoints under
 `genejax_run/` next to the namelist. Pass `--output-dir .` to write the `part_*`
-tree directly into the case directory. Installed environments also provide
+tree directly into the case directory. The initial state is built in memory from
+the namelist and `mesh.nc`; materialized `restart_initial.h5` files are kept for
+audit workflows via the lower-level restart helpers. Installed environments also provide
 `genejax.run` and `genejax-run`.
 
 Final public package boundaries are `genejax.gyrokinetics`, `genejax.equilibrium`,

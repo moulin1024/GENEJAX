@@ -1,2 +1,1 @@
-"""Initial restart preprocessing app."""
-
+"""Initial restart helpers retained for audit IO."""

@@ -10,13 +10,6 @@ CENTERED_4TH_OFFSETS = (
     (-1, -2.0 / 3.0),
     (-2, 1.0 / 12.0),
 )
-HYPERDIFFUSION_4TH_OFFSETS = (
-    (-2, 1.0),
-    (-1, -4.0),
-    (0, 6.0),
-    (1, -4.0),
-    (2, 1.0),
-)
 
 
 def vp_shift_slices(offset: int) -> tuple[slice, slice]:
@@ -75,22 +68,5 @@ def shifted_derivative_reduction(values, vp, reducer):
     for offset, coefficient in CENTERED_4TH_OFFSETS:
         target_v, source_v = vp_shift_slices(offset)
         term = coefficient * inv_dv * reducer(target_v, values[..., source_v, :])
-        out = term if out is None else out + term
-    return out
-
-
-def shifted_hyperdiffusion_reduction(values, prefac_hyp_vp, reducer):
-    """Apply the ``vp`` hyperdiffusion stencil while reducing shifted sources.
-
-    ``reducer(target_slice, source_values)`` is evaluated for the target rows
-    where each zero-padded shifted source contributes.  This implements the
-    same discrete operator as ``hyperdiffusion_4th`` without materializing the
-    full hyperdiffusion array.
-    """
-
-    out = None
-    for offset, coefficient in HYPERDIFFUSION_4TH_OFFSETS:
-        target_v, source_v = vp_shift_slices(offset)
-        term = -prefac_hyp_vp * coefficient * reducer(target_v, values[..., source_v, :])
         out = term if out is None else out + term
     return out
