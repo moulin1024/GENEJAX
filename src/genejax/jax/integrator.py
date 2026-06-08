@@ -20,12 +20,9 @@ from .operators import (
     coulomb_logarithm,
     field_inputs,
     field_inputs_sharded_spmd,
-    finish_static_ohm_b_components_sharded_spmd,
     ohm_b_from_state_components_sharded_spmd,
     ohm_b_project_mu_chunk_sharded_spmd,
     ohm_lambda_from_f_sharded_spmd,
-    static_ohm_b_analytic_terms_sharded_spmd,
-    static_ohm_b_local_components_sharded_spmd,
     static_rhs_mu_chunk_sharded_spmd,
 )
 from .stage import (
@@ -530,7 +527,6 @@ def make_sectioned_sharded_runner(
     block_between_sections: bool = True,
     collect_diagnostics: bool = False,
     section_progress=None,
-    static_ohm_b_mode: str = "split",
     section_mu_chunk_size: int | None = None,
 ):
     """Create a reusable sectioned runner for sharded global arrays."""
@@ -539,11 +535,6 @@ def make_sectioned_sharded_runner(
     _require_supported_runtime_layout(layout, context="make_sectioned_sharded_runner")
     if bool(collect_diagnostics):
         raise ValueError("sharded sectioned runner currently supports collect_diagnostics=False only")
-    if str(static_ohm_b_mode) not in {"analytic", "split", "components"}:
-        raise ValueError(
-            "sharded sectioned runner static_ohm_b_mode must be 'analytic', 'split', or 'components'; "
-            f"got {static_ohm_b_mode!r}"
-        )
     if section_mu_chunk_size is not None:
         section_mu_chunk_size = int(section_mu_chunk_size)
         if section_mu_chunk_size <= 0:
@@ -564,7 +555,6 @@ def make_sectioned_sharded_runner(
             solver_state,
             layout=layout,
             block_between_sections=block_between_sections,
-            static_ohm_b_mode=str(static_ohm_b_mode),
             section_mu_chunk_size=section_mu_chunk_size,
             progress=section_progress,
         )
@@ -1605,7 +1595,6 @@ class _ShardedSectionedStepKernels:
         *,
         layout,
         block_between_sections: bool,
-        static_ohm_b_mode: str,
         section_mu_chunk_size: int | None,
         progress=None,
     ):
@@ -1614,7 +1603,6 @@ class _ShardedSectionedStepKernels:
         self.layout = layout
         self.mesh = _runtime_mesh_from_layout(layout)
         self.block_between_sections = bool(block_between_sections)
-        self.static_ohm_b_mode = str(static_ohm_b_mode)
         self.section_mu_chunk_size = None if section_mu_chunk_size is None else int(section_mu_chunk_size)
         self.progress = progress
         self.precompile_report: list[dict[str, object]] = []
@@ -1663,16 +1651,6 @@ class _ShardedSectionedStepKernels:
                 component="static",
             )
 
-        def static_ohm_b_local_components_from_state(state_arg):
-            return static_ohm_b_local_components_sharded_spmd(state_arg, static, self.mesh)
-
-        def static_ohm_b_analytic_from_state(state_arg):
-            return static_ohm_b_analytic_terms_sharded_spmd(state_arg, static, self.mesh)
-
-        def finish_static_ohm_b_components(components_arg):
-            b_base_arg, b_curl_arg = components_arg
-            return finish_static_ohm_b_components_sharded_spmd(b_base_arg, b_curl_arg, static, self.mesh)
-
         def static_rhs_mu_chunk_from_state(state_arg, mu_start_arg):
             return static_rhs_mu_chunk_sharded_spmd(
                 state_arg,
@@ -1698,9 +1676,6 @@ class _ShardedSectionedStepKernels:
 
         self.ohm_b_from_state_fn = jax.jit(ohm_b_from_state)
         self.ohm_b_static_from_state_fn = jax.jit(ohm_b_static_from_state)
-        self.static_ohm_b_analytic_from_state_fn = jax.jit(static_ohm_b_analytic_from_state)
-        self.static_ohm_b_local_components_from_state_fn = jax.jit(static_ohm_b_local_components_from_state)
-        self.finish_static_ohm_b_components_fn = jax.jit(finish_static_ohm_b_components)
         self.static_rhs_mu_chunk_from_state_fn = jax.jit(static_rhs_mu_chunk_from_state)
         self.ohm_b_project_mu_chunk_fn = jax.jit(ohm_b_project_mu_chunk)
         self.ohm_b_collision_from_state_with_moments_fn = jax.jit(ohm_b_collision_from_state_with_moments)
@@ -1893,46 +1868,22 @@ class _ShardedSectionedStepKernels:
             lambda: self.ohm_lambda_from_state_fn.lower(stage_state).compile(),
         )
         if collision_active:
-            if self.static_ohm_b_mode == "analytic":
-                b_static = jax.eval_shape(self.static_ohm_b_analytic_from_state_fn, stage_state)
-                self.static_ohm_b_analytic_from_state_fn = compile_component(
-                    "section-static-ohm-b-analytic",
-                    0,
-                    0,
-                    lambda: self.static_ohm_b_analytic_from_state_fn.lower(stage_state).compile(),
-                )
-            elif self.static_ohm_b_mode == "components":
-                static_components = jax.eval_shape(self.static_ohm_b_local_components_from_state_fn, stage_state)
-                self.static_ohm_b_local_components_from_state_fn = compile_component(
-                    "section-static-ohm-b-local-components",
-                    0,
-                    0,
-                    lambda: self.static_ohm_b_local_components_from_state_fn.lower(stage_state).compile(),
-                )
-                b_static = jax.eval_shape(self.finish_static_ohm_b_components_fn, static_components)
-                self.finish_static_ohm_b_components_fn = compile_component(
-                    "section-finish-static-ohm-b-components",
-                    0,
-                    0,
-                    lambda: self.finish_static_ohm_b_components_fn.lower(static_components).compile(),
-                )
-            else:
-                self._section_mu_plan(stage_state)
-                mu_start = jnp.asarray(0, dtype=jnp.int32)
-                static_mu = jax.eval_shape(self.static_rhs_mu_chunk_from_state_fn, stage_state, mu_start)
-                self.static_rhs_mu_chunk_from_state_fn = compile_component(
-                    "section-static-rhs-mu-chunk-from-state",
-                    0,
-                    0,
-                    lambda: self.static_rhs_mu_chunk_from_state_fn.lower(stage_state, mu_start).compile(),
-                )
-                b_static = jax.eval_shape(self.ohm_b_project_mu_chunk_fn, static_mu, mu_start)
-                self.ohm_b_project_mu_chunk_fn = compile_component(
-                    "section-ohm-b-project-mu-chunk",
-                    0,
-                    0,
-                    lambda: self.ohm_b_project_mu_chunk_fn.lower(static_mu, mu_start).compile(),
-                )
+            self._section_mu_plan(stage_state)
+            mu_start = jnp.asarray(0, dtype=jnp.int32)
+            static_mu = jax.eval_shape(self.static_rhs_mu_chunk_from_state_fn, stage_state, mu_start)
+            self.static_rhs_mu_chunk_from_state_fn = compile_component(
+                "section-static-rhs-mu-chunk-from-state",
+                0,
+                0,
+                lambda: self.static_rhs_mu_chunk_from_state_fn.lower(stage_state, mu_start).compile(),
+            )
+            b_static = jax.eval_shape(self.ohm_b_project_mu_chunk_fn, static_mu, mu_start)
+            self.ohm_b_project_mu_chunk_fn = compile_component(
+                "section-ohm-b-project-mu-chunk",
+                0,
+                0,
+                lambda: self.ohm_b_project_mu_chunk_fn.lower(static_mu, mu_start).compile(),
+            )
             jax.eval_shape(
                 self.ohm_b_collision_from_state_with_moments_fn,
                 stage_state,
@@ -2131,41 +2082,26 @@ class _ShardedSectionedStepKernels:
             self._block(b_ohm)
             self._section_done("ohm_b", stage_index, section_t0)
         else:
-            if self.static_ohm_b_mode == "analytic":
-                section_t0 = self._section_start("ohm_b_static_analytic", stage_index)
-                b_static = self.static_ohm_b_analytic_from_state_fn(stage_state)
+            local_mu_size, mu_chunk_size = self._section_mu_plan(stage_state)
+            n_mu_chunks = local_mu_size // mu_chunk_size
+            b_static = None
+            for chunk_index, mu_start in enumerate(range(0, local_mu_size, mu_chunk_size), start=1):
+                mu_stop = mu_start + mu_chunk_size
+                section_name = f"ohm_b_static_rhs_mu {chunk_index}/{n_mu_chunks} [{mu_start}:{mu_stop}]"
+                section_t0 = self._section_start(section_name, stage_index)
+                static_mu = self.static_rhs_mu_chunk_from_state_fn(
+                    stage_state,
+                    jnp.asarray(mu_start, dtype=jnp.int32),
+                )
+                self._block(static_mu)
+                self._section_done(section_name, stage_index, section_t0)
+                section_name = f"ohm_b_project_mu {chunk_index}/{n_mu_chunks} [{mu_start}:{mu_stop}]"
+                section_t0 = self._section_start(section_name, stage_index)
+                b_chunk = self.ohm_b_project_mu_chunk_fn(static_mu, jnp.asarray(mu_start, dtype=jnp.int32))
+                self._block(b_chunk)
+                b_static = b_chunk if b_static is None else b_static + b_chunk
                 self._block(b_static)
-                self._section_done("ohm_b_static_analytic", stage_index, section_t0)
-            elif self.static_ohm_b_mode == "components":
-                section_t0 = self._section_start("ohm_b_static_components", stage_index)
-                static_components = self.static_ohm_b_local_components_from_state_fn(stage_state)
-                self._block(static_components)
-                self._section_done("ohm_b_static_components", stage_index, section_t0)
-                section_t0 = self._section_start("ohm_b_static_finish", stage_index)
-                b_static = self.finish_static_ohm_b_components_fn(static_components)
-                self._block(b_static)
-                self._section_done("ohm_b_static_finish", stage_index, section_t0)
-            else:
-                local_mu_size, mu_chunk_size = self._section_mu_plan(stage_state)
-                n_mu_chunks = local_mu_size // mu_chunk_size
-                b_static = None
-                for chunk_index, mu_start in enumerate(range(0, local_mu_size, mu_chunk_size), start=1):
-                    mu_stop = mu_start + mu_chunk_size
-                    section_name = f"ohm_b_static_rhs_mu {chunk_index}/{n_mu_chunks} [{mu_start}:{mu_stop}]"
-                    section_t0 = self._section_start(section_name, stage_index)
-                    static_mu = self.static_rhs_mu_chunk_from_state_fn(
-                        stage_state,
-                        jnp.asarray(mu_start, dtype=jnp.int32),
-                    )
-                    self._block(static_mu)
-                    self._section_done(section_name, stage_index, section_t0)
-                    section_name = f"ohm_b_project_mu {chunk_index}/{n_mu_chunks} [{mu_start}:{mu_stop}]"
-                    section_t0 = self._section_start(section_name, stage_index)
-                    b_chunk = self.ohm_b_project_mu_chunk_fn(static_mu, jnp.asarray(mu_start, dtype=jnp.int32))
-                    self._block(b_chunk)
-                    b_static = b_chunk if b_static is None else b_static + b_chunk
-                    self._block(b_static)
-                    self._section_done(section_name, stage_index, section_t0)
+                self._section_done(section_name, stage_index, section_t0)
             section_t0 = self._section_start("ohm_b_collision", stage_index)
             b_collision = self.ohm_b_collision_from_state_with_moments_fn(stage_state, collog, collision_moments)
             self._block(b_collision)

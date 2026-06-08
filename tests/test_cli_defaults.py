@@ -46,7 +46,6 @@ def test_run_cli_sharded_fast_jit_defaults(monkeypatch) -> None:
 
     assert args.step_diagnostics is False
     assert args.section_blocking is False
-    assert args.section_static_ohm_b_mode == "split"
     assert args.section_mu_chunk_size is None
     assert args.skip_initial_field_solve is False
     assert args.precompile is True
@@ -62,8 +61,6 @@ def test_run_cli_sharded_fast_jit_flags(monkeypatch) -> None:
             "params_in.txt",
             "--step-diagnostics",
             "--section-blocking",
-            "--section-static-ohm-b-mode",
-            "components",
             "--section-mu-chunk-size",
             "5",
             "--skip-initial-field-solve",
@@ -75,7 +72,6 @@ def test_run_cli_sharded_fast_jit_flags(monkeypatch) -> None:
 
     assert args.step_diagnostics is True
     assert args.section_blocking is True
-    assert args.section_static_ohm_b_mode == "components"
     assert args.section_mu_chunk_size == 5
     assert args.skip_initial_field_solve is True
     assert args.precompile is False
