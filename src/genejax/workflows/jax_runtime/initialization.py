@@ -5,8 +5,8 @@ from __future__ import annotations
 import jax.numpy as jnp
 import numpy as np
 
+from genejax.jax.initialization import build_initial_distribution
 from genejax.jax.types import JaxState, JaxStaticContext
-from genejax.workflows.initial_conditions import build_initial_distribution_host
 from genejax.io.state import StaticContext
 
 from .config import configure_jax
@@ -18,7 +18,7 @@ def initialize_jax_state(host_context: StaticContext, static: JaxStaticContext) 
     configure_jax()
 
     n_mesh = int(host_context.equilibrium.mesh_plane.r.size)
-    f = jnp.asarray(build_initial_distribution_host(host_context), dtype=jnp.float64)
+    f = build_initial_distribution(static)
     return JaxState(
         time=jnp.asarray(0.0, dtype=jnp.float64),
         step_index=jnp.asarray(0, dtype=jnp.int32),
