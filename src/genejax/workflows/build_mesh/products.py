@@ -51,8 +51,6 @@ def write_axisymmetric_plane_products(
     magnetic = mesh["magnetic_field"]
     rz_grid = mesh["RZ_grid"]
     parcon = mesh["parcon"]
-    phi_selector = _phi_selector(mesh, phi_indices)
-    n_phi = len(phi_indices)
 
     for name, values in products.fields.items():
         values64 = np.asarray(values, dtype=np.float64)
@@ -186,14 +184,6 @@ def write_axisymmetric_buffer_zone_values(
         return
     values32 = np.asarray(values, dtype=np.int32)
     write_axisymmetric_variable(mesh["RZ_grid"]["buf_zone"], phi_indices, values32)
-
-
-def _phi_selector(mesh: Dataset, phi_indices: tuple[int, ...]):
-    n_phi = int(mesh.dimensions["dim_phi"].size)
-    if phi_indices == tuple(range(n_phi)):
-        return slice(None)
-    return np.asarray(phi_indices, dtype=np.int64)
-
 
 def mesh_spacing_from_level(mesh_level, r: np.ndarray, z: np.ndarray) -> float:
     cart_i = np.asarray(mesh_level["cart_i"][:], dtype=np.int32)

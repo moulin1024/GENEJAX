@@ -67,7 +67,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--markdown-output", type=Path, default=None)
     parser.add_argument("--prefix", default="e2e")
     parser.add_argument("--rk4-substeps", type=int, default=1)
-    parser.add_argument("--mesh-layout", choices=("legacy", "compressed"), default="compressed")
     parser.add_argument("--n-levels", type=int, default=5)
     parser.add_argument(
         "--field-solver",
@@ -130,7 +129,7 @@ def main() -> int:
         "params": str(params),
         "equilibrium": str(equilibrium),
         "rk4_substeps": int(args.rk4_substeps),
-        "mesh_layout": args.mesh_layout,
+        "mesh_layout": "legacy",
         "field_solver": args.field_solver,
         "ohms_law_backend": args.ohms_law_backend,
         "n_levels": int(args.n_levels),
@@ -218,8 +217,6 @@ def _run_lane(
             lane.audit_spline_backend,
             "--rk4-substeps",
             str(args.rk4_substeps),
-            "--mesh-layout",
-            args.mesh_layout,
             "--audit",
             "--no-zero-unmapped-fll",
         ],
@@ -654,7 +651,7 @@ def _markdown_summary(report: dict[str, Any]) -> str:
         "",
         f"- Params: `{report['params']}`",
         f"- Equilibrium: `{report['equilibrium']}`",
-        f"- Mesh layout: `{report.get('mesh_layout')}`",
+        f"- Mesh layout: `{report.get('mesh_layout', 'legacy')}`",
         f"- RK4 substeps: `{report['rk4_substeps']}`",
         f"- Field solver: `{report.get('field_solver')}`",
         f"- Ohm's law backend: `{report.get('ohms_law_backend')}`",

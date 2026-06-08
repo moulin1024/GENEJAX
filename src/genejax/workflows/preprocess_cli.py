@@ -56,7 +56,6 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--rk4-substeps", type=int, default=1)
     parser.add_argument("--backend", choices=("numpy", "cupy"), default="numpy")
-    parser.add_argument("--mesh-layout", choices=("legacy", "compressed"), default="legacy")
     parser.add_argument("--audit-maps", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--zero-unmapped-fll", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--audit", action=argparse.BooleanOptionalAction, default=False)
@@ -85,7 +84,7 @@ def main() -> int:
     print(f"[preprocess] equilibrium: {equilibrium}", flush=True)
     print(f"[preprocess] output mesh: {output_mesh}", flush=True)
     print(f"[preprocess] backend: {args.backend}", flush=True)
-    print(f"[preprocess] mesh layout: {args.mesh_layout}", flush=True)
+    print("[preprocess] mesh layout: legacy", flush=True)
     if args.phi_index is not None:
         print(f"[preprocess] phi indices: {args.phi_index}", flush=True)
     else:
@@ -112,7 +111,6 @@ def main() -> int:
         audit_maps=args.audit_maps,
         zero_unmapped_fll=args.zero_unmapped_fll,
         geometry_backend=args.backend,
-        mesh_layout=args.mesh_layout,
         spline_backend_override=spline_backend,
         progress=lambda message: print(f"[preprocess] {message}", flush=True),
     )
@@ -160,7 +158,7 @@ def main() -> int:
     total_elapsed = time.perf_counter() - t0
     product_summary = {
         "backend": args.backend,
-        "mesh_layout": args.mesh_layout,
+        "mesh_layout": "legacy",
         "mesh": _mesh_product_summary(output_mesh),
         "reports": {
             "mesh_generation": mesh_report,

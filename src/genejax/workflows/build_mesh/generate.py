@@ -49,7 +49,6 @@ def generate_mesh_nc(
     audit_maps: bool = True,
     zero_unmapped_fll: bool = False,
     geometry_backend: str = "",
-    mesh_layout: str = "legacy",
     spline_backend_override: str | None = None,
     progress: Callable[[str], None] | None = None,
 ) -> dict[str, object]:
@@ -96,17 +95,6 @@ def generate_mesh_nc(
     )
 
     output_mesh_path.parent.mkdir(parents=True, exist_ok=True)
-    layout = str(mesh_layout).lower()
-    if layout not in {"legacy", "compressed"}:
-        raise ValueError(f"unknown mesh layout: {mesh_layout!r}")
-    selected_for_layout = None if phi_indices is None else tuple(int(i) for i in phi_indices)
-    compressed_axisymmetric = layout == "compressed"
-    if compressed_axisymmetric:
-        if int(run_config.mesh.equilibrium_type) != 3:
-            raise ValueError("mesh_layout='compressed' requires axisymmetric equilibrium_type=3")
-        if selected_for_layout is not None:
-            raise ValueError("mesh_layout='compressed' requires generating all phi planes")
-
     log(f"creating base mesh {output_mesh_path}")
     topology = create_base_mesh_nc(
         output_mesh_path=output_mesh_path,
@@ -115,7 +103,6 @@ def generate_mesh_nc(
         reference=reference,
         flip_z=flip_z,
         initialize_product_arrays=phi_indices is not None,
-        compressed_axisymmetric=compressed_axisymmetric,
         progress=log,
     )
     generated_mesh_plane = mesh_plane_from_topology(
@@ -218,7 +205,7 @@ def generate_mesh_nc(
         "zero_unmapped_fll": bool(zero_unmapped_fll),
         "geometry_backend": resolved_geometry_backend,
         "spline_backend": spline_backend,
-        "mesh_layout": "axisymmetric-compressed" if compressed_axisymmetric else "legacy-2d",
+        "mesh_layout": "legacy-2d",
     }
 
 

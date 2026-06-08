@@ -27,7 +27,6 @@ def create_base_mesh_nc(
     reference: NumericalEquilibriumReference,
     flip_z: bool,
     initialize_product_arrays: bool = True,
-    compressed_axisymmetric: bool = False,
     progress: Callable[[str], None] | None = None,
 ) -> dict[str, np.ndarray]:
     log = progress if progress is not None else (lambda _message: None)
@@ -53,12 +52,12 @@ def create_base_mesh_nc(
 
     with Dataset(output_mesh_path, "w") as mesh:
         mesh.set_fill_off()
-        mesh.setncattr("mesh_layout", "axisymmetric-compressed" if compressed_axisymmetric else "legacy-2d")
+        mesh.setncattr("mesh_layout", "legacy-2d")
         mesh.createDimension("dim_RZ", n_points)
         mesh.createDimension("dim_phi", n_phi)
 
         stage_start = perf_counter()
-        create_rz_grid(mesh, topo, n_phi, compressed_axisymmetric=compressed_axisymmetric)
+        create_rz_grid(mesh, topo, n_phi)
         log(f"  base mesh: RZ grid write in {perf_counter() - stage_start:.3f}s")
         stage_start = perf_counter()
         create_structured_rz_grid(mesh, topo)
@@ -76,7 +75,6 @@ def create_base_mesh_nc(
             n_phi,
             n_points,
             initialize=initialize_product_arrays,
-            compressed_axisymmetric=compressed_axisymmetric,
         )
         log(f"  base mesh: field/parcon allocation in {perf_counter() - stage_start:.3f}s")
     return topo
@@ -86,18 +84,13 @@ def create_rz_grid(
     mesh: Dataset,
     topo: dict[str, np.ndarray],
     n_phi: int,
-    *,
-    compressed_axisymmetric: bool = False,
 ) -> None:
     group = mesh.createGroup("RZ_grid")
-    dims = ("dim_RZ",) if compressed_axisymmetric else ("dim_phi", "dim_RZ")
+    dims = ("dim_phi", "dim_RZ")
 
     def write_axisymmetric(name: str, dtype: str, values: np.ndarray) -> None:
         arr = np.asarray(values)
-        if compressed_axisymmetric:
-            group.createVariable(name, dtype, dims)[:] = arr
-        else:
-            group.createVariable(name, dtype, dims)[:] = np.broadcast_to(arr, (n_phi, arr.size))
+        group.createVariable(name, dtype, dims)[:] = np.broadcast_to(arr, (n_phi, arr.size))
 
     for name in ("not_ghost", "not_filler"):
         write_axisymmetric(name, "f8", topo[name])
@@ -112,11 +105,11 @@ def create_rz_grid(
 
 
 def create_structured_rz_grid(mesh: Dataset, topo: dict[str, np.ndarray]) -> None:
-    """Write a dense Cartesian view of the compressed R-Z topology.
+    """Write a dense Cartesian view of the R-Z topology.
 
     The legacy ``RZ_grid`` group remains the compatibility surface for existing
     readers.  This sidecar view preserves the Cartesian structure that generated
-    the compressed point list, so future matrix-free field kernels can operate on
+    the point list, so future matrix-free field kernels can operate on
     dense row/column tiles and reserve sparse handling for the cut-cell fringe.
     """
 
@@ -567,9 +560,8 @@ def create_field_groups(
     n_points: int,
     *,
     initialize: bool = True,
-    compressed_axisymmetric: bool = False,
 ) -> None:
-    dims = ("dim_RZ",) if compressed_axisymmetric else ("dim_phi", "dim_RZ")
+    dims = ("dim_phi", "dim_RZ")
     magnetic = mesh.createGroup("magnetic_field")
     for name in (
         "absB",
@@ -591,8 +583,7 @@ def create_field_groups(
     ):
         variable = magnetic.createVariable(name, "f8", dims, fill_value=False)
         if initialize:
-            shape = (n_points,) if compressed_axisymmetric else (n_phi, n_points)
-            variable[:] = np.zeros(shape, dtype=np.float64)
+            variable[:] = np.zeros((n_phi, n_points), dtype=np.float64)
     parcon = mesh.createGroup("parcon")
     for name in (
         "not_in_target",
@@ -604,10 +595,8 @@ def create_field_groups(
     ):
         variable = parcon.createVariable(name, "f8", dims, fill_value=False)
         if initialize:
-            shape = (n_points,) if compressed_axisymmetric else (n_phi, n_points)
-            variable[:] = np.zeros(shape, dtype=np.float64)
+            variable[:] = np.zeros((n_phi, n_points), dtype=np.float64)
     for name in ("parcon_positive1", "parcon_positive2", "parcon_negative1", "parcon_negative2"):
         variable = parcon.createVariable(name, "i4", dims, fill_value=False)
         if initialize:
-            shape = (n_points,) if compressed_axisymmetric else (n_phi, n_points)
-            variable[:] = np.zeros(shape, dtype=np.int32)
+            variable[:] = np.zeros((n_phi, n_points), dtype=np.int32)
