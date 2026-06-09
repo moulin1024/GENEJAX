@@ -162,6 +162,7 @@ def test_static_rhs_axis_2rank_sharding_matches_reference_on_cpu_processes(tmp_p
     assert {report["local_device_count"] for report in reports} == {1}
     assert sum(report["addressable_shards"] for report in reports) == AXIS_2RANK_WORLD_SIZE
     assert all(report["allclose"] for report in reports), reports
+    assert any(report["materialized_allclose"] for report in reports), reports
     assert max(report["max_abs"] for report in reports) <= 1.0e-10
     assert max(report["max_rel"] for report in reports) <= 1.0e-10
 

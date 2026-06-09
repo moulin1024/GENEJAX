@@ -901,7 +901,6 @@ def _xla_dump_mapping_md(command_buffers: dict[str, Any], xla_dump_dir: Path | N
         "  --jit-mode stage-fused-lowmem \\",
         "  --warmup-steps 1 \\",
         "  --steps 4 \\",
-        "  --no-full-step-profile \\",
         "  --xprof-trace-dir /u/limo/genejax/traces/tcv21-a100 \\",
         "  --xla-dump-dir /u/limo/genejax/traces/tcv21-a100/xla_dump",
         "```",

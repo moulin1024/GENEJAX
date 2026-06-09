@@ -147,6 +147,7 @@ def test_run_cli_rejects_namelist_owned_overrides(monkeypatch, flag: str, value:
         ("--params", "params_in.txt"),
         ("--initial-perturbation", "none"),
         ("--phi-partitions", "2"),
+        ("--input-restart", "restart_initial.h5"),
         ("--spline-backend", "parallax-numpy"),
         ("--rk4-substeps", "1"),
         ("--ohms-law-backend", "direct"),
@@ -167,10 +168,27 @@ def test_profile_cli_rejects_namelist_owned_overrides(monkeypatch, flag: str, va
 
 
 @pytest.mark.parametrize(
+    "flag",
+    [
+        "--full-step-profile",
+        "--no-full-step-profile",
+        "--gmg-internal-profile",
+        "--bicgstab-internal-profile",
+    ],
+)
+def test_profile_cli_rejects_removed_full_step_profile_flags(monkeypatch, flag: str) -> None:
+    monkeypatch.setattr(sys, "argv", ["genejax.profile", "params_in.txt", flag])
+
+    with pytest.raises(SystemExit):
+        profile_cli.parse_args()
+
+
+@pytest.mark.parametrize(
     "flag,value",
     [
         ("--params", "params_in.txt"),
         ("--initial-perturbation", "none"),
+        ("--input-restart", "restart_initial.h5"),
         ("--spline-backend", "parallax-numpy"),
         ("--rk4-substeps", "1"),
         ("--ohms-law-backend", "direct"),
@@ -189,14 +207,20 @@ def test_memory_cli_rejects_namelist_owned_overrides(monkeypatch, flag: str, val
         memory_profile_cli.parse_args()
 
 
-def test_run_cli_uses_sharded_runtime_for_active_parallelization(monkeypatch) -> None:
+@pytest.mark.parametrize("mode", ["production", "sections"])
+def test_memory_cli_rejects_removed_unsharded_modes(monkeypatch, mode: str) -> None:
+    monkeypatch.setattr(sys, "argv", ["genejax.memory", "params_in.txt", "--mode", mode])
+
+    with pytest.raises(SystemExit):
+        memory_profile_cli.parse_args()
+
+
+def test_run_cli_default_runtime_sharding_is_single_partition(monkeypatch) -> None:
     monkeypatch.setattr(sys, "argv", ["genejax.run", "params_in.txt"])
     args = run_cli.parse_args()
 
-    assert run_cli._should_use_sharded_runtime(args, RuntimeShardingConfig()) is False
-    assert run_cli._should_use_sharded_runtime(args, RuntimeShardingConfig(phi=2)) is True
-    assert run_cli._should_use_sharded_runtime(args, RuntimeShardingConfig(sp=2)) is True
-    assert run_cli._should_use_sharded_runtime(args, RuntimeShardingConfig(vp=2, mu=2)) is True
+    assert args.sharded_restart_dir is None
+    assert RuntimeShardingConfig().size == 1
 
 
 def test_run_cli_sharded_restart_dir_forces_sharded_runtime(monkeypatch, tmp_path) -> None:
@@ -204,7 +228,7 @@ def test_run_cli_sharded_restart_dir_forces_sharded_runtime(monkeypatch, tmp_pat
     monkeypatch.setattr(sys, "argv", ["genejax.run", "params_in.txt", "--sharded-restart-dir", str(restart_dir)])
     args = run_cli.parse_args()
 
-    assert run_cli._should_use_sharded_runtime(args, RuntimeShardingConfig()) is True
+    assert args.sharded_restart_dir == restart_dir
 
 
 def test_audit_tools_default_to_multigrid(monkeypatch) -> None:

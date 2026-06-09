@@ -18,7 +18,6 @@ if str(ROOT) not in sys.path:
 
 from genejax.workflows.context import build_static_context_from_ref
 from genejax.workflows.jax_runtime import build_jax_static_context, to_jax_state
-from genejax.workflows.run_cli import _jax_mesh_layout
 from genejax.io.restart import read_restart_h5
 from genejax.jax.integrator import (
     compile_production_runner,
@@ -1705,7 +1704,7 @@ def main() -> int:
     state = to_jax_state(
         read_restart_h5(args.restart),
         context,
-        field_layout=_jax_mesh_layout(args.field_solver, ohms_law_backend),
+        field_layout="compressed",
     )
     solver = make_solver_state(
         field_solver=args.field_solver,

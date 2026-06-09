@@ -17,16 +17,19 @@ from typing import Any
 import numpy as np
 
 from genejax.io.params import read_run_config
+from genejax.workflows.context import build_static_context_from_ref
 from genejax.workflows.profile_cli import _iteration_report
 from genejax.workflows.run_cli import (
     _configure_jax_backend_from_gpu_offload,
+    _field_solve_distribution,
     _gmg_preconditioner_precision,
-    _initial_context_and_state,
     _iterative_atol,
-    _jax_mesh_layout,
     _resolve_equilibrium_path,
     _resolve_mesh_path,
     _resolve_params_path,
+    _resolve_runtime_sharding_from_params,
+    _rk4_substeps,
+    _spline_backend,
 )
 
 
@@ -35,7 +38,19 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("namelist", nargs="?", type=Path)
     parser.add_argument("--mesh", type=Path, default=None)
     parser.add_argument("--equilibrium", type=Path, default=None)
-    parser.add_argument("--input-restart", type=Path, default=None)
+    parser.add_argument(
+        "--sharded-restart-dir",
+        type=Path,
+        default=None,
+        help="Profile memory from a precomputed runtime-sharded initial restart directory.",
+    )
+    parser.add_argument(
+        "--jax-distributed",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Initialize JAX distributed when the namelist runtime sharding size is greater than one.",
+    )
+    parser.add_argument("--coordinator-port", type=int, default=None)
     parser.add_argument(
         "--field-solver",
         choices=("direct", "multigrid"),
@@ -44,17 +59,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--mode",
         choices=(
-            "production",
             "stage-fused-production",
             "stage-fused-lowmem-production",
-            "sections",
             "sectioned-production",
         ),
         default="stage-fused-lowmem-production",
         help=(
             "Memory profiling policy. stage-fused-lowmem-production is the production default; "
-            "production, stage-fused-production, sectioned-production, and sections are archived "
-            "diagnostic modes."
+            "stage-fused-production and sectioned-production are diagnostic modes."
         ),
     )
     parser.add_argument("--steps", type=int, default=None)
@@ -180,15 +192,25 @@ def _child_main(args: argparse.Namespace, events_file: Path) -> int:
     measured_steps = total_steps - warmup_steps
     if total_steps <= 0:
         raise SystemExit("--steps must be positive")
-    if args.mode in {"production", "stage-fused-production", "stage-fused-lowmem-production", "sectioned-production"} and measured_steps <= 0:
+    if measured_steps <= 0:
         raise SystemExit("--steps must exceed --warmup-steps")
 
     _event(events_file, "meta", params=str(params_path), mesh=str(mesh_path), equilibrium=str(equilibrium_path))
     device_backend = _configure_jax_backend_from_gpu_offload(run)
-    from genejax.jax.integrator import compile_production_runner, make_solver_state
-    from genejax.workflows.jax_runtime import build_jax_static_context, to_jax_state
 
     ohms_law_backend = str(args.field_solver)
+    sharding_config = _resolve_runtime_sharding_from_params(args, params_path)
+    distributed_initialized = False
+    shutdown_jax_distributed = None
+    if int(sharding_config.size) > 1 and bool(args.jax_distributed):
+        from genejax.jax.distributed import (
+            initialize_jax_distributed_from_environment,
+            shutdown_jax_distributed,
+        )
+
+        initialize_jax_distributed_from_environment(coordinator_port=args.coordinator_port)
+        distributed_initialized = True
+
     _event(
         events_file,
         "configured",
@@ -198,62 +220,80 @@ def _child_main(args: argparse.Namespace, events_file: Path) -> int:
         mode=str(args.mode),
         total_steps=total_steps,
         warmup_steps=warmup_steps,
+        runtime_config=sharding_config.to_parallelization_dict(),
     )
 
-    with _phase(events_file, "setup"):
-        context, host_state = _initial_context_and_state(
-            args,
-            params_path=params_path,
-            mesh_path=mesh_path,
-            equilibrium_path=equilibrium_path,
+    try:
+        from genejax.jax.distributed import make_runtime_mesh, validate_runtime_sharding_ready
+        from genejax.jax.integrator import (
+            make_sectioned_sharded_runner,
+            make_solver_state,
+            make_stage_fused_sharded_runner,
+            prepare_cached_coulomb_logarithm,
         )
-        static = build_jax_static_context(context, n_phi=int(context.run.mesh.n_points_phi))
-        state = to_jax_state(
-            host_state,
-            context,
-            field_layout=_jax_mesh_layout(str(args.field_solver), ohms_law_backend),
+        from genejax.jax.sharding import make_runtime_layout
+        from genejax.workflows.jax_runtime import (
+            build_jax_static_context,
+            make_runtime_sharded_initial_jax_state,
+            make_sharded_initial_jax_state_from_context,
         )
-        solver = make_solver_state(
-            field_solver=str(args.field_solver),
-            ohms_law_backend=ohms_law_backend,
-            iterative_tol=float(args.iterative_tol),
-            iterative_atol=_iterative_atol(context.run, float(args.iterative_tol)),
-            iterative_maxiter=int(context.run.field_solve.maxiter),
-            gmg_preconditioner_precision=_gmg_preconditioner_precision(args),
-        )
-        _block(state)
 
-    if args.mode == "sections":
-        _run_section_diagnosis(events_file, state, static, solver)
-        _event(events_file, "done", shape=tuple(int(x) for x in state.f.shape))
-        return 0
-
-    if args.mode == "sectioned-production":
-        from genejax.jax.integrator import run_steps_sectioned
-
-        for index in range(warmup_steps):
-            with _phase(events_file, f"warmup_step_{index + 1}", step=index + 1):
-                state, diagnostics = run_steps_sectioned(state, static, solver_state=solver, n_steps=1)
-                _block((state, diagnostics))
-            _event(events_file, "step_diagnostics", step=index + 1, warmup=True, **_iteration_report(diagnostics))
-
-        for index in range(measured_steps):
-            step = warmup_steps + index + 1
-            with _phase(events_file, f"measured_step_{step}", step=step):
-                state, diagnostics = run_steps_sectioned(state, static, solver_state=solver, n_steps=1)
-                _block((state, diagnostics))
-            _event(events_file, "step_diagnostics", step=step, warmup=False, **_iteration_report(diagnostics))
-
-        _event(events_file, "done", shape=tuple(int(x) for x in state.f.shape))
-        return 0
-
-    if args.mode in {"stage-fused-production", "stage-fused-lowmem-production"}:
-        from genejax.jax.integrator import make_stage_fused_runner
-
-        runner = make_stage_fused_runner(
-            static,
-            solver_state=solver,
-            split_accumulate=args.mode == "stage-fused-lowmem-production",
+        with _phase(events_file, "setup"):
+            context = build_static_context_from_ref(
+                params_path=params_path,
+                mesh_path=mesh_path,
+                equilibrium_path=equilibrium_path,
+                spline_backend=_spline_backend(args),
+                rk4_substeps=_rk4_substeps(args),
+            )
+            static = build_jax_static_context(context, n_phi=int(context.run.mesh.n_points_phi))
+            runtime_mesh = make_runtime_mesh(sharding_config)
+            runtime_layout = make_runtime_layout(sharding_config, runtime_mesh)
+            start_from_checkpoint = bool(context.run.time_loop.start_from_checkpoint)
+            if start_from_checkpoint:
+                if args.sharded_restart_dir is None:
+                    raise SystemExit(
+                        "params_time_loop.start_from_checkpoint=.true. requires --sharded-restart-dir "
+                        "for runtime-sharded memory profiles"
+                    )
+                state = make_runtime_sharded_initial_jax_state(args.sharded_restart_dir, context, runtime_mesh)
+                initial_state_source = "sharded_restart"
+            else:
+                state = make_sharded_initial_jax_state_from_context(context, runtime_mesh, sharding_config)
+                initial_state_source = "in_memory_initial_condition"
+            validate_runtime_sharding_ready(state, sharding_config)
+            cached_collog = prepare_cached_coulomb_logarithm(state, static, layout=runtime_layout)
+            if cached_collog is not None:
+                _block(cached_collog)
+            solver = make_solver_state(
+                field_solver=str(args.field_solver),
+                ohms_law_backend=ohms_law_backend,
+                iterative_tol=float(args.iterative_tol),
+                iterative_atol=_iterative_atol(context.run, float(args.iterative_tol)),
+                iterative_maxiter=int(context.run.field_solve.maxiter),
+                gmg_preconditioner_precision=_gmg_preconditioner_precision(args),
+                field_solve_distribution=_field_solve_distribution(args),
+                cached_collog=cached_collog,
+            )
+            if args.mode == "sectioned-production":
+                runner = make_sectioned_sharded_runner(static, runtime_layout, solver_state=solver)
+            else:
+                runner = make_stage_fused_sharded_runner(
+                    static,
+                    runtime_layout,
+                    solver_state=solver,
+                    block_between_stages=args.mode == "stage-fused-lowmem-production",
+                    split_accumulate=args.mode == "stage-fused-lowmem-production",
+                    collect_diagnostics=True,
+                )
+            _block(state)
+        _event(
+            events_file,
+            "runtime_ready",
+            initial_state_source=initial_state_source,
+            start_from_checkpoint=start_from_checkpoint,
+            shape=tuple(int(x) for x in state.f.shape),
+            runtime_layout=runtime_layout.report(),
         )
         with _phase(events_file, "compile"):
             runner.precompile(state)
@@ -273,125 +313,9 @@ def _child_main(args: argparse.Namespace, events_file: Path) -> int:
 
         _event(events_file, "done", shape=tuple(int(x) for x in state.f.shape))
         return 0
-
-    with _phase(events_file, "compile"):
-        compiled = compile_production_runner(state, static, solver_state=solver, n_steps=1, donate_state=True)
-
-    for index in range(warmup_steps):
-        with _phase(events_file, f"warmup_step_{index + 1}", step=index + 1):
-            state, diagnostics = compiled(state)
-            _block((state, diagnostics))
-        _event(events_file, "step_diagnostics", step=index + 1, warmup=True, **_iteration_report(diagnostics))
-
-    for index in range(measured_steps):
-        step = warmup_steps + index + 1
-        with _phase(events_file, f"measured_step_{step}", step=step):
-            state, diagnostics = compiled(state)
-            _block((state, diagnostics))
-        _event(events_file, "step_diagnostics", step=step, warmup=False, **_iteration_report(diagnostics))
-
-    _event(events_file, "done", shape=tuple(int(x) for x in state.f.shape))
-    return 0
-
-
-def _run_section_diagnosis(events_file: Path, state, static, solver) -> None:
-    """Run one RK stage as isolated JIT sections for memory attribution."""
-
-    import jax
-
-    from genejax.jax.integrator import _solve_fields, _solve_ohms, replace_jax_fields
-    from genejax.jax.operators import collision_moments, coulomb_logarithm, field_inputs
-    from genejax.jax.stage import (
-        compute_ohm_buffers,
-        compute_pre_dynamic_rhs,
-        finish_rhs_with_epar,
-    )
-
-    with _phase(events_file, "section_collog"):
-        collog_fn = jax.jit(
-            lambda state_arg: coulomb_logarithm(collision_moments(state_arg.f, static), static)
-        )
-        collog = collog_fn(state)
-        _block(collog)
-
-    with _phase(events_file, "section_field_inputs"):
-        field_inputs_fn = jax.jit(lambda state_arg: field_inputs(state_arg.f, static))
-        inputs = field_inputs_fn(state)
-        _block(inputs)
-
-    with _phase(events_file, "section_field_solve"):
-        field_solve_fn = jax.jit(
-            lambda state_arg, inputs_arg: _solve_fields(
-                state_arg,
-                static,
-                inputs_arg,
-                solver,
-                initial_guess=(state_arg.phi, state_arg.apar, state_arg.bpar),
-            )
-        )
-        phi, apar, bpar, field_info = field_solve_fn(state, inputs)
-        _block((phi, apar, bpar, field_info))
-        stage_state = replace_jax_fields(state, phi=phi, apar=apar, bpar=bpar)
-
-    with _phase(events_file, "section_pre_dynamic_rhs"):
-        pre_dynamic_fn = jax.jit(
-            lambda state_arg, collog_arg: compute_pre_dynamic_rhs(
-                state_arg,
-                static,
-                collog_arg,
-                collect_metrics=False,
-            )[0]
-        )
-        pre_dynamic_df = pre_dynamic_fn(stage_state, collog)
-        _block(pre_dynamic_df)
-
-    with _phase(events_file, "section_ohm_buffers"):
-        ohm_buffers_fn = jax.jit(
-            lambda state_arg, pre_dynamic_arg: compute_ohm_buffers(
-                state_arg,
-                pre_dynamic_arg,
-                static,
-            )
-        )
-        lambda_ohm, b_ohm, dfdvp = ohm_buffers_fn(stage_state, pre_dynamic_df)
-        _block((lambda_ohm, b_ohm, dfdvp))
-
-    with _phase(events_file, "section_ohm_solve"):
-        ohm_solve_fn = jax.jit(
-            lambda state_arg, lambda_arg, b_arg: _solve_ohms(
-                state_arg,
-                static,
-                lambda_arg,
-                b_arg,
-                solver,
-                initial_guess=None,
-            )
-        )
-        e_parallel, ohm_info = ohm_solve_fn(stage_state, lambda_ohm, b_ohm)
-        _block((e_parallel, ohm_info))
-
-    with _phase(events_file, "section_finish_rhs"):
-        finish_rhs_fn = jax.jit(
-            lambda state_arg, pre_dynamic_arg, e_parallel_arg: finish_rhs_with_epar(
-                state_arg,
-                pre_dynamic_arg,
-                e_parallel_arg,
-                static,
-                dfdvp=dfdvp,
-                collect_metrics=False,
-            )[0]
-        )
-        rhs = finish_rhs_fn(stage_state, pre_dynamic_df, e_parallel)
-        _block(rhs)
-
-    _event(
-        events_file,
-        "section_diagnostics",
-        field_iterations=int(np.asarray(field_info.iterations).max()),
-        ohm_iterations=int(np.asarray(ohm_info.iterations).max()),
-        rhs_max_abs=float(np.asarray(jax.numpy.max(jax.numpy.abs(rhs)))),
-    )
-
+    finally:
+        if distributed_initialized and shutdown_jax_distributed is not None:
+            shutdown_jax_distributed(barrier_name="genejax_memory_profile_runtime_sharded_done")
 
 class _phase:
     def __init__(self, path: Path, name: str, **data: Any):

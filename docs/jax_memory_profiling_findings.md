@@ -32,8 +32,8 @@ genejax.memory params_in.txt \
 --jit-mode stage-fused-lowmem
 ```
 
-`genejax.run` uses the production sectioned runtime path rather than exposing a
-JIT-mode switch.
+`genejax.run` uses the runtime-sharded path, with single-device runs treated as
+the `1x1x1x1` degenerate sharding case.
 
 `genejax.memory` now defaults to:
 
@@ -41,9 +41,9 @@ JIT-mode switch.
 --mode stage-fused-lowmem-production
 ```
 
-The older `fused`, `stage-fused`, `sectioned`, `production`,
-`stage-fused-production`, and `sectioned-production` modes are retained as
-diagnostic/archive paths.
+`stage-fused-production` and `sectioned-production` are retained as
+diagnostic modes; the older unsharded `production` and isolated `sections`
+memory paths have been removed.
 
 ## Observed Failure Mode
 

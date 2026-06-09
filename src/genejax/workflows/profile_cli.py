@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import importlib.util
 import json
 import os
 import sys
@@ -16,20 +15,16 @@ import numpy as np
 from genejax.io.params import read_run_config
 from genejax.workflows.context import build_static_context_from_ref
 from genejax.workflows.run_cli import (
-    _configure_jax_backend_from_gpu_offload,
     _configure_jax_platform_env_from_gpu_offload,
     _field_solve_distribution,
     _gmg_preconditioner_precision,
-    _initial_context_and_state,
     _iterative_atol,
-    _jax_mesh_layout,
     _resolve_equilibrium_path,
     _resolve_mesh_path,
     _resolve_params_path,
     _resolve_runtime_sharding_from_params,
     _rk4_substeps,
     _spline_backend,
-    _structured_layout_report,
 )
 
 
@@ -43,7 +38,6 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--mesh", type=Path, default=None, help="Defaults to mesh.nc next to the namelist.")
     parser.add_argument("--equilibrium", type=Path, default=None)
-    parser.add_argument("--input-restart", type=Path, default=None)
     parser.add_argument(
         "--sharded-restart-dir",
         type=Path,
@@ -78,35 +72,7 @@ def parse_args() -> argparse.Namespace:
         help="Total compiled production steps to execute. Defaults to params_time_loop.n_timesteps.",
     )
     parser.add_argument("--warmup-steps", type=int, default=1, help="Initial production steps excluded from timing.")
-    parser.add_argument("--full-profile-warmup", type=int, default=1)
-    parser.add_argument(
-        "--full-profile-samples",
-        type=int,
-        default=1,
-        help="Number of synchronous full-step profile samples to collect; the lowest profiled-work sample is reported.",
-    )
-    parser.add_argument(
-        "--gmg-internal-profile",
-        action=argparse.BooleanOptionalAction,
-        default=False,
-        help="Add diagnostic GMG V-cycle section timings inside the full-step profile.",
-    )
-    parser.add_argument("--gmg-profile-repeats", type=int, default=1)
-    parser.add_argument("--gmg-profile-scope", choices=("first", "all"), default="first")
-    parser.add_argument(
-        "--bicgstab-internal-profile",
-        action=argparse.BooleanOptionalAction,
-        default=False,
-        help="Add diagnostic BiCGSTAB section timings inside the full-step profile.",
-    )
-    parser.add_argument("--bicgstab-profile-scope", choices=("first", "all"), default="first")
     parser.add_argument("--iterative-tol", type=float, default=1.0e-10)
-    parser.add_argument(
-        "--full-step-profile",
-        action=argparse.BooleanOptionalAction,
-        default=False,
-        help="Run the slow synchronous full RK4 section profile after production timing.",
-    )
     parser.add_argument("--output", type=Path, default=None, help="Optional JSON profile output.")
     parser.add_argument(
         "--xprof-trace-dir",
@@ -178,183 +144,19 @@ def main() -> int:
         raise SystemExit(
             f"--steps={total_steps} leaves no measured steps after --warmup-steps={warmup_steps}"
     )
-    if args.sharded_restart_dir is not None:
-        device_backend = _configure_jax_platform_env_from_gpu_offload(run)
-        return _profile_runtime_sharded(
-            args,
-            params_path=params_path,
-            mesh_path=mesh_path,
-            equilibrium_path=equilibrium_path,
-            run=run,
-            total_steps=total_steps,
-            warmup_steps=warmup_steps,
-            measured_steps=measured_steps,
-            device_backend=device_backend,
-            xla_dump_report=xla_dump_report,
-        )
-
-    device_backend = _configure_jax_backend_from_gpu_offload(run)
-    from genejax.jax.integrator import (
-        compile_production_runner,
-        make_solver_state,
-        make_stage_fused_runner,
-        prepare_cached_coulomb_logarithm,
-        run_steps_sectioned,
-    )
-    from genejax.workflows.jax_runtime import build_jax_static_context, to_jax_state
-
-    ohms_law_backend = str(args.field_solver)
-
-    print("[profile] starting GeneJAX profile", flush=True)
-    print(f"[profile] params: {params_path}", flush=True)
-    print(f"[profile] mesh: {mesh_path}", flush=True)
-    print(f"[profile] equilibrium: {equilibrium_path}", flush=True)
-    print(f"[profile] device backend: {device_backend}", flush=True)
-    print(f"[profile] field solver: {args.field_solver}", flush=True)
-    print(f"[profile] Ohm solver: {ohms_law_backend}", flush=True)
-    print(f"[profile] JIT mode: {args.jit_mode}", flush=True)
-    print(f"[profile] total production steps: {total_steps}", flush=True)
-    print(f"[profile] warmup steps excluded: {warmup_steps}", flush=True)
-    print(f"[profile] measured steps: {measured_steps}", flush=True)
-    if xla_dump_report.get("enabled"):
-        print(f"[profile] XLA dump: {xla_dump_report['dump_dir']}", flush=True)
-
-    setup_t0 = perf_counter()
-    context, host_state = _initial_context_and_state(
+    device_backend = _configure_jax_platform_env_from_gpu_offload(run)
+    return _profile_runtime_sharded(
         args,
         params_path=params_path,
         mesh_path=mesh_path,
         equilibrium_path=equilibrium_path,
+        run=run,
+        total_steps=total_steps,
+        warmup_steps=warmup_steps,
+        measured_steps=measured_steps,
+        device_backend=device_backend,
+        xla_dump_report=xla_dump_report,
     )
-    static = build_jax_static_context(context, n_phi=int(context.run.mesh.n_points_phi))
-    state = to_jax_state(
-        host_state,
-        context,
-        field_layout=_jax_mesh_layout(str(args.field_solver), ohms_law_backend),
-    )
-    cached_collog = prepare_cached_coulomb_logarithm(state, static)
-    if cached_collog is not None:
-        _profile_tools()._block(cached_collog)
-    solver = make_solver_state(
-        field_solver=str(args.field_solver),
-        ohms_law_backend=ohms_law_backend,
-        iterative_tol=float(args.iterative_tol),
-        iterative_atol=_iterative_atol(context.run, float(args.iterative_tol)),
-        iterative_maxiter=int(context.run.field_solve.maxiter),
-        gmg_preconditioner_precision=_gmg_preconditioner_precision(args),
-        field_solve_distribution=_field_solve_distribution(args),
-        cached_collog=cached_collog,
-    )
-    _profile_tools()._block(state)
-    setup_s = perf_counter() - setup_t0
-
-    compiled = None
-    stage_fused_runner = None
-    if args.jit_mode == "fused":
-        compile_t0 = perf_counter()
-        compiled = compile_production_runner(state, static, solver_state=solver, n_steps=1, donate_state=True)
-        compile_s = perf_counter() - compile_t0
-    elif args.jit_mode in {"stage-fused", "stage-fused-lowmem"}:
-        stage_fused_runner = make_stage_fused_runner(
-            static,
-            solver_state=solver,
-            block_between_stages=bool(args.xprof_trace_dir is not None and args.xprof_block_between_stages),
-            split_accumulate=args.jit_mode == "stage-fused-lowmem",
-        )
-        compile_t0 = perf_counter()
-        stage_fused_runner.precompile(state)
-        compile_s = perf_counter() - compile_t0
-    else:
-        compile_s = 0.0
-
-    def advance_one_step(current_state):
-        if args.jit_mode == "sectioned":
-            return run_steps_sectioned(current_state, static, solver_state=solver, n_steps=1)
-        if args.jit_mode in {"stage-fused", "stage-fused-lowmem"}:
-            if stage_fused_runner is None:
-                raise RuntimeError("stage-fused runner is missing")
-            return stage_fused_runner(current_state, n_steps=1)
-        if compiled is None:
-            raise RuntimeError("compiled production runner is missing")
-        return compiled(current_state)
-
-    warmup_times = []
-    for index in range(warmup_steps):
-        t0 = perf_counter()
-        state, diagnostics = advance_one_step(state)
-        _profile_tools()._block((state, diagnostics))
-        warmup_times.append(perf_counter() - t0)
-        print(f"[profile] warmup step {index + 1}/{total_steps}: {warmup_times[-1]:.6f}s", flush=True)
-
-    xprof_report = _start_xprof_trace(args)
-    step_times = []
-    step_iteration_reports = []
-    try:
-        for index in range(measured_steps):
-            production_step = warmup_steps + index + 1
-            t0 = perf_counter()
-            with _xprof_step_annotation(index=index, production_step=production_step, total_steps=total_steps):
-                state, diagnostics = advance_one_step(state)
-                _profile_tools()._block((state, diagnostics))
-            elapsed = perf_counter() - t0
-            step_times.append(elapsed)
-            step_iteration_reports.append(_iteration_report(diagnostics))
-            print(
-                f"[profile] measured step {production_step}/{total_steps}: {elapsed:.6f}s "
-                f"field_iter={step_iteration_reports[-1]['field_max']} "
-                f"ohm_iter={step_iteration_reports[-1]['ohm_max']}",
-                flush=True,
-            )
-    finally:
-        _stop_xprof_trace(xprof_report)
-
-    full_profile = None
-    if bool(args.full_step_profile):
-        print("[profile] running synchronous full RK4 section profile...", flush=True)
-        profiled_state, full_profile = _profile_tools()._profile_full_step(
-            state,
-            static,
-            solver,
-            warmup=int(args.full_profile_warmup),
-            samples=int(args.full_profile_samples),
-            gmg_internal_profile=bool(args.gmg_internal_profile),
-            gmg_profile_repeats=int(args.gmg_profile_repeats),
-            gmg_profile_scope=str(args.gmg_profile_scope),
-            bicgstab_internal_profile=bool(args.bicgstab_internal_profile),
-            bicgstab_profile_scope=str(args.bicgstab_profile_scope),
-        )
-        _profile_tools()._block(profiled_state)
-
-    report = {
-        "schema": "genejax.profile.case.v1",
-        "params": str(params_path),
-        "mesh": str(mesh_path),
-        "equilibrium": str(equilibrium_path),
-        "device_backend": device_backend,
-        "field_solver": str(args.field_solver),
-        "ohms_law_backend": ohms_law_backend,
-        "jax_mesh_layout": _jax_mesh_layout(str(args.field_solver), ohms_law_backend),
-        "structured_layout": _structured_layout_report(context),
-        "jit_mode": str(args.jit_mode),
-        "shape": tuple(int(x) for x in state.f.shape),
-        "total_production_steps": total_steps,
-        "warmup_steps": warmup_steps,
-        "measured_steps": measured_steps,
-        "setup_s": setup_s,
-        "compile_s": compile_s,
-        "warmup_times_s": warmup_times,
-        "step_times_s": step_times,
-        "step_iteration_reports": step_iteration_reports,
-        "xprof": xprof_report,
-        "xla_dump": xla_dump_report,
-        "full_step_profile": full_profile,
-    }
-    _print_summary(report)
-    if args.output is not None:
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_text(json.dumps(_profile_tools()._json_value(report), indent=2) + "\n", encoding="utf-8")
-        print(f"[profile] wrote {args.output}", flush=True)
-    return 0
 
 
 def _profile_runtime_sharded(
@@ -370,18 +172,17 @@ def _profile_runtime_sharded(
     device_backend: str,
     xla_dump_report: dict[str, object],
 ) -> int:
-    if args.input_restart is not None:
-        raise SystemExit("--input-restart cannot be combined with --sharded-restart-dir")
-    if bool(args.full_step_profile):
-        raise SystemExit("--full-step-profile is not implemented for --sharded-restart-dir")
-    if str(args.jit_mode) not in {"stage-fused", "stage-fused-lowmem"}:
-        raise SystemExit("sharded profile currently supports --jit-mode stage-fused or stage-fused-lowmem")
+    if str(args.jit_mode) not in {"sectioned", "stage-fused", "stage-fused-lowmem"}:
+        raise SystemExit(
+            "runtime-sharded profile supports --jit-mode sectioned, stage-fused, or stage-fused-lowmem"
+        )
 
     ohms_law_backend = str(args.field_solver)
+    sharding_config = _resolve_runtime_sharding_from_params(args, params_path)
     distributed_config = None
     distributed_initialized = False
     shutdown_jax_distributed = None
-    if bool(args.jax_distributed):
+    if int(sharding_config.size) > 1 and bool(args.jax_distributed):
         from genejax.jax.distributed import (
             initialize_jax_distributed_from_environment,
             shutdown_jax_distributed,
@@ -400,6 +201,7 @@ def _profile_runtime_sharded(
         )
         from genejax.jax.integrator import (
             make_solver_state,
+            make_sectioned_sharded_runner,
             make_stage_fused_sharded_runner,
             prepare_cached_coulomb_logarithm,
             solve_fields_for_state_sharded_spmd,
@@ -408,6 +210,7 @@ def _profile_runtime_sharded(
         from genejax.workflows.jax_runtime import (
             build_jax_static_context,
             make_runtime_sharded_initial_jax_state,
+            make_sharded_initial_jax_state_from_context,
             solve_diagnostics_to_dict,
             step_diagnostics_to_dict,
         )
@@ -420,7 +223,8 @@ def _profile_runtime_sharded(
         _profile_print(is_primary, f"[profile] params: {params_path}")
         _profile_print(is_primary, f"[profile] mesh: {mesh_path}")
         _profile_print(is_primary, f"[profile] equilibrium: {equilibrium_path}")
-        _profile_print(is_primary, f"[profile] sharded restart dir: {args.sharded_restart_dir}")
+        if args.sharded_restart_dir is not None:
+            _profile_print(is_primary, f"[profile] sharded restart dir: {args.sharded_restart_dir}")
         _profile_print(is_primary, f"[profile] device backend: {device_backend}")
         _profile_print(is_primary, f"[profile] JAX backend: {jax.default_backend()}")
         _profile_print(is_primary, f"[profile] process: {process_summary()}")
@@ -446,14 +250,23 @@ def _profile_runtime_sharded(
             rk4_substeps=_rk4_substeps(args),
         )
         static = build_jax_static_context(context, n_phi=int(context.run.mesh.n_points_phi))
-        sharding_config = _resolve_runtime_sharding_from_params(args, params_path)
         runtime_mesh = make_runtime_mesh(sharding_config)
         runtime_layout = make_runtime_layout(sharding_config, runtime_mesh)
-        state = make_runtime_sharded_initial_jax_state(args.sharded_restart_dir, context, runtime_mesh)
+        start_from_checkpoint = bool(context.run.time_loop.start_from_checkpoint)
+        if start_from_checkpoint:
+            if args.sharded_restart_dir is None:
+                raise SystemExit(
+                    "params_time_loop.start_from_checkpoint=.true. requires --sharded-restart-dir for runtime-sharded profiles"
+                )
+            initial_state_source = "sharded_restart"
+            state = make_runtime_sharded_initial_jax_state(args.sharded_restart_dir, context, runtime_mesh)
+        else:
+            initial_state_source = "in_memory_initial_condition"
+            state = make_sharded_initial_jax_state_from_context(context, runtime_mesh, sharding_config)
         validate_runtime_sharding_ready(state, sharding_config)
         cached_collog = prepare_cached_coulomb_logarithm(state, static, layout=runtime_layout)
         if cached_collog is not None:
-            _profile_tools()._block(cached_collog)
+            _block(cached_collog)
         solver = make_solver_state(
             field_solver=str(args.field_solver),
             ohms_law_backend=ohms_law_backend,
@@ -464,24 +277,35 @@ def _profile_runtime_sharded(
             field_solve_distribution=_field_solve_distribution(args),
             cached_collog=cached_collog,
         )
-        runner = make_stage_fused_sharded_runner(
-            static,
-            runtime_layout,
-            solver_state=solver,
-            block_between_stages=str(args.jit_mode) == "stage-fused-lowmem"
-            or bool(args.xprof_trace_dir is not None and args.xprof_block_between_stages),
-            split_accumulate=str(args.jit_mode) == "stage-fused-lowmem",
-            collect_diagnostics=True,
-        )
-        _profile_tools()._block(state)
+        runner = None
+        if str(args.jit_mode) == "sectioned":
+            runner = make_sectioned_sharded_runner(
+                static,
+                runtime_layout,
+                solver_state=solver,
+                block_between_sections=bool(args.xprof_trace_dir is not None and args.xprof_block_between_stages),
+            )
+        else:
+            runner = make_stage_fused_sharded_runner(
+                static,
+                runtime_layout,
+                solver_state=solver,
+                block_between_stages=str(args.jit_mode) == "stage-fused-lowmem"
+                or bool(args.xprof_trace_dir is not None and args.xprof_block_between_stages),
+                split_accumulate=str(args.jit_mode) == "stage-fused-lowmem",
+                collect_diagnostics=True,
+            )
+        _block(state)
         setup_s = perf_counter() - setup_t0
         _profile_print(is_primary, f"[profile] sharding: {sharding_config.to_parallelization_dict()}")
+        _profile_print(is_primary, f"[profile] start_from_checkpoint: {start_from_checkpoint}")
+        _profile_print(is_primary, f"[profile] initial state source: {initial_state_source}")
         _profile_print(is_primary, f"[profile] addressable runtime shards per rank: {len(state.f.addressable_shards)}")
 
         _sync_global("genejax_profile_runtime_initial_field_solve_start")
         initial_solve_t0 = perf_counter()
         state, initial_solve_diag = solve_fields_for_state_sharded_spmd(state, static, solver, runtime_layout)
-        _profile_tools()._block((state, initial_solve_diag))
+        _block((state, initial_solve_diag))
         initial_solve_s = perf_counter() - initial_solve_t0
         _profile_print(is_primary, f"[profile] initial field solve: {initial_solve_s:.6f}s")
 
@@ -498,7 +322,7 @@ def _profile_runtime_sharded(
             _sync_global(f"genejax_profile_runtime_warmup_{index}_start")
             t0 = perf_counter()
             state, diagnostics = runner(state, n_steps=1)
-            _profile_tools()._block((state, diagnostics))
+            _block((state, diagnostics))
             elapsed = perf_counter() - t0
             warmup_times.append(elapsed)
             timing_report = _aggregate_step_timing(elapsed)
@@ -522,7 +346,7 @@ def _profile_runtime_sharded(
                 t0 = perf_counter()
                 with _xprof_step_annotation(index=index, production_step=production_step, total_steps=total_steps):
                     state, diagnostics = runner(state, n_steps=1)
-                    _profile_tools()._block((state, diagnostics))
+                    _block((state, diagnostics))
                 elapsed = perf_counter() - t0
                 local_step_times.append(elapsed)
                 timing_report = _aggregate_step_timing(elapsed)
@@ -550,7 +374,9 @@ def _profile_runtime_sharded(
             "params": str(params_path),
             "mesh": str(mesh_path),
             "equilibrium": str(equilibrium_path),
-            "sharded_restart_dir": str(args.sharded_restart_dir),
+            "sharded_restart_dir": None if args.sharded_restart_dir is None else str(args.sharded_restart_dir),
+            "start_from_checkpoint": bool(start_from_checkpoint),
+            "initial_state_source": str(initial_state_source),
             "device_backend": device_backend,
             "jax_backend": str(jax.default_backend()),
             "process_index": process_index,
@@ -588,7 +414,7 @@ def _profile_runtime_sharded(
         if is_primary and args.output is not None:
             args.output.parent.mkdir(parents=True, exist_ok=True)
             args.output.write_text(
-                json.dumps(_profile_tools()._json_value(report), indent=2) + "\n",
+                json.dumps(_json_value(report), indent=2) + "\n",
                 encoding="utf-8",
             )
             print(f"[profile] wrote {args.output}", flush=True)
@@ -746,7 +572,7 @@ def _print_summary(report: dict[str, object]) -> None:
     if isinstance(xla_dump, dict) and xla_dump.get("enabled"):
         print(f"xla dump: {xla_dump['dump_dir']}")
     if report.get("full_step_profile") is not None:
-        _profile_tools()._print_full_step_profile(report["full_step_profile"])
+        print("full-step profile: unavailable in runtime-sharded profile mode")
 
 
 def _configure_xla_dump(args: argparse.Namespace) -> dict[str, object]:
@@ -917,23 +743,35 @@ def _xprof_step_annotation(*, index: int, production_step: int, total_steps: int
     )
 
 
-def _profile_tools():
-    module = sys.modules.get("_genejax_profile_tools")
-    if module is not None:
-        return module
-    root = Path(__file__).resolve().parents[3]
-    path = root / "tools" / "profile_jax_backend_runtime.py"
-    if not path.exists():
-        raise SystemExit(
-            "genejax.profile currently requires tools/profile_jax_backend_runtime.py from the source checkout."
-        )
-    spec = importlib.util.spec_from_file_location("_genejax_profile_tools", path)
-    if spec is None or spec.loader is None:
-        raise SystemExit(f"failed to load profile helpers from {path}")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules["_genejax_profile_tools"] = module
-    spec.loader.exec_module(module)
-    return module
+def _block(value) -> None:
+    if hasattr(value, "block_until_ready"):
+        value.block_until_ready()
+        return
+    if isinstance(value, dict):
+        for item in value.values():
+            _block(item)
+        return
+    if isinstance(value, (tuple, list)):
+        for item in value:
+            _block(item)
+        return
+    if hasattr(value, "_asdict"):
+        for item in value:
+            _block(item)
+
+
+def _json_value(value):
+    if isinstance(value, np.ndarray):
+        return value.tolist()
+    if isinstance(value, np.generic):
+        return value.item()
+    if isinstance(value, tuple):
+        return [_json_value(item) for item in value]
+    if isinstance(value, list):
+        return [_json_value(item) for item in value]
+    if isinstance(value, dict):
+        return {str(key): _json_value(item) for key, item in value.items()}
+    return value
 
 
 if __name__ == "__main__":

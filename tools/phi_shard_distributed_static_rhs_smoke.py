@@ -21,20 +21,28 @@ if str(SRC) not in sys.path:
 
 from genejax.io.params import read_run_config  # noqa: E402
 from genejax.jax.distributed import (  # noqa: E402
-    addressable_phi_shards,
-    device_put_phi_sharded_state,
     initialize_jax_distributed_from_environment,
-    make_phi_mesh,
-    phi_runtime_shardings,
+    make_runtime_mesh,
     process_summary,
     shutdown_jax_distributed,
-    validate_phi_sharding_ready,
+    validate_runtime_sharding_ready,
+)
+from genejax.jax.integrator import make_solver_state, solve_fields_for_state_sharded_spmd  # noqa: E402
+from genejax.jax.sharding import RuntimeShardingConfig, make_runtime_layout  # noqa: E402
+from genejax.workflows.context import build_static_context_from_ref  # noqa: E402
+from genejax.workflows.jax_runtime import (  # noqa: E402
+    build_jax_static_context,
+    make_sharded_initial_jax_state_from_context,
 )
 from genejax.workflows.run_cli import (  # noqa: E402
-    _initial_context_and_state,
+    _field_solve_distribution,
+    _gmg_preconditioner_precision,
+    _iterative_atol,
     _resolve_equilibrium_path,
     _resolve_mesh_path,
     _resolve_params_path,
+    _rk4_substeps,
+    _spline_backend,
 )
 
 
@@ -49,7 +57,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--params", type=Path, default=None, help="Legacy alias for the positional namelist.")
     parser.add_argument("--mesh", type=Path, default=None, help="Defaults to mesh.nc next to the namelist.")
     parser.add_argument("--equilibrium", type=Path, default=None)
-    parser.add_argument("--input-restart", type=Path, default=None)
     parser.add_argument(
         "--initial-perturbation",
         choices=("params", "none", "deterministic_noise"),
@@ -101,7 +108,6 @@ def main() -> int:
 
         jax.config.update("jax_enable_x64", True)
         from genejax.jax.operators import static_rhs, static_rhs_phi_sharded_spmd
-        from genejax.workflows.jax_runtime import build_jax_static_context, to_jax_state
 
         print("[phi-dist] starting phi-sharded static RHS smoke", flush=True)
         print(f"[phi-dist] params: {params_path}", flush=True)
@@ -111,65 +117,83 @@ def main() -> int:
         print(f"[phi-dist] jax backend: {jax.default_backend()}", flush=True)
 
         setup_t0 = perf_counter()
-        context, host_state = _initial_context_and_state(
-            args,
+        context = build_static_context_from_ref(
             params_path=params_path,
             mesh_path=mesh_path,
             equilibrium_path=equilibrium_path,
+            spline_backend=_spline_backend(args),
+            rk4_substeps=_rk4_substeps(args),
         )
         static = build_jax_static_context(context, n_phi=int(context.run.mesh.n_points_phi))
-        state = to_jax_state(host_state, context)
-
         phi_partitions = int(args.phi_partitions or len(jax.devices()))
-        validate_phi_sharding_ready(state, phi_partitions=phi_partitions)
-        phi_mesh = make_phi_mesh(phi_partitions=phi_partitions)
-        sharded_state = device_put_phi_sharded_state(state, phi_mesh)
-        shardings = phi_runtime_shardings(phi_mesh)
-        shards = addressable_phi_shards(sharded_state.f)
+        sharding_config = RuntimeShardingConfig(phi=phi_partitions)
+        runtime_mesh = make_runtime_mesh(sharding_config)
+        runtime_layout = make_runtime_layout(sharding_config, runtime_mesh)
+        state = make_sharded_initial_jax_state_from_context(context, runtime_mesh, sharding_config)
+        validate_runtime_sharding_ready(state, sharding_config)
+        solver = make_solver_state(
+            field_solver=str(args.field_solver),
+            ohms_law_backend=str(args.field_solver),
+            iterative_tol=float(args.iterative_tol),
+            iterative_atol=_iterative_atol(context.run, float(args.iterative_tol)),
+            iterative_maxiter=int(context.run.field_solve.maxiter),
+            gmg_preconditioner_precision=_gmg_preconditioner_precision(args),
+            field_solve_distribution=_field_solve_distribution(args),
+        )
+        state, field_solve_diagnostics = solve_fields_for_state_sharded_spmd(
+            state,
+            static,
+            solver,
+            runtime_layout,
+        )
+        shards = state.f.addressable_shards
         setup_s = perf_counter() - setup_t0
 
         print(f"[phi-dist] process: {process_summary()}", flush=True)
         if distributed_config is not None:
             print(f"[phi-dist] distributed: {asdict(distributed_config)}", flush=True)
         print(f"[phi-dist] phi_partitions: {phi_partitions}", flush=True)
-        print(f"[phi-dist] f sharding: {sharded_state.f.sharding}", flush=True)
-        print(f"[phi-dist] field sharding: {shardings['field']}", flush=True)
-        print(f"[phi-dist] addressable phi shards: {len(shards)}", flush=True)
+        print(f"[phi-dist] runtime_config: {sharding_config.to_parallelization_dict()}", flush=True)
+        print(f"[phi-dist] f sharding: {state.f.sharding}", flush=True)
+        print(f"[phi-dist] field sharding: {state.phi.sharding}", flush=True)
+        print(f"[phi-dist] addressable distribution shards: {len(shards)}", flush=True)
 
         reference_rhs = None
         reference_s = None
         if not args.skip_reference:
-            ref_t0 = perf_counter()
-            reference_rhs = static_rhs(state.f, state.phi, state.apar, state.bpar, static)
-            reference_rhs.block_until_ready()
-            reference_s = perf_counter() - ref_t0
-            print(f"[phi-dist] full reference RHS elapsed: {reference_s:.6f}s", flush=True)
+            if bool(getattr(state.f, "is_fully_addressable", False)):
+                ref_t0 = perf_counter()
+                reference_rhs = static_rhs(state.f, state.phi, state.apar, state.bpar, static)
+                reference_rhs.block_until_ready()
+                reference_s = perf_counter() - ref_t0
+                print(f"[phi-dist] full reference RHS elapsed: {reference_s:.6f}s", flush=True)
+            else:
+                print("[phi-dist] skipping full reference on non-fully-addressable distributed array", flush=True)
 
         shard_reports = []
         all_ok = True
         run_t0 = perf_counter()
         rhs_global = static_rhs_phi_sharded_spmd(
-            sharded_state.f,
-            sharded_state.phi,
-            sharded_state.apar,
-            sharded_state.bpar,
+            state.f,
+            state.phi,
+            state.apar,
+            state.bpar,
             static,
-            phi_mesh,
+            runtime_layout,
         )
         rhs_global.block_until_ready()
         print(f"[phi-dist] global RHS sharding: {rhs_global.sharding}", flush=True)
-        for shard in shards:
-            rhs_local = rhs_global[shard.start : shard.stop]
-            rhs_local.block_until_ready()
+        for shard in rhs_global.addressable_shards:
+            rhs_local = shard.data
             report: dict[str, Any] = {
-                **asdict(shard),
+                "index": _shard_index_report(shard.index, rhs_global.shape),
                 "rhs_shape": list(rhs_local.shape),
                 "rhs_sharding": str(getattr(rhs_local, "sharding", "n/a")),
             }
             if reference_rhs is not None:
                 max_abs, max_rel, allclose = _compare_arrays(
                     rhs_local,
-                    reference_rhs[shard.start : shard.stop],
+                    reference_rhs[shard.index],
                     atol=float(args.atol),
                     rtol=float(args.rtol),
                 )
@@ -189,7 +213,10 @@ def main() -> int:
             "process": process_summary(),
             "distributed": None if distributed_config is None else asdict(distributed_config),
             "phi_partitions": phi_partitions,
+            "runtime_config": sharding_config.to_parallelization_dict(),
+            "runtime_layout": runtime_layout.report(),
             "setup_s": setup_s,
+            "initial_field_iterations": int(np.asarray(field_solve_diagnostics.iterations).max()),
             "reference_s": reference_s,
             "run_s": run_s,
             "rhs_global_sharding": str(rhs_global.sharding),
@@ -215,6 +242,22 @@ def _configure_jax_platform_env(run) -> str:
     os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
     os.environ.setdefault("TF_GPU_ALLOCATOR", "cuda_malloc_async")
     return "cuda"
+
+
+def _shard_index_report(index, global_shape) -> list[list[int]]:
+    return [
+        list(_index_bounds(item, int(global_shape[axis])))
+        for axis, item in enumerate(index)
+    ]
+
+
+def _index_bounds(item, size: int) -> tuple[int, int]:
+    if isinstance(item, slice):
+        start = 0 if item.start is None else int(item.start)
+        stop = size if item.stop is None else int(item.stop)
+        return start, stop
+    value = int(item)
+    return value, value + 1
 
 
 def _compare_arrays(actual, expected, *, atol: float, rtol: float) -> tuple[float, float, bool]:
