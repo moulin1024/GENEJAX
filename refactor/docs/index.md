@@ -1,0 +1,158 @@
+# GeneJAX Refactor Documentation
+
+This documentation site is the first deliverable of the standalone GeneJAX
+refactor. Implementation code should not begin until the design is complete
+enough to guide a new implementation without copying the legacy module shape.
+
+## Current Phase
+
+The refactor is in the design-only phase:
+
+- no runtime implementation code
+- package directories contain README placeholders
+- legacy GeneJAX is a reference oracle, not a dependency
+- sharding is part of the top-level design from day one
+
+## Core Runtime Shape
+
+```text
+CaseSpec
+  -> ShardingSpec
+  -> StaticModel
+  -> State
+  -> Runtime
+  -> RuntimeEvent stream
+  -> Observer
+```
+
+Production runs, profiling, memory measurement, and output writing must share
+this one runtime path. They differ by observers, not by duplicated execution
+flows.
+
+## Main Design Constraint
+
+The refactor must not expand this product into copied function families:
+
+```text
+operator x solver x sharding x fusion x diagnostics
+```
+
+Physics operators, sharding layouts, solver policies, backend lowering,
+steppers, and observers are separate variation axes.
+
+## Reading Order
+
+1. [Goals](overview/goals.md)
+2. [Documentation Standard](overview/documentation_standard.md)
+3. [Roadmap](overview/roadmap.md)
+4. [Architecture](architecture/architecture.md)
+5. [Package Map](architecture/package_map.md)
+6. [Design Rules](architecture/design_rules.md)
+7. [Data Model](model/data_model.md)
+8. [Sharding](parallelism/sharding.md)
+9. [Mesh Generation](mesh/overview.md)
+10. [Field Solver](field_solver/overview.md)
+11. [Runtime Events](runtime/runtime_events.md)
+12. [Open Questions](open_questions.md)
+
+## Site Sections
+
+- `overview/`: goals, project phase, and documentation bar
+- `architecture/`: layering, package ownership, and design rules
+- `model/`: case, static model, state, axes, and policies
+- `mesh/`: mesh generation design, artifact schema, and validation
+- `field_solver/`: matrix-free field solves and GMG validation
+- `parallelism/`: sharding, layouts, collectives, and halos
+- `operators/`: physics operator contracts and solver policies
+- `runtime/`: lifecycle, events, and observers
+- `backend/`: lowering boundaries and JAX-specific design
+- `validation/`: legacy oracle policy, fixtures, and architecture tests
+
+```{toctree}
+:maxdepth: 2
+:caption: Overview
+
+overview/goals
+overview/documentation_standard
+overview/roadmap
+open_questions
+```
+
+```{toctree}
+:maxdepth: 2
+:caption: Architecture
+
+architecture/architecture
+architecture/package_map
+architecture/design_rules
+```
+
+```{toctree}
+:maxdepth: 2
+:caption: Data Model
+
+model/data_model
+model/state_axes
+model/policies
+```
+
+```{toctree}
+:maxdepth: 2
+:caption: Mesh Generation
+
+mesh/overview
+mesh/pipeline
+mesh/schema
+mesh/validation
+```
+
+```{toctree}
+:maxdepth: 2
+:caption: Parallelism
+
+parallelism/sharding
+parallelism/runtime_layout
+parallelism/collectives
+```
+
+```{toctree}
+:maxdepth: 2
+:caption: Operators And Solvers
+
+operators/operator_contracts
+operators/field_equations
+operators/solver_policies
+field_solver/overview
+field_solver/inputs
+field_solver/ohm
+field_solver/equations
+field_solver/gmg
+field_solver/stage
+field_solver/validation
+```
+
+```{toctree}
+:maxdepth: 2
+:caption: Runtime
+
+runtime/lifecycle
+runtime/runtime_events
+runtime/observers
+```
+
+```{toctree}
+:maxdepth: 2
+:caption: Backend
+
+backend/lowering
+backend/jax
+```
+
+```{toctree}
+:maxdepth: 2
+:caption: Validation
+
+validation/legacy_oracle
+validation/fixtures
+validation/architecture_tests
+```

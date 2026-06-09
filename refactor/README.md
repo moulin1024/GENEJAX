@@ -1,0 +1,99 @@
+# GeneJAX Refactor
+
+This directory is a standalone implementation of GeneJAX. It is not a package
+inside the existing `src/genejax` tree and must not import from it.
+
+The current package name is `genejax_refactor` to avoid accidental imports from
+the legacy `genejax` package while both implementations live in the same
+repository.
+
+## Goals
+
+- Complete the design before implementing runtime code.
+- Reach documentation that is close to a publishable `genejax.readthedocs.io`
+  site before implementation begins.
+- Build one compact production runtime before adding diagnostic variants.
+- Keep command-line tools thin; they configure a runtime and attach observers.
+- Document every public boundary before filling in implementation details.
+- Treat the existing GeneJAX implementation as a reference and regression
+  oracle only, never as an import dependency.
+
+## Non-Goals
+
+- No compatibility layer over legacy workflow modules.
+- No direct port of historical module structure.
+- No broad solver matrix before the first vertical slice is correct.
+
+## First Vertical Slice
+
+The first implementation target, after the design is complete, is:
+
+```text
+CaseSpec
+  -> ShardingSpec
+  -> StaticModel
+  -> State
+  -> Runtime
+  -> RuntimeEvent stream
+  -> Observer
+```
+
+This slice should initialize a small case, execute a minimal RK step, emit
+deterministic runtime events, and compare selected outputs against a
+legacy-generated reference without importing legacy code. It should not be
+started until the architecture, sharding, data model, operator/lowering
+boundary, runtime events, validation plan, and package ownership map are
+documented to site-quality depth.
+
+## Current Phase
+
+The refactor is currently in the design-only phase:
+
+- source files are placeholders
+- package README files define ownership and forbidden imports
+- implementation code is intentionally absent
+- legacy GeneJAX is used only for reading and future fixture generation
+- the immediate target is a coherent documentation site, not executable code
+
+## Preview The Documentation
+
+Install the documentation dependencies and build the Sphinx site:
+
+```bash
+cd refactor
+python -m pip install -r docs/requirements.txt
+sphinx-build -b html docs docs/_build/html
+python -m http.server 8000 -d docs/_build/html
+```
+
+Then open `http://localhost:8000`.
+
+On macOS, if Sphinx reports an unsupported locale setting, run the build with
+an explicit UTF-8 locale:
+
+```bash
+LC_ALL=en_US.UTF-8 LANG=en_US.UTF-8 sphinx-build -b html docs docs/_build/html
+```
+
+## Design Rules
+
+The detailed design rules live in `docs/architecture/design_rules.md`. The most
+important rule is that the refactor must not expand combinations of operator,
+solver, sharding, fusion, and diagnostics into separate hand-written function
+families. Physics operators, sharding layouts, backend lowering, steppers, and
+observers are separate variation axes.
+
+The documentation bar is defined in
+`docs/overview/documentation_standard.md`.
+
+## Import Rule
+
+Source files under `refactor/src/genejax_refactor` must not contain:
+
+```python
+import genejax
+from genejax import ...
+from genejax.foo import ...
+```
+
+An AST-based guard should be added when implementation begins.

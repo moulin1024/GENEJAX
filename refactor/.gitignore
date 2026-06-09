@@ -1,0 +1,5 @@
+docs/_build/
+.pytest_cache/
+__pycache__/
+*.py[cod]
+refactor_mesh_audit/
