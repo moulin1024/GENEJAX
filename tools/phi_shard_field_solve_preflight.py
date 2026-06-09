@@ -33,10 +33,10 @@ from genejax.workflows.jax_runtime import (  # noqa: E402
     runtime_sharded_initial_report,
     runtime_sharded_initial_shard_to_jax_state,
 )
-from genejax.workflows.run_cli import (  # noqa: E402
-    _resolve_equilibrium_path,
-    _resolve_mesh_path,
-    _resolve_params_path,
+from genejax.workflows.run.paths import (  # noqa: E402
+    resolve_equilibrium_path as _resolve_equilibrium_path,
+    resolve_mesh_path as _resolve_mesh_path,
+    resolve_params_path as _resolve_params_path,
 )
 
 

@@ -34,15 +34,17 @@ from genejax.workflows.jax_runtime import (  # noqa: E402
     build_jax_static_context,
     make_sharded_initial_jax_state_from_context,
 )
-from genejax.workflows.run_cli import (  # noqa: E402
-    _field_solve_distribution,
-    _gmg_preconditioner_precision,
-    _iterative_atol,
-    _resolve_equilibrium_path,
-    _resolve_mesh_path,
-    _resolve_params_path,
-    _rk4_substeps,
-    _spline_backend,
+from genejax.workflows.run.options import (  # noqa: E402
+    field_solve_distribution as _field_solve_distribution,
+    gmg_preconditioner_precision as _gmg_preconditioner_precision,
+    iterative_atol as _iterative_atol,
+    rk4_substeps as _rk4_substeps,
+    spline_backend as _spline_backend,
+)
+from genejax.workflows.run.paths import (  # noqa: E402
+    resolve_equilibrium_path as _resolve_equilibrium_path,
+    resolve_mesh_path as _resolve_mesh_path,
+    resolve_params_path as _resolve_params_path,
 )
 
 

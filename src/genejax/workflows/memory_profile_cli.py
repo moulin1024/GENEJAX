@@ -19,17 +19,19 @@ import numpy as np
 from genejax.io.params import read_run_config
 from genejax.workflows.context import build_static_context_from_ref
 from genejax.workflows.profile_cli import _iteration_report
-from genejax.workflows.run_cli import (
-    _configure_jax_backend_from_gpu_offload,
-    _field_solve_distribution,
-    _gmg_preconditioner_precision,
-    _iterative_atol,
-    _resolve_equilibrium_path,
-    _resolve_mesh_path,
-    _resolve_params_path,
-    _resolve_runtime_sharding_from_params,
-    _rk4_substeps,
-    _spline_backend,
+from genejax.workflows.run.options import (
+    configure_jax_backend_from_gpu_offload as _configure_jax_backend_from_gpu_offload,
+    field_solve_distribution as _field_solve_distribution,
+    gmg_preconditioner_precision as _gmg_preconditioner_precision,
+    iterative_atol as _iterative_atol,
+    resolve_runtime_sharding_from_params as _resolve_runtime_sharding_from_params,
+    rk4_substeps as _rk4_substeps,
+    spline_backend as _spline_backend,
+)
+from genejax.workflows.run.paths import (
+    resolve_equilibrium_path as _resolve_equilibrium_path,
+    resolve_mesh_path as _resolve_mesh_path,
+    resolve_params_path as _resolve_params_path,
 )
 
 

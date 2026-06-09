@@ -21,7 +21,9 @@ from genejax.jax.operators import centered_vp_terms, static_rhs, static_rhs_shar
 from genejax.jax.sharding import RuntimeShardingConfig, make_runtime_layout
 from genejax.jax.types import JaxState
 from genejax.workflows.jax_runtime import from_jax_state
-from genejax.workflows.run_cli import _materialize_runtime_state_for_output
+from genejax.workflows.run.materialize import (
+    materialize_runtime_state_for_output as _materialize_runtime_state_for_output,
+)
 
 jax.config.update("jax_enable_x64", True)
 
