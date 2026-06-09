@@ -11,6 +11,7 @@ from genejax_refactor.field_solver.inputs import MaxwellFieldInputs
 from genejax_refactor.field_solver.ohm import (
     build_ohm_inputs_from_dfdvp,
     build_ohm_inputs_from_distribution,
+    build_ohm_inputs_from_kinetic_pre_dynamic,
     centered_vp_derivative_4th,
 )
 from genejax_refactor.field_solver.operators import field_matvec_batched
@@ -20,6 +21,7 @@ from genejax_refactor.field_solver.validation.annulus_mms import (
     build_annulus_hierarchy,
     coefficient_values,
 )
+from genejax_refactor.kinetic import KineticRHSComponents
 
 
 def test_ohm_inputs_match_reference_and_distribution_derivative() -> None:
@@ -50,6 +52,38 @@ def test_ohm_inputs_match_reference_and_distribution_derivative() -> None:
     assert np.all(np.asarray(from_dfdvp.lambda_ohm)[:, 1] == 1.0)
     assert np.all(np.asarray(from_dfdvp.b_ohm)[:, 1] == 0.0)
     assert np.all(np.asarray(from_dfdvp.lambda_ohm)[:, 2] == 0.0)
+
+
+def test_ohm_inputs_accept_typed_pre_dynamic_rhs() -> None:
+    import jax
+    import jax.numpy as jnp
+
+    jax.config.update("jax_enable_x64", True)
+    arrays = _ohm_arrays(jnp)
+    distribution = (
+        jnp.arange(2 * 2 * 3 * 5 * 4, dtype=jnp.float64).reshape((2, 2, 3, 5, 4)) * 1.0e-3
+        + 0.5
+    )
+    pre_dynamic_rhs = 0.125 * distribution
+    typed_pre_dynamic = KineticRHSComponents(pre_dynamic=pre_dynamic_rhs)
+
+    from_adapter = build_ohm_inputs_from_kinetic_pre_dynamic(distribution, typed_pre_dynamic, arrays)
+    direct = build_ohm_inputs_from_distribution(distribution, pre_dynamic_rhs, arrays)
+
+    np.testing.assert_allclose(np.asarray(from_adapter.lambda_ohm), np.asarray(direct.lambda_ohm))
+    np.testing.assert_allclose(np.asarray(from_adapter.b_ohm), np.asarray(direct.b_ohm))
+
+
+def test_ohm_inputs_reject_missing_typed_pre_dynamic_rhs() -> None:
+    import jax.numpy as jnp
+    import pytest
+
+    with pytest.raises(ValueError, match="pre_dynamic"):
+        build_ohm_inputs_from_kinetic_pre_dynamic(
+            jnp.ones((1, 1, 1, 2, 1)),
+            KineticRHSComponents(),
+            {},
+        )
 
 
 def test_dynamic_ohm_inputs_feed_field_stage() -> None:

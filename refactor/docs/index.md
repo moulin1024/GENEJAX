@@ -119,6 +119,11 @@ parallelism/collectives
 :maxdepth: 2
 :caption: Operators And Solvers
 
+math_ops/overview
+math_ops/primitives
+kinetic/overview
+kinetic/rhs_contract
+kinetic/terms
 operators/operator_contracts
 operators/field_equations
 operators/solver_policies

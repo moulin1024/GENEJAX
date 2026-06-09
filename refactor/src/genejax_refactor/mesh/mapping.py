@@ -7,14 +7,14 @@ from typing import Any
 
 import numpy as np
 
-from genejax_refactor.mesh.variables import read_phi_variable
 from genejax_refactor.equilibrium import (
     NumericalEquilibriumReference,
     in_divertor_vessel,
     numerical_target_mask,
 )
-from .tracing import trace_fieldline
+from genejax_refactor.mesh.variables import read_phi_variable
 
+from .tracing import trace_fieldline
 
 PINFO_INNER = 1
 NO_PARCON = 0

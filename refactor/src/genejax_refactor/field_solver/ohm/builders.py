@@ -6,12 +6,10 @@ import jax.numpy as jnp
 
 from genejax_refactor.field_solver.inputs.builders import mesh_array_to_tile
 from genejax_refactor.field_solver.inputs.types import OhmInputs
-
-CENTERED_4TH_OFFSETS = (
-    (2, -1.0 / 12.0),
-    (1, 2.0 / 3.0),
-    (-1, -2.0 / 3.0),
-    (-2, 1.0 / 12.0),
+from genejax_refactor.math_ops.quadrature import velocity_area_weights
+from genejax_refactor.math_ops.reductions import reduce_species_velocity
+from genejax_refactor.math_ops.stencils import (
+    centered_vp_derivative_4th as _centered_vp_derivative_4th,
 )
 
 
@@ -88,49 +86,15 @@ def ohm_inputs_kernel(pre_dynamic_rhs, dfdvp, arrays):
 
 
 def centered_vp_derivative_4th(values, vp):
-    """Fourth-order centered derivative in parallel velocity with zero ghosts."""
+    """Backward-compatible alias for the math-ops stencil."""
 
-    zero1 = jnp.zeros_like(values[..., :1, :])
-    zero2 = jnp.zeros_like(values[..., :2, :])
-    right1 = jnp.concatenate((values[..., 1:, :], zero1), axis=-2)
-    right2 = jnp.concatenate((values[..., 2:, :], zero2), axis=-2)
-    left1 = jnp.concatenate((zero1, values[..., :-1, :]), axis=-2)
-    left2 = jnp.concatenate((zero2, values[..., :-2, :]), axis=-2)
-    return (-right2 / 12.0 + 2.0 * right1 / 3.0 - 2.0 * left1 / 3.0 + left2 / 12.0) / (vp[1] - vp[0])
+    return _centered_vp_derivative_4th(values, vp)
 
 
 def ohm_velocity_weights(vp_weights, mu_weights):
-    """Velocity-area weights used by Ohm-law vp moments."""
+    """Backward-compatible alias for velocity-area weights."""
 
-    return jnp.pi * vp_weights[:, None] * mu_weights[None, :]
-
-
-def reduce_species_velocity(values, species_weights, velocity_weights, *, species_factor=None):
-    """Reduce over species, vp, and mu while preserving plane/mesh axes."""
-
-    if values.ndim == 6:
-        if species_factor is None:
-            return jnp.einsum("s,vl,psijvl->pij", species_weights, velocity_weights, values, optimize=True)
-        return jnp.einsum(
-            "s,s,vl,psijvl->pij",
-            species_weights,
-            species_factor,
-            velocity_weights,
-            values,
-            optimize=True,
-        )
-    if values.ndim == 5:
-        if species_factor is None:
-            return jnp.einsum("s,vl,psmvl->pm", species_weights, velocity_weights, values, optimize=True)
-        return jnp.einsum(
-            "s,s,vl,psmvl->pm",
-            species_weights,
-            species_factor,
-            velocity_weights,
-            values,
-            optimize=True,
-        )
-    raise ValueError(f"unsupported value rank: {values.ndim}")
+    return velocity_area_weights(vp_weights, mu_weights)
 
 
 def finish_ohm_inputs(

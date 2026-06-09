@@ -88,6 +88,14 @@ that enforce the runtime design:
 
 These tests should define boundaries, not numerical algorithms.
 
+The kinetic/math skeleton belongs to this phase. It establishes:
+
+- `math_ops` as the pure array-math layer
+- `kinetic` as the physics-term and RHS-composition layer
+- architecture tests preventing `math_ops` from importing domain layers
+- architecture tests preventing `kinetic` from importing field solver, runtime,
+  backend, CLI, or timestep orchestration
+
 ## Phase 4: First Runtime Vertical Slice
 
 Introduce the smallest executable path:

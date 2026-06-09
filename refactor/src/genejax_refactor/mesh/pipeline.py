@@ -2,23 +2,23 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from time import perf_counter
-from typing import Callable, Iterable
 
 import numpy as np
 from netCDF4 import Dataset
 
 from genejax_refactor.equilibrium import read_int_order_from_params, read_normalization_from_params
 from genejax_refactor.io.params import read_run_config
-
-from .backend import resolve_geometry_backend
+from genejax_refactor.mesh.mapping import mesh_plane_from_topology
 from genejax_refactor.mesh.products import (
     EquilibriumMeshProducts,
     build_equilibrium_mesh_products,
     read_equilibrium_reference_for_mesh,
 )
-from genejax_refactor.mesh.mapping import mesh_plane_from_topology
+
+from .artifact.schema import create_base_mesh_nc
 from .artifact.writers import (
     compute_buffer_zone,
     write_axisymmetric_buffer_zone_values,
@@ -28,7 +28,7 @@ from .artifact.writers import (
     write_map_matrix,
     write_plane_products,
 )
-from .artifact.schema import create_base_mesh_nc
+from .backend import resolve_geometry_backend
 
 
 def generate_mesh_nc(

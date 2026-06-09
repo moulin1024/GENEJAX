@@ -12,7 +12,9 @@ from typing import Any
 import numpy as np
 from netCDF4 import Dataset
 
+from genejax_refactor.equilibrium import read_numerical_equilibrium_2d
 from genejax_refactor.mesh.variables import read_phi_variable
+
 from ..domain_grid import build_domain_grid
 from ..geometry_fields import sample_domain_geometry
 from ..products import (
@@ -20,9 +22,7 @@ from ..products import (
     build_equilibrium_mesh_products,
     read_equilibrium_reference_for_mesh,
 )
-from genejax_refactor.equilibrium import read_numerical_equilibrium_2d
 from ..types import DomainGrid, GeometryFields, NumericalEquilibrium2D
-
 
 DEFAULT_ATOL = 1.0e-9
 DEFAULT_RTOL = 0.0

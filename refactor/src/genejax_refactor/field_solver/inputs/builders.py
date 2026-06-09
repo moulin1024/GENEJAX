@@ -5,6 +5,9 @@ from __future__ import annotations
 import jax.numpy as jnp
 
 from genejax_refactor.field_solver.inputs.types import MaxwellFieldInputs, OhmInputs
+from genejax_refactor.math_ops.layout import mesh_array_to_tile as _mesh_array_to_tile
+from genejax_refactor.math_ops.quadrature import field_moment_weights as _field_moment_weights
+from genejax_refactor.math_ops.quadrature import field_velocity_moments as _field_velocity_moments
 
 
 def build_maxwell_field_inputs(distribution, arrays) -> MaxwellFieldInputs:
@@ -94,42 +97,22 @@ def maxwell_field_inputs_kernel(distribution, arrays):
     return co_qn, b_qn, b_amps_law, b_bpar
 
 
-def field_velocity_moments(distribution, vp, mu, vp_weights, mu_weights):
-    """Return the five velocity moments required by Maxwell field inputs."""
-
-    weights = field_moment_weights(vp, mu, vp_weights, mu_weights)
-    if distribution.ndim == 6:
-        return jnp.einsum("psijvl,kvl->psijk", distribution, weights, optimize=True)
-    if distribution.ndim == 5:
-        return jnp.einsum("psmvl,kvl->psmk", distribution, weights, optimize=True)
-    raise ValueError(f"unsupported distribution rank: {distribution.ndim}")
-
-
-def field_moment_weights(vp, mu, vp_weights, mu_weights):
-    """Velocity quadrature weights for ``1, vp, vp^2, mu, vp*mu``."""
-
-    velocity_weight = jnp.pi * vp_weights[:, None] * mu_weights[None, :]
-    return jnp.stack(
-        [
-            velocity_weight,
-            vp[:, None] * velocity_weight,
-            (vp * vp)[:, None] * velocity_weight,
-            mu[None, :] * velocity_weight,
-            vp[:, None] * mu[None, :] * velocity_weight,
-        ],
-        axis=0,
-    )
-
-
 def mesh_array_to_tile(values, arrays, *, tile_shape):
     """Scatter compressed mesh values to a structured tile."""
 
     structured = arrays.get("structured")
     if structured is None:
         raise ValueError("structured metadata is required for structured field inputs")
-    if values.ndim >= 2 and values.shape[-2:] == tuple(tile_shape):
-        return values
-    return jnp.zeros(tuple(tile_shape), dtype=values.dtype).at[
-        structured["local_i"],
-        structured["local_j"],
-    ].set(values, unique_indices=True)
+    return _mesh_array_to_tile(values, structured, tile_shape=tuple(tile_shape))
+
+
+def field_velocity_moments(distribution, vp, mu, vp_weights, mu_weights):
+    """Backward-compatible wrapper around ``math_ops.quadrature``."""
+
+    return _field_velocity_moments(distribution, vp, mu, vp_weights, mu_weights)
+
+
+def field_moment_weights(vp, mu, vp_weights, mu_weights):
+    """Backward-compatible wrapper around ``math_ops.quadrature``."""
+
+    return _field_moment_weights(vp, mu, vp_weights, mu_weights)

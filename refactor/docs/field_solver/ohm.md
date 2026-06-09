@@ -19,11 +19,35 @@ Two builders are available:
 
 - `build_ohm_inputs_from_distribution`
 - `build_ohm_inputs_from_dfdvp`
+- `build_ohm_inputs_from_kinetic_pre_dynamic`
 
 The first computes `d f / d vp` internally using the fourth-order centered
 parallel-velocity stencil with zero ghost values.  The second accepts a
 precomputed derivative, which is useful when a future runtime has already
 computed and cached `dfdvp`.
+
+`build_ohm_inputs_from_kinetic_pre_dynamic` is a thin adapter for the typed
+kinetic composition record:
+
+```text
+distribution + KineticRHSComponents(pre_dynamic=...)
+  -> build_ohm_inputs_from_distribution
+```
+
+It lives in `field_solver/ohm` so the dependency direction remains
+`field_solver -> kinetic`, never `kinetic -> field_solver`.
+
+The covered typed path is:
+
+```text
+build_pre_dynamic_kinetic_rhs
+  -> KineticRHSComponents(pre_dynamic=...)
+  -> build_ohm_inputs_from_kinetic_pre_dynamic
+  -> OhmInputs
+```
+
+Ohm inputs consume only the pre-dynamic RHS array. Kinetic diagnostics remain on
+the kinetic record and are not rewritten by this adapter.
 
 ## Formula Shape
 
@@ -64,4 +88,3 @@ The Ohm builder does not own:
 - RK stage composition
 - sharded halo exchange
 - solving the Ohm field equation
-

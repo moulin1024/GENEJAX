@@ -7,11 +7,14 @@ from pathlib import Path
 import numpy as np
 from netCDF4 import Dataset
 
-from genejax_refactor.mesh.variables import read_phi_variable, write_axisymmetric_variable, write_phi_variable
 from genejax_refactor.equilibrium.types import DISTRICT_CLOSED, DISTRICT_CORE
 from genejax_refactor.io.params import read_run_config
-
 from genejax_refactor.mesh.products import MAP_SPECS, EquilibriumMeshProducts
+from genejax_refactor.mesh.variables import (
+    read_phi_variable,
+    write_axisymmetric_variable,
+    write_phi_variable,
+)
 
 
 def write_plane_products(mesh: Dataset, products: EquilibriumMeshProducts, phi_index: int) -> None:

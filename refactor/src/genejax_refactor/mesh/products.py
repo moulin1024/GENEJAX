@@ -9,7 +9,6 @@ from typing import Any
 
 import numpy as np
 
-from genejax_refactor.mesh.variables import read_phi_variable
 from genejax_refactor.equilibrium import (
     TWO_PI,
     NumericalEquilibriumReference,
@@ -17,13 +16,15 @@ from genejax_refactor.equilibrium import (
     evaluate_fields,
     read_reference_equilibrium,
 )
+from genejax_refactor.mesh.variables import read_phi_variable
+
 from .mapping import (
-    MeshPlane,
     PINFO_INNER,
-    build_maps_on_mesh,
-    build_maps_on_mesh_cupy,
+    MeshPlane,
     build_map_csr,
     build_map_csr_cupy,
+    build_maps_on_mesh,
+    build_maps_on_mesh_cupy,
     build_not_in_target,
     build_parcon_array,
     build_parcon_array_cupy,
@@ -32,7 +33,6 @@ from .mapping import (
     mesh_plane_from_netcdf,
 )
 from .tracing import trace_fieldline
-
 
 MAP_SPECS = (
     ("map_positive1_plane001", "fll_positive1", "parcon_positive1", 1.0),

@@ -398,7 +398,6 @@ def points_inside(district: np.ndarray, *, extend_beyond_wall: bool) -> np.ndarr
 
 
 def points_inside_cupy(district, *, extend_beyond_wall: bool):
-    import cupy as cp
 
     inside = (
         (district == DISTRICT_CLOSED)
