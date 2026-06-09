@@ -178,7 +178,7 @@ if [[ "${GENEJAX_CI_RUN_FIELD_SOLVER_MMS_AUDIT:-1}" == "1" ]]; then
   GENEJAX_FIELD_SOLVER_MMS_PLATFORM="${mms_platform}" \
   python -m pytest \
     -o addopts="" \
-    tests/regression/test_iterative_field_solver_mms.py::test_jax_gmg_field_solver_mms \
+    tests/regression/test_iterative_field_solver_mms.py::test_multigrid_field_solver_mms \
     -q
 fi
 

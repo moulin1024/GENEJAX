@@ -18,12 +18,17 @@ from genejax.workflows.context import build_static_context_from_ref
 from genejax.workflows.run_cli import (
     _configure_jax_backend_from_gpu_offload,
     _configure_jax_platform_env_from_gpu_offload,
+    _field_solve_distribution,
+    _gmg_preconditioner_precision,
     _initial_context_and_state,
+    _iterative_atol,
     _jax_mesh_layout,
     _resolve_equilibrium_path,
     _resolve_mesh_path,
     _resolve_params_path,
     _resolve_runtime_sharding_from_params,
+    _rk4_substeps,
+    _spline_backend,
     _structured_layout_report,
 )
 
@@ -36,7 +41,6 @@ def parse_args() -> argparse.Namespace:
         type=Path,
         help="GENEX-style namelist, usually params_in.txt in the case directory.",
     )
-    parser.add_argument("--params", type=Path, default=None, help="Legacy alias for the positional namelist.")
     parser.add_argument("--mesh", type=Path, default=None, help="Defaults to mesh.nc next to the namelist.")
     parser.add_argument("--equilibrium", type=Path, default=None)
     parser.add_argument("--input-restart", type=Path, default=None)
@@ -47,33 +51,16 @@ def parse_args() -> argparse.Namespace:
         help="Profile from a precomputed runtime-sharded initial restart directory.",
     )
     parser.add_argument(
-        "--phi-partitions",
-        type=int,
-        default=None,
-        help=(
-            "Optional consistency check for params_parallelization.n_procs_phi. "
-            "Sharded profiles read the full runtime sharding config from the namelist."
-        ),
-    )
-    parser.add_argument(
         "--jax-distributed",
         action=argparse.BooleanOptionalAction,
         default=True,
         help="Initialize JAX distributed for sharded profiles from Slurm/GeneJAX environment variables.",
     )
     parser.add_argument("--coordinator-port", type=int, default=None)
-    parser.add_argument("--initial-perturbation", choices=("params", "none", "deterministic_noise"), default="params")
-    parser.add_argument("--spline-backend", choices=("scipy", "parallax-numpy"), default="parallax-numpy")
-    parser.add_argument("--rk4-substeps", type=int, default=1)
     parser.add_argument(
         "--field-solver",
-        choices=("jax_direct", "jax_gmg"),
-        default="jax_gmg",
-    )
-    parser.add_argument(
-        "--ohms-law-backend",
-        choices=("jax_direct", "jax_gmg"),
-        default=None,
+        choices=("direct", "multigrid"),
+        default="multigrid",
     )
     parser.add_argument(
         "--jit-mode",
@@ -114,18 +101,6 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--bicgstab-profile-scope", choices=("first", "all"), default="first")
     parser.add_argument("--iterative-tol", type=float, default=1.0e-10)
-    parser.add_argument("--iterative-atol", type=float, default=1.0e-12)
-    parser.add_argument("--iterative-maxiter", type=int, default=15)
-    parser.add_argument("--gmg-preconditioner-precision", choices=("fp64", "fp32"), default="fp32")
-    parser.add_argument(
-        "--field-solve-distribution",
-        choices=("owner_broadcast", "equation_split"),
-        default="owner_broadcast",
-        help="How sharded field solves use non-phi lanes.",
-    )
-    parser.add_argument("--gmg-presweeps", type=int, default=None)
-    parser.add_argument("--gmg-postsweeps", type=int, default=None)
-    parser.add_argument("--gmg-coarsest-sweeps", type=int, default=None)
     parser.add_argument(
         "--full-step-profile",
         action=argparse.BooleanOptionalAction,
@@ -228,7 +203,7 @@ def main() -> int:
     )
     from genejax.workflows.jax_runtime import build_jax_static_context, to_jax_state
 
-    ohms_law_backend = str(args.ohms_law_backend or args.field_solver)
+    ohms_law_backend = str(args.field_solver)
 
     print("[profile] starting GeneJAX profile", flush=True)
     print(f"[profile] params: {params_path}", flush=True)
@@ -257,7 +232,6 @@ def main() -> int:
         context,
         field_layout=_jax_mesh_layout(str(args.field_solver), ohms_law_backend),
     )
-    _override_gmg_sweeps(static, args)
     cached_collog = prepare_cached_coulomb_logarithm(state, static)
     if cached_collog is not None:
         _profile_tools()._block(cached_collog)
@@ -265,10 +239,10 @@ def main() -> int:
         field_solver=str(args.field_solver),
         ohms_law_backend=ohms_law_backend,
         iterative_tol=float(args.iterative_tol),
-        iterative_atol=float(args.iterative_atol),
-        iterative_maxiter=int(args.iterative_maxiter),
-        gmg_preconditioner_precision=str(args.gmg_preconditioner_precision),
-        field_solve_distribution=str(args.field_solve_distribution),
+        iterative_atol=_iterative_atol(context.run, float(args.iterative_tol)),
+        iterative_maxiter=int(context.run.field_solve.maxiter),
+        gmg_preconditioner_precision=_gmg_preconditioner_precision(args),
+        field_solve_distribution=_field_solve_distribution(args),
         cached_collog=cached_collog,
     )
     _profile_tools()._block(state)
@@ -403,7 +377,7 @@ def _profile_runtime_sharded(
     if str(args.jit_mode) not in {"stage-fused", "stage-fused-lowmem"}:
         raise SystemExit("sharded profile currently supports --jit-mode stage-fused or stage-fused-lowmem")
 
-    ohms_law_backend = str(args.ohms_law_backend or args.field_solver)
+    ohms_law_backend = str(args.field_solver)
     distributed_config = None
     distributed_initialized = False
     shutdown_jax_distributed = None
@@ -420,7 +394,6 @@ def _profile_runtime_sharded(
         import jax
 
         from genejax.jax.distributed import (
-            addressable_phi_shards,
             make_runtime_mesh,
             process_summary,
             validate_runtime_sharding_ready,
@@ -434,7 +407,7 @@ def _profile_runtime_sharded(
         from genejax.jax.sharding import make_runtime_layout
         from genejax.workflows.jax_runtime import (
             build_jax_static_context,
-            make_phi_sharded_initial_jax_state,
+            make_runtime_sharded_initial_jax_state,
             solve_diagnostics_to_dict,
             step_diagnostics_to_dict,
         )
@@ -469,17 +442,15 @@ def _profile_runtime_sharded(
             params_path=params_path,
             mesh_path=mesh_path,
             equilibrium_path=equilibrium_path,
-            spline_backend=args.spline_backend,
-            rk4_substeps=args.rk4_substeps,
+            spline_backend=_spline_backend(args),
+            rk4_substeps=_rk4_substeps(args),
         )
         static = build_jax_static_context(context, n_phi=int(context.run.mesh.n_points_phi))
-        _override_gmg_sweeps(static, args)
         sharding_config = _resolve_runtime_sharding_from_params(args, params_path)
         runtime_mesh = make_runtime_mesh(sharding_config)
         runtime_layout = make_runtime_layout(sharding_config, runtime_mesh)
-        state = make_phi_sharded_initial_jax_state(args.sharded_restart_dir, context, runtime_mesh)
+        state = make_runtime_sharded_initial_jax_state(args.sharded_restart_dir, context, runtime_mesh)
         validate_runtime_sharding_ready(state, sharding_config)
-        shards = addressable_phi_shards(state.f)
         cached_collog = prepare_cached_coulomb_logarithm(state, static, layout=runtime_layout)
         if cached_collog is not None:
             _profile_tools()._block(cached_collog)
@@ -487,10 +458,10 @@ def _profile_runtime_sharded(
             field_solver=str(args.field_solver),
             ohms_law_backend=ohms_law_backend,
             iterative_tol=float(args.iterative_tol),
-            iterative_atol=float(args.iterative_atol),
-            iterative_maxiter=int(args.iterative_maxiter),
-            gmg_preconditioner_precision=str(args.gmg_preconditioner_precision),
-            field_solve_distribution=str(args.field_solve_distribution),
+            iterative_atol=_iterative_atol(context.run, float(args.iterative_tol)),
+            iterative_maxiter=int(context.run.field_solve.maxiter),
+            gmg_preconditioner_precision=_gmg_preconditioner_precision(args),
+            field_solve_distribution=_field_solve_distribution(args),
             cached_collog=cached_collog,
         )
         runner = make_stage_fused_sharded_runner(
@@ -505,7 +476,7 @@ def _profile_runtime_sharded(
         _profile_tools()._block(state)
         setup_s = perf_counter() - setup_t0
         _profile_print(is_primary, f"[profile] sharding: {sharding_config.to_parallelization_dict()}")
-        _profile_print(is_primary, f"[profile] addressable phi shards per rank: {len(shards)}")
+        _profile_print(is_primary, f"[profile] addressable runtime shards per rank: {len(state.f.addressable_shards)}")
 
         _sync_global("genejax_profile_runtime_initial_field_solve_start")
         initial_solve_t0 = perf_counter()
@@ -570,19 +541,8 @@ def _profile_runtime_sharded(
         finally:
             _stop_xprof_trace(xprof_report)
 
-        shard_reports = []
-        all_finite = True
-        for shard in shards:
-            finite = _state_slice_finite(state, shard.start, shard.stop)
-            all_finite = all_finite and finite
-            shard_reports.append(
-                {
-                    **asdict(shard),
-                    "f_shape": list(state.f[shard.start : shard.stop].shape),
-                    "phi_shape": list(state.phi[shard.start : shard.stop].shape),
-                    "finite": bool(finite),
-                }
-            )
+        shard_reports = _runtime_shard_reports(state)
+        all_finite = _state_all_finite(state)
 
         global_step_times = [float(item["max_s"]) for item in step_timing_reports]
         report = {
@@ -603,7 +563,6 @@ def _profile_runtime_sharded(
             "shape": tuple(int(x) for x in state.f.shape),
             "runtime_config": sharding_config.to_parallelization_dict(),
             "runtime_layout": runtime_layout.report(),
-            "phi_partitions": int(sharding_config.phi),
             "total_production_steps": total_steps,
             "warmup_steps": warmup_steps,
             "measured_steps": measured_steps,
@@ -639,15 +598,6 @@ def _profile_runtime_sharded(
             shutdown_jax_distributed(barrier_name="genejax_profile_runtime_sharded_done")
 
 
-def _override_gmg_sweeps(static, args: argparse.Namespace) -> None:
-    if args.gmg_presweeps is not None:
-        static.field_solver_arrays["gmg_presweeps"] = int(args.gmg_presweeps)
-    if args.gmg_postsweeps is not None:
-        static.field_solver_arrays["gmg_postsweeps"] = int(args.gmg_postsweeps)
-    if args.gmg_coarsest_sweeps is not None:
-        static.field_solver_arrays["gmg_coarsest_sweeps"] = int(args.gmg_coarsest_sweeps)
-
-
 def _iteration_report(diagnostics) -> dict[str, int]:
     stages = diagnostics.stages
     return {
@@ -667,7 +617,34 @@ def _max_int(value) -> int:
     return int(arr.max())
 
 
-def _state_slice_finite(state, start: int, stop: int) -> bool:
+def _runtime_shard_reports(state) -> list[dict[str, object]]:
+    return [
+        {
+            "index": _shard_index_report(shard.index, state.f.shape),
+            "f_shape": [int(x) for x in shard.data.shape],
+            "finite": bool(np.all(np.isfinite(np.asarray(shard.data)))),
+        }
+        for shard in state.f.addressable_shards
+    ]
+
+
+def _shard_index_report(index, global_shape) -> list[list[int]]:
+    return [
+        list(_index_bounds(item, int(global_shape[axis])))
+        for axis, item in enumerate(index)
+    ]
+
+
+def _index_bounds(item, size: int) -> tuple[int, int]:
+    if isinstance(item, slice):
+        start = 0 if item.start is None else int(item.start)
+        stop = size if item.stop is None else int(item.stop)
+        return start, stop
+    value = int(item)
+    return value, value + 1
+
+
+def _state_all_finite(state) -> bool:
     import jax
     import jax.numpy as jnp
 
@@ -681,10 +658,10 @@ def _state_slice_finite(state, start: int, stop: int) -> bool:
         )
 
     finite = finite_check(
-        state.f[start:stop],
-        state.phi[start:stop],
-        state.apar[start:stop],
-        state.bpar[start:stop],
+        state.f,
+        state.phi,
+        state.apar,
+        state.bpar,
     )
     return bool(np.asarray(jax.device_get(finite)))
 

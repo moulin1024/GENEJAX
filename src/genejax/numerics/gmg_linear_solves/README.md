@@ -15,12 +15,12 @@ The package owns:
 The public API is intentionally small:
 
 - `build_field_operator_hierarchy_jax`
-- `solve_field_operator_jax_gmg`
+- `solve_field_operator_multigrid`
 - `field_operator_residual_jax` for audit diagnostics
 
 Restriction/prolongation, smoothers, V-cycle application, and matrix-free
 matvecs are implementation details inside this package.
 
 The JAX execution path still assembles the finest field-equation coefficients and the
-deterministic `spsolve` audit system.  Production `jax_gmg` solves call into
+deterministic `spsolve` audit system.  Production `multigrid` solves call into
 this package.

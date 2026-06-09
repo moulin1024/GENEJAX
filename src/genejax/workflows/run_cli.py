@@ -6,7 +6,7 @@ import argparse
 import json
 import os
 import shutil
-from dataclasses import asdict, replace
+from dataclasses import asdict
 from pathlib import Path
 from time import perf_counter
 from typing import Any
@@ -15,9 +15,13 @@ import numpy as np
 from netCDF4 import Dataset
 
 from genejax.io.params import read_run_config
-from genejax.io.restart import read_restart_h5
 from genejax.io.state import FieldState, SimulationState, StaticContext
 from genejax.workflows.context import build_static_context_from_ref
+
+_DEFAULT_SPLINE_BACKEND = "parallax-numpy"
+_DEFAULT_RK4_SUBSTEPS = 1
+_DEFAULT_GMG_PRECONDITIONER_PRECISION = "fp32"
+_DEFAULT_FIELD_SOLVE_DISTRIBUTION = "owner_broadcast"
 
 
 def parse_args() -> argparse.Namespace:
@@ -28,20 +32,6 @@ def parse_args() -> argparse.Namespace:
         type=Path,
         help="GENEX-style namelist, usually params_in.txt in the case directory.",
     )
-    parser.add_argument("--params", type=Path, default=None, help="Legacy alias for the positional namelist.")
-    parser.add_argument("--mesh", type=Path, default=None, help="Defaults to mesh.nc next to the namelist.")
-    parser.add_argument(
-        "--equilibrium",
-        type=Path,
-        default=None,
-        help="Defaults to equi_numerical_params.path_to_netcdf from the namelist.",
-    )
-    parser.add_argument(
-        "--input-restart",
-        type=Path,
-        default=None,
-        help="Audit-only GeneJAX restart_initial.h5 input. If omitted, initialize from the namelist in memory.",
-    )
     parser.add_argument(
         "--sharded-restart-dir",
         type=Path,
@@ -49,15 +39,6 @@ def parse_args() -> argparse.Namespace:
         help=(
             "Precomputed sharded restart directory for checkpoint/audit starts. Required only when "
             "params_time_loop.start_from_checkpoint=.true.; analytic starts initialize in memory."
-        ),
-    )
-    parser.add_argument(
-        "--phi-partitions",
-        type=int,
-        default=None,
-        help=(
-            "Optional consistency check for params_parallelization.n_procs_phi. "
-            "Sharded runs read the partition count from the namelist."
         ),
     )
     parser.add_argument(
@@ -73,75 +54,12 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Defaults to genejax_run next to the namelist. Pass . to write part_* in the case directory.",
     )
-    parser.add_argument("--n-timesteps", type=int, default=None, help="Override params_time_loop.n_timesteps.")
-    parser.add_argument("--dt", type=float, default=None, help="Override params_time_loop.dt.")
-    parser.add_argument(
-        "--initial-perturbation",
-        choices=("params", "none", "deterministic_noise"),
-        default="params",
-        help="'params' keeps the namelist semantics; other values override GeneJAX initialization.",
-    )
-    parser.add_argument("--spline-backend", choices=("scipy", "parallax-numpy"), default="parallax-numpy")
-    parser.add_argument("--rk4-substeps", type=int, default=1)
     parser.add_argument(
         "--field-solver",
-        choices=("jax_direct", "jax_gmg"),
-        default="jax_gmg",
-    )
-    parser.add_argument(
-        "--ohms-law-backend",
-        choices=("jax_direct", "jax_gmg"),
-        default=None,
+        choices=("direct", "multigrid"),
+        default="multigrid",
     )
     parser.add_argument("--iterative-tol", type=float, default=1.0e-10)
-    parser.add_argument("--iterative-atol", type=float, default=1.0e-12)
-    parser.add_argument("--iterative-maxiter", type=int, default=15)
-    parser.add_argument("--gmg-preconditioner-precision", choices=("fp64", "fp32"), default="fp32")
-    parser.add_argument(
-        "--field-solve-distribution",
-        choices=("owner_broadcast", "equation_split"),
-        default="owner_broadcast",
-        help="How sharded field solves use non-phi lanes.",
-    )
-    parser.add_argument(
-        "--section-blocking",
-        action=argparse.BooleanOptionalAction,
-        default=False,
-        help=(
-            "In sharded runs, block after every section and print per-section timings. "
-            "Disabled by default because it substantially slows steady-state timesteps."
-        ),
-    )
-    parser.add_argument(
-        "--section-mu-chunk-size",
-        type=int,
-        default=None,
-        help=(
-            "Local mu planes per split static Ohm-b section in sharded runs. "
-            "Defaults to local mu size. Must divide local mu size; larger values reduce launch overhead at higher peak memory."
-        ),
-    )
-    parser.add_argument(
-        "--skip-initial-field-solve",
-        action="store_true",
-        help="Trust fields from the sharded restart and skip the initial sharded field solve compile/execute.",
-    )
-    parser.add_argument(
-        "--precompile",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Precompile sharded runtime kernels before entering the time loop.",
-    )
-    parser.add_argument(
-        "--precompile-only",
-        action="store_true",
-        help="Build sharded state, run optional initial field solve, precompile kernels, write summary, and exit.",
-    )
-    parser.add_argument("--gmg-presweeps", type=int, default=None)
-    parser.add_argument("--gmg-postsweeps", type=int, default=None)
-    parser.add_argument("--gmg-coarsest-sweeps", type=int, default=None)
-    parser.add_argument("--overwrite", action="store_true", help="Replace an existing GeneJAX run output directory.")
-    parser.add_argument("--summary", type=Path, default=None, help="Defaults to genejax_run_summary.json in the output dir.")
     return parser.parse_args()
 
 
@@ -149,24 +67,24 @@ def main() -> int:
     args = parse_args()
     params_path = _resolve_params_path(args)
     mesh_path = _resolve_mesh_path(args, params_path)
-    equilibrium_path = _resolve_equilibrium_path(args, params_path)
+    equilibrium_path = _resolve_equilibrium_path(params_path)
     output_dir = _resolve_output_dir(args, params_path)
-    summary_path = _resolve_summary_path(args, output_dir)
+    summary_path = _resolve_summary_path(output_dir)
 
     run = read_run_config(params_path)
-    n_timesteps = int(args.n_timesteps if args.n_timesteps is not None else run.time_loop.n_timesteps)
-    dt = float(args.dt if args.dt is not None else run.time_loop.dt)
+    n_timesteps = int(run.time_loop.n_timesteps)
+    dt = float(run.time_loop.dt)
     steps_diagnostics = int(run.time_loop.steps_diagnostics)
     steps_checkpoint = int(run.time_loop.steps_checkpoint)
     scheme = str(run.time_loop.time_stepping_scheme).lower()
     if scheme != "rk4":
         raise SystemExit(f"unsupported time_stepping_scheme={scheme!r}; only rk4 is implemented")
     if n_timesteps < 0:
-        raise SystemExit("--n-timesteps must be non-negative")
-    sharding_config_for_main = _resolve_runtime_sharding_from_params(args, params_path)
+        raise SystemExit("params_time_loop.n_timesteps must be non-negative")
+    sharding_config_for_main = _resolve_runtime_sharding_from_params(params_path)
     if _should_use_sharded_runtime(args, sharding_config_for_main):
         device_backend = _configure_jax_platform_env_from_gpu_offload(run)
-        return _run_phi_sharded(
+        return _run_runtime_sharded(
             args,
             params_path=params_path,
             mesh_path=mesh_path,
@@ -177,7 +95,7 @@ def main() -> int:
             n_timesteps=n_timesteps,
             dt=dt,
             device_backend=device_backend,
-            ohms_law_backend=str(args.ohms_law_backend or args.field_solver),
+            ohms_law_backend=str(args.field_solver),
         )
 
     device_backend = _configure_jax_backend_from_gpu_offload(run)
@@ -191,28 +109,17 @@ def main() -> int:
     print(f"[run] steps_diagnostics: {steps_diagnostics}", flush=True)
     print(f"[run] steps_checkpoint: {steps_checkpoint}", flush=True)
     print(f"[run] device backend: {device_backend}", flush=True)
-    ohms_law_backend = str(args.ohms_law_backend or args.field_solver)
+    ohms_law_backend = str(args.field_solver)
     print(f"[run] field solver: {args.field_solver}", flush=True)
     print(f"[run] Ohm solver: {ohms_law_backend}", flush=True)
 
-    _prepare_output_dir(output_dir, params_path=params_path, overwrite=bool(args.overwrite))
+    _prepare_output_dir(output_dir, params_path=params_path)
     context, state = _initial_context_and_state(
         args,
         params_path=params_path,
         mesh_path=mesh_path,
         equilibrium_path=equilibrium_path,
     )
-    if dt != float(context.run.time_loop.dt):
-        context = replace(
-            context,
-            run=replace(context.run, time_loop=replace(context.run.time_loop, dt=dt)),
-        )
-    if n_timesteps != int(context.run.time_loop.n_timesteps):
-        context = replace(
-            context,
-            run=replace(context.run, time_loop=replace(context.run.time_loop, n_timesteps=n_timesteps)),
-        )
-
     diagnostics_written = 0
     checkpoints_written = 0
 
@@ -221,14 +128,6 @@ def main() -> int:
     if steps_diagnostics > 0:
         _append_diagnostics(output_dir / "part_1", state, context)
         diagnostics_written += 1
-
-    if n_timesteps > 0:
-        precompile_report = {
-            "enabled": False,
-            "reason": "sectioned mode compiles lazily inside the time loop",
-        }
-    else:
-        precompile_report = {"enabled": False, "reason": "n_timesteps=0"}
 
     step_reports: list[dict[str, Any]] = []
     timing_intervals: list[dict[str, Any]] = []
@@ -263,12 +162,7 @@ def main() -> int:
             field_solver=str(args.field_solver),
             ohms_law_backend=ohms_law_backend,
             iterative_tol=float(args.iterative_tol),
-            iterative_atol=float(args.iterative_atol),
-            iterative_maxiter=int(args.iterative_maxiter),
-            gmg_preconditioner_precision=str(args.gmg_preconditioner_precision),
-            gmg_presweeps=args.gmg_presweeps,
-            gmg_postsweeps=args.gmg_postsweeps,
-            gmg_coarsest_sweeps=args.gmg_coarsest_sweeps,
+            gmg_preconditioner_precision=_gmg_preconditioner_precision(args),
             materialize_full_state=bool(steps_checkpoint > 0 and target_step % steps_checkpoint == 0),
         )
         advance_wall_time_s = perf_counter() - advance_t0
@@ -356,12 +250,10 @@ def main() -> int:
         "jax_mesh_layout": _jax_mesh_layout(str(args.field_solver), ohms_law_backend),
         "structured_layout": _structured_layout_report(context),
         "iterative_tol": float(args.iterative_tol),
-        "iterative_atol": float(args.iterative_atol),
-        "iterative_maxiter": int(args.iterative_maxiter),
-        "gmg_preconditioner_precision": str(args.gmg_preconditioner_precision),
-        "gmg_presweeps": args.gmg_presweeps,
-        "gmg_postsweeps": args.gmg_postsweeps,
-        "gmg_coarsest_sweeps": args.gmg_coarsest_sweeps,
+        "iterative_atol": _iterative_atol(run, float(args.iterative_tol)),
+        "field_solve_restol_zero": float(run.field_solve.restol_zero),
+        "iterative_maxiter": int(run.field_solve.maxiter),
+        "gmg_preconditioner_precision": _gmg_preconditioner_precision(args),
         "jit_mode": "sectioned",
         "final_step": int(state.step_index),
         "final_time": float(state.time),
@@ -372,7 +264,6 @@ def main() -> int:
             "advance_wall_total": float(total_advance_wall_time_s),
             "compile_wall_total": float(total_compile_wall_time_s),
             "step_io_wall_total": float(total_step_io_wall_time_s),
-            "precompile_wall": float(precompile_report.get("elapsed_s", 0.0)),
             "advance_wall_per_step_mean": float(
                 (total_advance_wall_time_s - total_compile_wall_time_s) / n_timesteps
             )
@@ -382,7 +273,6 @@ def main() -> int:
             if n_timesteps > 0
             else 0.0,
         },
-        "precompile": precompile_report,
         "timing_intervals": timing_intervals,
         "steps": step_reports,
     }
@@ -394,7 +284,6 @@ def main() -> int:
     print(
         f"[run] done final_step={state.step_index} final_time={state.time:.12g} "
         f"diagnostics={diagnostics_written} checkpoints={checkpoints_written} "
-        f"precompile_total={float(precompile_report.get('elapsed_s', 0.0)):.3f}s "
         f"advance_total={net_advance_total_s:.3f}s{compile_summary} io_total={total_step_io_wall_time_s:.3f}s",
         flush=True,
     )
@@ -441,7 +330,7 @@ def _configure_jax_platform_env_from_gpu_offload(run) -> str:
     return "cuda"
 
 
-def _run_phi_sharded(
+def _run_runtime_sharded(
     args: argparse.Namespace,
     *,
     params_path: Path,
@@ -455,11 +344,8 @@ def _run_phi_sharded(
     device_backend: str,
     ohms_law_backend: str,
 ) -> int:
-    if args.input_restart is not None:
-        raise SystemExit("--input-restart is not supported for sharded runtime; use --sharded-restart-dir with start_from_checkpoint=.true.")
-    if bool(args.precompile_only) and not bool(args.precompile):
-        raise SystemExit("--precompile-only requires --precompile")
-
+    if _input_restart_path(args) is not None:
+        raise SystemExit("single-file restart input is not supported for sharded runtime; use --sharded-restart-dir with start_from_checkpoint=.true.")
     distributed_initialized = False
     distributed_config = None
     shutdown_jax_distributed = None
@@ -476,7 +362,6 @@ def _run_phi_sharded(
         import jax
 
         from genejax.jax.distributed import (
-            addressable_phi_shards,
             make_runtime_mesh,
             process_summary,
             validate_runtime_sharding_ready,
@@ -490,7 +375,7 @@ def _run_phi_sharded(
         from genejax.jax.sharding import make_runtime_layout
         from genejax.workflows.jax_runtime import (
             build_jax_static_context,
-            make_phi_sharded_initial_jax_state,
+            make_runtime_sharded_initial_jax_state,
             make_sharded_initial_jax_state_from_context,
             solve_diagnostics_to_dict,
             step_diagnostics_to_dict,
@@ -500,7 +385,7 @@ def _run_phi_sharded(
         process_count = int(jax.process_count())
         is_primary = process_index == 0
 
-        _run_primary_print(is_primary, "[run] starting GeneJAX phi-sharded time loop")
+        _run_primary_print(is_primary, "[run] starting GeneJAX runtime-sharded time loop")
         _run_primary_print(is_primary, f"[run] params: {params_path}")
         _run_primary_print(is_primary, f"[run] mesh: {mesh_path}")
         _run_primary_print(is_primary, f"[run] equilibrium: {equilibrium_path}")
@@ -517,34 +402,20 @@ def _run_phi_sharded(
         _run_primary_print(is_primary, f"[run] Ohm solver: {ohms_law_backend}")
         _run_primary_print(is_primary, "[run] JIT mode: sectioned")
 
-        _preflight_output_dir(output_dir, params_path=params_path, overwrite=bool(args.overwrite))
+        _preflight_output_dir(output_dir, params_path=params_path)
         if is_primary:
-            _prepare_output_dir(output_dir, params_path=params_path, overwrite=bool(args.overwrite))
-        _sync_global_run("genejax_run_phi_sharded_output_ready")
+            _prepare_output_dir(output_dir, params_path=params_path)
+        _sync_global_run("genejax_run_runtime_sharded_output_ready")
         setup_t0 = perf_counter()
         context = build_static_context_from_ref(
             params_path=params_path,
             mesh_path=mesh_path,
             equilibrium_path=equilibrium_path,
-            spline_backend=args.spline_backend,
-            rk4_substeps=args.rk4_substeps,
+            spline_backend=_spline_backend(args),
+            rk4_substeps=_rk4_substeps(args),
         )
-        context = _apply_initial_perturbation_override(args, context)
-        if dt != float(context.run.time_loop.dt):
-            context = replace(context, run=replace(context.run, time_loop=replace(context.run.time_loop, dt=dt)))
-        if n_timesteps != int(context.run.time_loop.n_timesteps):
-            context = replace(
-                context,
-                run=replace(context.run, time_loop=replace(context.run.time_loop, n_timesteps=n_timesteps)),
-            )
         static = build_jax_static_context(context, n_phi=int(context.run.mesh.n_points_phi))
-        _override_gmg_sweeps(
-            static,
-            gmg_presweeps=args.gmg_presweeps,
-            gmg_postsweeps=args.gmg_postsweeps,
-            gmg_coarsest_sweeps=args.gmg_coarsest_sweeps,
-        )
-        sharding_config = _resolve_runtime_sharding_from_params(args, params_path)
+        sharding_config = _resolve_runtime_sharding_from_params(params_path)
         runtime_mesh = make_runtime_mesh(sharding_config)
         runtime_layout = make_runtime_layout(sharding_config, runtime_mesh)
         start_from_checkpoint = bool(context.run.time_loop.start_from_checkpoint)
@@ -554,12 +425,11 @@ def _run_phi_sharded(
                     "params_time_loop.start_from_checkpoint=.true. requires --sharded-restart-dir for sharded runs"
                 )
             initial_state_source = "sharded_restart"
-            state = make_phi_sharded_initial_jax_state(args.sharded_restart_dir, context, runtime_mesh)
+            state = make_runtime_sharded_initial_jax_state(args.sharded_restart_dir, context, runtime_mesh)
         else:
             initial_state_source = "in_memory_initial_condition"
             state = make_sharded_initial_jax_state_from_context(context, runtime_mesh, sharding_config)
         validate_runtime_sharding_ready(state, sharding_config)
-        shards = addressable_phi_shards(state.f)
         cached_collog = prepare_cached_coulomb_logarithm(state, static, layout=runtime_layout)
         if cached_collog is not None:
             _block_jax(cached_collog)
@@ -567,27 +437,24 @@ def _run_phi_sharded(
             field_solver=str(args.field_solver),
             ohms_law_backend=ohms_law_backend,
             iterative_tol=float(args.iterative_tol),
-            iterative_atol=float(args.iterative_atol),
-            iterative_maxiter=int(args.iterative_maxiter),
-            gmg_preconditioner_precision=str(args.gmg_preconditioner_precision),
-            field_solve_distribution=str(args.field_solve_distribution),
+            iterative_atol=_iterative_atol(context.run, float(args.iterative_tol)),
+            iterative_maxiter=int(context.run.field_solve.maxiter),
+            gmg_preconditioner_precision=_gmg_preconditioner_precision(args),
+            field_solve_distribution=_field_solve_distribution(args),
             cached_collog=cached_collog,
         )
-        section_mu_chunk_size = _resolve_section_mu_chunk_size(args.section_mu_chunk_size, state, runtime_layout)
         runner = make_sectioned_sharded_runner(
             static,
             runtime_layout,
             solver_state=solver_state,
-            block_between_sections=bool(args.section_blocking),
-            section_progress=_run_section_progress if is_primary and bool(args.section_blocking) else None,
-            section_mu_chunk_size=section_mu_chunk_size,
+            block_between_sections=False,
         )
         setup_s = perf_counter() - setup_t0
         setup_timing = _aggregate_run_timing(setup_s)
         _run_primary_print(is_primary, f"[run] sharding: {sharding_config.to_parallelization_dict()}")
         _run_primary_print(is_primary, f"[run] start_from_checkpoint: {start_from_checkpoint}")
         _run_primary_print(is_primary, f"[run] initial state source: {initial_state_source}")
-        _run_primary_print(is_primary, f"[run] addressable phi shards per rank: {len(shards)}")
+        _run_primary_print(is_primary, f"[run] addressable runtime shards per rank: {len(state.f.addressable_shards)}")
         _run_primary_print(
             is_primary,
             "[run] shapes: "
@@ -597,85 +464,64 @@ def _run_phi_sharded(
             f"local_phi={tuple(int(x) for x in state.phi.addressable_shards[0].data.shape)}",
         )
         _run_primary_print(is_primary, f"[run] GMG config: {_run_gmg_config_report(static)}")
-        _run_primary_print(is_primary, f"[run] section blocking: {bool(args.section_blocking)}")
         _run_primary_print(is_primary, "[run] section static Ohm-b mode: split")
-        _run_primary_print(is_primary, f"[run] section mu chunk size: {section_mu_chunk_size}")
 
-        if bool(args.skip_initial_field_solve):
-            _run_primary_print(
-                is_primary,
-                f"[run] skipping initial field solve; trusting fields from {initial_state_source}",
+        _sync_global_run("genejax_run_runtime_initial_field_solve_compile_start")
+        if is_primary:
+            print("[run] compiling initial field solve", flush=True)
+        initial_solve_compile_t0 = perf_counter()
+        initial_field_solve = jax.jit(
+            lambda state_arg: solve_fields_for_state_sharded_spmd(
+                state_arg,
+                static,
+                solver_state,
+                runtime_layout,
             )
-            initial_solve_compile_s = 0.0
-            initial_solve_compile_timing = _aggregate_run_timing(0.0)
-            initial_solve_s = 0.0
-            initial_solve_timing = _aggregate_run_timing(0.0)
-            initial_solve_diag = None
-        else:
-            _sync_global_run("genejax_run_phi_initial_field_solve_compile_start")
-            if is_primary:
-                print("[run] compiling initial field solve", flush=True)
-            initial_solve_compile_t0 = perf_counter()
-            initial_field_solve = jax.jit(
-                lambda state_arg: solve_fields_for_state_sharded_spmd(
-                    state_arg,
-                    static,
-                    solver_state,
-                    runtime_layout,
-                )
-            ).lower(state).compile()
-            _sync_global_run("genejax_run_phi_initial_field_solve_compile_done")
-            initial_solve_compile_s = perf_counter() - initial_solve_compile_t0
-            initial_solve_compile_timing = _aggregate_run_timing(initial_solve_compile_s)
-            if is_primary:
-                print(
-                    f"[run] initial field solve compile: max={initial_solve_compile_timing['max_s']:.6f}s "
-                    f"mean={initial_solve_compile_timing['mean_s']:.6f}s",
-                    flush=True,
-                )
+        ).lower(state).compile()
+        _sync_global_run("genejax_run_runtime_initial_field_solve_compile_done")
+        initial_solve_compile_s = perf_counter() - initial_solve_compile_t0
+        initial_solve_compile_timing = _aggregate_run_timing(initial_solve_compile_s)
+        if is_primary:
+            print(
+                f"[run] initial field solve compile: max={initial_solve_compile_timing['max_s']:.6f}s "
+                f"mean={initial_solve_compile_timing['mean_s']:.6f}s",
+                flush=True,
+            )
 
-            _sync_global_run("genejax_run_phi_initial_field_solve_execute_start")
-            initial_solve_t0 = perf_counter()
-            state, initial_solve_diag = initial_field_solve(state)
-            _block_jax((state, initial_solve_diag))
-            initial_solve_s = perf_counter() - initial_solve_t0
-            initial_solve_timing = _aggregate_run_timing(initial_solve_s)
-            if is_primary:
-                print(
-                    f"[run] initial field solve execute: max={initial_solve_timing['max_s']:.6f}s "
-                    f"mean={initial_solve_timing['mean_s']:.6f}s",
-                    flush=True,
-                )
+        _sync_global_run("genejax_run_runtime_initial_field_solve_execute_start")
+        initial_solve_t0 = perf_counter()
+        state, initial_solve_diag = initial_field_solve(state)
+        _block_jax((state, initial_solve_diag))
+        initial_solve_s = perf_counter() - initial_solve_t0
+        initial_solve_timing = _aggregate_run_timing(initial_solve_s)
+        if is_primary:
+            print(
+                f"[run] initial field solve execute: max={initial_solve_timing['max_s']:.6f}s "
+                f"mean={initial_solve_timing['mean_s']:.6f}s",
+                flush=True,
+            )
 
-        if bool(args.precompile):
-            _sync_global_run("genejax_run_phi_precompile_start")
-            compile_t0 = perf_counter()
-            runner.precompile(state, progress=_run_precompile_progress if is_primary else None)
-            _sync_global_run("genejax_run_phi_precompile_done")
-            compile_s = perf_counter() - compile_t0
-            compile_timing = _aggregate_run_timing(compile_s)
-            if is_primary:
-                print(
-                    f"[run] precompile: max={compile_timing['max_s']:.6f}s "
-                    f"mean={compile_timing['mean_s']:.6f}s",
-                    flush=True,
-                )
-        else:
-            _run_primary_print(is_primary, "[run] skipping explicit precompile; first step will compile lazily")
-            compile_s = 0.0
-            compile_timing = _aggregate_run_timing(0.0)
+        _sync_global_run("genejax_run_runtime_precompile_start")
+        compile_t0 = perf_counter()
+        runner.precompile(state, progress=_run_precompile_progress if is_primary else None)
+        _sync_global_run("genejax_run_runtime_precompile_done")
+        compile_s = perf_counter() - compile_t0
+        compile_timing = _aggregate_run_timing(compile_s)
+        if is_primary:
+            print(
+                f"[run] precompile: max={compile_timing['max_s']:.6f}s "
+                f"mean={compile_timing['mean_s']:.6f}s",
+                flush=True,
+            )
         precompile_report = list(getattr(runner, "precompile_report", []))
-        n_loop_timesteps = 0 if bool(args.precompile_only) else int(n_timesteps)
-        if bool(args.precompile_only):
-            _run_primary_print(is_primary, "[run] precompile-only requested; skipping time loop")
 
         step_reports = []
         step_timing_reports = []
         time_loop_t0 = perf_counter()
-        for step in range(1, int(n_loop_timesteps) + 1):
+        for step in range(1, int(n_timesteps) + 1):
             if is_primary:
                 print(f"[run] sharded step {step}/{n_timesteps}: barrier start", flush=True)
-            _sync_global_run(f"genejax_run_phi_step_{step}_start")
+            _sync_global_run(f"genejax_run_runtime_step_{step}_start")
             if is_primary:
                 print(f"[run] sharded step {step}/{n_timesteps}: execute start", flush=True)
             step_t0 = perf_counter()
@@ -708,26 +554,12 @@ def _run_phi_sharded(
         time_loop_wall_time_s = perf_counter() - time_loop_t0
         time_loop_timing = _aggregate_run_timing(time_loop_wall_time_s)
 
-        final_shards = []
         all_finite = _jax_state_finite(state)
-        for shard in shards:
-            final_shards.append(
-                {
-                    **asdict(shard),
-                    "f_shape": [
-                        int(shard.local_size),
-                        int(state.f.shape[1]),
-                        int(state.f.shape[2]),
-                        int(state.f.shape[3]),
-                        int(state.f.shape[4]),
-                    ],
-                    "phi_shape": [int(shard.local_size), int(state.phi.shape[1])],
-                }
-            )
+        final_shards = _runtime_shard_report(state)
         all_finite = _aggregate_run_all_finite(all_finite)
         step_times = [float(item["max_s"]) for item in step_timing_reports]
         summary = {
-            "schema": "genejax.workflows.run.phi_sharded.v1",
+            "schema": "genejax.workflows.run.runtime_sharded.v1",
             "params": str(params_path),
             "mesh": str(mesh_path),
             "equilibrium": str(equilibrium_path),
@@ -740,15 +572,9 @@ def _run_phi_sharded(
             "process_count": process_count,
             "process": process_summary(),
             "distributed": None if distributed_config is None else asdict(distributed_config),
-            "phi_partitions": int(sharding_config.phi),
             "sharding": sharding_config.to_parallelization_dict(),
             "jit_mode": "sectioned",
-            "section_blocking": bool(args.section_blocking),
             "section_static_ohm_b_mode": "split",
-            "section_mu_chunk_size": int(section_mu_chunk_size),
-            "skip_initial_field_solve": bool(args.skip_initial_field_solve),
-            "precompile_enabled": bool(args.precompile),
-            "precompile_only": bool(args.precompile_only),
             "field_solver": str(args.field_solver),
             "ohms_law_backend": ohms_law_backend,
             "dt": float(dt),
@@ -790,16 +616,16 @@ def _run_phi_sharded(
         if is_primary:
             summary_path.parent.mkdir(parents=True, exist_ok=True)
             summary_path.write_text(json.dumps(_json_safe(summary), indent=2, sort_keys=True) + "\n", encoding="utf-8")
-            print(f"[run] wrote sharded summary {summary_path}", flush=True)
+            print(f"[run] wrote runtime-sharded summary {summary_path}", flush=True)
             print(
-                f"[run] sharded done final_step={summary['final_step']} final_time={summary['final_time']:.12g} "
+                f"[run] runtime-sharded done final_step={summary['final_step']} final_time={summary['final_time']:.12g} "
                 f"mean_step_global_max={summary['timings_s']['advance_wall_per_step_mean']:.6f}s",
                 flush=True,
             )
         return 0 if all_finite else 1
     finally:
         if distributed_initialized and shutdown_jax_distributed is not None:
-            shutdown_jax_distributed(barrier_name="genejax_run_phi_sharded_done")
+            shutdown_jax_distributed(barrier_name="genejax_run_runtime_sharded_done")
 
 
 def _sync_global_run(name: str) -> None:
@@ -872,35 +698,6 @@ def _run_primary_print(is_primary: bool, message: str) -> None:
         print(message, flush=True)
 
 
-def _resolve_section_mu_chunk_size(value: int | None, state, layout) -> int:
-    kinetic = getattr(layout, "kinetic", None)
-    if kinetic is not None:
-        mu_partitions = int(kinetic.mu)
-    else:
-        mesh = getattr(layout, "mesh", layout)
-        mu_partitions = int(getattr(mesh, "shape", {}).get("mu", 1))
-    if int(state.f.shape[-1]) % mu_partitions != 0:
-        raise ValueError(
-            "section_mu_chunk_size resolution requires global mu size divisible by mu partitions; "
-            f"got mu_size={int(state.f.shape[-1])}, mu_partitions={mu_partitions}"
-        )
-    local_mu_size = int(state.f.shape[-1]) // mu_partitions
-    chunk_size = local_mu_size if value is None else int(value)
-    if chunk_size <= 0:
-        raise ValueError(f"section_mu_chunk_size must be positive; got {chunk_size}")
-    if chunk_size > local_mu_size:
-        raise ValueError(
-            "section_mu_chunk_size cannot exceed local mu size; "
-            f"got section_mu_chunk_size={chunk_size}, local_mu_size={local_mu_size}"
-        )
-    if local_mu_size % chunk_size != 0:
-        raise ValueError(
-            "section_mu_chunk_size must divide local mu size to keep a single compiled chunk shape; "
-            f"got section_mu_chunk_size={chunk_size}, local_mu_size={local_mu_size}"
-        )
-    return chunk_size
-
-
 def _run_gmg_config_report(static) -> dict[str, object]:
     levels = static.field_solver_arrays.get("gmg_hierarchy", ())
     return {
@@ -918,6 +715,32 @@ def _run_gmg_config_report(static) -> dict[str, object]:
         "postsweeps": int(static.field_solver_arrays.get("gmg_postsweeps", 0)),
         "coarsest_sweeps": int(static.field_solver_arrays.get("gmg_coarsest_sweeps", 0)),
     }
+
+
+def _runtime_shard_report(state) -> list[dict[str, object]]:
+    return [
+        {
+            "index": _shard_index_report(shard.index, state.f.shape),
+            "f_shape": [int(x) for x in shard.data.shape],
+        }
+        for shard in state.f.addressable_shards
+    ]
+
+
+def _shard_index_report(index, global_shape) -> list[list[int]]:
+    return [
+        list(_index_bounds(item, int(global_shape[axis])))
+        for axis, item in enumerate(index)
+    ]
+
+
+def _index_bounds(item, size: int) -> tuple[int, int]:
+    if isinstance(item, slice):
+        start = 0 if item.start is None else int(item.start)
+        stop = size if item.stop is None else int(item.stop)
+        return start, stop
+    value = int(item)
+    return value, value + 1
 
 
 def _block_jax(value) -> None:
@@ -969,10 +792,14 @@ def _json_safe(value):
     return value
 
 
-def _resolve_runtime_sharding_from_params(args: argparse.Namespace, params_path: Path):
+def _resolve_runtime_sharding_from_params(args_or_params_path, params_path: Path | None = None):
     from genejax.jax.sharding import RuntimeShardingConfig
     from genejax.workflows.build_restart.sharded import read_parallelization_config
 
+    if params_path is None:
+        params_path = Path(args_or_params_path)
+    else:
+        params_path = Path(params_path)
     parallel = read_parallelization_config(params_path)
     config = RuntimeShardingConfig.from_parallelization(parallel)
     try:
@@ -981,22 +808,11 @@ def _resolve_runtime_sharding_from_params(args: argparse.Namespace, params_path:
         raise SystemExit(str(exc)) from exc
     if int(config.phi) <= 0:
         raise SystemExit(f"params_parallelization.n_procs_phi must be positive; got {config.phi}")
-    if args.phi_partitions is not None and int(args.phi_partitions) != int(config.phi):
-        raise SystemExit(
-            "--phi-partitions is only a consistency check for sharded runs; "
-            f"got CLI value {int(args.phi_partitions)} but params_parallelization.n_procs_phi={config.phi}"
-        )
     return config
 
 
 def _should_use_sharded_runtime(args: argparse.Namespace, config) -> bool:
     return args.sharded_restart_dir is not None or int(config.size) > 1
-
-
-def _resolve_phi_partitions_from_params(args: argparse.Namespace, params_path: Path) -> int:
-    """Compatibility helper for callers that still need only the phi count."""
-
-    return int(_resolve_runtime_sharding_from_params(args, params_path).phi)
 
 
 def _ends_timing_interval(step_index: int, n_timesteps: int, steps_diagnostics: int) -> bool:
@@ -1005,6 +821,32 @@ def _ends_timing_interval(step_index: int, n_timesteps: int, steps_diagnostics: 
     if steps_diagnostics <= 0:
         return False
     return step_index % steps_diagnostics == 0
+
+
+def _input_restart_path(args: argparse.Namespace) -> Path | None:
+    value = getattr(args, "input_restart", None)
+    return None if value is None else Path(value)
+
+
+def _mesh_arg(args: argparse.Namespace) -> Path | None:
+    value = getattr(args, "mesh", None)
+    return None if value is None else Path(value)
+
+
+def _spline_backend(args: argparse.Namespace) -> str:
+    return str(getattr(args, "spline_backend", _DEFAULT_SPLINE_BACKEND))
+
+
+def _rk4_substeps(args: argparse.Namespace) -> int:
+    return int(getattr(args, "rk4_substeps", _DEFAULT_RK4_SUBSTEPS))
+
+
+def _gmg_preconditioner_precision(args: argparse.Namespace) -> str:
+    return str(getattr(args, "gmg_preconditioner_precision", _DEFAULT_GMG_PRECONDITIONER_PRECISION))
+
+
+def _field_solve_distribution(args: argparse.Namespace) -> str:
+    return str(getattr(args, "field_solve_distribution", _DEFAULT_FIELD_SOLVE_DISTRIBUTION))
 
 
 def _next_output_step(
@@ -1031,47 +873,35 @@ def _initial_context_and_state(
     mesh_path: Path,
     equilibrium_path: Path,
 ) -> tuple[StaticContext, SimulationState]:
-    if args.input_restart is not None:
+    input_restart = _input_restart_path(args)
+    if input_restart is not None:
         context = build_static_context_from_ref(
             params_path=params_path,
             mesh_path=mesh_path,
             equilibrium_path=equilibrium_path,
-            spline_backend=args.spline_backend,
-            rk4_substeps=args.rk4_substeps,
+            spline_backend=_spline_backend(args),
+            rk4_substeps=_rk4_substeps(args),
         )
-        return context, read_restart_h5(args.input_restart)
+        from genejax.io.restart import read_restart_h5
+
+        return context, read_restart_h5(input_restart)
     from genejax.workflows.runtime_pipeline import initialize_simulation
 
-    initial_perturbation_override = None if args.initial_perturbation == "params" else args.initial_perturbation
     context, state = initialize_simulation(
         params_path=params_path,
         mesh_path=mesh_path,
         equilibrium_path=equilibrium_path,
-        spline_backend=args.spline_backend,
-        rk4_substeps=args.rk4_substeps,
+        spline_backend=_spline_backend(args),
+        rk4_substeps=_rk4_substeps(args),
         solve_initial_fields=False,
-        initial_perturbation_override=initial_perturbation_override,
     )
     return context, _solve_initial_fields(
         state,
         context,
         field_solver=str(args.field_solver),
         iterative_tol=float(args.iterative_tol),
-        iterative_atol=float(args.iterative_atol),
-        iterative_maxiter=int(args.iterative_maxiter),
-        gmg_preconditioner_precision=str(args.gmg_preconditioner_precision),
+        gmg_preconditioner_precision=_gmg_preconditioner_precision(args),
     )
-
-
-def _apply_initial_perturbation_override(args: argparse.Namespace, context: StaticContext) -> StaticContext:
-    if args.initial_perturbation == "params":
-        return context
-    initial_condition = replace(
-        context.run.initial_condition,
-        initial_perturbation=str(args.initial_perturbation),
-        noise_level=0.0 if str(args.initial_perturbation) == "none" else context.run.initial_condition.noise_level,
-    )
-    return replace(context, run=replace(context.run, initial_condition=initial_condition))
 
 
 def _solve_initial_fields(
@@ -1080,8 +910,6 @@ def _solve_initial_fields(
     *,
     field_solver: str,
     iterative_tol: float,
-    iterative_atol: float,
-    iterative_maxiter: int,
     gmg_preconditioner_precision: str,
 ) -> SimulationState:
     from genejax.jax.integrator import make_solver_state, solve_fields_for_state
@@ -1092,8 +920,8 @@ def _solve_initial_fields(
         field_solver=field_solver,
         ohms_law_backend=field_solver,
         iterative_tol=float(iterative_tol),
-        iterative_atol=float(iterative_atol),
-        iterative_maxiter=int(iterative_maxiter),
+        iterative_atol=_iterative_atol(context.run, float(iterative_tol)),
+        iterative_maxiter=int(context.run.field_solve.maxiter),
         gmg_preconditioner_precision=str(gmg_preconditioner_precision),
     )
     solved, _diagnostics = solve_fields_for_state(
@@ -1112,12 +940,7 @@ def _advance_interval(
     field_solver: str,
     ohms_law_backend: str,
     iterative_tol: float,
-    iterative_atol: float,
-    iterative_maxiter: int,
     gmg_preconditioner_precision: str,
-    gmg_presweeps: int | None,
-    gmg_postsweeps: int | None,
-    gmg_coarsest_sweeps: int | None,
     materialize_full_state: bool,
 ) -> tuple[SimulationState, list[dict[str, object]], float]:
     from genejax.jax.integrator import (
@@ -1136,12 +959,6 @@ def _advance_interval(
     static = cache.get("jax_static_context")
     if static is None:
         static = build_jax_static_context(context, n_phi=int(context.run.mesh.n_points_phi))
-        _override_gmg_sweeps(
-            static,
-            gmg_presweeps=gmg_presweeps,
-            gmg_postsweeps=gmg_postsweeps,
-            gmg_coarsest_sweeps=gmg_coarsest_sweeps,
-        )
         cache["jax_static_context"] = static
     jax_state = cache.get("jax_state")
     if jax_state is None:
@@ -1171,8 +988,8 @@ def _advance_interval(
         field_solver=field_solver,
         ohms_law_backend=ohms_law_backend,
         iterative_tol=float(iterative_tol),
-        iterative_atol=float(iterative_atol),
-        iterative_maxiter=int(iterative_maxiter),
+        iterative_atol=_iterative_atol(context.run, float(iterative_tol)),
+        iterative_maxiter=int(context.run.field_solve.maxiter),
         gmg_preconditioner_precision=str(gmg_preconditioner_precision),
         cached_collog=cached_collog,
     )
@@ -1223,12 +1040,8 @@ def _run_precompile_progress(event: str, name: str, index: int, total: int) -> N
     print(f"[run] precompile {event}: {name}", flush=True)
 
 
-def _run_section_progress(event: str, name: str, stage: int, elapsed_s: float | None = None) -> None:
-    location = "final" if int(stage) == 0 else f"stage {int(stage)}"
-    if event == "done" and elapsed_s is not None:
-        print(f"[run] section {location}: {name} done elapsed={float(elapsed_s):.6f}s", flush=True)
-        return
-    print(f"[run] section {location}: {name} {event}", flush=True)
+def _iterative_atol(run, iterative_tol: float) -> float:
+    return float(iterative_tol) * float(run.field_solve.restol_zero)
 
 
 def _field_from_jax_layout(value, context: StaticContext) -> np.ndarray:
@@ -1245,21 +1058,6 @@ def _field_from_jax_layout(value, context: StaticContext) -> np.ndarray:
     local_i = cart_i - int(np.min(cart_i))
     local_j = cart_j - int(np.min(cart_j))
     return arr[:, local_i, local_j]
-
-
-def _override_gmg_sweeps(
-    static,
-    *,
-    gmg_presweeps: int | None,
-    gmg_postsweeps: int | None,
-    gmg_coarsest_sweeps: int | None,
-) -> None:
-    if gmg_presweeps is not None:
-        static.field_solver_arrays["gmg_presweeps"] = int(gmg_presweeps)
-    if gmg_postsweeps is not None:
-        static.field_solver_arrays["gmg_postsweeps"] = int(gmg_postsweeps)
-    if gmg_coarsest_sweeps is not None:
-        static.field_solver_arrays["gmg_coarsest_sweeps"] = int(gmg_coarsest_sweeps)
 
 
 def _jax_mesh_layout(field_solver: str, ohms_law_backend: str) -> str:
@@ -1398,9 +1196,7 @@ def _checkpoint_path_for_step(output_dir: Path, step_index: int, steps_checkpoin
 
 
 def _resolve_params_path(args: argparse.Namespace) -> Path:
-    if args.params is not None and args.namelist is not None:
-        raise SystemExit("pass either a positional namelist or --params, not both")
-    path = args.params if args.params is not None else args.namelist
+    path = args.namelist
     if path is None:
         path = Path("params_in.txt")
     path = Path(path)
@@ -1410,22 +1206,27 @@ def _resolve_params_path(args: argparse.Namespace) -> Path:
 
 
 def _resolve_mesh_path(args: argparse.Namespace, params_path: Path) -> Path:
-    if args.mesh is None:
+    mesh_arg = _mesh_arg(args)
+    if mesh_arg is None:
         path = params_path.parent / "mesh.nc"
     else:
-        path = Path(args.mesh)
-    if args.mesh is not None and not path.is_absolute():
+        path = mesh_arg
+    if mesh_arg is not None and not path.is_absolute():
         path = params_path.parent / path
     if not path.exists():
-        raise SystemExit(f"mesh file not found: {path}. Run genejax.mesh first or pass --mesh.")
+        raise SystemExit(f"mesh file not found: {path}. Run genejax.mesh first.")
     return path
 
 
-def _resolve_equilibrium_path(args: argparse.Namespace, params_path: Path) -> Path:
-    if args.equilibrium is not None:
-        path = Path(args.equilibrium)
+def _resolve_equilibrium_path(args_or_params_path, params_path: Path | None = None) -> Path:
+    equilibrium_arg = None
+    if params_path is None:
+        params_path = Path(args_or_params_path)
     else:
-        run = read_run_config(params_path)
+        equilibrium_arg = getattr(args_or_params_path, "equilibrium", None)
+        params_path = Path(params_path)
+    run = read_run_config(params_path)
+    if equilibrium_arg is None:
         path = Path(run.numerical_equilibrium.path_to_netcdf)
         if not path.is_absolute():
             path = params_path.parent / path
@@ -1433,12 +1234,14 @@ def _resolve_equilibrium_path(args: argparse.Namespace, params_path: Path) -> Pa
             path = path / f"{run.numerical_equilibrium.equilibrium_case}.nc"
         if path.suffix == "" and run.numerical_equilibrium.equilibrium_case and not path.exists():
             path = path.with_suffix(".nc")
-    if args.equilibrium is not None and not path.is_absolute():
-        path = params_path.parent / path
+    else:
+        path = Path(equilibrium_arg)
+        if not path.is_absolute():
+            path = params_path.parent / path
     if not path.exists():
         raise SystemExit(
             "equilibrium file not found: "
-            f"{path}. Pass --equilibrium or set equi_numerical_params.path_to_netcdf."
+            f"{path}. Set equi_numerical_params.path_to_netcdf in the namelist."
         )
     return path
 
@@ -1452,27 +1255,21 @@ def _resolve_output_dir(args: argparse.Namespace, params_path: Path) -> Path:
     return path
 
 
-def _resolve_summary_path(args: argparse.Namespace, output_dir: Path) -> Path:
-    if args.summary is None:
-        return output_dir / "genejax_run_summary.json"
-    return Path(args.summary)
+def _resolve_summary_path(output_dir: Path) -> Path:
+    return output_dir / "genejax_run_summary.json"
 
 
-def _preflight_output_dir(output_dir: Path, *, params_path: Path, overwrite: bool) -> None:
+def _preflight_output_dir(output_dir: Path, *, params_path: Path) -> None:
     if not output_dir.exists() or not any(output_dir.iterdir()):
         return
-    if not overwrite:
-        raise SystemExit(f"output dir is not empty: {output_dir}. Pass --overwrite or choose another --output-dir.")
     if output_dir.resolve() == params_path.parent.resolve():
-        raise SystemExit("refusing to --overwrite the case directory itself; choose a dedicated --output-dir.")
+        raise SystemExit("refusing to replace the case directory itself; choose a dedicated --output-dir.")
 
 
-def _prepare_output_dir(output_dir: Path, *, params_path: Path, overwrite: bool) -> None:
+def _prepare_output_dir(output_dir: Path, *, params_path: Path) -> None:
     if output_dir.exists() and any(output_dir.iterdir()):
-        if not overwrite:
-            raise SystemExit(f"output dir is not empty: {output_dir}. Pass --overwrite or choose another --output-dir.")
         if output_dir.resolve() == params_path.parent.resolve():
-            raise SystemExit("refusing to --overwrite the case directory itself; choose a dedicated --output-dir.")
+            raise SystemExit("refusing to replace the case directory itself; choose a dedicated --output-dir.")
         shutil.rmtree(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 

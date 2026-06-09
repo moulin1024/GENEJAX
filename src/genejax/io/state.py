@@ -145,6 +145,7 @@ class InitialConditionConfig:
 class FieldSolveConfig:
     smoother: str
     maxiter: int
+    restol_zero: float
 
 
 @dataclass(frozen=True)

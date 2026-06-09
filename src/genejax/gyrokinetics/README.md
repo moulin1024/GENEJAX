@@ -230,9 +230,9 @@ The equation API accepts `PlasmaState` and `GyrokineticSystem` only.
 This layer accepts `FieldEquationRequest` and lowers it according to
 `FieldSolverPolicy`:
 
-- `jax_direct` / `csr_direct`: lower to `CsrFieldSystem` and use JAX sparse
+- `direct` / `csr_direct`: lower to `CsrFieldSystem` and use JAX sparse
   direct solve.
-- `jax_gmg` / `matrix_free_gmg`: lower to `MatrixFreeFieldSystem` and use
+- `multigrid` / `matrix_free_gmg`: lower to `MatrixFreeFieldSystem` and use
   matrix-free GMG-preconditioned BiCGSTAB.
 - `csr_amg`: reserved as a CSR AMG policy boundary; it is not wired into the
   physics facade yet.

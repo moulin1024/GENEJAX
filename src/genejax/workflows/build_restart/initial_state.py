@@ -26,7 +26,7 @@ def build_initial_state_host(
     *,
     solve_initial_fields: bool = True,
     distribution_backend: str = "numpy",
-    initial_field_solver: str = "jax_gmg",
+    initial_field_solver: str = "multigrid",
     n_levels: int | None = None,
     iterative_tol: float = 1.0e-10,
     iterative_atol: float = 1.0e-12,
@@ -77,7 +77,7 @@ def build_initial_state_host(
     initial_field_solver = str(initial_field_solver)
     if initial_field_solver == "scipy_direct":
         state, field_report = _solve_initial_fields_scipy_direct(state, context)
-    elif initial_field_solver in {"jax_direct", "jax_gmg"}:
+    elif initial_field_solver in {"direct", "multigrid"}:
         state, field_report = _solve_initial_fields_jax(
             state,
             context,
@@ -116,7 +116,7 @@ def generate_initial_restart(
     genex_output_dir: Path | None = None,
     solve_initial_fields: bool = True,
     distribution_backend: str = "numpy",
-    initial_field_solver: str = "jax_gmg",
+    initial_field_solver: str = "multigrid",
     n_levels: int | None = None,
     iterative_tol: float = 1.0e-10,
     iterative_atol: float = 1.0e-12,
@@ -328,10 +328,10 @@ def _with_n_levels(context: StaticContext, n_levels: int | None) -> StaticContex
 
 def _effective_jax_field_solver(field_solver: str, static) -> str:
     if (
-        field_solver == "jax_gmg"
+        field_solver == "multigrid"
         and int(static.field_solver_arrays.get("gmg_n_levels", 1)) <= 1
     ):
-        return "jax_direct_coarsest"
+        return "direct_coarsest"
     return field_solver
 
 

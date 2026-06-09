@@ -61,8 +61,8 @@ def _manual_axis_varying(value, axis_name: str):
 
 def make_solver_state(
     *,
-    field_solver: str = "jax_direct",
-    ohms_law_backend: str = "jax_direct",
+    field_solver: str = "direct",
+    ohms_law_backend: str = "direct",
     iterative_tol: float = 1.0e-10,
     iterative_atol: float = 1.0e-12,
     iterative_maxiter: int = 15,
@@ -3069,7 +3069,7 @@ def _flatten_level_operator_batch(level_operators, batch_shape):
 
 
 def _uses_matrix_free_solver(backend: str, static: JaxStaticContext) -> bool:
-    if backend == "jax_gmg":
+    if backend == "multigrid":
         n_levels = int(static.field_solver_arrays.get("gmg_n_levels", 1))
         if n_levels == 1:
             return False
@@ -3250,9 +3250,9 @@ def _require_supported_runtime_layout(layout, *, context: str) -> None:
 
 
 def _require_supported_solver(value: str, *, name: str) -> None:
-    if value not in {"jax_direct", "jax_gmg"}:
+    if value not in {"direct", "multigrid"}:
         raise ValueError(
-            f"{name}={value!r} is not supported; use 'jax_direct' or 'jax_gmg'."
+            f"{name}={value!r} is not supported; use 'direct' or 'multigrid'."
         )
 
 

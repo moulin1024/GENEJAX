@@ -1,4 +1,4 @@
-"""JAX distributed helpers for phi-sharded runtime experiments."""
+"""JAX distributed helpers for GeneJAX runtime sharding."""
 
 from __future__ import annotations
 

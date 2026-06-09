@@ -108,7 +108,7 @@ def test_direct_ten_step_genex_genejax_checkpoint_audit(
     final_checkpoint_path = _checkpoint_file(ref, 2)
     _require_files(checkpoint_path, final_checkpoint_path)
 
-    field_solver = _audit_solver_from_env("GENEJAX_AUDIT_FIELD_SOLVER", "jax_direct")
+    field_solver = _audit_solver_from_env("GENEJAX_AUDIT_FIELD_SOLVER", "direct")
     ohms_law_backend = _audit_solver_from_env("GENEJAX_AUDIT_OHMS_LAW_BACKEND", field_solver)
     initial_field_solver = _audit_solver_from_env("GENEJAX_AUDIT_INITIAL_FIELD_SOLVER", field_solver)
     report = _direct_ten_step_genex_genejax_checkpoint_audit(
@@ -132,7 +132,7 @@ def test_direct_ten_step_genex_genejax_checkpoint_audit(
     )
     report_name = (
         "direct_ten_step_genex_genejax_checkpoint_audit.json"
-        if report.get("solver") == "jax_direct"
+        if report.get("solver") == "direct"
         else f"{report.get('solver')}_ten_step_genex_genejax_checkpoint_audit.json"
     )
     _write_optional_audit_report(report_name, report)
@@ -155,8 +155,8 @@ def _write_optional_audit_report(name: str, report: dict[str, Any]) -> None:
 
 def _audit_solver_from_env(name: str, default: str) -> str:
     value = os.environ.get(name, default)
-    if value not in {"jax_direct", "jax_gmg"}:
-        raise ValueError(f"{name}={value!r} is not supported; use 'jax_direct' or 'jax_gmg'.")
+    if value not in {"direct", "multigrid"}:
+        raise ValueError(f"{name}={value!r} is not supported; use 'direct' or 'multigrid'.")
     return value
 
 
@@ -425,7 +425,7 @@ def _direct_one_step_genex_genejax_audit(
             abs(float(next_reference_time) - expected_next_time) <= 1.0e-12
             and all(stats["allclose"] for stats in comparisons.values())
         ),
-        "solver": "jax_direct",
+        "solver": "direct",
         "tolerance": {"atol": float(atol), "rtol": 0.0},
         "checkpoint_path": str(checkpoint_path),
         "next_checkpoint_path": str(next_checkpoint_path),
@@ -568,7 +568,7 @@ def _genejax_initial_checkpoint_audit(
     return {
         "schema": "genejax.tests.initial_checkpoint_audit.v1",
         "passed": bool(time_difference <= 1.0e-12 and comparisons_pass),
-        "solver": "jax_direct",
+        "solver": "direct",
         "initial_condition": _initial_condition_report(context),
         "tolerance": {"atol": float(atol), "rtol": 0.0},
         "reference_checkpoint_path": str(reference_checkpoint_path),
@@ -645,7 +645,7 @@ def _run_genejax_initial_products(
     mesh_path: Path,
     equilibrium_path: Path,
     output_dir: Path,
-    initial_field_solver: str = "jax_direct",
+    initial_field_solver: str = "direct",
 ) -> dict[str, Path]:
     output_dir.mkdir(parents=True, exist_ok=True)
     restart_path = output_dir / "restart_initial.h5"

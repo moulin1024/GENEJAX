@@ -29,9 +29,9 @@ from genejax.jax.integrator import make_solver_state, solve_fields_for_state  # 
 from genejax.workflows.context import build_static_context_from_ref  # noqa: E402
 from genejax.workflows.jax_runtime import (  # noqa: E402
     build_jax_static_context,
-    phi_sharded_initial_report,
-    phi_sharded_initial_shard_to_jax_state,
-    read_phi_sharded_initial_shard,
+    read_runtime_sharded_initial_shard,
+    runtime_sharded_initial_report,
+    runtime_sharded_initial_shard_to_jax_state,
 )
 from genejax.workflows.run_cli import (  # noqa: E402
     _resolve_equilibrium_path,
@@ -61,7 +61,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--reference-restart", type=Path, default=None, help="Optional full restart for local-slice comparison.")
     parser.add_argument("--spline-backend", choices=("scipy", "parallax-numpy"), default="parallax-numpy")
     parser.add_argument("--rk4-substeps", type=int, default=1)
-    parser.add_argument("--field-solver", choices=("jax_gmg",), default="jax_gmg")
+    parser.add_argument("--field-solver", choices=("multigrid",), default="multigrid")
     parser.add_argument("--iterative-tol", type=float, default=1.0e-10)
     parser.add_argument("--iterative-atol", type=float, default=1.0e-12)
     parser.add_argument("--iterative-maxiter", type=int, default=15)
@@ -114,8 +114,8 @@ def main() -> int:
             rk4_substeps=args.rk4_substeps,
         )
         static = build_jax_static_context(context, n_phi=int(context.run.mesh.n_points_phi))
-        shard = read_phi_sharded_initial_shard(args.sharded_restart_dir, context, rank=rank)
-        state = phi_sharded_initial_shard_to_jax_state(shard, context)
+        shard = read_runtime_sharded_initial_shard(args.sharded_restart_dir, context, rank=rank)
+        state = runtime_sharded_initial_shard_to_jax_state(shard, context)
         setup_s = perf_counter() - setup_t0
 
         solve_t0 = perf_counter()
@@ -131,7 +131,7 @@ def main() -> int:
         _block((solved.phi, solved.apar, solved.bpar, diagnostics))
         solve_s = perf_counter() - solve_t0
 
-        local_report = phi_sharded_initial_report(shard)
+        local_report = runtime_sharded_initial_report(shard)
         field_report = _field_report(solved, diagnostics)
         reference_report = None
         allclose = bool(local_report["finite"] and field_report["finite"])

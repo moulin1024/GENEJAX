@@ -35,7 +35,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--spline-backend", choices=("scipy", "parallax-numpy"), default="parallax-numpy")
     parser.add_argument("--rk4-substeps", type=int, default=1)
     parser.add_argument("--genejax-restart-implementation", choices=("numpy", "cupy"), default="numpy")
-    parser.add_argument("--genejax-field-solver", choices=("jax_direct", "jax_gmg"), default="jax_gmg")
+    parser.add_argument("--genejax-field-solver", choices=("direct", "multigrid"), default="multigrid")
     parser.add_argument("--plot-phi-index", type=int, default=0)
     parser.add_argument("--plot-species", nargs="+", default=("ions", "electrons"))
     parser.add_argument("--overwrite", action="store_true")

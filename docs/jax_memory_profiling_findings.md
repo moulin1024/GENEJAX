@@ -14,7 +14,7 @@ Representative commands:
 
 ```bash
 genejax.profile params_in.txt \
-  --field-solver jax_gmg \
+  --field-solver multigrid \
   --gmg-presweeps 4 \
   --gmg-postsweeps 4 \
   --gmg-coarsest-sweeps 8
@@ -22,7 +22,7 @@ genejax.profile params_in.txt \
 
 ```bash
 genejax.memory params_in.txt \
-  --field-solver jax_gmg \
+  --field-solver multigrid \
   --gmg-presweeps 4 \
   --gmg-postsweeps 4 \
   --gmg-coarsest-sweeps 8 \

@@ -17,10 +17,12 @@ from typing import Any
 import numpy as np
 
 from genejax.io.params import read_run_config
-from genejax.workflows.profile_cli import _iteration_report, _override_gmg_sweeps
+from genejax.workflows.profile_cli import _iteration_report
 from genejax.workflows.run_cli import (
     _configure_jax_backend_from_gpu_offload,
+    _gmg_preconditioner_precision,
     _initial_context_and_state,
+    _iterative_atol,
     _jax_mesh_layout,
     _resolve_equilibrium_path,
     _resolve_mesh_path,
@@ -31,22 +33,13 @@ from genejax.workflows.run_cli import (
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("namelist", nargs="?", type=Path)
-    parser.add_argument("--params", type=Path, default=None)
     parser.add_argument("--mesh", type=Path, default=None)
     parser.add_argument("--equilibrium", type=Path, default=None)
     parser.add_argument("--input-restart", type=Path, default=None)
-    parser.add_argument("--initial-perturbation", choices=("params", "none", "deterministic_noise"), default="params")
-    parser.add_argument("--spline-backend", choices=("scipy", "parallax-numpy"), default="parallax-numpy")
-    parser.add_argument("--rk4-substeps", type=int, default=1)
     parser.add_argument(
         "--field-solver",
-        choices=("jax_direct", "jax_gmg"),
-        default="jax_gmg",
-    )
-    parser.add_argument(
-        "--ohms-law-backend",
-        choices=("jax_direct", "jax_gmg"),
-        default=None,
+        choices=("direct", "multigrid"),
+        default="multigrid",
     )
     parser.add_argument(
         "--mode",
@@ -67,12 +60,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--steps", type=int, default=None)
     parser.add_argument("--warmup-steps", type=int, default=1)
     parser.add_argument("--iterative-tol", type=float, default=1.0e-10)
-    parser.add_argument("--iterative-atol", type=float, default=1.0e-12)
-    parser.add_argument("--iterative-maxiter", type=int, default=15)
-    parser.add_argument("--gmg-preconditioner-precision", choices=("fp64", "fp32"), default="fp32")
-    parser.add_argument("--gmg-presweeps", type=int, default=None)
-    parser.add_argument("--gmg-postsweeps", type=int, default=None)
-    parser.add_argument("--gmg-coarsest-sweeps", type=int, default=None)
     parser.add_argument("--sample-interval", type=float, default=0.05)
     parser.add_argument("--allocator", choices=("default", "platform", "cuda_malloc_async"), default="cuda_malloc_async")
     parser.add_argument("--preallocate", action="store_true")
@@ -201,7 +188,7 @@ def _child_main(args: argparse.Namespace, events_file: Path) -> int:
     from genejax.jax.integrator import compile_production_runner, make_solver_state
     from genejax.workflows.jax_runtime import build_jax_static_context, to_jax_state
 
-    ohms_law_backend = str(args.ohms_law_backend or args.field_solver)
+    ohms_law_backend = str(args.field_solver)
     _event(
         events_file,
         "configured",
@@ -230,11 +217,10 @@ def _child_main(args: argparse.Namespace, events_file: Path) -> int:
             field_solver=str(args.field_solver),
             ohms_law_backend=ohms_law_backend,
             iterative_tol=float(args.iterative_tol),
-            iterative_atol=float(args.iterative_atol),
-            iterative_maxiter=int(args.iterative_maxiter),
-            gmg_preconditioner_precision=str(args.gmg_preconditioner_precision),
+            iterative_atol=_iterative_atol(context.run, float(args.iterative_tol)),
+            iterative_maxiter=int(context.run.field_solve.maxiter),
+            gmg_preconditioner_precision=_gmg_preconditioner_precision(args),
         )
-        _override_gmg_sweeps(static, args)
         _block(state)
 
     if args.mode == "sections":

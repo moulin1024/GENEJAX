@@ -21,7 +21,7 @@ from test_audit_suite import (  # noqa: E402
 
 
 @pytest.mark.performance
-def test_jax_gmg_field_solver_mms(
+def test_multigrid_field_solver_mms(
     request: pytest.FixtureRequest,
     tmp_path: Path,
 ) -> None:

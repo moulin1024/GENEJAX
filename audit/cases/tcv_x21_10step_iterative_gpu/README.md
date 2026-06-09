@@ -2,7 +2,7 @@
 
 This case is a stable fixture for reproducing the 10-step GenEx/GeneJAX
 checkpoint audit with GPU-enabled GenEx input parameters and the iterative
-`jax_gmg` GeneJAX field and Ohm-law solvers.
+`multigrid` GeneJAX field and Ohm-law solvers.
 
 ```bash
 python -m pytest \
@@ -11,8 +11,8 @@ python -m pytest \
 ```
 
 The audit compares a GenEx 10-step reference checkpoint against a GeneJAX
-10-step run.  The wrapper defaults to `jax_direct` for compatibility, but CI
-sets `FIELD_SOLVER=jax_gmg`.
+10-step run.  The wrapper defaults to `direct` for compatibility, but CI
+sets `FIELD_SOLVER=multigrid`.
 
 ## Layout
 
@@ -67,7 +67,7 @@ If the reference already exists, set `FORCE=1` to regenerate it.
 ## Run the audit
 
 ```bash
-FIELD_SOLVER=jax_gmg audit/cases/tcv_x21_10step_iterative_gpu/run_genejax_audit.sh
+FIELD_SOLVER=multigrid audit/cases/tcv_x21_10step_iterative_gpu/run_genejax_audit.sh
 ```
 
 Equivalent manual command:
@@ -75,9 +75,9 @@ Equivalent manual command:
 ```bash
 GENEJAX_AUDIT_OUTPUT_DIR=$PWD/audit/cases/tcv_x21_10step_iterative_gpu/reference \
 GENEJAX_WORKFLOW_REPORT_DIR=$PWD/audit/cases/tcv_x21_10step_iterative_gpu/reports \
-GENEJAX_AUDIT_FIELD_SOLVER=jax_gmg \
-GENEJAX_AUDIT_OHMS_LAW_BACKEND=jax_gmg \
-GENEJAX_AUDIT_INITIAL_FIELD_SOLVER=jax_gmg \
+GENEJAX_AUDIT_FIELD_SOLVER=multigrid \
+GENEJAX_AUDIT_OHMS_LAW_BACKEND=multigrid \
+GENEJAX_AUDIT_INITIAL_FIELD_SOLVER=multigrid \
 python -m pytest \
   tests/regression/test_audit_suite.py::test_direct_ten_step_genex_genejax_checkpoint_audit \
   -q

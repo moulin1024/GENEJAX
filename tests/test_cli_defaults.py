@@ -22,56 +22,32 @@ def _load_tool_module(name: str, path: Path):
     return module
 
 
-def test_user_facing_runtime_clis_default_to_jax_gmg(monkeypatch) -> None:
+def test_user_facing_runtime_clis_default_to_multigrid(monkeypatch) -> None:
     monkeypatch.setattr(sys, "argv", ["genejax.run", "params_in.txt"])
     run_args = run_cli.parse_args()
-    assert run_args.field_solver == "jax_gmg"
-    assert run_args.ohms_law_backend is None
+    assert run_args.field_solver == "multigrid"
 
     monkeypatch.setattr(sys, "argv", ["genejax.profile", "params_in.txt"])
     profile_args = profile_cli.parse_args()
-    assert profile_args.field_solver == "jax_gmg"
-    assert profile_args.ohms_law_backend is None
+    assert profile_args.field_solver == "multigrid"
+    assert not hasattr(profile_args, "ohms_law_backend")
 
     monkeypatch.setattr(sys, "argv", ["genejax.memory", "params_in.txt"])
     memory_args = memory_profile_cli.parse_args()
-    assert memory_args.field_solver == "jax_gmg"
-    assert memory_args.ohms_law_backend is None
+    assert memory_args.field_solver == "multigrid"
+    assert not hasattr(memory_args, "ohms_law_backend")
 
 
 def test_run_cli_sharded_fast_jit_defaults(monkeypatch) -> None:
     monkeypatch.setattr(sys, "argv", ["genejax.run", "params_in.txt"])
-    args = run_cli.parse_args()
-
-    assert args.section_blocking is False
-    assert args.section_mu_chunk_size is None
-    assert args.skip_initial_field_solve is False
-    assert args.precompile is True
-    assert args.precompile_only is False
+    run_cli.parse_args()
 
 
-def test_run_cli_sharded_fast_jit_flags(monkeypatch) -> None:
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "genejax.run",
-            "params_in.txt",
-            "--section-blocking",
-            "--section-mu-chunk-size",
-            "5",
-            "--skip-initial-field-solve",
-            "--no-precompile",
-            "--precompile-only",
-        ],
-    )
-    args = run_cli.parse_args()
+def test_run_cli_rejects_precompile_only(monkeypatch) -> None:
+    monkeypatch.setattr(sys, "argv", ["genejax.run", "params_in.txt", "--precompile-only"])
 
-    assert args.section_blocking is True
-    assert args.section_mu_chunk_size == 5
-    assert args.skip_initial_field_solve is True
-    assert args.precompile is False
-    assert args.precompile_only is True
+    with pytest.raises(SystemExit):
+        run_cli.parse_args()
 
 
 def test_run_cli_rejects_removed_step_diagnostics(monkeypatch) -> None:
@@ -79,6 +55,138 @@ def test_run_cli_rejects_removed_step_diagnostics(monkeypatch) -> None:
 
     with pytest.raises(SystemExit):
         run_cli.parse_args()
+
+
+def test_run_cli_rejects_removed_section_blocking(monkeypatch) -> None:
+    monkeypatch.setattr(sys, "argv", ["genejax.run", "params_in.txt", "--section-blocking"])
+
+    with pytest.raises(SystemExit):
+        run_cli.parse_args()
+
+
+def test_run_cli_rejects_removed_section_mu_chunk_size(monkeypatch) -> None:
+    monkeypatch.setattr(sys, "argv", ["genejax.run", "params_in.txt", "--section-mu-chunk-size", "5"])
+
+    with pytest.raises(SystemExit):
+        run_cli.parse_args()
+
+
+def test_run_cli_rejects_removed_skip_initial_field_solve(monkeypatch) -> None:
+    monkeypatch.setattr(sys, "argv", ["genejax.run", "params_in.txt", "--skip-initial-field-solve"])
+
+    with pytest.raises(SystemExit):
+        run_cli.parse_args()
+
+
+def test_run_cli_rejects_no_precompile(monkeypatch) -> None:
+    monkeypatch.setattr(sys, "argv", ["genejax.run", "params_in.txt", "--no-precompile"])
+
+    with pytest.raises(SystemExit):
+        run_cli.parse_args()
+
+
+def test_run_cli_rejects_removed_overwrite(monkeypatch) -> None:
+    monkeypatch.setattr(sys, "argv", ["genejax.run", "params_in.txt", "--overwrite"])
+
+    with pytest.raises(SystemExit):
+        run_cli.parse_args()
+
+
+def test_run_cli_rejects_removed_params_alias(monkeypatch) -> None:
+    monkeypatch.setattr(sys, "argv", ["genejax.run", "--params", "params_in.txt"])
+
+    with pytest.raises(SystemExit):
+        run_cli.parse_args()
+
+
+def test_run_cli_rejects_removed_summary_override(monkeypatch) -> None:
+    monkeypatch.setattr(sys, "argv", ["genejax.run", "params_in.txt", "--summary", "summary.json"])
+
+    with pytest.raises(SystemExit):
+        run_cli.parse_args()
+
+
+def test_run_cli_rejects_independent_ohms_backend(monkeypatch) -> None:
+    monkeypatch.setattr(sys, "argv", ["genejax.run", "params_in.txt", "--ohms-law-backend", "direct"])
+
+    with pytest.raises(SystemExit):
+        run_cli.parse_args()
+
+
+@pytest.mark.parametrize(
+    "flag,value",
+    [
+        ("--n-timesteps", "1"),
+        ("--dt", "1e-4"),
+        ("--initial-perturbation", "none"),
+        ("--phi-partitions", "2"),
+        ("--iterative-maxiter", "15"),
+        ("--iterative-atol", "1e-10"),
+        ("--equilibrium", "TCV-X21.nc"),
+        ("--mesh", "mesh.nc"),
+        ("--input-restart", "restart_initial.h5"),
+        ("--spline-backend", "parallax-numpy"),
+        ("--rk4-substeps", "1"),
+        ("--gmg-preconditioner-precision", "fp32"),
+        ("--field-solve-distribution", "owner_broadcast"),
+        ("--gmg-presweeps", "2"),
+        ("--gmg-postsweeps", "2"),
+        ("--gmg-coarsest-sweeps", "10"),
+    ],
+)
+def test_run_cli_rejects_namelist_owned_overrides(monkeypatch, flag: str, value: str) -> None:
+    monkeypatch.setattr(sys, "argv", ["genejax.run", "params_in.txt", flag, value])
+
+    with pytest.raises(SystemExit):
+        run_cli.parse_args()
+
+
+@pytest.mark.parametrize(
+    "flag,value",
+    [
+        ("--params", "params_in.txt"),
+        ("--initial-perturbation", "none"),
+        ("--phi-partitions", "2"),
+        ("--spline-backend", "parallax-numpy"),
+        ("--rk4-substeps", "1"),
+        ("--ohms-law-backend", "direct"),
+        ("--iterative-atol", "1e-10"),
+        ("--iterative-maxiter", "15"),
+        ("--gmg-preconditioner-precision", "fp32"),
+        ("--field-solve-distribution", "owner_broadcast"),
+        ("--gmg-presweeps", "2"),
+        ("--gmg-postsweeps", "2"),
+        ("--gmg-coarsest-sweeps", "10"),
+    ],
+)
+def test_profile_cli_rejects_namelist_owned_overrides(monkeypatch, flag: str, value: str) -> None:
+    monkeypatch.setattr(sys, "argv", ["genejax.profile", "params_in.txt", flag, value])
+
+    with pytest.raises(SystemExit):
+        profile_cli.parse_args()
+
+
+@pytest.mark.parametrize(
+    "flag,value",
+    [
+        ("--params", "params_in.txt"),
+        ("--initial-perturbation", "none"),
+        ("--spline-backend", "parallax-numpy"),
+        ("--rk4-substeps", "1"),
+        ("--ohms-law-backend", "direct"),
+        ("--iterative-atol", "1e-10"),
+        ("--iterative-maxiter", "15"),
+        ("--gmg-preconditioner-precision", "fp32"),
+        ("--gmg-presweeps", "2"),
+        ("--gmg-postsweeps", "2"),
+        ("--gmg-coarsest-sweeps", "10"),
+    ],
+)
+def test_memory_cli_rejects_namelist_owned_overrides(monkeypatch, flag: str, value: str) -> None:
+    monkeypatch.setattr(sys, "argv", ["genejax.memory", "params_in.txt", flag, value])
+
+    with pytest.raises(SystemExit):
+        memory_profile_cli.parse_args()
 
 
 def test_run_cli_uses_sharded_runtime_for_active_parallelization(monkeypatch) -> None:
@@ -99,24 +207,24 @@ def test_run_cli_sharded_restart_dir_forces_sharded_runtime(monkeypatch, tmp_pat
     assert run_cli._should_use_sharded_runtime(args, RuntimeShardingConfig()) is True
 
 
-def test_audit_tools_default_to_jax_gmg(monkeypatch) -> None:
+def test_audit_tools_default_to_multigrid(monkeypatch) -> None:
     gmg_audit = _load_tool_module("field_solver_gmg_audit", ROOT / "tools/field_solver_gmg_audit.py")
     monkeypatch.setattr(sys, "argv", ["field_solver_gmg_audit.py"])
-    assert gmg_audit.parse_args().solver == "jax_gmg"
+    assert gmg_audit.parse_args().solver == "multigrid"
 
     field_profile = _load_tool_module("profile_gmg_field_solve", ROOT / "tools/profile_gmg_field_solve.py")
     monkeypatch.setattr(sys, "argv", ["profile_gmg_field_solve.py"])
-    assert field_profile.parse_args().field_solver == "jax_gmg"
+    assert field_profile.parse_args().field_solver == "multigrid"
 
     runtime_profile = _load_tool_module(
         "profile_jax_backend_runtime",
         ROOT / "tools/profile_jax_backend_runtime.py",
     )
     monkeypatch.setattr(sys, "argv", ["profile_jax_backend_runtime.py", "--restart", "restart_initial.h5"])
-    assert runtime_profile.parse_args().field_solver == "jax_gmg"
+    assert runtime_profile.parse_args().field_solver == "multigrid"
 
     e2e_audit = _load_tool_module("end_to_end_backend_audit", ROOT / "tools/end_to_end_backend_audit.py")
     monkeypatch.setattr(sys, "argv", ["end_to_end_backend_audit.py"])
     e2e_args = e2e_audit.parse_args()
-    assert e2e_args.field_solver == "jax_gmg"
-    assert e2e_args.ohms_law_backend == "jax_gmg"
+    assert e2e_args.field_solver == "multigrid"
+    assert e2e_args.ohms_law_backend == "multigrid"

@@ -70,13 +70,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--n-levels", type=int, default=5)
     parser.add_argument(
         "--field-solver",
-        choices=("jax_direct", "jax_gmg"),
-        default="jax_gmg",
+        choices=("direct", "multigrid"),
+        default="multigrid",
     )
     parser.add_argument(
         "--ohms-law-backend",
-        choices=("jax_direct", "jax_gmg"),
-        default="jax_gmg",
+        choices=("direct", "multigrid"),
+        default="multigrid",
     )
     parser.add_argument("--iterative-tol", type=float, default=1.0e-10)
     parser.add_argument("--iterative-atol", type=float, default=1.0e-12)

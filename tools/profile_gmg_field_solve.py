@@ -66,8 +66,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--equilibrium", type=Path, default=Path("data/audit_ref/default/TCV-X21.nc"))
     parser.add_argument(
         "--field-solver",
-        choices=("jax_direct", "jax_gmg"),
-        default="jax_gmg",
+        choices=("direct", "multigrid"),
+        default="multigrid",
     )
     parser.add_argument("--n-levels", type=int, default=None)
     parser.add_argument("--warmup", type=int, default=1)
@@ -118,12 +118,12 @@ def main() -> int:
 
     inputs, field_inputs_s = _timed(lambda: field_inputs(state.f, static))
 
-    if args.field_solver == "jax_gmg" and int(
+    if args.field_solver == "multigrid" and int(
         static.field_solver_arrays.get("gmg_n_levels", 1)
     ) <= 1:
         raise ValueError(f"{args.field_solver} field profile requires n_levels > 1")
 
-    if args.field_solver == "jax_gmg":
+    if args.field_solver == "multigrid":
         assemble = lambda: _assemble_gmg_fields(inputs, static, jnp)
         solve_qn = lambda assembled: _solve_gmg_equation(
             assembled[0],

@@ -247,6 +247,7 @@ def read_run_config(path: Path) -> RunConfig:
         field_solve=FieldSolveConfig(
             smoother=str(_get(field_solve, "smoother", "GSRB")),
             maxiter=int(_get(field_solve, "maxiter", 15)),
+            restol_zero=float(_get(field_solve, "restol_zero", 1.0e-12)),
         ),
         metadata={
             "schema": "genejax.workflows.run_config.v1",

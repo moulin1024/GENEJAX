@@ -35,11 +35,11 @@ def solve_linear_field_system(
 
     request = _with_equation_override(field_equation, equation)
     solver_policy = _normalize_policy(policy)
-    if solver_policy.kind in {"jax_direct", "csr_direct"}:
+    if solver_policy.kind in {"direct", "csr_direct"}:
         return solve_csr_direct_field_system(request, system)
     if solver_policy.kind == "csr_amg":
         raise NotImplementedError("csr_amg policy is not wired into the field facade yet")
-    if solver_policy.kind in {"jax_gmg", "matrix_free_gmg"}:
+    if solver_policy.kind in {"multigrid", "matrix_free_gmg"}:
         if int(_execution_static(system).field_solver_arrays.get("gmg_n_levels", 1)) <= 1:
             return solve_csr_direct_field_system(request, system)
         return solve_matrix_free_gmg_field_system(request, system, policy=solver_policy)

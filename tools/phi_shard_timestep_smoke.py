@@ -40,7 +40,7 @@ from genejax.jax.types import JaxState  # noqa: E402
 from genejax.workflows.context import build_static_context_from_ref  # noqa: E402
 from genejax.workflows.jax_runtime import (  # noqa: E402
     build_jax_static_context,
-    make_phi_sharded_initial_jax_state,
+    make_runtime_sharded_initial_jax_state,
     solve_diagnostics_to_dict,
     step_diagnostics_to_dict,
 )
@@ -72,7 +72,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--skip-reference-step", action="store_true")
     parser.add_argument("--spline-backend", choices=("scipy", "parallax-numpy"), default="parallax-numpy")
     parser.add_argument("--rk4-substeps", type=int, default=1)
-    parser.add_argument("--field-solver", choices=("jax_gmg",), default="jax_gmg")
+    parser.add_argument("--field-solver", choices=("multigrid",), default="multigrid")
     parser.add_argument("--n-levels", type=int, default=None, help="Override params_mesh.n_levels for GMG solves.")
     parser.add_argument("--iterative-tol", type=float, default=1.0e-10)
     parser.add_argument("--iterative-atol", type=float, default=1.0e-12)
@@ -129,7 +129,7 @@ def main() -> int:
         static = build_jax_static_context(context, n_phi=int(context.run.mesh.n_points_phi))
         phi_partitions = int(args.phi_partitions or len(jax.devices()))
         phi_mesh = make_phi_mesh(phi_partitions=phi_partitions)
-        state = make_phi_sharded_initial_jax_state(args.sharded_restart_dir, context, phi_mesh)
+        state = make_runtime_sharded_initial_jax_state(args.sharded_restart_dir, context, phi_mesh)
         validate_phi_sharding_ready(state, phi_partitions=phi_partitions)
         shards = addressable_phi_shards(state.f)
         solver_state = make_solver_state(
