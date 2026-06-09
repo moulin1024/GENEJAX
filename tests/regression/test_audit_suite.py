@@ -109,8 +109,6 @@ def test_direct_ten_step_genex_genejax_checkpoint_audit(
     _require_files(checkpoint_path, final_checkpoint_path)
 
     field_solver = _audit_solver_from_env("GENEJAX_AUDIT_FIELD_SOLVER", "direct")
-    ohms_law_backend = _audit_solver_from_env("GENEJAX_AUDIT_OHMS_LAW_BACKEND", field_solver)
-    initial_field_solver = _audit_solver_from_env("GENEJAX_AUDIT_INITIAL_FIELD_SOLVER", field_solver)
     report = _direct_ten_step_genex_genejax_checkpoint_audit(
         params_path=ref / "params_in.txt",
         mesh_path=ref / "mesh.nc",
@@ -121,8 +119,6 @@ def test_direct_ten_step_genex_genejax_checkpoint_audit(
         spline_backend="parallax-numpy",
         rk4_substeps=1,
         field_solver=field_solver,
-        ohms_law_backend=ohms_law_backend,
-        initial_field_solver=initial_field_solver,
         atol=1.0e-10,
     )
     _emit_audit_summary(
@@ -450,8 +446,6 @@ def _direct_ten_step_genex_genejax_checkpoint_audit(
     spline_backend: str,
     rk4_substeps: int,
     field_solver: str,
-    ohms_law_backend: str,
-    initial_field_solver: str,
     atol: float,
 ) -> dict:
     context = build_static_context_from_ref(
@@ -468,22 +462,10 @@ def _direct_ten_step_genex_genejax_checkpoint_audit(
     initial_time = _checkpoint_time(checkpoint_path)
     reference_final_time = _checkpoint_time(final_checkpoint_path)
     expected_final_time = float(initial_time + n_steps * context.run.time_loop.dt)
-    initial_products = _run_genejax_initial_products(
-        params_path=params_path,
-        mesh_path=mesh_path,
-        equilibrium_path=equilibrium_path,
-        output_dir=genejax_output_dir.parent / "genejax_initial_products",
-        initial_field_solver=initial_field_solver,
-    )
     genejax_checkpoint_path = _run_genejax_checkpoint_audit(
         params_path=params_path,
-        mesh_path=mesh_path,
-        equilibrium_path=equilibrium_path,
-        input_restart_path=initial_products["restart_path"],
         output_dir=genejax_output_dir,
-        n_steps=n_steps,
         field_solver=field_solver,
-        ohms_law_backend=ohms_law_backend,
     )
     reference = _load_checkpoint_dist_func(final_checkpoint_path)
     genejax = _load_checkpoint_dist_func(genejax_checkpoint_path)
@@ -503,8 +485,7 @@ def _direct_ten_step_genex_genejax_checkpoint_audit(
             and all(stats["allclose"] for stats in comparisons.values())
         ),
         "solver": field_solver,
-        "ohms_law_backend": ohms_law_backend,
-        "initial_field_solver": initial_field_solver,
+        "ohms_law_backend": field_solver,
         "n_steps": int(n_steps),
         "initial_condition": _initial_condition_report(context),
         "tolerance": {"atol": float(atol), "rtol": 0.0},
@@ -512,8 +493,7 @@ def _direct_ten_step_genex_genejax_checkpoint_audit(
         "final_checkpoint_path": str(final_checkpoint_path),
         "genejax_checkpoint_path": str(genejax_checkpoint_path),
         "genejax_output_dir": str(genejax_output_dir),
-        "genejax_input_restart_path": str(initial_products["restart_path"]),
-        "genejax_initial_checkpoint_path": str(initial_products["checkpoint_path"]),
+        "genejax_initial_checkpoint_path": str(_checkpoint_file(genejax_output_dir, 1)),
         "initial_time": float(initial_time),
         "expected_final_time": float(expected_final_time),
         "reference_final_time": float(reference_final_time),
@@ -673,13 +653,8 @@ def _run_genejax_initial_products(
 def _run_genejax_checkpoint_audit(
     *,
     params_path: Path,
-    mesh_path: Path,
-    equilibrium_path: Path,
-    input_restart_path: Path,
     output_dir: Path,
-    n_steps: int,
     field_solver: str,
-    ohms_law_backend: str,
 ) -> Path:
     env = os.environ.copy()
     pythonpath_entries = [str(ROOT / "src"), str(ROOT / "legacy")]
@@ -691,21 +666,10 @@ def _run_genejax_checkpoint_audit(
         "-c",
         "from genejax.workflows.run_cli import main; raise SystemExit(main())",
         str(params_path.resolve()),
-        "--mesh",
-        str(mesh_path.resolve()),
-        "--equilibrium",
-        str(equilibrium_path.resolve()),
-        "--input-restart",
-        str(input_restart_path.resolve()),
         "--output-dir",
         str(output_dir.resolve()),
-        "--n-timesteps",
-        str(n_steps),
         "--field-solver",
         field_solver,
-        "--ohms-law-backend",
-        ohms_law_backend,
-        "--overwrite",
     ]
     result = subprocess.run(
         command,
@@ -718,7 +682,7 @@ def _run_genejax_checkpoint_audit(
     )
     if result.returncode != 0:
         raise AssertionError(
-            "genejax.run direct 10-step audit failed with exit code "
+            f"genejax.run {field_solver} 10-step audit failed with exit code "
             f"{result.returncode}\n{result.stdout[-8000:]}"
         )
     return _checkpoint_file(output_dir, 2)

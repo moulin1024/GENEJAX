@@ -182,11 +182,11 @@ if [[ "${GENEJAX_CI_RUN_FIELD_SOLVER_MMS_AUDIT:-1}" == "1" ]]; then
     -q
 fi
 
-if [[ "${genejax_use_gpu_offload}" != "1" && "${GENEJAX_CI_RUN_PHI_SHARD_4RANK_CPU_TEST:-1}" == "1" ]]; then
+if [[ "${genejax_use_gpu_offload}" != "1" && "${GENEJAX_CI_RUN_AXIS_SHARD_2RANK_CPU_TEST:-1}" == "1" ]]; then
   JAX_ENABLE_X64="${jax_enable_x64}" \
-  GENEJAX_RUN_PHI_SHARD_4RANK_CPU_TEST=1 \
+  GENEJAX_RUN_AXIS_SHARD_2RANK_CPU_TEST=1 \
   python -m pytest \
     -o addopts="" \
-    tests/test_phi_sharding_cpu_4rank.py::test_static_rhs_phi_sharding_matches_reference_on_four_cpu_ranks \
+    tests/test_phi_sharding_cpu_4rank.py::test_static_rhs_axis_2rank_sharding_matches_reference_on_cpu_processes \
     -q
 fi

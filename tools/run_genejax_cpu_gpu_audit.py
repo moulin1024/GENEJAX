@@ -28,11 +28,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--mesh-levels", type=int, default=3)
     parser.add_argument("--atol", type=float, default=1.0e-10)
     parser.add_argument("--rtol", type=float, default=0.0)
-    parser.add_argument("--cpu-restart-implementation", choices=("numpy", "cupy"), default="numpy")
-    parser.add_argument("--gpu-restart-implementation", choices=("numpy", "cupy"), default="numpy")
-    parser.add_argument("--initial-field-solver", choices=("direct", "multigrid"), default="multigrid")
     parser.add_argument("--field-solver", choices=("direct", "multigrid"), default="multigrid")
-    parser.add_argument("--ohms-law-backend", choices=("direct", "multigrid"), default="multigrid")
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument("--skip-run", action="store_true", help="Only compare existing outputs in --work-dir.")
     parser.add_argument("--keep-going", action="store_true", help="Return success even when comparisons fail.")
@@ -86,7 +82,6 @@ def main() -> int:
             args,
             name="cpu",
             case_dir=cpu_dir,
-            implementation=str(args.cpu_restart_implementation),
             env_updates={
                 "JAX_PLATFORMS": "cpu",
                 "JAX_ENABLE_X64": "1",
@@ -97,7 +92,6 @@ def main() -> int:
             args,
             name="gpu",
             case_dir=gpu_dir,
-            implementation=str(args.gpu_restart_implementation),
             env_updates={
                 "JAX_PLATFORMS": "cuda",
                 "JAX_ENABLE_X64": "1",
@@ -132,14 +126,12 @@ def _run_lane(
     *,
     name: str,
     case_dir: Path,
-    implementation: str,
     env_updates: dict[str, str],
     summary: dict[str, Any],
 ) -> None:
     params = case_dir / "params_in.txt"
     mesh = case_dir / "mesh.nc"
     equilibrium = case_dir / "TCV-X21.nc"
-    restart = case_dir / "restart_initial.h5"
     run_dir = case_dir / "run"
     env = _subprocess_env(env_updates)
     print(f"[{name}] generating mesh", flush=True)
@@ -163,58 +155,17 @@ def _run_lane(
         lane=name,
         stage="mesh",
     )
-    print(f"[{name}] building initial restart", flush=True)
-    _run(
-        [
-            sys.executable,
-            "-c",
-            (
-                "import sys; from pathlib import Path; "
-                "from time import perf_counter; "
-                "from genejax.workflows.context import build_static_context_from_ref; "
-                "from genejax.workflows.build_restart.initial_state import generate_initial_restart; "
-                "t0=perf_counter(); "
-                "ctx=build_static_context_from_ref(params_path=Path(sys.argv[1]), mesh_path=Path(sys.argv[2]), "
-                "equilibrium_path=Path(sys.argv[3]), spline_backend='parallax-numpy'); "
-                "generate_initial_restart(ctx, Path(sys.argv[4]), genex_output_dir=Path(sys.argv[5]), "
-                "solve_initial_fields=True, distribution_backend=sys.argv[6], initial_field_solver=sys.argv[7]); "
-                "print(f'initial restart generation done in {perf_counter() - t0:.3f}s', flush=True)"
-            ),
-            str(params),
-            str(mesh),
-            str(equilibrium),
-            str(restart),
-            str(run_dir),
-            implementation,
-            str(args.initial_field_solver),
-        ],
-        env=env,
-        summary=summary,
-        lane=name,
-        stage="restart",
-    )
-    print(f"[{name}] running {args.n_timesteps} direct timestep(s)", flush=True)
+    print(f"[{name}] running {args.n_timesteps} timestep(s)", flush=True)
     _run(
         [
             sys.executable,
             "-c",
             "from genejax.workflows.run_cli import main; raise SystemExit(main())",
             str(params),
-            "--mesh",
-            str(mesh),
-            "--equilibrium",
-            str(equilibrium),
-            "--input-restart",
-            str(restart),
             "--output-dir",
             str(run_dir),
-            "--n-timesteps",
-            str(args.n_timesteps),
             "--field-solver",
             str(args.field_solver),
-            "--ohms-law-backend",
-            str(args.ohms_law_backend),
-            "--overwrite",
         ],
         env=env,
         summary=summary,
@@ -361,7 +312,6 @@ def _parse_genejax_timings(output: str) -> dict[str, float | str]:
     timings: dict[str, float | str] = {}
     patterns = {
         "context_load_s": r"loaded runtime context in ([0-9.eE+-]+)s",
-        "initial_generation_s": r"initial restart generation done in ([0-9.eE+-]+)s",
         "compile_s": r"compiled kernels in ([0-9.eE+-]+)s",
         "avg_step_s": r"avg_step=([0-9.eE+-]+)s",
         "avg_advance_s": r"avg_advance=([0-9.eE+-]+)s",

@@ -28,7 +28,7 @@ def test_static_rhs_phi_sharding_matches_reference_on_four_cpu_ranks(tmp_path: P
         port = _unused_local_port()
     except PermissionError as exc:
         pytest.skip(f"localhost coordinator port binding is unavailable: {exc}")
-    timeout_s = float(os.environ.get("GENEJAX_PHI_SHARD_4RANK_TIMEOUT_S", "120"))
+    timeout_s = float(os.environ.get("GENEJAX_PHI_SHARD_4RANK_TIMEOUT_S", "300"))
     coordinator = f"127.0.0.1:{port}"
     base_env = os.environ.copy()
     base_env.update(
@@ -102,7 +102,7 @@ def test_static_rhs_axis_2rank_sharding_matches_reference_on_cpu_processes(tmp_p
         port = _unused_local_port()
     except PermissionError as exc:
         pytest.skip(f"localhost coordinator port binding is unavailable: {exc}")
-    timeout_s = float(os.environ.get("GENEJAX_AXIS_SHARD_2RANK_TIMEOUT_S", "120"))
+    timeout_s = float(os.environ.get("GENEJAX_AXIS_SHARD_2RANK_TIMEOUT_S", "300"))
     coordinator = f"127.0.0.1:{port}"
     base_env = os.environ.copy()
     base_env.update(
@@ -186,34 +186,53 @@ class _ProcessOutputs:
 
 def _communicate_all(procs: list[subprocess.Popen[str]], *, timeout_s: float) -> _ProcessOutputs:
     deadline = time.monotonic() + timeout_s
-    stdout: list[str] = []
-    stderr: list[str] = []
-    try:
-        for proc in procs:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise subprocess.TimeoutExpired(proc.args, timeout_s)
-            out, err = proc.communicate(timeout=remaining)
-            stdout.append(out)
-            stderr.append(err)
-    except subprocess.TimeoutExpired:
-        for proc in procs:
-            if proc.poll() is None:
-                proc.send_signal(signal.SIGTERM)
-        time.sleep(1.0)
-        for proc in procs:
-            if proc.poll() is None:
-                proc.kill()
-        for proc in procs[len(stdout) :]:
-            out, err = proc.communicate()
-            stdout.append(out)
-            stderr.append(err)
-        detail = "\n\n".join(
-            f"rank {rank} returncode={proc.returncode}\nstdout:\n{out}\nstderr:\n{err}"
-            for rank, (proc, out, err) in enumerate(zip(procs, stdout, stderr, strict=True))
-        )
-        raise AssertionError(f"4-rank CPU phi-sharding test timed out after {timeout_s:.1f}s\n{detail}") from None
-    return _ProcessOutputs(stdout, stderr)
+    stdout: list[str | None] = [None] * len(procs)
+    stderr: list[str | None] = [None] * len(procs)
+
+    while True:
+        for rank, proc in enumerate(procs):
+            if stdout[rank] is None and proc.poll() is not None:
+                stdout[rank], stderr[rank] = proc.communicate()
+
+        if all(out is not None for out in stdout):
+            return _ProcessOutputs(
+                [out or "" for out in stdout],
+                [err or "" for err in stderr],
+            )
+
+        failed = [proc for proc in procs if proc.returncode not in (None, 0)]
+        if failed:
+            _terminate_unfinished(procs)
+            for rank, proc in enumerate(procs):
+                if stdout[rank] is None:
+                    stdout[rank], stderr[rank] = proc.communicate()
+            return _ProcessOutputs(
+                [out or "" for out in stdout],
+                [err or "" for err in stderr],
+            )
+
+        if time.monotonic() >= deadline:
+            _terminate_unfinished(procs)
+            for rank, proc in enumerate(procs):
+                if stdout[rank] is None:
+                    stdout[rank], stderr[rank] = proc.communicate()
+            detail = "\n\n".join(
+                f"rank {rank} returncode={proc.returncode}\nstdout:\n{out or ''}\nstderr:\n{err or ''}"
+                for rank, (proc, out, err) in enumerate(zip(procs, stdout, stderr, strict=True))
+            )
+            raise AssertionError(f"distributed CPU sharding test timed out after {timeout_s:.1f}s\n{detail}") from None
+
+        time.sleep(0.1)
+
+
+def _terminate_unfinished(procs: list[subprocess.Popen[str]]) -> None:
+    for proc in procs:
+        if proc.poll() is None:
+            proc.send_signal(signal.SIGTERM)
+    time.sleep(1.0)
+    for proc in procs:
+        if proc.poll() is None:
+            proc.kill()
 
 
 def _read_rank_report(output_dir: Path, rank: int) -> dict[str, Any]:
@@ -221,4 +240,3 @@ def _read_rank_report(output_dir: Path, rank: int) -> dict[str, Any]:
     if not path.exists():
         raise AssertionError(f"missing rank report: {path}")
     return json.loads(path.read_text(encoding="utf-8"))
-

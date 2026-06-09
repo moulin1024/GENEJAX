@@ -14,29 +14,26 @@ Representative commands:
 
 ```bash
 genejax.profile params_in.txt \
-  --field-solver multigrid \
-  --gmg-presweeps 4 \
-  --gmg-postsweeps 4 \
-  --gmg-coarsest-sweeps 8
+  --field-solver multigrid
 ```
 
 ```bash
 genejax.memory params_in.txt \
   --field-solver multigrid \
-  --gmg-presweeps 4 \
-  --gmg-postsweeps 4 \
-  --gmg-coarsest-sweeps 8 \
   --steps 2 \
   --warmup-steps 1 \
   --output memory_lowmem.json \
   --no-keep-samples
 ```
 
-`genejax.run` and `genejax.profile` now default to:
+`genejax.profile` now defaults to:
 
 ```text
 --jit-mode stage-fused-lowmem
 ```
+
+`genejax.run` uses the production sectioned runtime path rather than exposing a
+JIT-mode switch.
 
 `genejax.memory` now defaults to:
 
