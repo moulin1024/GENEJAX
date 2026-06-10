@@ -16,7 +16,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--mesh", type=Path, default=None)
     parser.add_argument("--equilibrium", type=Path, default=None)
     parser.add_argument("--output-dir", type=Path, default=None)
-    parser.add_argument("--field-solver", choices=("direct",), default="direct")
+    parser.add_argument("--field-solver", choices=("direct", "gmg", "multigrid"), default="gmg")
     return parser.parse_args()
 
 

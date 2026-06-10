@@ -10,7 +10,7 @@
 
 > **定理 9.1 (Claim 9.2:一条路径).** 折叠的载体递归对 observers 参数式——无论挂何种观察者,载体递归完全相同。生产、剖析、内存仅在观察者上不同,不在载体递归上不同。误差:精确(结构性)。守护:`test_runtime_execution`。
 
-> **注(Claim 9.3:workflow 入口解析 legacy run path).** 薄入口(`RunRequest`、`run_case`)是把 legacy run path 解析为同一组产物——case、mesh、state、runtime——的配置层,其默认值与 legacy genejax run path 对齐,并产出 genejax 式输出。契约层由 `test_run_workflow` 守护;其数值上对活 oracle 的 $10^{-12}$ 一致性属第十章。
+> **注(Claim 9.3:workflow 入口解析 legacy run path).** 薄入口(`RunRequest`、`run_case`)是把 legacy run path 解析为同一组产物——case、mesh、state、runtime——的配置层,其默认值与 legacy genejax run path 对齐,并产出 genejax 式输出。契约层由 `test_run_workflow` 守护;其数值审计以第十章的 GENEX fixture milestone 为准,活 GeneJAX 比对只作迁移期回归。
 
 ## 9.2 事件流
 
@@ -30,4 +30,4 @@
 
 > **注(一条路径,重述).** 因 $\Phi$ 永不回流,更换观察者集合,只改"作用于同一个词的同态",不改词、不改载体。故生产/剖析/内存逐比特相同(Claim 9.2);报告 `RuntimeReport` 即一个这样的 $\Phi$(`EventSummary` 同态)。
 
-运行时由此是:一个纯折叠,发出自由 monoid 之词,被同态式的观察者读取。全条管线至此立稳——case → model → state → 降好的算符 → stepper → 循环 → 事件 → 观察者。第十章确立它相对 legacy oracle 的正确性。
+运行时由此是:一个纯折叠,发出自由 monoid 之词,被同态式的观察者读取。全条管线至此立稳——case → model → state → 降好的算符 → stepper → 循环 → 事件 → 观察者。第十章确立它相对 GENEX oracle 的正确性。

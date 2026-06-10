@@ -15,8 +15,9 @@ repository.
 - Build one compact production runtime before adding diagnostic variants.
 - Keep command-line tools thin; they configure a runtime and attach observers.
 - Document every public boundary before filling in implementation details.
-- Treat the existing GeneJAX implementation as a reference and regression
-  oracle only, never as an import dependency.
+- Treat GENEX outputs as the production audit oracle.  The existing Python
+  GeneJAX implementation may be used as an internal regression oracle, never as
+  an import dependency.
 
 ## Non-Goals
 
@@ -50,7 +51,7 @@ documented to site-quality depth.
 The refactor has moved beyond the original design-only phase.  It now contains
 independently tested mesh, field-solver, kinetic-term, backend, sharding,
 timestep, runtime-event, and observer slices.  The active implementation target
-is production-path alignment with the current Python GeneJAX commands:
+is production-path alignment with the current Python GeneJAX command surface:
 
 ```text
 python -m genejax.mesh params_in.txt
@@ -60,8 +61,10 @@ python -m genejax.run params_in.txt
 The first aligned run path is deliberately narrow: single-process RK4,
 `TCV direct 1-level` inputs, direct field-solver policy, real numeric state
 allocation, deterministic runtime events, and refactor-native output under
-`genejax_refactor_run/`.  Existing GeneJAX remains an oracle through subprocess
-runs, fixtures, or frozen reports; refactor source must not import it.
+`genejax_refactor_run/`.  The production audit target is the checked-in GENEX
+fixture output for the same case.  Existing GeneJAX remains useful for
+migration-regression checks through subprocess runs, fixtures, or frozen
+reports; refactor source must not import it.
 
 ## Preview The Documentation
 

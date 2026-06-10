@@ -11,7 +11,8 @@ The refactor is in an incremental implementation phase:
 - documentation remains the contract before code grows
 - independently validated slices are implemented behind narrow package
   boundaries
-- legacy GeneJAX remains a reference oracle, not a dependency
+- GENEX fixtures are the production audit oracle
+- legacy GeneJAX remains a migration-regression oracle, not a dependency
 - sharding remains part of the top-level design from day one
 
 ## Core Runtime Shape
@@ -69,7 +70,8 @@ steppers, and observers are separate variation axes.
 - `runtime/`: lifecycle, events, and observers
 - `io/`: serialization and future external sinks
 - `backend/`: lowering boundaries and JAX-specific design
-- `validation/`: legacy oracle policy, fixtures, and architecture tests
+- `validation/`: GENEX audit policy, migration-regression fixtures, and
+  architecture tests
 
 ```{toctree}
 :maxdepth: 2

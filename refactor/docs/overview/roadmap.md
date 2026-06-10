@@ -130,12 +130,12 @@ Implementation order:
 
 Each step must keep the same runtime path for production and diagnostics.
 
-## Active Alignment Track: Current GeneJAX Run Path
+## Active Alignment Track: GENEX Audit Surface
 
-The active track aligns `genejax_refactor` with the current Python GeneJAX
-commands before attempting broader GENEX/PARALLAX parity.  The first target is
-the `TCV direct 1-level` case, single-process RK4, and direct field-solver
-policy.
+The active track aligns `genejax_refactor` with the GENEX runtime output
+surface while preserving the current Python GeneJAX command shape as the
+migration interface.  The first target is the `TCV direct 1-level` case,
+single-process RK4, and direct field-solver policy.
 
 Implementation checkpoints:
 
@@ -147,6 +147,8 @@ Implementation checkpoints:
   summary, diagnostics, and checkpoint artifacts under `genejax_refactor_run/`.
 - The first pytest gate checks request resolution, static-model filling, real
   state allocation, output emission, and mesh runtime-surface reading.
-- The next oracle gate compares one-step `phi` and `apar` against current
-  GeneJAX within the documented tolerance.  The ten-step final checkpoint
-  comparison remains a milestone command until the one-step gate is stable.
+- Current GeneJAX live comparisons remain internal migration-regression slices
+  for one-step stage ordering and Python-path parity.
+- The production milestone gate compares the ten-step final checkpoint and
+  `em_fields.nc` output surfaces against the checked-in GENEX
+  `TCV direct 1-level` fixtures.

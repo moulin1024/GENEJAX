@@ -10,7 +10,7 @@ A run is a catamorphism (a fold) over the step index: the carrier is the state, 
 
 > **Theorem 9.1 (Claim 9.2: one path).** The carrier recursion of the fold is parametric in the observers — it is identical whatever observers are attached. Production, profiling, and memory differ only in the observer, not in the carrier recursion. Error: exact (structural). Guarded by `test_runtime_execution`.
 
-> **Remark (Claim 9.3: the workflow entry resolves the legacy run path).** The thin entry (`RunRequest`, `run_case`) is the configuration layer that resolves the legacy run path into the same products — case, mesh, state, runtime — its defaults matching the legacy genejax run path, and producing genejax-style outputs. The contract level is guarded by `test_run_workflow`; the numerical agreement to $10^{-12}$ against the live oracle belongs to Chapter 10.
+> **Remark (Claim 9.3: the workflow entry resolves the legacy run path).** The thin entry (`RunRequest`, `run_case`) is the configuration layer that resolves the legacy run path into the same products — case, mesh, state, runtime — its defaults matching the legacy genejax run path, and producing genejax-style outputs. The contract level is guarded by `test_run_workflow`; the production numerical audit is the GENEX fixture milestone in Chapter 10, while live GeneJAX comparisons are migration-regression checks.
 
 ## 9.2 The Event Stream
 
@@ -30,4 +30,4 @@ A run is a catamorphism (a fold) over the step index: the carrier is the state, 
 
 > **Remark (one path, restated).** Since $\Phi$ never feeds back, changing the set of observers changes only the homomorphism applied to the same word — neither the word nor the carrier. Hence production, profiling, and memory compute bit-for-bit identically (Claim 9.2); the report `RuntimeReport` is one such $\Phi$ (the `EventSummary` homomorphism).
 
-The runtime is thus a pure fold, emitting a word of the free monoid, read by homomorphic observers. The whole pipeline now stands — case → model → state → lowered operator → stepper → loop → events → observers. Chapter 10 establishes its correctness against the legacy oracle.
+The runtime is thus a pure fold, emitting a word of the free monoid, read by homomorphic observers. The whole pipeline now stands — case → model → state → lowered operator → stepper → loop → events → observers. Chapter 10 establishes its correctness against the GENEX oracle.

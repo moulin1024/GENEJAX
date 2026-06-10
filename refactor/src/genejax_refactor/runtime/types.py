@@ -17,6 +17,7 @@ class RuntimePlan:
 
     static_model: StaticModel
     dt: float
+    cached_collision_logarithm: Any | None = None
     sharding_spec: ShardingSpec | None = None
     process_info: ProcessInfo = field(default_factory=ProcessInfo)
     sharding_layout: ShardingLayout | None = None

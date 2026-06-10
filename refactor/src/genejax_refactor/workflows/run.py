@@ -23,6 +23,8 @@ from genejax_refactor.field_solver.inputs import build_maxwell_field_inputs
 from genejax_refactor.field_solver.stage import (
     EquationSolveDiagnostics,
     FieldSolveOutputs,
+    GMGPolicy,
+    solve_field_stage,
     solve_field_stage_direct,
 )
 from genejax_refactor.io import serialize_runtime_events, serialize_runtime_report
@@ -100,7 +102,7 @@ class RunRequest:
             output_dir=Path(output_dir) if output_dir is not None else params.parent / "genejax_refactor_run",
         )
         _validate_request(run, field_solver)
-        return cls(paths=paths, run=run, field_solver=str(field_solver))
+        return cls(paths=paths, run=run, field_solver=_normalize_field_solver(field_solver))
 
 
 @dataclass(frozen=True)
@@ -141,7 +143,7 @@ def build_static_model_from_request(request: RunRequest) -> StaticModel:
             "collision": CollisionPlan(include_relaxation=True),
             "induction": InductionPlan(include_epar=True),
         },
-        policies={"field": {"solver": request.field_solver}},
+        policies={"field": _field_policy(request)},
         metadata=(
             ("schema", "genejax_refactor.static_model.run.v1"),
             ("params", str(request.paths.params)),
@@ -183,7 +185,12 @@ def run_case(request: RunRequest) -> RunArtifacts:
 
     static_model = build_static_model_from_request(request)
     initial_state = solve_fields_for_state(static_model, allocate_initial_state_from_request(request, static_model))
-    plan = RuntimePlan(static_model=static_model, dt=request.dt)
+    plan = RuntimePlan(
+        static_model=static_model,
+        dt=request.dt,
+        cached_collision_logarithm=_cached_collision_logarithm(static_model, initial_state),
+        metadata=(("collision_logarithm_policy", "fixed_initial"),),
+    )
     counter = EventCounter()
     run_result = run_steps(
         plan,
@@ -198,6 +205,7 @@ def run_case(request: RunRequest) -> RunArtifacts:
         metadata=(
             ("schema", "genejax_refactor.run_report.v1"),
             ("field_solver", request.field_solver),
+            ("collision_logarithm_policy", "fixed_initial"),
             ("params", str(request.paths.params)),
         ),
     )
@@ -210,7 +218,7 @@ def _step_case(plan: RuntimePlan, state: DynamicState):
     static_plan = static_model.plans["static_vlasov"]
     collision_plan = static_model.plans["collision"]
     induction_plan = static_model.plans["induction"]
-    cached_collog = _cached_collision_logarithm(static_model, state)
+    cached_collog = plan.cached_collision_logarithm
 
     def stage_input_builder(t, stage_state, _args, *, stage_index: int):
         if int(stage_index) != 1:
@@ -222,7 +230,7 @@ def _step_case(plan: RuntimePlan, state: DynamicState):
             stage_index=stage_index,
         )
         collision = dict(static_model.kinetic_static_arrays["collision"])
-        collision["collision_target"] = np.asarray(stage_state.distribution)
+        collision["collision_target"] = jnp.asarray(stage_state.distribution, dtype=jnp.float64)
         if cached_collog is not None:
             collision["collision_collog"] = cached_collog
         return build_kinetic_field_stage_inputs(
@@ -237,7 +245,7 @@ def _step_case(plan: RuntimePlan, state: DynamicState):
             static_plan=static_plan,
             collision_plan=collision_plan,
             induction_plan=induction_plan,
-            field_solver=_direct_field_solver,
+            field_solver=_field_solver_for_model(static_model),
         )
 
     step = step_kinetic_field_rk(
@@ -272,15 +280,32 @@ def _state_update(state: DynamicState, derivative, scale: float, time: float) ->
     )
 
 
+def _field_solver_for_model(static_model: StaticModel):
+    solver = str(static_model.policies["field"]["solver"])
+    if solver == "direct":
+        return _direct_field_solver
+    if solver == "gmg":
+        return _gmg_field_solver_for_policy(static_model.policies["field"]["policy"])
+    raise ValueError(f"unsupported field solver policy: {solver!r}")
+
+
 def _direct_field_solver(field_inputs, field_static, field_caches, **kwargs) -> FieldSolveOutputs:
     return solve_field_stage_direct(field_inputs, field_static, field_caches, **kwargs)
 
 
+def _gmg_field_solver_for_policy(policy: GMGPolicy):
+    def solve(field_inputs, field_static, field_caches, **kwargs) -> FieldSolveOutputs:
+        kwargs.pop("policy", None)
+        return solve_field_stage(field_inputs, field_static, field_caches, policy=policy, **kwargs)
+
+    return solve
+
+
 def solve_fields_for_state(static_model: StaticModel, state: DynamicState) -> DynamicState:
-    """Return ``state`` with direct-solved Maxwell fields for its distribution."""
+    """Return ``state`` with solved Maxwell fields for its distribution."""
 
     field_inputs = build_maxwell_field_inputs(state.distribution, static_model.field_inputs_static)
-    fields = solve_field_stage_direct(field_inputs, static_model.field_static, static_model.field_caches)
+    fields = _field_solver_for_model(static_model)(field_inputs, static_model.field_static, static_model.field_caches)
     return replace(
         state,
         fields=FieldState(
@@ -307,7 +332,8 @@ def _read_mesh_summary(path: Path) -> dict[str, Any]:
         rz = ds.groups["RZ_grid"]
         magnetic = ds.groups.get("magnetic_field")
         parcon = ds.groups.get("parcon")
-        field_level = _read_finest_field_level(ds)
+        field_hierarchy = _read_field_hierarchy(ds)
+        field_level = field_hierarchy[0]
         rho = np.asarray(magnetic.variables["rho"][:]) if magnetic is not None else np.zeros((n_phi, n_mesh))
         not_ghost = np.asarray(rz.variables["not_ghost"][:])
         not_filler = (
@@ -351,6 +377,7 @@ def _read_mesh_summary(path: Path) -> dict[str, Any]:
             "fieldline_lengths": _read_fieldline_lengths(ds, n_phi, n_mesh),
             "map_matrices": _read_map_matrices(ds),
             "field_level": field_level,
+            "field_hierarchy": field_hierarchy,
             "variables": tuple(sorted(rz.variables)),
         }
 
@@ -395,8 +422,26 @@ def _read_map_matrices(ds) -> dict[str, dict[str, np.ndarray]]:
     return result
 
 
-def _read_finest_field_level(ds) -> dict[str, np.ndarray | float]:
-    level = ds.groups["multigrid"].groups["multigrid_plane001"].groups["mesh_lvl_001"]
+def _read_field_hierarchy(ds) -> tuple[dict[str, Any], ...]:
+    plane = ds.groups["multigrid"].groups["multigrid_plane001"]
+    level_names = sorted(name for name in plane.groups if name.startswith("mesh_lvl_"))
+    levels = tuple(_read_field_level(plane.groups[name]) for name in level_names)
+    mutable_levels = [dict(level) for level in levels]
+    for fine_index in range(len(mutable_levels) - 1):
+        fine_level = fine_index + 1
+        coarse_level = fine_level + 1
+        transfer_names = {
+            "restriction": f"restriction_lvl_{fine_level:03d}_to_{coarse_level:03d}",
+            "restriction_inner": f"restriction_inner_lvl_{fine_level:03d}_to_{coarse_level:03d}",
+            "prolongation": f"prolongation_lvl_{coarse_level:03d}_to_{fine_level:03d}",
+        }
+        for key, group_name in transfer_names.items():
+            if group_name in plane.groups:
+                mutable_levels[fine_index][key] = _read_csr_transfer(plane.groups[group_name])
+    return tuple(mutable_levels)
+
+
+def _read_field_level(level) -> dict[str, np.ndarray | float]:
     item = {
         "cart_i": np.asarray(level.variables["cart_i"][:], dtype=np.int32),
         "cart_j": np.asarray(level.variables["cart_j"][:], dtype=np.int32),
@@ -409,20 +454,42 @@ def _read_finest_field_level(ds) -> dict[str, np.ndarray | float]:
     return item
 
 
+def _read_csr_transfer(group) -> dict[str, np.ndarray | int]:
+    indptr = np.asarray(group.variables["i"][:], dtype=np.int32) - 1
+    indices = np.asarray(group.variables["j"][:], dtype=np.int32) - 1
+    values = np.asarray(group.variables["val"][:], dtype=np.float64)
+    if indptr.ndim != 1 or indices.ndim != 1 or values.ndim != 1:
+        raise ValueError(f"CSR transfer {group.path} must be one-dimensional")
+    if int(indptr[0]) != 0 or int(indptr[-1]) != int(indices.size) or indices.size != values.size:
+        raise ValueError(f"invalid CSR transfer pointers in {group.path}")
+    return {
+        "indptr": indptr,
+        "indices": indices,
+        "values": values,
+        "row_ids": np.repeat(np.arange(indptr.size - 1, dtype=np.int32), np.diff(indptr)),
+        "n_rows": int(indptr.size - 1),
+    }
+
+
 def _field_solver_static_from_mesh(mesh: dict[str, Any]):
-    level = mesh["field_level"]
-    host = make_host_level(
-        level["cart_i"],
-        level["cart_j"],
-        level["pinfo"],
-        spacing=float(level["spacing"]),
-        level_index=0,
-        index_neighbor=level.get("index_neighbor"),
-        inner_indices=level.get("inner_indices"),
-        boundary_indices=level.get("boundary_indices"),
-        ghost_indices=level.get("ghost_indices"),
-    )
-    levels = jaxify_hierarchy((host,), jnp)
+    hosts = []
+    for level_index, level in enumerate(mesh["field_hierarchy"]):
+        host = make_host_level(
+            level["cart_i"],
+            level["cart_j"],
+            level["pinfo"],
+            spacing=float(level["spacing"]),
+            level_index=level_index,
+            index_neighbor=level.get("index_neighbor"),
+            inner_indices=level.get("inner_indices"),
+            boundary_indices=level.get("boundary_indices"),
+            ghost_indices=level.get("ghost_indices"),
+        )
+        for transfer_name in ("restriction", "restriction_inner", "prolongation"):
+            if transfer_name in level:
+                host[transfer_name] = level[transfer_name]
+        hosts.append(host)
+    levels = jaxify_hierarchy(tuple(hosts), jnp)
     return make_static_from_levels(levels, jnp)
 
 
@@ -779,134 +846,8 @@ def _apply_full_toroidal_deterministic_noise_jax(f, mesh: dict[str, Any], run: R
     return f * (1.0 + jnp.asarray(noise_level, dtype=jnp.float64) * noise * mask)
 
 
-def _maxwellian_distribution(
-    *,
-    density: np.ndarray,
-    temperature: np.ndarray,
-    abs_b: np.ndarray,
-    vp: np.ndarray,
-    mu: np.ndarray,
-    temp_scaling: float,
-) -> np.ndarray:
-    temp = np.maximum(np.asarray(temperature, dtype=np.float64) / float(temp_scaling), 1.0e-300)
-    kernel = (
-        np.asarray(vp, dtype=np.float64)[None, :, None] * np.asarray(vp, dtype=np.float64)[None, :, None]
-        + np.asarray(abs_b, dtype=np.float64)[:, None, None] * np.asarray(mu, dtype=np.float64)[None, None, :]
-    )
-    return np.asarray(density, dtype=np.float64)[:, None, None] * (np.pi * temp[:, None, None]) ** -1.5 * np.exp(
-        -kernel / temp[:, None, None]
-    )
-
-
-def _profile_values(species: SpeciesConfig, rho: np.ndarray, *, kind: str) -> np.ndarray:
-    profile = species.profile
-    if profile is None:
-        return np.ones_like(rho, dtype=np.float64)
-    if kind == "density":
-        profile_type = profile.density_type
-        uniform = profile.density
-        sine = profile.density_sine
-    elif kind == "temperature":
-        profile_type = profile.temperature_type
-        uniform = profile.temperature
-        sine = profile.temperature_sine
-    else:
-        raise ValueError(f"unknown profile kind: {kind!r}")
-    if profile_type == "uniform":
-        return np.full_like(np.asarray(rho, dtype=np.float64), float(uniform))
-    if profile_type != "sine":
-        raise ValueError(f"unsupported {kind} profile type: {profile_type!r}")
-    midpoint = 0.5 * (float(sine.amp_max) + float(sine.amp_min))
-    amplitude = float(sine.amp_max) - midpoint
-    phase_scale = np.pi / (float(sine.rho_max) - float(sine.rho_min))
-    phase_shift = 0.5 * np.pi - phase_scale * float(sine.rho_min)
-    transition = amplitude * np.sin(phase_scale * rho + phase_shift) + midpoint
-    return np.where(rho >= sine.rho_max, sine.amp_min, np.where(rho <= sine.rho_min, sine.amp_max, transition))
-
-
-def _apply_quasineutrality_correction(
-    distributions: list[np.ndarray],
-    species: tuple[SpeciesConfig, ...],
-    mesh: dict[str, Any],
-    velocity: VelocityGrid,
-    run: RunConfig,
-) -> list[np.ndarray]:
-    n_mesh = int(mesh["n_mesh"])
-    ion_charge_density = np.zeros(n_mesh, dtype=np.float64)
-    electron_charge_density = np.zeros(n_mesh, dtype=np.float64)
-    for dist, item in zip(distributions, species, strict=True):
-        area = _velocity_area_weights_for_species(mesh, velocity, run, item)
-        charge_moment = np.sum(dist * area, axis=(1, 2)) * abs(float(item.charge))
-        if float(item.charge) == -1.0:
-            electron_charge_density += charge_moment
-        else:
-            ion_charge_density += charge_moment
-    ratio = np.divide(
-        ion_charge_density,
-        electron_charge_density,
-        out=np.ones_like(ion_charge_density),
-        where=electron_charge_density > np.finfo(np.float64).eps,
-    )
-    return [dist * ratio[:, None, None] if float(item.charge) == -1.0 else dist for dist, item in zip(distributions, species, strict=True)]
-
-
-def _velocity_area_weights_for_species(
-    mesh: dict[str, Any],
-    velocity: VelocityGrid,
-    run: RunConfig,
-    species: SpeciesConfig,
-) -> np.ndarray:
-    prefac_bps = (
-        np.sqrt(2.0 * float(species.mass) * float(species.temp_scaling))
-        * float(run.normalization.rho_ref)
-        / (float(species.charge) * float(run.normalization.l_ref))
-    )
-    abs_b = np.asarray(mesh["abs_b"][0], dtype=np.float64)
-    curl_normb_y = np.asarray(mesh["curl_normb_y"][0], dtype=np.float64)
-    vp = np.asarray(velocity.vp, dtype=np.float64)
-    bps = abs_b[:, None, None] + prefac_bps * vp[None, :, None] * curl_normb_y[:, None, None]
-    return (
-        np.pi
-        * np.asarray(velocity.vp_weights, dtype=np.float64)[None, :, None]
-        * np.asarray(velocity.mu_weights, dtype=np.float64)[None, None, :]
-        * bps
-    )
-
-
 def _uses_deterministic_initial_noise(run: RunConfig) -> bool:
     return str(run.initial_condition.initial_perturbation).strip().lower() in {"deterministic_noise", "noise"}
-
-
-def _apply_full_toroidal_deterministic_noise_inplace(
-    f: np.ndarray,
-    mesh: dict[str, Any],
-    run: RunConfig,
-) -> None:
-    noise_level = float(run.initial_condition.noise_level)
-    if noise_level == 0.0:
-        return
-    n_phi, n_sp, n_mesh, n_vp, n_mu = f.shape
-    seed = np.int64(run.initial_condition.noise_seed)
-    is_compute = np.asarray(mesh["not_in_target"][0] * mesh["not_ghost"][0] * mesh["not_filler"][0], dtype=np.float64)
-    point_axis = np.arange(1, n_mesh + 1, dtype=np.int64)[:, None, None]
-    vp_axis = np.arange(1, n_vp + 1, dtype=np.int64)[None, :, None]
-    mu_axis = np.arange(1, n_mu + 1, dtype=np.int64)[None, None, :]
-    compute_mask = is_compute[:, None, None]
-    for phi_index in range(n_phi):
-        phi = np.int64(phi_index + 1)
-        for species_index in range(n_sp):
-            species = np.int64(species_index + 1)
-            key = (
-                seed
-                + species * np.int64(1000003)
-                + phi * np.int64(10007)
-                + point_axis * np.int64(101)
-                + vp_axis * np.int64(17)
-                + mu_axis
-            )
-            random_int = np.mod(key * np.int64(1103515245) + np.int64(12345), np.int64(2147483648))
-            noise = random_int.astype(np.float64) / 2147483648.0
-            f[phi_index, species_index] *= 1.0 + noise_level * noise * compute_mask
 
 
 def _write_outputs(request: RunRequest, run_result: RuntimeRunResult, report: RuntimeReport) -> None:
@@ -1012,5 +953,25 @@ def _validate_request(run: RunConfig, field_solver: str) -> None:
         raise ValueError("genejax-refactor-run currently supports only rk4")
     if int(run.time_loop.n_timesteps) < 0:
         raise ValueError("n_timesteps must be non-negative")
-    if str(field_solver) != "direct":
-        raise ValueError("genejax-refactor-run currently supports only --field-solver direct")
+    if _normalize_field_solver(field_solver) not in {"direct", "gmg"}:
+        raise ValueError("genejax-refactor-run currently supports only --field-solver direct|gmg")
+
+
+def _normalize_field_solver(field_solver: str) -> str:
+    value = str(field_solver).strip().lower()
+    if value == "multigrid":
+        return "gmg"
+    return value
+
+
+def _field_policy(request: RunRequest) -> dict[str, Any]:
+    solver = request.field_solver
+    policy = GMGPolicy(
+        maxiter=int(request.run.field_solve.maxiter),
+        atol=float(request.run.field_solve.restol_zero),
+    )
+    return {
+        "solver": solver,
+        "policy": policy,
+        "levels": int(request.run.mesh.n_levels),
+    }

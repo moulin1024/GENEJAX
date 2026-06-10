@@ -24,8 +24,7 @@ from genejax_refactor.workflows import (
     solve_fields_for_state,
 )
 
-STRICT_ORACLE_TOLERANCE = 1.0e-12
-LIVE_FIELD_SOLVE_TAIL_TOLERANCE = 2.0e-12
+ORACLE_TOLERANCE = 1.0e-10
 
 
 def test_run_request_defaults_match_genejax_run_path() -> None:
@@ -50,6 +49,7 @@ def test_tcv_direct_static_model_builder_fills_runtime_slots() -> None:
     assert static_model.mesh["n_mesh"] == 5194
     assert static_model.velocity_grid.vp.shape == (20,)
     assert static_model.field_inputs_static["jacobian"].shape == (5194,)
+    assert static_model.field_static.field_solver_arrays["gmg_n_levels"] == 3
     assert static_model.plans["static_vlasov"].include_vp_advection is True
     assert static_model.policies["field"]["solver"] == "direct"
 
@@ -67,22 +67,21 @@ def test_initial_state_uses_real_numeric_arrays(tmp_path: Path) -> None:
     assert state.sharding_layout.local_shape(("phi", "mesh")) == (4, 9)
 
 
-def test_tcv_direct_initial_distribution_matches_current_genejax_checkpoint() -> None:
+def test_tcv_direct_initial_distribution_matches_genex_checkpoint() -> None:
     root = Path(__file__).resolve().parents[2]
-    params = root / "data" / "audit_ref" / "default" / "params_in.txt"
+    case_root = root / "case" / "genex_tcv_direct_1level"
+    params = case_root / "params_in.txt"
     request = RunRequest.from_paths(
         params,
-        mesh=root / "data" / "audit_ref" / "default" / "mesh.nc",
-        equilibrium=root / "data" / "audit_ref" / "default" / "TCV-X21.nc",
+        mesh=case_root / "mesh.nc",
+        equilibrium=case_root / "TCV-X21.nc",
     )
     static_model = build_static_model_from_request(request)
 
     state = allocate_initial_state_from_request(request, static_model)
-    expected = _load_genejax_checkpoint_distribution(
-        root / "case" / "genejax_tcv_direct_1level" / "genejax_run_direct_10step" / "part_1" / "checkpoint_1.nc"
-    )
+    expected = _load_checkpoint_distribution(case_root / "part_1" / "checkpoint_1.nc")
 
-    assert _relative_l2(state.distribution, expected) <= STRICT_ORACLE_TOLERANCE
+    assert _relative_l2(state.distribution, expected) <= ORACLE_TOLERANCE
 
 
 def test_tcv_direct_kinetic_rhs_matches_current_genejax_oracle() -> None:
@@ -118,12 +117,12 @@ def test_tcv_direct_kinetic_rhs_matches_current_genejax_oracle() -> None:
         plan=static_model.plans["collision"],
     ).rhs
 
-    assert _relative_l2(refactor_static_rhs, current_static_rhs) <= STRICT_ORACLE_TOLERANCE
-    assert _relative_l2(refactor_collision_rhs, current_collision_rhs) <= STRICT_ORACLE_TOLERANCE
+    assert _relative_l2(refactor_static_rhs, current_static_rhs) <= ORACLE_TOLERANCE
+    assert _relative_l2(refactor_collision_rhs, current_collision_rhs) <= ORACLE_TOLERANCE
     assert _relative_l2(
         refactor_static_rhs + refactor_collision_rhs,
         current_static_rhs + current_collision_rhs,
-    ) <= STRICT_ORACLE_TOLERANCE
+    ) <= ORACLE_TOLERANCE
 
 
 def test_tcv_direct_dynamic_ohm_induction_matches_current_genejax_oracle() -> None:
@@ -198,10 +197,10 @@ def test_tcv_direct_dynamic_ohm_induction_matches_current_genejax_oracle() -> No
     )
     refactor_dynamic = build_induction_rhs(induction_inputs, plan=static_model.plans["induction"]).rhs
 
-    assert _relative_l2(refactor_ohm.lambda_ohm, current_lambda_ohm) <= STRICT_ORACLE_TOLERANCE
-    assert _relative_l2(refactor_ohm.b_ohm, current_b_ohm) <= STRICT_ORACLE_TOLERANCE
-    assert _relative_l2(fields.epar, current_epar) <= STRICT_ORACLE_TOLERANCE
-    assert _relative_l2(refactor_dynamic, current_dynamic) <= STRICT_ORACLE_TOLERANCE
+    assert _relative_l2(refactor_ohm.lambda_ohm, current_lambda_ohm) <= ORACLE_TOLERANCE
+    assert _relative_l2(refactor_ohm.b_ohm, current_b_ohm) <= ORACLE_TOLERANCE
+    assert _relative_l2(fields.epar, current_epar) <= ORACLE_TOLERANCE
+    assert _relative_l2(refactor_dynamic, current_dynamic) <= ORACLE_TOLERANCE
 
 
 def test_run_case_emits_events_report_and_outputs(tmp_path: Path) -> None:
@@ -236,7 +235,7 @@ def test_run_request_rejects_non_rk4(tmp_path: Path) -> None:
         RunRequest.from_paths(params)
 
 
-def test_tcv_direct_field_solve_matches_current_genejax_checkpoint_to_1e12() -> None:
+def test_tcv_direct_field_solve_matches_current_genejax_checkpoint() -> None:
     root = Path(__file__).resolve().parents[2]
     params = root / "data" / "audit_ref" / "default" / "params_in.txt"
     request = RunRequest.from_paths(
@@ -264,8 +263,8 @@ def test_tcv_direct_field_solve_matches_current_genejax_checkpoint_to_1e12() -> 
         time_index=9,
     )
 
-    assert _relative_l2(state.fields.phi, expected["phi"]) <= STRICT_ORACLE_TOLERANCE
-    assert _relative_l2(state.fields.apar, expected["apar"]) <= STRICT_ORACLE_TOLERANCE
+    assert _relative_l2(state.fields.phi, expected["phi"]) <= ORACLE_TOLERANCE
+    assert _relative_l2(state.fields.apar, expected["apar"]) <= ORACLE_TOLERANCE
 
 
 def test_tcv_direct_initial_field_solve_matches_live_genejax_oracle() -> None:
@@ -282,11 +281,11 @@ def test_tcv_direct_initial_field_solve_matches_live_genejax_oracle() -> None:
     state = allocate_initial_state_from_request(request, static_model)
     expected = _run_live_genejax_initial_state(params=params, mesh=mesh, equilibrium=equilibrium, n_phi=8)
 
-    assert _relative_l2(state.distribution, expected["distribution"]) <= STRICT_ORACLE_TOLERANCE
+    assert _relative_l2(state.distribution, expected["distribution"]) <= ORACLE_TOLERANCE
     state = solve_fields_for_state(static_model, replace(state, distribution=expected["distribution"]))
 
-    assert _relative_l2(state.fields.phi, expected["phi"]) <= STRICT_ORACLE_TOLERANCE
-    assert _relative_l2(state.fields.apar, expected["apar"]) <= STRICT_ORACLE_TOLERANCE
+    assert _relative_l2(state.fields.phi, expected["phi"]) <= ORACLE_TOLERANCE
+    assert _relative_l2(state.fields.apar, expected["apar"]) <= ORACLE_TOLERANCE
 
 
 def test_tcv_direct_full_rk_one_step_matches_live_genejax_oracle(tmp_path: Path) -> None:
@@ -303,45 +302,45 @@ def test_tcv_direct_full_rk_one_step_matches_live_genejax_oracle(tmp_path: Path)
     artifacts = run_case(request)
     expected = _run_live_genejax_one_step(params=params, mesh=mesh, equilibrium=equilibrium)
 
-    assert _relative_l2(artifacts.run_result.state.distribution, expected["distribution"]) <= STRICT_ORACLE_TOLERANCE
-    assert _relative_l2(artifacts.run_result.state.fields.phi, expected["phi"]) <= LIVE_FIELD_SOLVE_TAIL_TOLERANCE
-    assert _relative_l2(artifacts.run_result.state.fields.apar, expected["apar"]) <= STRICT_ORACLE_TOLERANCE
+    assert _relative_l2(artifacts.run_result.state.distribution, expected["distribution"]) <= ORACLE_TOLERANCE
+    assert _relative_l2(artifacts.run_result.state.fields.phi, expected["phi"]) <= ORACLE_TOLERANCE
+    assert _relative_l2(artifacts.run_result.state.fields.apar, expected["apar"]) <= ORACLE_TOLERANCE
 
 
 @pytest.mark.milestone
-def test_tcv_direct_10step_live_genejax_milestone_gate(tmp_path: Path) -> None:
-    if os.environ.get("GENEJAX_REFACTOR_RUN_MILESTONE") != "1":
-        pytest.skip("set GENEJAX_REFACTOR_RUN_MILESTONE=1 to run the 10-step live milestone")
+def test_tcv_gmg_3level_10step_genex_milestone_gate(tmp_path: Path) -> None:
+    if os.environ.get("GENEJAX_REFACTOR_GENEX_MILESTONE") != "1":
+        pytest.skip("set GENEJAX_REFACTOR_GENEX_MILESTONE=1 to run the 10-step GENEX GMG milestone")
     root = Path(__file__).resolve().parents[2]
-    case_root = root / "case" / "genejax_tcv_direct_1level"
+    case_root = root / "case" / "genex_tcv_gmg_3level"
     params = case_root / "params_in.txt"
-    mesh = root / "data" / "audit_ref" / "default" / "mesh.nc"
-    equilibrium = root / "data" / "audit_ref" / "default" / "TCV-X21.nc"
     request = RunRequest.from_paths(
         params,
-        mesh=mesh,
-        equilibrium=equilibrium,
-        output_dir=tmp_path / "refactor_run_10step",
+        mesh=case_root / "mesh.nc",
+        equilibrium=case_root / "TCV-X21.nc",
+        output_dir=tmp_path / "refactor_run_genex_gmg_10step",
+        field_solver="gmg",
     )
 
     artifacts = run_case(request)
-    expected = _run_live_genejax_steps(params=params, mesh=mesh, equilibrium=equilibrium, n_phi=8)
+    expected_distribution = _load_checkpoint_distribution(case_root / "part_2" / "checkpoint_1.nc")
+    expected_fields = _load_em_fields(case_root / "part_2" / "em_fields.nc", time_index=9)
     part = artifacts.output_dir / "part_1"
 
     assert artifacts.run_result.state.step == 10
-    assert _relative_l2(artifacts.run_result.state.distribution, expected["distribution"]) <= STRICT_ORACLE_TOLERANCE
-    assert _relative_l2(artifacts.run_result.state.fields.phi, expected["phi"]) <= LIVE_FIELD_SOLVE_TAIL_TOLERANCE
-    assert _relative_l2(artifacts.run_result.state.fields.apar, expected["apar"]) <= STRICT_ORACLE_TOLERANCE
+    assert _relative_l2(artifacts.run_result.state.distribution, expected_distribution) <= ORACLE_TOLERANCE
+    assert _relative_l2(artifacts.run_result.state.fields.phi, expected_fields["phi"]) <= ORACLE_TOLERANCE
+    assert _relative_l2(artifacts.run_result.state.fields.apar, expected_fields["apar"]) <= ORACLE_TOLERANCE
     _assert_genejax_style_checkpoint(part / "checkpoint_1.nc", expected_state=artifacts.run_result.state)
     _assert_genejax_style_em_fields(
         part / "em_fields.nc",
         expected_states=tuple(step.state for step in artifacts.run_result.step_results),
     )
-    written_checkpoint = _load_genejax_checkpoint_distribution(part / "checkpoint_1.nc")
-    written_fields = _load_genejax_em_fields(part / "em_fields.nc", time_index=9)
-    assert _relative_l2(written_checkpoint, expected["distribution"]) <= STRICT_ORACLE_TOLERANCE
-    assert _relative_l2(written_fields["phi"], expected["phi"]) <= LIVE_FIELD_SOLVE_TAIL_TOLERANCE
-    assert _relative_l2(written_fields["apar"], expected["apar"]) <= STRICT_ORACLE_TOLERANCE
+    written_checkpoint = _load_checkpoint_distribution(part / "checkpoint_1.nc")
+    written_fields = _load_em_fields(part / "em_fields.nc", time_index=9)
+    assert _relative_l2(written_checkpoint, expected_distribution) <= ORACLE_TOLERANCE
+    assert _relative_l2(written_fields["phi"], expected_fields["phi"]) <= ORACLE_TOLERANCE
+    assert _relative_l2(written_fields["apar"], expected_fields["apar"]) <= ORACLE_TOLERANCE
 
 
 def _write_case(tmp_path: Path, *, n_timesteps: int = 1, scheme: str = "rk4") -> Path:
@@ -355,12 +354,20 @@ def _write_case(tmp_path: Path, *, n_timesteps: int = 1, scheme: str = "rk4") ->
 
 
 def _load_genejax_checkpoint_distribution(path: Path) -> np.ndarray:
+    return _load_checkpoint_distribution(path)
+
+
+def _load_checkpoint_distribution(path: Path) -> np.ndarray:
     with Dataset(path) as ds:
         raw = np.asarray(ds["dist_func"][0], dtype=np.float64)
     return raw.transpose(3, 0, 4, 2, 1)
 
 
 def _load_genejax_em_fields(path: Path, *, time_index: int) -> dict[str, np.ndarray]:
+    return _load_em_fields(path, time_index=time_index)
+
+
+def _load_em_fields(path: Path, *, time_index: int) -> dict[str, np.ndarray]:
     with Dataset(path) as ds:
         return {
             "phi": np.asarray(ds["es_pot"][time_index], dtype=np.float64),

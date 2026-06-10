@@ -10,7 +10,7 @@
 
 **一条路径**(Claim 9.2)。生产、剖析、内存测量,**不是**三个不同的循环。它们是同一个循环 `run_steps`,挂上不同的观察者而已。循环本身从不按"模式"分叉。一次剖析运行,是 `run_steps` 加一个计时观察者;一次内存运行,是 `run_steps` 加一个内存观察者;一次生产运行,是 `run_steps` 加一个输出观察者。同一段代码,不同的看客。
 
-**一个入口**(Claim 9.3)。那个薄薄的 workflow 入口(`RunRequest.from_paths`、`run_case`)从算例文件配出这同一个运行时,并挂上观察者与写出器。它的默认值与 legacy genejax 的 run path 对齐,并把那条 run path 解析为同一组产物——case、mesh、state、runtime——产出 genejax 式的输出(checkpoint、em_fields、events、report)。所以是一个入口、一条路径、一致的产物;`test_run_workflow` 守着它(并在最强的形态下,对活的 legacy 代码比到 $10^{-12}$,第十章)。
+**一个入口**(Claim 9.3)。那个薄薄的 workflow 入口(`RunRequest.from_paths`、`run_case`)从算例文件配出这同一个运行时,并挂上观察者与写出器。它的默认值与目标 run path 对齐,并把那条 run path 解析为同一组产物——case、mesh、state、runtime——产出 genejax 式的输出(checkpoint、em_fields、events、report)。所以是一个入口、一条路径、一致的产物;`test_run_workflow` 守着它(数值审计以第十章的 GENEX 夹具里程碑为准,活 GeneJAX 比对只作迁移期回归)。
 
 这正是第一章那条运行时契约:一条运行管线,模式只是观察者。
 
@@ -34,4 +34,4 @@
 
 这也再次解释了为什么一条路径能服务所有模式(Claim 9.2):既然观察者改不了计算,换观察者就只改"看什么、写什么",绝不改"算什么"。生产挂一个输出写出器,剖析挂一些计时器,内存挂一些探针——而物理,在这三者间逐比特相同。
 
-第九章到此收束。运行时是一个纯粹的循环,吐出一串确定性的事件流,被只读的观察者看着。那些报告(`RuntimeReport`)和输出(checkpoint、em_fields),都是观察者的产物。至此,整条管线立稳:case → model → state → 降好的算符 → stepper → 循环 → 事件 → 观察者。剩下的,是说清楚我们凭什么相信这一切是对的——第十章,验证。
+第九章到此收束。运行时是一个纯粹的循环,吐出一串确定性的事件流,被只读的观察者看着。那些报告(`RuntimeReport`)和输出(checkpoint、em_fields),都是观察者的产物。至此,整条管线立稳:case → model → state → 降好的算符 → stepper → 循环 → 事件 → 观察者。剩下的,是说清楚我们凭什么相信这一切是对的——第十章,以 GENEX 为生产审计对象的验证。

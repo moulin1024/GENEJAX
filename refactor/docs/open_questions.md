@@ -1,8 +1,9 @@
 # Open Questions
 
 This page tracks remaining design decisions.  The first production-alignment
-target is now fixed: match the current Python GeneJAX mesh/run path for the
-`TCV direct 1-level` case with staged one-step then ten-step oracle gates.
+target is now fixed: match the `TCV direct 1-level` GENEX checkpoint and
+`em_fields` output surface, while preserving the current Python GeneJAX
+mesh/run command shape as the migration interface.
 
 ## Architecture
 
@@ -33,7 +34,7 @@ target is now fixed: match the current Python GeneJAX mesh/run path for the
 
 ## Validation
 
-- Which frozen report fields are stable enough to commit for the one-step
-  `TCV direct 1-level` oracle gate?
-- When should the ten-step final checkpoint comparison become a default gate
-  instead of a milestone command?
+- Which current GeneJAX one-step migration-regression checks can be retired
+  once the GENEX fixture coverage is broader?
+- When should the ten-step GENEX checkpoint/`em_fields` comparison become a
+  default gate instead of a milestone command?
