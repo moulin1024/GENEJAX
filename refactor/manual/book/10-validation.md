@@ -6,11 +6,11 @@
 
 "它对吗?"这个问题,其实有两个意思,答案也不同,各带不同的误差预算。须分立陈之。
 
-**一,它复现了目标实现的离散输出吗?(回归 / 审计)** GENEX 和当前 Python GeneJAX 都算的是一套特定的离散格式——同一张 FCI 网格、同样的 stencil。refactor 算的是同一套格式。所以同格式比较时,差异应当来自舍入、归约次序和实现细节,**不是** $O(h^k)$ 截断。当前 Python GeneJAX 用来守住迁移期的一步内部回归;真正的生产审计对象,是 GENEX 输出夹具。
+**一,它复现了目标实现的离散输出吗?(回归 / 审计)** GENEX 和当前 Python GeneJAX 都算的是一套特定的离散格式——同一张 FCI 网格、同样的 stencil。refactor 算的是同一套格式。所以同格式比较时,差异应当来自舍入、归约次序和实现细节,**不是** $O(h^k)$ 截断。当前 Python GeneJAX 用来守住迁移期的一步内部回归;真正的十步生产审计对象,是 GENEX direct 输出夹具。GENEX 的 GMG 路径使用 GMRES/GSRB 求解策略,不作为 refactor 的 BiCGSTAB/JAX GMG 数值 oracle。
 
 **二,这套离散格式逼近真实物理吗?(收敛)** refactor 和老代码都只是离散化,两者都跟真实连续解差一个截断误差 $O(h^k)$($\mathrm{sample}_g$、FCI stencil)。要查这个,你得有一道**知道真answer**的题——人造解(MMS):挑一个解析的场,代进算子,看它要什么源,然后解出来、查你是不是把那个解析场又找回来了,并盯着误差随网格加密以 $h^k$ 缩小。
 
-> **定理 10.1(同格式回归,Claim 10.1).** refactor 与同格式参照(当前 Python GeneJAX,或同一 GENEX 离散输出面)只差浮点舍入与归约次序:$\|\text{refactor}-\text{reference}\|=O(\varepsilon_{\text{machine}})$,而非 $O(h^k)$。守护:`test_run_workflow` 的活 GeneJAX 一步切片,与 GENEX 十步 checkpoint/em_fields 里程碑。
+> **定理 10.1(同格式回归,Claim 10.1).** refactor 与同格式参照(当前 Python GeneJAX,或同一 GENEX direct 离散输出面)只差浮点舍入与归约次序:$\|\text{refactor}-\text{reference}\|=O(\varepsilon_{\text{machine}})$,而非 $O(h^k)$。守护:`test_run_workflow` 的活 GeneJAX 一步切片,与 GENEX direct 十步 checkpoint/em_fields 里程碑。
 
 > **定理 10.2(收敛,Claim 10.2).** 离散格式相对真解的误差为 $\|\text{discrete}-\text{truth}\|=O(h^k)$。守护:`test_gmg_field_solver_mms` / MMS。
 
@@ -18,11 +18,11 @@
 
 > **注.** 全书自第一章起的 $+O(h^k)$ 记账,专指定理 10.2 那道缝——离散与真值之间。定理 10.1 的回归,则是忠实复现一套**固定格式**:参照不是真值,只是同一格式的另一实现,故缝仅为舍入。这与第 7.3 节"布局无关精确、仅差 $O(\varepsilon)$"是同一种诚实:凡比较只跨重排或同格式者精确,凡跨越采样向真值者方带 $O(h^k)$。
 
-## 10.2 oracle 策略:GENEX 是生产审计对象
+## 10.2 oracle 策略:GENEX direct 是生产审计对象
 
-GENEX 输出夹具是生产审计 oracle。当前 Python GeneJAX **只**被当作迁移期回归参照,而**绝不**被当作 refactor 去 import 的依赖(第一章、README 导入规则)。
+GENEX direct 输出夹具是生产审计 oracle。GMG 的生产质量由 MMS 守护,因为 GENEX GMG 和 refactor GMG 的 Krylov/smoother policy 不同。当前 Python GeneJAX **只**被当作迁移期回归参照,而**绝不**被当作 refactor 去 import 的依赖(第一章、README 导入规则)。
 
-> **注(oracle 边界).** 生产审计经文件(签入的 GENEX checkpoint、em_fields);迁移回归可在测试里跑活的 current GeneJAX 再比数组——`test_run_workflow` 只在测试内部 import `genejax`,而 `src` 包从不 import 它。架构守卫(import guard)确保这条线。这保住了独立性:若 refactor import 了老代码,"复现老代码"就成了循环论证,重写也就不再独立。
+> **注(oracle 边界).** direct 生产审计经文件(签入的 GENEX checkpoint、em_fields);GMG 收敛审计经 MMS;迁移回归可在测试里跑活的 current GeneJAX 再比数组——`test_run_workflow` 只在测试内部 import `genejax`,而 `src` 包从不 import 它。架构守卫(import guard)确保这条线。这保住了独立性:若 refactor import 了老代码,"复现老代码"就成了循环论证,重写也就不再独立。
 
 要把同格式回归压到舍入级,意味着连那些不起眼的运行时语义都得分毫不差地复现,这里有一个真实的例子值得记下。
 

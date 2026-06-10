@@ -63,7 +63,7 @@ def solve_field_stage_direct(
             ]
             epar_output, ohm_info = solve_field_requests_direct(ohm_requests, static)
         else:
-            epar_output = np.zeros_like(np.asarray(field_inputs.b_bpar), dtype=np.float64)
+            epar_output = None
             ohm_info = _zero_diagnostics(n_phi)
         zeros = np.zeros_like(np.asarray(field_inputs.b_bpar), dtype=np.float64)
         return FieldSolveOutputs(
@@ -105,7 +105,7 @@ def solve_field_stage_direct(
     if ohm_requests:
         epar_output, ohm_info = solve_field_requests_direct(ohm_requests, static)
     else:
-        epar_output = np.zeros_like(np.asarray(field_inputs.b_bpar), dtype=np.float64)
+        epar_output = None
         ohm_info = _zero_diagnostics(n_phi)
     zeros = np.zeros_like(np.asarray(field_inputs.b_bpar), dtype=np.float64)
     return FieldSolveOutputs(

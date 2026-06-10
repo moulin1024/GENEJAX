@@ -6,11 +6,11 @@
 
 "Is it correct?" has, in fact, two meanings, with two different answers and two different error budgets. They must be stated apart.
 
-**First, does it reproduce the target implementation's discrete output? (regression / audit)** Both GENEX and the current Python GeneJAX compute a particular discrete scheme — the same FCI grid, the same stencils. The refactor computes the same scheme. So in a same-scheme comparison the differences should come from round-off, reduction order, and implementation detail — not from $O(h^k)$ truncation. The current Python GeneJAX holds a one-step internal regression through the migration; the true production audit target is the GENEX output fixtures.
+**First, does it reproduce the target implementation's discrete output? (regression / audit)** Both GENEX and the current Python GeneJAX compute a particular discrete scheme — the same FCI grid, the same stencils. The refactor computes the same scheme. So in a same-scheme comparison the differences should come from round-off, reduction order, and implementation detail — not from $O(h^k)$ truncation. The current Python GeneJAX holds a one-step internal regression through the migration; the true ten-step production audit target is the GENEX direct output fixture. GENEX's GMG path uses a GMRES/GSRB solver policy, so it is not the numerical oracle for the refactor's BiCGSTAB/JAX GMG path.
 
 **Second, does the discrete scheme approximate the true physics? (convergence)** Both the refactor and the old code are only discretizations, both differing from the true continuous solution by $O(h^k)$ (the $\mathrm{sample}_g$ of Chapter 3, the FCI stencil of Chapter 5). To check it you need a problem whose true answer you know — a manufactured solution (MMS): pick an analytic field, put it through the operator, see what source it demands, then solve and check that you recover the analytic field, watching the error shrink as $h^k$ under refinement.
 
-> **Theorem 10.1 (same-scheme regression, Claim 10.1).** The refactor and a same-scheme reference (the current Python GeneJAX, or the same GENEX discrete output surface) differ only by floating-point round-off and reduction order: $\|\text{refactor}-\text{reference}\|=O(\varepsilon_{\text{machine}})$, not $O(h^k)$. Guarded by the live-GeneJAX one-step slices of `test_run_workflow` and the ten-step GENEX checkpoint/em_fields milestone.
+> **Theorem 10.1 (same-scheme regression, Claim 10.1).** The refactor and a same-scheme reference (the current Python GeneJAX, or the same GENEX direct discrete output surface) differ only by floating-point round-off and reduction order: $\|\text{refactor}-\text{reference}\|=O(\varepsilon_{\text{machine}})$, not $O(h^k)$. Guarded by the live-GeneJAX one-step slices of `test_run_workflow` and the ten-step GENEX direct checkpoint/em_fields milestone.
 
 > **Theorem 10.2 (convergence, Claim 10.2).** The discrete scheme's error against the true solution is $\|\text{discrete}-\text{truth}\|=O(h^k)$. Guarded by `test_gmg_field_solver_mms` / MMS.
 
@@ -18,11 +18,11 @@ The two must not be conflated. Regression compares two **same-scheme** discrete 
 
 > **Remark.** The $+O(h^k)$ bookkeeping the book has carried since Chapter 1 refers to the gap of Theorem 10.2 — between discrete and truth. The regression of Theorem 10.1 is the faithful reproduction of a **fixed scheme**: the reference is not the truth but another implementation of the same scheme, so the gap is only round-off. This is the same honesty as §7.3's "layout-independence is exact, off only by $O(\varepsilon)$": a comparison that crosses only a rearrangement, or stays within one scheme, is exact; only one crossing the sampling toward the truth carries $O(h^k)$.
 
-## 10.2 The Oracle Policy: GENEX is the Production Audit Target
+## 10.2 The Oracle Policy: GENEX Direct is the Production Audit Target
 
-The GENEX output fixtures are the production audit oracle. The current Python GeneJAX is used **only** as a migration-period regression reference, and **never** as a dependency the refactor imports (Chapter 1, the README import rule).
+The GENEX direct output fixture is the production audit oracle. GMG quality is guarded by MMS, because GENEX GMG and refactor GMG use different Krylov/smoother policies. The current Python GeneJAX is used **only** as a migration-period regression reference, and **never** as a dependency the refactor imports (Chapter 1, the README import rule).
 
-> **Remark (the oracle boundary).** The production audit goes through files (the checked-in GENEX checkpoints and em_fields); the migration regression may run the live current GeneJAX inside the test and compare arrays — `test_run_workflow` imports `genejax` only inside the test, while the `src` package never imports it. The architecture guard (the import guard) keeps this line. This preserves independence: were the refactor to import the old code, "reproduces the old code" would be circular, and the rewrite no longer independent.
+> **Remark (the oracle boundary).** The direct production audit goes through files (the checked-in GENEX checkpoints and em_fields); the GMG convergence audit goes through MMS; the migration regression may run the live current GeneJAX inside the test and compare arrays — `test_run_workflow` imports `genejax` only inside the test, while the `src` package never imports it. The architecture guard (the import guard) keeps this line. This preserves independence: were the refactor to import the old code, "reproduces the old code" would be circular, and the rewrite no longer independent.
 
 To push the same-scheme regression down to round-off means reproducing even the unglamorous runtime semantics exactly, and here is one real example worth recording.
 

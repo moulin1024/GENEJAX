@@ -25,6 +25,7 @@ def solve_field_operator_gmg_batched(
     tol: float = 1.0e-10,
     atol: float = 1.0e-12,
     maxiter: int = 200,
+    preconditioner_precision: str = "fp32",
     gmg_presweeps: int | None = None,
     gmg_postsweeps: int | None = None,
     gmg_coarsest_sweeps: int | None = None,
@@ -34,6 +35,10 @@ def solve_field_operator_gmg_batched(
     n_levels = int(static.field_solver_arrays.get("gmg_n_levels", 1))
     if n_levels <= 1:
         raise ValueError("GMG solve requires n_levels > 1")
+    if preconditioner_precision not in {"fp32", "fp64"}:
+        raise ValueError(
+            f"preconditioner_precision={preconditioner_precision!r} is not supported; use 'fp32' or 'fp64'."
+        )
 
     arrays = static.field_solver_arrays
     inner0 = arrays["inner0"]
@@ -53,6 +58,17 @@ def solve_field_operator_gmg_batched(
 
     def preconditioner(x):
         full_x = _full_field_from_inner_batched(x, static, boundary_values=None)
+        if preconditioner_precision == "fp64":
+            return _gmg_vcycle_preconditioner_batched(
+                coeffs,
+                full_x,
+                diag,
+                static,
+                level_operators=level_operators,
+                presweeps_override=gmg_presweeps,
+                postsweeps_override=gmg_postsweeps,
+                coarsest_sweeps_override=gmg_coarsest_sweeps,
+            )[:, inner0]
         return _gmg_vcycle_preconditioner_batched(
             coeffs.astype(jnp.float32),
             full_x.astype(jnp.float32),
@@ -165,7 +181,10 @@ def _full_field_from_inner_batched(inner_values, static, *, boundary_values):
     out = out.at[:, arrays["inner0"]].set(inner_values, unique_indices=True)
     if boundary_values is not None:
         out = out.at[:, arrays["boundary0"]].set(boundary_values.astype(inner_values.dtype), unique_indices=True)
-    return out.at[:, arrays["ghost0"]].set(out[:, arrays["ghost0"]], unique_indices=True)
+    if "ghost0" in arrays:
+        ghost_targets = arrays["indices"][arrays["ghost_positions"]]
+        out = out.at[:, arrays["ghost0"]].set(out[:, ghost_targets], unique_indices=True)
+    return out
 
 
 def _operator_hierarchy_as_dtype(level_operators, dtype):

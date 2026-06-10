@@ -6,6 +6,8 @@ import argparse
 import json
 from pathlib import Path
 
+import numpy as np
+
 from genejax_refactor.io import serialize_runtime_report
 from genejax_refactor.workflows import RunRequest, run_case
 
@@ -17,6 +19,17 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--equilibrium", type=Path, default=None)
     parser.add_argument("--output-dir", type=Path, default=None)
     parser.add_argument("--field-solver", choices=("direct", "gmg", "multigrid"), default="gmg")
+    parser.add_argument("--iterative-tol", type=float, default=1.0e-10)
+    parser.add_argument("--iterative-atol", type=float, default=None)
+    parser.add_argument("--iterative-maxiter", type=int, default=None)
+    parser.add_argument("--gmg-preconditioner-precision", choices=("fp32", "fp64"), default="fp32")
+    parser.add_argument(
+        "--field-solve-distribution",
+        choices=("owner_broadcast", "equation_split"),
+        default="owner_broadcast",
+    )
+    parser.add_argument("--sharding", choices=("single_process",), default="single_process")
+    parser.add_argument("--restart-dir", type=Path, default=None)
     return parser.parse_args()
 
 
@@ -28,10 +41,28 @@ def main() -> int:
         equilibrium=args.equilibrium,
         output_dir=args.output_dir,
         field_solver=args.field_solver,
+        iterative_tol=args.iterative_tol,
+        iterative_atol=args.iterative_atol,
+        iterative_maxiter=args.iterative_maxiter,
+        gmg_preconditioner_precision=args.gmg_preconditioner_precision,
+        field_solve_distribution=args.field_solve_distribution,
+        sharding=args.sharding,
+        restart_dir=args.restart_dir,
     )
     artifacts = run_case(request)
     print(json.dumps(serialize_runtime_report(artifacts.report), indent=2), flush=True)
-    return 0
+    return 0 if _final_state_is_finite(artifacts.run_result.state) else 1
+
+
+def _final_state_is_finite(state) -> bool:
+    arrays = (
+        state.distribution,
+        state.fields.phi,
+        state.fields.apar,
+        state.fields.bpar,
+        state.fields.epar,
+    )
+    return bool(all(np.all(np.isfinite(np.asarray(array))) for array in arrays))
 
 
 if __name__ == "__main__":

@@ -8,6 +8,10 @@ import numpy as np
 import pytest
 from netCDF4 import Dataset
 
+from genejax_refactor.field_solver.equations import (
+    assemble_ampere_request,
+    assemble_quasineutrality_request,
+)
 from genejax_refactor.field_solver.inputs import build_maxwell_field_inputs
 from genejax_refactor.field_solver.ohm import build_ohm_inputs_from_kinetic_pre_dynamic
 from genejax_refactor.field_solver.stage.direct import solve_field_stage_direct
@@ -16,6 +20,7 @@ from genejax_refactor.kinetic.terms.induction import build_induction_rhs
 from genejax_refactor.kinetic.terms.static_vlasov import build_static_vlasov_rhs
 from genejax_refactor.model import StageContext
 from genejax_refactor.timestep.stage_inputs import build_kinetic_field_stage_inputs
+from genejax_refactor.validation import build_alignment_status
 from genejax_refactor.workflows import (
     RunRequest,
     allocate_initial_state_from_request,
@@ -35,8 +40,89 @@ def test_run_request_defaults_match_genejax_run_path() -> None:
     assert request.paths.mesh == params.parent / "mesh.nc"
     assert request.paths.equilibrium == params.parent / "TCV-X21.nc"
     assert request.paths.output_dir == params.parent / "genejax_refactor_run"
-    assert request.field_solver == "direct"
+    assert request.field_solver == "gmg"
     assert request.n_timesteps == 1
+    assert request.iterative_tol == 1.0e-10
+    assert request.gmg_preconditioner_precision == "fp32"
+    assert request.field_solve_distribution == "owner_broadcast"
+    assert build_static_model_from_request(request).policies["field"]["policy"].atol == 1.0e-22
+
+
+def test_run_request_solver_knobs_map_to_gmg_policy() -> None:
+    params = Path(__file__).resolve().parents[2] / "data" / "audit_ref" / "default" / "params_in.txt"
+
+    request = RunRequest.from_paths(
+        params,
+        field_solver="multigrid",
+        iterative_tol=2.0e-9,
+        iterative_atol=3.0e-13,
+        iterative_maxiter=17,
+        gmg_preconditioner_precision="fp64",
+        field_solve_distribution="equation_split",
+    )
+    static_model = build_static_model_from_request(request)
+    policy = static_model.policies["field"]["policy"]
+
+    assert request.field_solver == "gmg"
+    assert policy.tol == 2.0e-9
+    assert policy.atol == 3.0e-13
+    assert policy.maxiter == 17
+    assert policy.preconditioner_precision == "fp64"
+    assert static_model.policies["field"]["gmg_preconditioner_precision"] == "fp64"
+    assert static_model.policies["field"]["field_solve_distribution"] == "equation_split"
+
+
+def test_gmg_policy_zeros_bpar_when_bpar_is_disabled() -> None:
+    params = Path(__file__).resolve().parents[2] / "data" / "audit_ref" / "default" / "params_in.txt"
+
+    request = RunRequest.from_paths(params, field_solver="gmg")
+    static_model = build_static_model_from_request(request)
+
+    assert request.run.gyrokinetic_system.with_bpar is False
+    assert static_model.policies["field"]["policy"].bpar_mode == "zero"
+
+
+def test_tcv_gmg_hierarchy_matches_current_genejax() -> None:
+    from genejax.jax.initialization import build_initial_distribution
+    from genejax.jax.operators import field_inputs as current_field_inputs
+    from genejax.jax.stage import field_operator_hierarchies_for_stage
+    from genejax.workflows.context import build_static_context_from_ref
+    from genejax.workflows.jax_runtime import build_jax_static_context
+
+    root = Path(__file__).resolve().parents[2]
+    case_root = root / "case" / "genex_tcv_gmg_3layer"
+    params = case_root / "params_in.txt"
+    mesh = case_root / "mesh.nc"
+    equilibrium = case_root / "TCV-X21.nc"
+
+    current_host = build_static_context_from_ref(params_path=params, mesh_path=mesh, equilibrium_path=equilibrium)
+    current_static = build_jax_static_context(current_host, n_phi=8)
+    current_inputs = current_field_inputs(build_initial_distribution(current_static), current_static)
+    current = field_operator_hierarchies_for_stage(current_inputs, current_static, 0)
+
+    request = RunRequest.from_paths(params, mesh=mesh, equilibrium=equilibrium, field_solver="gmg")
+    static_model = build_static_model_from_request(request)
+    state = allocate_initial_state_from_request(request, static_model)
+    refactor_inputs = build_maxwell_field_inputs(state.distribution, static_model.field_inputs_static)
+    refactor_qn = assemble_quasineutrality_request(
+        refactor_inputs.co_qn[0],
+        refactor_inputs.b_qn[0],
+        static_model.field_static,
+        static_model.field_caches,
+    )
+    refactor_ampere = assemble_ampere_request(
+        refactor_inputs.b_amps_law[0],
+        static_model.field_static,
+        static_model.field_caches,
+    )
+
+    for refactor_request, current_levels in (
+        (refactor_qn, current[3]),
+        (refactor_ampere, current[7]),
+    ):
+        for refactor_level, current_level in zip(refactor_request.level_operators, current_levels, strict=True):
+            assert _relative_l2(refactor_level["coeffs"], current_level["coeffs"]) <= ORACLE_TOLERANCE
+            assert _relative_l2(refactor_level["diag"], current_level["diag"]) <= ORACLE_TOLERANCE
 
 
 def test_tcv_direct_static_model_builder_fills_runtime_slots() -> None:
@@ -51,12 +137,12 @@ def test_tcv_direct_static_model_builder_fills_runtime_slots() -> None:
     assert static_model.field_inputs_static["jacobian"].shape == (5194,)
     assert static_model.field_static.field_solver_arrays["gmg_n_levels"] == 3
     assert static_model.plans["static_vlasov"].include_vp_advection is True
-    assert static_model.policies["field"]["solver"] == "direct"
+    assert static_model.policies["field"]["solver"] == "gmg"
 
 
 def test_initial_state_uses_real_numeric_arrays(tmp_path: Path) -> None:
     params = _write_case(tmp_path, n_timesteps=0)
-    request = RunRequest.from_paths(params, output_dir=tmp_path / "out")
+    request = RunRequest.from_paths(params, output_dir=tmp_path / "out", field_solver="direct")
     static_model = build_static_model_from_request(request)
 
     state = allocate_initial_state_from_request(request, static_model)
@@ -205,7 +291,7 @@ def test_tcv_direct_dynamic_ohm_induction_matches_current_genejax_oracle() -> No
 
 def test_run_case_emits_events_report_and_outputs(tmp_path: Path) -> None:
     params = _write_case(tmp_path, n_timesteps=1)
-    request = RunRequest.from_paths(params, output_dir=tmp_path / "out")
+    request = RunRequest.from_paths(params, output_dir=tmp_path / "out", field_solver="direct")
 
     artifacts = run_case(request)
 
@@ -213,19 +299,67 @@ def test_run_case_emits_events_report_and_outputs(tmp_path: Path) -> None:
     assert artifacts.report.step_count == 1
     assert (tmp_path / "out" / "events.json").exists()
     assert (tmp_path / "out" / "genejax_refactor_run_summary.json").exists()
-    assert (tmp_path / "out" / "part_1" / "checkpoint_1.npz").exists()
     assert (tmp_path / "out" / "part_1" / "checkpoint_1.nc").exists()
     assert (tmp_path / "out" / "part_1" / "diagnostics.json").exists()
     assert (tmp_path / "out" / "part_1" / "em_fields.nc").exists()
+    assert (tmp_path / "out" / "part_1" / "mom_0d.nc").exists()
+    assert (tmp_path / "out" / "part_1" / "mom_2d.nc").exists()
+    assert (tmp_path / "out" / "part_2" / "checkpoint_1.nc").exists()
+    assert (tmp_path / "out" / "part_2" / "diagnostics.json").exists()
+    assert (tmp_path / "out" / "part_2" / "em_fields.nc").exists()
     assert np.all(np.isfinite(artifacts.run_result.state.distribution))
     _assert_genejax_style_checkpoint(
         tmp_path / "out" / "part_1" / "checkpoint_1.nc",
-        expected_state=artifacts.run_result.state,
+        expected_state=_initial_state_for_request(request),
     )
     _assert_genejax_style_em_fields(
         tmp_path / "out" / "part_1" / "em_fields.nc",
-        expected_states=tuple(step.state for step in artifacts.run_result.step_results),
+        expected_states=(_initial_state_for_request(request),),
     )
+    _assert_genejax_style_checkpoint(
+        tmp_path / "out" / "part_2" / "checkpoint_1.nc",
+        expected_state=artifacts.run_result.state,
+    )
+    _assert_genejax_style_em_fields(
+        tmp_path / "out" / "part_2" / "em_fields.nc",
+        expected_states=(artifacts.run_result.state,),
+    )
+    assert any(item["kind"] == "summary" for item in artifacts.output_manifest)
+
+
+def test_restart_from_checkpoint_continues_single_process_run(tmp_path: Path) -> None:
+    params = _write_case(tmp_path, n_timesteps=1)
+    first = run_case(RunRequest.from_paths(params, output_dir=tmp_path / "first", field_solver="direct"))
+
+    restart_params = _write_case(tmp_path, n_timesteps=1, start_from_checkpoint=True)
+    restarted = run_case(
+        RunRequest.from_paths(
+            restart_params,
+            output_dir=tmp_path / "restart",
+            field_solver="direct",
+            restart_dir=first.output_dir,
+        )
+    )
+    reference_params = _write_case(tmp_path, n_timesteps=2)
+    reference = run_case(
+        RunRequest.from_paths(reference_params, output_dir=tmp_path / "reference", field_solver="direct")
+    )
+
+    assert restarted.run_result.state.step == 2
+    assert _relative_l2(restarted.run_result.state.distribution, reference.run_result.state.distribution) <= ORACLE_TOLERANCE
+    assert _relative_l2(restarted.run_result.state.fields.phi, reference.run_result.state.fields.phi) <= ORACLE_TOLERANCE
+    assert _relative_l2(restarted.run_result.state.fields.apar, reference.run_result.state.fields.apar) <= ORACLE_TOLERANCE
+
+
+def test_alignment_status_report_lists_genex_surfaces() -> None:
+    report = build_alignment_status(Path(__file__).resolve().parents[2])
+
+    assert report["schema"] == "genejax_refactor.alignment_status.v1"
+    assert report["oracle"] == "GENEX direct output + refactor GMG MMS"
+    case_names = {item["name"] for item in report["cases"]}
+    assert "genex_tcv_direct_1level" in case_names
+    assert "gmg_annulus_mms" in case_names
+    assert report["surfaces"]["output_cadence"] == "implemented"
 
 
 def test_run_request_rejects_non_rk4(tmp_path: Path) -> None:
@@ -242,6 +376,7 @@ def test_tcv_direct_field_solve_matches_current_genejax_checkpoint() -> None:
         params,
         mesh=root / "data" / "audit_ref" / "default" / "mesh.nc",
         equilibrium=root / "data" / "audit_ref" / "default" / "TCV-X21.nc",
+        field_solver="direct",
     )
     static_model = build_static_model_from_request(request)
     state = allocate_initial_state_from_request(request, static_model)
@@ -276,6 +411,7 @@ def test_tcv_direct_initial_field_solve_matches_live_genejax_oracle() -> None:
         params,
         mesh=mesh,
         equilibrium=equilibrium,
+        field_solver="direct",
     )
     static_model = build_static_model_from_request(request)
     state = allocate_initial_state_from_request(request, static_model)
@@ -298,6 +434,7 @@ def test_tcv_direct_full_rk_one_step_matches_live_genejax_oracle(tmp_path: Path)
         mesh=mesh,
         equilibrium=equilibrium,
         output_dir=tmp_path / "refactor_run",
+        field_solver="direct",
     )
     artifacts = run_case(request)
     expected = _run_live_genejax_one_step(params=params, mesh=mesh, equilibrium=equilibrium)
@@ -308,24 +445,24 @@ def test_tcv_direct_full_rk_one_step_matches_live_genejax_oracle(tmp_path: Path)
 
 
 @pytest.mark.milestone
-def test_tcv_gmg_3level_10step_genex_milestone_gate(tmp_path: Path) -> None:
+def test_tcv_direct_10step_genex_milestone_gate(tmp_path: Path) -> None:
     if os.environ.get("GENEJAX_REFACTOR_GENEX_MILESTONE") != "1":
-        pytest.skip("set GENEJAX_REFACTOR_GENEX_MILESTONE=1 to run the 10-step GENEX GMG milestone")
+        pytest.skip("set GENEJAX_REFACTOR_GENEX_MILESTONE=1 to run the 10-step GENEX direct milestone")
     root = Path(__file__).resolve().parents[2]
-    case_root = root / "case" / "genex_tcv_gmg_3level"
+    case_root = root / "case" / "genex_tcv_direct_1level"
     params = case_root / "params_in.txt"
     request = RunRequest.from_paths(
         params,
         mesh=case_root / "mesh.nc",
         equilibrium=case_root / "TCV-X21.nc",
-        output_dir=tmp_path / "refactor_run_genex_gmg_10step",
-        field_solver="gmg",
+        output_dir=tmp_path / "refactor_run_genex_direct_10step",
+        field_solver="direct",
     )
 
     artifacts = run_case(request)
     reference_checkpoint = case_root / "part_2" / "checkpoint_1.nc"
     reference_fields = case_root / "part_2" / "em_fields.nc"
-    part = artifacts.output_dir / "part_1"
+    part = artifacts.output_dir / "part_2"
 
     assert artifacts.run_result.state.step == 10
     assert np.all(np.isfinite(artifacts.run_result.state.distribution))
@@ -342,23 +479,41 @@ def test_tcv_gmg_3level_10step_genex_milestone_gate(tmp_path: Path) -> None:
     assert _relative_l2(written_fields["phi"], artifacts.run_result.state.fields.phi) <= ORACLE_TOLERANCE
     assert _relative_l2(written_fields["apar"], artifacts.run_result.state.fields.apar) <= ORACLE_TOLERANCE
     _assert_genex_reference_surface(reference_checkpoint, reference_fields)
-    if _netcdf_time_len(reference_checkpoint) > 0:
-        expected_distribution = _load_checkpoint_distribution(reference_checkpoint)
-        assert _relative_l2(artifacts.run_result.state.distribution, expected_distribution) <= ORACLE_TOLERANCE
-    if _netcdf_time_len(reference_fields) >= artifacts.run_result.state.step:
-        expected_fields = _load_em_fields(reference_fields, time_index=artifacts.run_result.state.step - 1)
-        assert _relative_l2(artifacts.run_result.state.fields.phi, expected_fields["phi"]) <= ORACLE_TOLERANCE
-        assert _relative_l2(artifacts.run_result.state.fields.apar, expected_fields["apar"]) <= ORACLE_TOLERANCE
+    assert _netcdf_time_len(reference_checkpoint) > 0
+    expected_distribution = _load_checkpoint_distribution(reference_checkpoint)
+    assert _relative_l2(artifacts.run_result.state.distribution, expected_distribution) <= ORACLE_TOLERANCE
+    assert _netcdf_time_len(reference_fields) >= artifacts.run_result.state.step
+    expected_fields = _load_em_fields(reference_fields, time_index=artifacts.run_result.state.step - 1)
+    assert _relative_l2(artifacts.run_result.state.fields.phi, expected_fields["phi"]) <= ORACLE_TOLERANCE
+    assert _relative_l2(artifacts.run_result.state.fields.apar, expected_fields["apar"]) <= ORACLE_TOLERANCE
 
 
-def _write_case(tmp_path: Path, *, n_timesteps: int = 1, scheme: str = "rk4") -> Path:
+def _write_case(
+    tmp_path: Path,
+    *,
+    n_timesteps: int = 1,
+    scheme: str = "rk4",
+    start_from_checkpoint: bool = False,
+) -> Path:
     _write_mesh(tmp_path / "mesh.nc")
     (tmp_path / "Mini.nc").write_text("", encoding="utf-8")
     (tmp_path / "params_ions.txt").write_text(_species_params("ions"), encoding="utf-8")
     (tmp_path / "params_electrons.txt").write_text(_species_params("electrons"), encoding="utf-8")
     params = tmp_path / "params_in.txt"
-    params.write_text(_params_in(n_timesteps=n_timesteps, scheme=scheme), encoding="utf-8")
+    params.write_text(
+        _params_in(
+            n_timesteps=n_timesteps,
+            scheme=scheme,
+            start_from_checkpoint=start_from_checkpoint,
+        ),
+        encoding="utf-8",
+    )
     return params
+
+
+def _initial_state_for_request(request: RunRequest):
+    static_model = build_static_model_from_request(request)
+    return solve_fields_for_state(static_model, allocate_initial_state_from_request(request, static_model))
 
 
 def _load_genejax_checkpoint_distribution(path: Path) -> np.ndarray:
@@ -551,7 +706,8 @@ def _write_mesh(path: Path) -> None:
             variable[:] = values
 
 
-def _params_in(*, n_timesteps: int, scheme: str) -> str:
+def _params_in(*, n_timesteps: int, scheme: str, start_from_checkpoint: bool = False) -> str:
+    checkpoint_flag = ".true." if start_from_checkpoint else ".false."
     return f"""
 &params_mesh
   n_points_phi = 4
@@ -579,6 +735,7 @@ def _params_in(*, n_timesteps: int, scheme: str) -> str:
   steps_diagnostics = 1
   steps_checkpoint = 1
   time_stepping_scheme = '{scheme}'
+  start_from_checkpoint = {checkpoint_flag}
 /
 """
 

@@ -71,8 +71,8 @@
 
 ## 第 10 章 — 验证
 
-> **Claim 10.1**(回归/审计) — refactor 复现目标离散格式,故选定输出落入声明的同格式误差预算:对 GENEX 输出夹具(生产审计),及对活 GeneJAX 的迁移期回归切片。
-> - Theory §10.1 · User §10.1 · Test: `test_run_workflow`(GENEX 十步 milestone + 活 GeneJAX 一步切片) · 误差: GENEX 十步 checkpoint / fields `1e-10`;同格式,非 `O(h^k)`
+> **Claim 10.1**(回归/审计) — refactor 复现目标离散格式,故选定输出落入声明的同格式误差预算:对 GENEX direct 输出夹具(生产审计),及对活 GeneJAX 的迁移期回归切片。
+> - Theory §10.1 · User §10.1 · Test: `test_run_workflow`(GENEX direct 十步 milestone + 活 GeneJAX 一步切片) · 误差: GENEX direct 十步 checkpoint / fields `1e-10`;同格式,非 `O(h^k)`
 
-> **Claim 10.2**(收敛) — 该离散格式以 `O(h^k)` 收敛到真解(人造解 / 解析解)。
+> **Claim 10.2**(收敛) — 该离散格式以 `O(h^k)` 收敛到真解(人造解 / 解析解);GMG 不用 GENEX GMRES/GSRB 输出作 oracle,而用 MMS 守护自身 solver 质量。
 > - Theory §10.1 · User §10.1 · Test: `test_gmg_field_solver_mms` / MMS · 误差: `+O(h^k)`

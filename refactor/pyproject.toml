@@ -34,6 +34,7 @@ genejax-refactor-mesh = "genejax_refactor.cli.mesh:main"
 genejax-refactor-mesh-audit = "genejax_refactor.cli.mesh_audit:main"
 genejax-refactor-gmg-field-solver-audit = "genejax_refactor.cli.gmg_field_solver_audit:main"
 genejax-refactor-run = "genejax_refactor.cli.run:main"
+genejax-refactor-alignment-status = "genejax_refactor.cli.alignment_status:main"
 
 [tool.setuptools.package-dir]
 "" = "src"

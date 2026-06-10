@@ -9,15 +9,17 @@ repository.
 
 ## Goals
 
-- Complete the design before implementing runtime code.
-- Reach documentation that is close to a publishable `genejax.readthedocs.io`
-  site before implementation begins.
-- Build one compact production runtime before adding diagnostic variants.
+- Keep the implementation aligned with GENEX production outputs where the solver
+  policy matches the refactor audit path.  The ten-step production audit uses the
+  GENEX direct field-solver fixture; GMG is audited by refactor-native MMS because
+  the GENEX GMG fixture uses a different GMRES/GSRB solver policy.
+- Build one compact production runtime before broadening solver, sharding, and
+  diagnostic variants.
 - Keep command-line tools thin; they configure a runtime and attach observers.
 - Document every public boundary before filling in implementation details.
-- Treat GENEX outputs as the production audit oracle.  The existing Python
-  GeneJAX implementation may be used as an internal regression oracle, never as
-  an import dependency.
+- Treat the GENEX direct output fixture as the production audit oracle.  The
+  existing Python GeneJAX implementation may be used as an internal regression
+  oracle, never as an import dependency.
 
 ## Non-Goals
 
@@ -39,12 +41,9 @@ CaseSpec
   -> Observer
 ```
 
-This slice should initialize a small case, execute a minimal RK step, emit
-deterministic runtime events, and compare selected outputs against a
-legacy-generated reference without importing legacy code. It should not be
-started until the architecture, sharding, data model, operator/lowering
-boundary, runtime events, validation plan, and package ownership map are
-documented to site-quality depth.
+This slice now initializes real GENEX-style cases, executes RK4 timesteps,
+emits deterministic runtime events, and writes GENEX-style checkpoint and field
+outputs without importing legacy runtime code.
 
 ## Current Phase
 
@@ -58,13 +57,21 @@ python -m genejax.mesh params_in.txt
 python -m genejax.run params_in.txt
 ```
 
-The first aligned run path is deliberately narrow: single-process RK4,
-`TCV direct 1-level` inputs, direct field-solver policy, real numeric state
-allocation, deterministic runtime events, and refactor-native output under
+The aligned run path currently covers single-process RK4, real numeric state
+allocation, direct and GMG field-solver policies, checkpoint restart, GENEX-style
+output cadence, deterministic runtime events, and refactor-native output under
 `genejax_refactor_run/`.  The production audit target is the checked-in GENEX
-fixture output for the same case.  Existing GeneJAX remains useful for
-migration-regression checks through subprocess runs, fixtures, or frozen
-reports; refactor source must not import it.
+direct fixture output; GMG correctness is guarded by the standalone MMS audit
+rather than the GENEX GMG fixture.  Existing GeneJAX remains useful for
+migration-regression checks through subprocess runs, fixtures, or frozen reports;
+refactor source must not import it.  Sharded/distributed production execution
+remains the main open alignment item.
+
+Generate a static alignment snapshot with:
+
+```bash
+genejax-refactor-alignment-status --output alignment_status.json
+```
 
 ## Preview The Documentation
 
