@@ -11,7 +11,13 @@ from genejax_refactor.field_solver.equations import (
 from genejax_refactor.field_solver.hierarchy import jaxify_hierarchy, make_static_from_levels
 from genejax_refactor.field_solver.inputs import MaxwellFieldInputs, OhmInputs
 from genejax_refactor.field_solver.operators import field_matvec_batched
-from genejax_refactor.field_solver.stage import FieldSolverPlacement, GMGPolicy, solve_field_stage
+from genejax_refactor.field_solver.stage import (
+    FieldInitialGuess,
+    FieldSolverPlacement,
+    GMGPolicy,
+    build_jitted_gmg_field_stage_runner,
+    solve_field_stage,
+)
 from genejax_refactor.field_solver.validation.annulus_mms import (
     AnnulusMMSConfig,
     build_annulus_hierarchy,
@@ -59,20 +65,23 @@ def test_field_stage_solves_maxwell_and_ohm_requests() -> None:
         static,
     )
 
+    field_inputs = MaxwellFieldInputs(
+        co_qn=jnp.broadcast_to(jacobian, exact.shape),
+        b_qn=qn_rhs,
+        b_amps_law=amp_rhs,
+        b_bpar=2.0 * exact,
+    )
+    ohm_inputs = OhmInputs(
+        lambda_ohm=jnp.zeros_like(exact),
+        b_ohm=ohm_rhs,
+    )
+    policy = GMGPolicy(tol=1.0e-8, atol=1.0e-12, maxiter=80)
     outputs = solve_field_stage(
-        MaxwellFieldInputs(
-            co_qn=jnp.broadcast_to(jacobian, exact.shape),
-            b_qn=qn_rhs,
-            b_amps_law=amp_rhs,
-            b_bpar=2.0 * exact,
-        ),
+        field_inputs,
         static,
         caches,
-        ohm_inputs=OhmInputs(
-            lambda_ohm=jnp.zeros_like(exact),
-            b_ohm=ohm_rhs,
-        ),
-        policy=GMGPolicy(tol=1.0e-8, atol=1.0e-12, maxiter=80),
+        ohm_inputs=ohm_inputs,
+        policy=policy,
     )
 
     inner0 = np.asarray(static.field_solver_arrays["inner0"])
@@ -85,3 +94,34 @@ def test_field_stage_solves_maxwell_and_ohm_requests() -> None:
     assert outputs.diagnostics.ohm is not None
     assert np.all(np.asarray(outputs.diagnostics.ohm.iterations) <= 80)
     assert outputs.diagnostics.placement == FieldSolverPlacement()
+
+    runner = build_jitted_gmg_field_stage_runner(static, caches, policy)
+    jitted_outputs = runner(
+        field_inputs,
+        static,
+        caches,
+        ohm_inputs=ohm_inputs,
+        initial_guess=FieldInitialGuess(
+            phi=0.5 * exact,
+            apar=0.5 * exact,
+            epar=0.5 * exact,
+        ),
+    )
+    np.testing.assert_allclose(
+        np.asarray(jitted_outputs.phi[:, inner0]),
+        np.asarray(exact[:, inner0]),
+        rtol=1.0e-6,
+        atol=1.0e-6,
+    )
+    np.testing.assert_allclose(
+        np.asarray(jitted_outputs.apar[:, inner0]),
+        np.asarray(exact[:, inner0]),
+        rtol=1.0e-6,
+        atol=1.0e-6,
+    )
+    np.testing.assert_allclose(
+        np.asarray(jitted_outputs.epar[:, inner0]),
+        np.asarray(exact[:, inner0]),
+        rtol=1.0e-6,
+        atol=1.0e-6,
+    )

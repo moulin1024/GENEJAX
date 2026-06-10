@@ -19,23 +19,40 @@ from genejax_refactor.field_solver.hierarchy import (
     make_host_level,
     make_static_from_levels,
 )
-from genejax_refactor.field_solver.inputs import build_maxwell_field_inputs
+from genejax_refactor.field_solver.inputs import MaxwellFieldInputs, build_maxwell_field_inputs
+from genejax_refactor.field_solver.inputs.builders import maxwell_field_inputs_kernel
+from genejax_refactor.field_solver.ohm import build_jitted_ohm_input_runner
 from genejax_refactor.field_solver.stage import (
     EquationSolveDiagnostics,
+    FieldInitialGuess,
+    FieldSolveDiagnostics,
     FieldSolveOutputs,
     GMGPolicy,
+    build_jitted_gmg_field_stage_runner,
+    build_jitted_gmg_ohm_solve_runner,
     solve_field_stage,
     solve_field_stage_direct,
 )
 from genejax_refactor.io import serialize_runtime_events, serialize_runtime_report
 from genejax_refactor.io.params import read_run_config
 from genejax_refactor.io.state import RunConfig, SpeciesConfig, VelocityGrid
+from genejax_refactor.kinetic import build_dynamic_kinetic_rhs, build_pre_dynamic_kinetic_rhs
 from genejax_refactor.kinetic.collision_operator import collision_cache, collision_coulomb_logarithm
 from genejax_refactor.kinetic.static_operator import static_operator_cache
 from genejax_refactor.kinetic.terms.collision import CollisionPlan
+from genejax_refactor.kinetic.terms.collision.contract import CollisionDiagnostics
 from genejax_refactor.kinetic.terms.induction import InductionPlan
+from genejax_refactor.kinetic.terms.induction.contract import InductionDiagnostics
 from genejax_refactor.kinetic.terms.static_vlasov import StaticVlasovPlan
+from genejax_refactor.kinetic.terms.static_vlasov.contract import StaticVlasovDiagnostics
+from genejax_refactor.kinetic.types import (
+    KineticDynamicDiagnostics,
+    KineticFullDiagnostics,
+    KineticPreDynamicDiagnostics,
+    KineticTermInputs,
+)
 from genejax_refactor.model import StageContext, StaticModel
+from genejax_refactor.numerics.time_integration import CLASSICAL_RK4, StepResult
 from genejax_refactor.numerics.velocity_grid import build_velocity_grid
 from genejax_refactor.runtime import (
     EventCounter,
@@ -47,8 +64,10 @@ from genejax_refactor.runtime import (
 )
 from genejax_refactor.sharding import single_process_layout
 from genejax_refactor.state import DynamicState, FieldState
-from genejax_refactor.timestep.rk import step_kinetic_field_rk
-from genejax_refactor.timestep.stage import evaluate_kinetic_field_stage
+from genejax_refactor.timestep.stage import (
+    KineticFieldStageDiagnostics,
+    evaluate_kinetic_field_stage,
+)
 from genejax_refactor.timestep.stage_inputs import (
     StageInputOverlays,
     build_kinetic_field_stage_inputs,
@@ -128,13 +147,30 @@ def build_static_model_from_request(request: RunRequest) -> StaticModel:
         rho_over_l=float(request.run.normalization.rho_ref / request.run.normalization.l_ref),
     )
     kinetic_arrays = _kinetic_static_arrays(request.run, mesh, velocity)
+    ohm_arrays = _ohm_arrays(request.run, mesh, velocity)
+    field_policy = _field_policy(request)
+    if field_policy["solver"] == "gmg":
+        field_policy = {
+            **field_policy,
+            "runner": build_jitted_gmg_field_stage_runner(
+                solver_static,
+                field_caches,
+                field_policy["policy"],
+            ),
+            "ohm_solver": build_jitted_gmg_ohm_solve_runner(
+                solver_static,
+                field_caches,
+                field_policy["policy"],
+            ),
+            "ohm_input_runner": build_jitted_ohm_input_runner(ohm_arrays),
+        }
     return StaticModel(
         case=request,
         mesh=mesh,
         velocity_grid=velocity,
         species=request.run.species,
         kinetic_static_arrays=kinetic_arrays,
-        ohm_arrays=_ohm_arrays(request.run, mesh, velocity),
+        ohm_arrays=ohm_arrays,
         field_inputs_static=field_arrays,
         field_static=solver_static,
         field_caches=field_caches,
@@ -143,7 +179,7 @@ def build_static_model_from_request(request: RunRequest) -> StaticModel:
             "collision": CollisionPlan(include_relaxation=True),
             "induction": InductionPlan(include_epar=True),
         },
-        policies={"field": _field_policy(request)},
+        policies={"field": field_policy},
         metadata=(
             ("schema", "genejax_refactor.static_model.run.v1"),
             ("params", str(request.paths.params)),
@@ -213,51 +249,317 @@ def run_case(request: RunRequest) -> RunArtifacts:
     return RunArtifacts(run_result=run_result, report=report, output_dir=request.paths.output_dir)
 
 
+class _SectionedRk4Runner:
+    """Model-bound RK4 runner with GeneJAX-style section JIT kernels."""
+
+    def __init__(self, static_model: StaticModel, *, cached_collog=None):
+        self.static_model = static_model
+        self.static_plan = static_model.plans["static_vlasov"]
+        self.collision_plan = static_model.plans["collision"]
+        self.induction_plan = static_model.plans["induction"]
+        self.field_solver = _field_solver_for_model(static_model)
+        self.ohm_solver = static_model.policies["field"].get("ohm_solver")
+        self.ohm_input_runner = static_model.policies["field"].get("ohm_input_runner")
+        if self.ohm_solver is None:
+            raise ValueError("sectioned GMG RK runner requires an Ohm solve runner")
+        if self.ohm_input_runner is None:
+            self.ohm_input_runner = build_jitted_ohm_input_runner(static_model.ohm_arrays)
+        self.cached_collog = cached_collog
+        self._make_kernels()
+
+    def _make_kernels(self) -> None:
+        static_model = self.static_model
+        static_arrays = static_model.kinetic_static_arrays["static"]
+        collision_arrays = static_model.kinetic_static_arrays["collision"]
+        induction_arrays = static_model.kinetic_static_arrays["induction"]
+        static_plan = self.static_plan
+        collision_plan = self.collision_plan
+        induction_plan = self.induction_plan
+        cached_collog = self.cached_collog
+
+        @jax.jit
+        def field_inputs_kernel(distribution):
+            return maxwell_field_inputs_kernel(distribution, static_model.field_inputs_static)
+
+        @jax.jit
+        def pre_dynamic_kernel(distribution, phi, apar, bpar):
+            collision = dict(collision_arrays)
+            collision["collision_target"] = distribution
+            if cached_collog is not None:
+                collision["collision_collog"] = cached_collog
+            static_inputs = KineticTermInputs(
+                distribution=distribution,
+                fields={"phi": phi, "apar": apar, "bpar": bpar},
+                static_arrays=static_arrays,
+            )
+            collision_inputs = KineticTermInputs(
+                distribution=distribution,
+                fields={"phi": phi, "apar": apar, "bpar": bpar},
+                static_arrays=collision,
+            )
+            pre_dynamic = build_pre_dynamic_kinetic_rhs(
+                static_inputs,
+                collision_inputs,
+                static_plan=static_plan,
+                collision_plan=collision_plan,
+            )
+            return pre_dynamic.static, pre_dynamic.collision, pre_dynamic.pre_dynamic
+
+        @jax.jit
+        def dynamic_kernel(distribution, epar):
+            induction_inputs = KineticTermInputs(
+                distribution=distribution,
+                fields={"epar": epar},
+                static_arrays=induction_arrays,
+            )
+            dynamic = build_dynamic_kinetic_rhs(induction_inputs, induction_plan=induction_plan)
+            return dynamic.dynamic
+
+        @jax.jit
+        def state_update_kernel(distribution, derivative, scale):
+            return (
+                jnp.asarray(distribution, dtype=jnp.float64)
+                + jnp.asarray(scale, dtype=jnp.float64) * jnp.asarray(derivative, dtype=jnp.float64)
+            )
+
+        self.field_inputs_kernel = field_inputs_kernel
+        self.pre_dynamic_kernel = pre_dynamic_kernel
+        self.dynamic_kernel = dynamic_kernel
+        self.state_update_kernel = state_update_kernel
+
+    def step(self, plan: RuntimePlan, state: DynamicState) -> StepResult:
+        accumulated_distribution = jnp.asarray(state.distribution, dtype=jnp.float64)
+        previous_derivative = None
+        previous_field_guess = _field_initial_guess_from_state(state)
+        stage_diagnostics = []
+
+        for stage_index, (node, weight) in enumerate(
+            zip(CLASSICAL_RK4.nodes, CLASSICAL_RK4.weights, strict=True),
+            start=1,
+        ):
+            if stage_index == 1:
+                stage_distribution = jnp.asarray(state.distribution, dtype=jnp.float64)
+                stage_fields = state.fields
+            else:
+                if previous_derivative is None:
+                    raise RuntimeError("RK previous stage derivative is missing")
+                stage_distribution = self.state_update_kernel(
+                    state.distribution,
+                    previous_derivative,
+                    jnp.asarray(node * plan.dt, dtype=jnp.float64),
+                )
+                stage_fields = FieldState(epar=previous_field_guess.epar)
+
+            field_inputs = self._field_inputs(stage_distribution)
+            maxwell_outputs = self.field_solver(
+                field_inputs,
+                self.static_model.field_static,
+                self.static_model.field_caches,
+                initial_guess=previous_field_guess,
+            )
+            if stage_index != 1:
+                stage_fields = FieldState(
+                    phi=maxwell_outputs.phi,
+                    apar=maxwell_outputs.apar,
+                    bpar=maxwell_outputs.bpar,
+                    epar=stage_fields.epar,
+                )
+            static_rhs, collision_rhs, pre_dynamic_rhs = self.pre_dynamic_kernel(
+                stage_distribution,
+                stage_fields.phi,
+                stage_fields.apar,
+                stage_fields.bpar,
+            )
+            ohm_inputs = self.ohm_input_runner(stage_distribution, pre_dynamic_rhs)
+            epar, ohm_diagnostics = self.ohm_solver(
+                ohm_inputs,
+                initial_guess=previous_field_guess.epar,
+            )
+            fields = FieldSolveOutputs(
+                phi=maxwell_outputs.phi,
+                apar=maxwell_outputs.apar,
+                bpar=maxwell_outputs.bpar,
+                epar=epar,
+                diagnostics=FieldSolveDiagnostics(
+                    quasineutrality=maxwell_outputs.diagnostics.quasineutrality,
+                    ampere=maxwell_outputs.diagnostics.ampere,
+                    ohm=ohm_diagnostics,
+                    placement=maxwell_outputs.diagnostics.placement,
+                ),
+            )
+            dynamic_rhs = self.dynamic_kernel(stage_distribution, fields.epar)
+            derivative = pre_dynamic_rhs + dynamic_rhs
+            accumulated_distribution = self.state_update_kernel(
+                accumulated_distribution,
+                derivative,
+                jnp.asarray(weight * plan.dt, dtype=jnp.float64),
+            )
+            previous_derivative = derivative
+            previous_field_guess = _field_initial_guess_from_outputs(fields)
+            stage_diagnostics.append(
+                self._stage_diagnostics(
+                    static_rhs,
+                    collision_rhs,
+                    pre_dynamic_rhs,
+                    dynamic_rhs,
+                    fields.diagnostics,
+                )
+            )
+
+        next_state = replace(
+            state,
+            distribution=accumulated_distribution,
+            time=float(state.time + plan.dt),
+            step=int(state.step + 1),
+            fields=replace(state.fields, epar=previous_field_guess.epar),
+        )
+        final_state = solve_fields_for_state(
+            self.static_model,
+            next_state,
+            initial_guess=previous_field_guess,
+        )
+        return StepResult(
+            state=final_state,
+            derivative=previous_derivative,
+            stage_diagnostics=tuple(stage_diagnostics),
+        )
+
+    def _field_inputs(self, distribution) -> MaxwellFieldInputs:
+        co_qn, b_qn, b_amps_law, b_bpar = self.field_inputs_kernel(distribution)
+        return MaxwellFieldInputs(
+            co_qn=co_qn,
+            b_qn=b_qn,
+            b_amps_law=b_amps_law,
+            b_bpar=b_bpar,
+        )
+
+    def _stage_diagnostics(self, static_rhs, collision_rhs, pre_dynamic_rhs, dynamic_rhs, field_diagnostics):
+        static_diag = StaticVlasovDiagnostics(
+            subterms=self.static_plan.subterms,
+            math_ops=("production_static_toroidal_kernel",),
+        )
+        collision_diag = CollisionDiagnostics(
+            subterms=self.collision_plan.subterms,
+            math_ops=("production_bgk_collision_kernel", "collision_relaxation_rhs"),
+            target_name=self.collision_plan.target_name,
+            frequency_name=self.collision_plan.frequency_name,
+        )
+        induction_diag = InductionDiagnostics(
+            subterms=self.induction_plan.subterms,
+            math_ops=("production_dynamic_induction_kernel",),
+            field_name=self.induction_plan.field_name,
+            coefficient_name=self.induction_plan.coefficient_name,
+        )
+        pre_diag = KineticPreDynamicDiagnostics(static=static_diag, collision=collision_diag)
+        dynamic_diag = KineticDynamicDiagnostics(induction=induction_diag)
+        full_diag = KineticFullDiagnostics(pre_dynamic=pre_diag, dynamic=dynamic_diag)
+        return KineticFieldStageDiagnostics(
+            pre_dynamic=pre_diag,
+            field_solve=field_diagnostics,
+            dynamic=dynamic_diag,
+            full=full_diag,
+        )
+
+
+def _sectioned_rk4_runner(plan: RuntimePlan) -> _SectionedRk4Runner:
+    field_policy = plan.static_model.policies["field"]
+    runner = field_policy.get("sectioned_rk4_runner")
+    if runner is None:
+        runner = _SectionedRk4Runner(plan.static_model, cached_collog=plan.cached_collision_logarithm)
+        field_policy["sectioned_rk4_runner"] = runner
+    return runner
+
+
 def _step_case(plan: RuntimePlan, state: DynamicState):
     static_model = plan.static_model
+    if static_model.policies["field"].get("solver") == "gmg":
+        return _sectioned_rk4_runner(plan).step(plan, state)
+
     static_plan = static_model.plans["static_vlasov"]
     collision_plan = static_model.plans["collision"]
     induction_plan = static_model.plans["induction"]
     cached_collog = plan.cached_collision_logarithm
+    accumulated = state
+    previous_derivative = None
+    previous_field_guess = _field_initial_guess_from_state(state)
+    stage_diagnostics = []
 
-    def stage_input_builder(t, stage_state, _args, *, stage_index: int):
-        if int(stage_index) != 1:
-            stage_state = solve_fields_for_state(static_model, stage_state)
+    for stage_index, (node, weight) in enumerate(
+        zip(CLASSICAL_RK4.nodes, CLASSICAL_RK4.weights, strict=True),
+        start=1,
+    ):
+        stage_time = float(state.time + node * plan.dt)
+        if stage_index == 1:
+            stage_state = state
+        else:
+            if previous_derivative is None:
+                raise RuntimeError("RK previous stage derivative is missing")
+            stage_state = _state_update(
+                state,
+                previous_derivative,
+                node * plan.dt,
+                stage_time,
+            )
+            stage_state = solve_fields_for_state(
+                static_model,
+                stage_state,
+                initial_guess=previous_field_guess,
+                materialize=False,
+            )
+
         context = StageContext(
             static_model=static_model,
             state=stage_state,
-            stage_time=float(t),
+            stage_time=stage_time,
             stage_index=stage_index,
         )
         collision = dict(static_model.kinetic_static_arrays["collision"])
         collision["collision_target"] = jnp.asarray(stage_state.distribution, dtype=jnp.float64)
         if cached_collog is not None:
             collision["collision_collog"] = cached_collog
-        return build_kinetic_field_stage_inputs(
+        inputs = build_kinetic_field_stage_inputs(
             context,
             overlays=StageInputOverlays(static_arrays={"collision": collision}),
         )
-
-    def stage_evaluator(inputs):
         field_inputs = build_maxwell_field_inputs(inputs.distribution, static_model.field_inputs_static)
-        return evaluate_kinetic_field_stage(
-            replace(inputs, field_inputs=field_inputs),
+        outputs = evaluate_kinetic_field_stage(
+            replace(
+                inputs,
+                field_inputs=field_inputs,
+                field_initial_guess=previous_field_guess,
+            ),
             static_plan=static_plan,
             collision_plan=collision_plan,
             induction_plan=induction_plan,
             field_solver=_field_solver_for_model(static_model),
         )
+        derivative = outputs.full.total
+        accumulated = _state_update(
+            accumulated,
+            derivative,
+            weight * plan.dt,
+            state.time,
+        )
+        previous_derivative = derivative
+        previous_field_guess = _field_initial_guess_from_outputs(outputs.fields)
+        stage_diagnostics.append(outputs.diagnostics)
 
-    step = step_kinetic_field_rk(
-        state,
-        t0=state.time,
-        dt=plan.dt,
-        state_update=_state_update,
-        stage_input_builder=stage_input_builder,
-        stage_evaluator=stage_evaluator,
+    next_state = replace(
+        accumulated,
+        time=float(state.time + plan.dt),
+        step=int(state.step + 1),
+        fields=replace(accumulated.fields, epar=previous_field_guess.epar),
     )
-    next_state = replace(step.state, time=float(state.time + plan.dt), step=int(state.step + 1))
-    return step._replace(state=solve_fields_for_state(static_model, next_state))
+    final_state = solve_fields_for_state(
+        static_model,
+        next_state,
+        initial_guess=previous_field_guess,
+    )
+    return StepResult(
+        state=final_state,
+        derivative=previous_derivative,
+        stage_diagnostics=tuple(stage_diagnostics),
+    )
 
 
 def _cached_collision_logarithm(static_model: StaticModel, state: DynamicState):
@@ -281,7 +583,11 @@ def _state_update(state: DynamicState, derivative, scale: float, time: float) ->
 
 
 def _field_solver_for_model(static_model: StaticModel):
-    solver = str(static_model.policies["field"]["solver"])
+    field_policy = static_model.policies["field"]
+    runner = field_policy.get("runner")
+    if runner is not None:
+        return runner
+    solver = str(field_policy["solver"])
     if solver == "direct":
         return _direct_field_solver
     if solver == "gmg":
@@ -301,20 +607,58 @@ def _gmg_field_solver_for_policy(policy: GMGPolicy):
     return solve
 
 
-def solve_fields_for_state(static_model: StaticModel, state: DynamicState) -> DynamicState:
+def solve_fields_for_state(
+    static_model: StaticModel,
+    state: DynamicState,
+    *,
+    initial_guess: FieldInitialGuess | None = None,
+    materialize: bool = True,
+) -> DynamicState:
     """Return ``state`` with solved Maxwell fields for its distribution."""
 
     field_inputs = build_maxwell_field_inputs(state.distribution, static_model.field_inputs_static)
-    fields = _field_solver_for_model(static_model)(field_inputs, static_model.field_static, static_model.field_caches)
+    fields = _field_solver_for_model(static_model)(
+        field_inputs,
+        static_model.field_static,
+        static_model.field_caches,
+        initial_guess=initial_guess,
+    )
     return replace(
         state,
         fields=FieldState(
-            phi=np.asarray(fields.phi),
-            apar=np.asarray(fields.apar),
-            bpar=np.asarray(fields.bpar),
-            epar=np.asarray(fields.epar),
+            phi=_field_array(fields.phi, materialize=materialize),
+            apar=_field_array(fields.apar, materialize=materialize),
+            bpar=_field_array(fields.bpar, materialize=materialize),
+            epar=_field_array(
+                state.fields.epar if fields.epar is None else fields.epar,
+                materialize=materialize,
+            ),
         ),
     )
+
+
+def _field_initial_guess_from_state(state: DynamicState) -> FieldInitialGuess:
+    return FieldInitialGuess(
+        phi=state.fields.phi,
+        apar=state.fields.apar,
+        epar=state.fields.epar,
+    )
+
+
+def _field_initial_guess_from_outputs(fields: FieldSolveOutputs) -> FieldInitialGuess:
+    return FieldInitialGuess(
+        phi=fields.phi,
+        apar=fields.apar,
+        epar=fields.epar,
+    )
+
+
+def _field_array(value, *, materialize: bool):
+    if value is None:
+        return None
+    if materialize:
+        return np.asarray(value)
+    return jnp.asarray(value, dtype=jnp.float64)
 
 
 def _equation_diagnostics(n_phi: int) -> EquationSolveDiagnostics:

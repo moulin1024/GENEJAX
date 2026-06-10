@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from math import prod
+
 import jax.numpy as jnp
 
 from genejax_refactor.field_solver.equations import (
@@ -82,34 +84,35 @@ def solve_maxwell_fields(
     policy = GMGPolicy() if policy is None else policy
     initial_guess = FieldInitialGuess() if initial_guess is None else initial_guess
     n_phi = int(field_inputs.co_qn.shape[0])
-    phi_values = []
-    apar_values = []
-    qn_infos = []
-    amp_infos = []
-    for phi_index in range(n_phi):
-        qn_request = assemble_quasineutrality_request(
+    qn_requests = tuple(
+        assemble_quasineutrality_request(
             field_inputs.co_qn[phi_index],
             field_inputs.b_qn[phi_index],
             static,
             caches,
         )
-        amp_request = assemble_ampere_request(field_inputs.b_amps_law[phi_index], static, caches)
-        phi_solution, qn_info = solve_field_request(
-            qn_request,
-            static,
-            policy=policy,
-            x0=None if initial_guess.phi is None else initial_guess.phi[phi_index],
-        )
-        apar_solution, amp_info = solve_field_request(
-            amp_request,
-            static,
-            policy=policy,
-            x0=None if initial_guess.apar is None else initial_guess.apar[phi_index],
-        )
-        phi_values.append(phi_solution)
-        apar_values.append(apar_solution)
-        qn_infos.append(qn_info)
-        amp_infos.append(amp_info)
+        for phi_index in range(n_phi)
+    )
+    amp_requests = tuple(
+        assemble_ampere_request(field_inputs.b_amps_law[phi_index], static, caches)
+        for phi_index in range(n_phi)
+    )
+    qn_batch = _stack_requests(qn_requests)
+    amp_batch = _stack_requests(amp_requests)
+    batch_shape = (2, n_phi)
+    x0 = _stack_maxwell_initial_guess(initial_guess, qn_batch["rhs"], amp_batch["rhs"])
+    solution, info = _solve_batched_field_system(
+        _stack_system_axis(qn_batch["coeffs"], amp_batch["coeffs"]),
+        _stack_system_axis(qn_batch["rhs"], amp_batch["rhs"]),
+        _stack_system_axis(qn_batch["diag"], amp_batch["diag"]),
+        static,
+        policy=policy,
+        level_operators=_stack_level_operator_system_axis(qn_batch["level_operators"], amp_batch["level_operators"]),
+        x0=x0,
+        batch_shape=batch_shape,
+    )
+    phi_values = solution[0]
+    apar_values = solution[1]
 
     if policy.bpar_mode == "source":
         bpar = field_inputs.b_bpar
@@ -119,12 +122,12 @@ def solve_maxwell_fields(
         raise ValueError(f"unsupported bpar_mode: {policy.bpar_mode!r}")
 
     return (
-        jnp.stack(phi_values, axis=0),
-        jnp.stack(apar_values, axis=0),
+        phi_values,
+        apar_values,
         bpar,
         FieldSolveDiagnostics(
-            quasineutrality=_stack_diagnostics(qn_infos),
-            ampere=_stack_diagnostics(amp_infos),
+            quasineutrality=_equation_diagnostics_from_info(info),
+            ampere=_equation_diagnostics_from_info(info),
         ),
     )
 
@@ -141,24 +144,27 @@ def solve_ohm_field(
 
     policy = GMGPolicy() if policy is None else policy
     n_phi = int(ohm_inputs.lambda_ohm.shape[0])
-    epar_values = []
-    infos = []
-    for phi_index in range(n_phi):
-        request = assemble_ohm_request(
+    requests = tuple(
+        assemble_ohm_request(
             ohm_inputs.lambda_ohm[phi_index],
             ohm_inputs.b_ohm[phi_index],
             static,
             caches,
         )
-        solution, info = solve_field_request(
-            request,
-            static,
-            policy=policy,
-            x0=None if initial_guess is None else initial_guess[phi_index],
-        )
-        epar_values.append(solution)
-        infos.append(info)
-    return jnp.stack(epar_values, axis=0), _stack_diagnostics(infos)
+        for phi_index in range(n_phi)
+    )
+    batch = _stack_requests(requests)
+    solution, info = _solve_batched_field_system(
+        batch["coeffs"],
+        batch["rhs"],
+        batch["diag"],
+        static,
+        policy=policy,
+        level_operators=batch["level_operators"],
+        x0=None if initial_guess is None else jnp.asarray(initial_guess, dtype=jnp.float64),
+        batch_shape=(n_phi,),
+    )
+    return solution, _equation_diagnostics_from_info(info)
 
 
 def solve_field_request(
@@ -194,6 +200,97 @@ def _batch_level_operators(level_operators: tuple[dict[str, object], ...]) -> tu
             "diag": level["diag"][None, ...],
         }
         for level in level_operators
+    )
+
+
+def _stack_requests(requests: tuple[FieldEquationRequest, ...]) -> dict[str, object]:
+    return {
+        "coeffs": jnp.stack([request.coeffs for request in requests], axis=0),
+        "rhs": jnp.stack([request.rhs for request in requests], axis=0),
+        "diag": jnp.stack([request.diag for request in requests], axis=0),
+        "level_operators": tuple(
+            {
+                "coeffs": jnp.stack([request.level_operators[level_index]["coeffs"] for request in requests], axis=0),
+                "diag": jnp.stack([request.level_operators[level_index]["diag"] for request in requests], axis=0),
+            }
+            for level_index in range(len(requests[0].level_operators))
+        ),
+    }
+
+
+def _stack_system_axis(first, second):
+    return jnp.stack([first, second], axis=0)
+
+
+def _stack_level_operator_system_axis(first_levels, second_levels):
+    return tuple(
+        {
+            "coeffs": _stack_system_axis(first["coeffs"], second["coeffs"]),
+            "diag": _stack_system_axis(first["diag"], second["diag"]),
+        }
+        for first, second in zip(first_levels, second_levels, strict=True)
+    )
+
+
+def _stack_maxwell_initial_guess(initial_guess: FieldInitialGuess, qn_rhs, amp_rhs):
+    if initial_guess.phi is None and initial_guess.apar is None:
+        return None
+    phi = jnp.zeros_like(qn_rhs) if initial_guess.phi is None else jnp.asarray(initial_guess.phi, dtype=jnp.float64)
+    apar = jnp.zeros_like(amp_rhs) if initial_guess.apar is None else jnp.asarray(initial_guess.apar, dtype=jnp.float64)
+    return _stack_system_axis(phi, apar)
+
+
+def _solve_batched_field_system(
+    coeffs,
+    rhs,
+    diag,
+    static,
+    *,
+    policy: GMGPolicy,
+    level_operators,
+    x0,
+    batch_shape: tuple[int, ...],
+):
+    solution, info = solve_field_operator_gmg_batched(
+        _flatten_batch(coeffs, batch_shape),
+        _flatten_batch(rhs, batch_shape),
+        _flatten_batch(diag, batch_shape),
+        static,
+        level_operators=_flatten_level_operator_batch(level_operators, batch_shape),
+        x0=None if x0 is None else _flatten_batch(x0, batch_shape),
+        tol=policy.tol,
+        atol=policy.atol,
+        maxiter=policy.maxiter,
+        gmg_presweeps=policy.presweeps,
+        gmg_postsweeps=policy.postsweeps,
+        gmg_coarsest_sweeps=policy.coarsest_sweeps,
+    )
+    return _unflatten_batch(solution, batch_shape), info
+
+
+def _flatten_batch(value, batch_shape: tuple[int, ...]):
+    return value.reshape((int(prod(batch_shape)),) + value.shape[len(batch_shape) :])
+
+
+def _unflatten_batch(value, batch_shape: tuple[int, ...]):
+    return value.reshape(tuple(batch_shape) + value.shape[1:])
+
+
+def _flatten_level_operator_batch(level_operators, batch_shape: tuple[int, ...]):
+    return tuple(
+        {
+            "coeffs": _flatten_batch(level["coeffs"], batch_shape),
+            "diag": _flatten_batch(level["diag"], batch_shape),
+        }
+        for level in level_operators
+    )
+
+
+def _equation_diagnostics_from_info(info: dict[str, object]) -> EquationSolveDiagnostics:
+    return EquationSolveDiagnostics(
+        max_residual_norm=info["max_residual_norm"],
+        max_relative_residual=info["max_relative_residual"],
+        iterations=info["iterations"],
     )
 
 

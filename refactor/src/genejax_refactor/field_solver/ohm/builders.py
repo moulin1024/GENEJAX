@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
+import jax
 import jax.numpy as jnp
 
 from genejax_refactor.field_solver.inputs.builders import mesh_array_to_tile
@@ -19,6 +22,20 @@ def build_ohm_inputs_from_distribution(distribution, pre_dynamic_rhs, arrays) ->
 
     lambda_ohm, b_ohm = ohm_inputs_from_distribution_kernel(distribution, pre_dynamic_rhs, arrays)
     return OhmInputs(lambda_ohm=lambda_ohm, b_ohm=b_ohm)
+
+
+def build_jitted_ohm_input_runner(arrays) -> Callable[[object, object], OhmInputs]:
+    """Build a model-bound JIT runner for Ohm input buffers."""
+
+    @jax.jit
+    def run_kernel(distribution, pre_dynamic_rhs):
+        return ohm_inputs_from_distribution_kernel(distribution, pre_dynamic_rhs, arrays)
+
+    def run(distribution, pre_dynamic_rhs) -> OhmInputs:
+        lambda_ohm, b_ohm = run_kernel(distribution, pre_dynamic_rhs)
+        return OhmInputs(lambda_ohm=lambda_ohm, b_ohm=b_ohm)
+
+    return run
 
 
 def build_ohm_inputs_from_dfdvp(pre_dynamic_rhs, dfdvp, arrays) -> OhmInputs:

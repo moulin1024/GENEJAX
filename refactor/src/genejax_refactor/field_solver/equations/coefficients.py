@@ -51,6 +51,8 @@ def build_field_equation_caches(
 ) -> FieldEquationStaticCaches:
     """Build static field-equation caches from equilibrium fields and hierarchy."""
 
+    jacobian = jnp.asarray(jacobian, dtype=jnp.float64)
+    not_in_target = jnp.asarray(not_in_target, dtype=jnp.float64)
     arrays = static.field_solver_arrays
     inner0 = arrays["inner0"]
     qn_xi, qn_lambda = field_xi_lambda(
