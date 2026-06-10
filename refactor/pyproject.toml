@@ -33,6 +33,7 @@ docs = [
 genejax-refactor-mesh = "genejax_refactor.cli.mesh:main"
 genejax-refactor-mesh-audit = "genejax_refactor.cli.mesh_audit:main"
 genejax-refactor-gmg-field-solver-audit = "genejax_refactor.cli.gmg_field_solver_audit:main"
+genejax-refactor-run = "genejax_refactor.cli.run:main"
 
 [tool.setuptools.package-dir]
 "" = "src"
@@ -43,6 +44,9 @@ where = ["src"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
+markers = [
+  "milestone: longer-running production alignment milestone gates",
+]
 
 [tool.ruff]
 line-length = 100

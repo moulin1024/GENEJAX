@@ -1,5 +1,7 @@
 """Stage-level orchestration for field solves."""
 
+from genejax_refactor.field_solver.placement import FieldSolverPlacement
+from genejax_refactor.field_solver.stage.direct import solve_field_stage_direct
 from genejax_refactor.field_solver.stage.policies import GMGPolicy
 from genejax_refactor.field_solver.stage.solve import (
     solve_field_stage,
@@ -15,12 +17,13 @@ from genejax_refactor.field_solver.stage.types import (
 
 __all__ = [
     "EquationSolveDiagnostics",
+    "FieldSolverPlacement",
     "FieldInitialGuess",
     "FieldSolveDiagnostics",
     "FieldSolveOutputs",
     "GMGPolicy",
+    "solve_field_stage_direct",
     "solve_field_stage",
     "solve_maxwell_fields",
     "solve_ohm_field",
 ]
-

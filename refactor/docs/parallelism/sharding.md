@@ -50,6 +50,51 @@ those dimensions still belong in the specification from day one.
 Backend-specific device meshes can be derived from this layout, but they should
 not replace it as the public contract.
 
+## Current Code Contract
+
+The current skeleton names the backend-neutral record `ShardingLayout`.
+
+Core records:
+
+- `AxisShardingSpec`: requested partitioning for one logical axis
+- `ShardingSpec`: requested global sharding plan
+- `ProcessInfo`: backend-neutral process identity
+- `AxisPartition`: one logical axis, its global size, owned local range, and
+  halo width
+- `ShardingLayout`: local process identity plus resolved axis partitions
+- `ShardedArraySpec`: logical array name, axis names, global shape, and local
+  shape
+- `LocalArrayView`: semantic wrapper that states whether a payload represents
+  local, global, or backend-distributed storage
+- communication requirement records for halo, reduction, and gather needs
+
+Top-level records carry the layout explicitly:
+
+- `StaticModel.sharding_spec`
+- `StaticModel.sharding_layout`
+- `RuntimePlan.sharding_spec`
+- `RuntimePlan.process_info`
+- `DynamicState.sharding_layout`
+- `RuntimePlan.sharding_layout`
+- `RuntimePlan.shard_context`
+
+Single-process execution is represented by `single_process_layout(...)`, where
+local owned shapes equal global shapes. This keeps the API layout-aware before
+multi-process execution exists.
+
+`resolve_sharding_layout(...)` is the preferred boundary for converting
+requests into layouts. The first resolver supports one partitioned axis and
+full local visibility for all other axes.
+
+`prepare_runtime_plan(...)` is the orchestration boundary that applies the
+resolver to one runtime plan. It fails fast if plan/static specs disagree, if
+plan/static layouts disagree, or if an explicit layout conflicts with the
+layout resolved from the spec.
+
+`RuntimeShardContext` binds a resolved layout to communication requirements.
+It is the record passed from runtime into stage construction when a stage needs
+to know both its local shard and the communication it must request.
+
 ## No Algorithm Duplication
 
 Sharding must not create separate physics algorithms. It should describe how

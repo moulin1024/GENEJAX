@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from genejax_refactor.kinetic.types import KineticTermRequest
+from genejax_refactor.sharding.requirements import CommunicationPlan
 
 INDUCTION_TERM = KineticTermRequest(
     name="induction",
@@ -18,6 +19,7 @@ class InductionSubterms:
     """Induction subterms included in one RHS contribution."""
 
     epar: bool = True
+    communication: CommunicationPlan = CommunicationPlan()
 
     @property
     def names(self) -> tuple[str, ...]:

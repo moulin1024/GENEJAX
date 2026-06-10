@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from genejax_refactor.kinetic.types import KineticTermInputs, KineticTermRequest
+from genejax_refactor.sharding.requirements import BoundaryMode, CommunicationPlan, requires_halo
 
 STATIC_VLASOV_TERM = KineticTermRequest(
     name="static_vlasov",
@@ -20,6 +21,7 @@ class StaticVlasovSubterms:
     vp_advection: bool = True
     phi_advection: bool = False
     field_vp_advection: bool = False
+    communication: CommunicationPlan = CommunicationPlan()
 
     @property
     def names(self) -> tuple[str, ...]:
@@ -42,6 +44,8 @@ class StaticVlasovPlan:
     include_vp_advection: bool = True
     include_phi_advection: bool = False
     field_vp_advection_field: str | None = None
+    phi_halo_width: int = 2
+    phi_halo_boundary: BoundaryMode = "none"
 
     @classmethod
     def from_inputs(cls, inputs: KineticTermInputs) -> StaticVlasovPlan:
@@ -62,6 +66,17 @@ class StaticVlasovPlan:
             vp_advection=self.include_vp_advection,
             phi_advection=self.include_phi_advection,
             field_vp_advection=self.field_vp_advection_field is not None,
+            communication=self.communication,
+        )
+
+    @property
+    def communication(self) -> CommunicationPlan:
+        """Communication required by enabled static Vlasov subterms."""
+
+        if not self.include_phi_advection:
+            return CommunicationPlan()
+        return CommunicationPlan(
+            (requires_halo("phi", self.phi_halo_width, boundary=self.phi_halo_boundary),)
         )
 
 

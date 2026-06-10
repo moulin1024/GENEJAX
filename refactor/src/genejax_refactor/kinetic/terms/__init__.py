@@ -9,6 +9,10 @@ from genejax_refactor.kinetic.terms.collision import (
     collision_relaxation_rhs,
     collision_velocity_moments,
 )
+from genejax_refactor.kinetic.terms.communication import (
+    TermCommunication,
+    combine_kinetic_term_communication,
+)
 from genejax_refactor.kinetic.terms.induction import (
     INDUCTION_TERM,
     InductionDiagnostics,
@@ -43,12 +47,14 @@ __all__ = [
     "StaticVlasovDiagnostics",
     "StaticVlasovPlan",
     "StaticVlasovSubterms",
+    "TermCommunication",
     "build_collision_rhs",
     "build_induction_rhs",
     "build_static_vlasov_field_coefficient",
     "build_static_vlasov_rhs",
     "collision_relaxation_rhs",
     "collision_velocity_moments",
+    "combine_kinetic_term_communication",
     "expand_epar_for_distribution",
     "induction_epar_rhs",
     "static_vlasov_field_vp_advection",

@@ -7,6 +7,7 @@ Allowed responsibilities:
 - parse arguments
 - construct documented request records
 - connect runtime and observers once implementation begins
+- expose `genejax-refactor-run` as the production-alignment run entry point
 
 Forbidden responsibilities:
 

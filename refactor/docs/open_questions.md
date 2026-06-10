@@ -1,41 +1,39 @@
 # Open Questions
 
-This page tracks design decisions that must be resolved before implementation.
+This page tracks remaining design decisions.  The first production-alignment
+target is now fixed: match the current Python GeneJAX mesh/run path for the
+`TCV direct 1-level` case with staged one-step then ten-step oracle gates.
 
 ## Architecture
 
-- What is the exact boundary between runtime planning and backend lowering?
-- Which policy records are required for the first vertical slice?
+- How much of the current direct field solve should be connected before GMG is
+  promoted from independent slice to production runtime policy?
+- Which public workflow records should remain stable after the first run CLI?
 
 ## Data Model
 
-- What is the minimal `StaticModel` needed before real physics operators?
 - How should dimensional metadata be represented without committing to a backend?
 
 ## Parallelism
 
-- Is phi the only supported partition axis in the first implementation phase?
 - Are halos represented in `RuntimeLayout` or in a separate communication plan?
 
 ## Mesh Generation
 
-- Is the first mesh artifact exactly legacy-compatible NetCDF, or a product
-  model plus a compatibility writer?
 - Which structured mesh sidecars are first-class runtime inputs?
-- Which equilibrium case becomes the first mesh fixture?
 - Which generated mesh products require exact equality with legacy output?
 
 ## Operators And Solvers
 
-- What is the first field equation request contract?
 - Which diagnostics must be common across direct and multigrid solvers?
 
 ## Runtime
 
-- What is the minimal stable runtime event payload?
 - How should observers report failures without controlling execution?
 
 ## Validation
 
-- Which legacy case is the first oracle fixture?
-- Which numerical tolerances are acceptable for first-step comparisons?
+- Which frozen report fields are stable enough to commit for the one-step
+  `TCV direct 1-level` oracle gate?
+- When should the ten-step final checkpoint comparison become a default gate
+  instead of a milestone command?

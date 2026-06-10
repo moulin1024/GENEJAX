@@ -10,6 +10,12 @@ operator APIs.
 - all-gather or scatter requirements
 - collective capability checks for a backend
 
+## Current Contract
+
+`sharding.requirements` defines declaration records for halo, reduction, and
+gather requirements. These records are pure data. They do not execute
+communication.
+
 ## Design Rule
 
 If a physics operator needs communication, it should declare a requirement in a
@@ -19,4 +25,5 @@ backend-neutral form. Backend lowering decides how to execute it.
 
 - Which operators require phi halos?
 - Which reductions cross species or velocity partitions?
-- How should communication requirements be represented for architecture tests?
+- Which requirements should be attached to stage inputs versus operator
+  definitions?

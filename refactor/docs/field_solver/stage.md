@@ -42,6 +42,15 @@ when and how pre-dynamic RHS terms are computed.
 This keeps the first stage slice explicit about the missing parallel magnetic
 field solve.
 
+## Placement
+
+`FieldSolverPlacement` records whether a stage runs the field solve locally or
+delegates it to a dedicated field-solver role. The current implementation only
+records this placement in `FieldSolveDiagnostics`; it does not move data,
+launch a separate backend service, or execute communication.
+
+The default placement is local single-device execution.
+
 ## Solver Policy
 
 `GMGPolicy` controls:
@@ -64,6 +73,7 @@ The stage package owns:
 - calling the configured solver
 - stacking field outputs
 - collecting stable diagnostics
+- recording field-solver placement
 
 The stage package does not own:
 
@@ -71,4 +81,5 @@ The stage package does not own:
 - distribution updates
 - static/collision/dynamic kinetic RHS
 - sharding collectives
+- backend offload or data transfer
 - observer/runtime events

@@ -6,12 +6,13 @@ enough to guide a new implementation without copying the legacy module shape.
 
 ## Current Phase
 
-The refactor is in the design-only phase:
+The refactor is in an incremental implementation phase:
 
-- no runtime implementation code
-- package directories contain README placeholders
-- legacy GeneJAX is a reference oracle, not a dependency
-- sharding is part of the top-level design from day one
+- documentation remains the contract before code grows
+- independently validated slices are implemented behind narrow package
+  boundaries
+- legacy GeneJAX remains a reference oracle, not a dependency
+- sharding remains part of the top-level design from day one
 
 ## Core Runtime Shape
 
@@ -64,7 +65,9 @@ steppers, and observers are separate variation axes.
 - `field_solver/`: matrix-free field solves and GMG validation
 - `parallelism/`: sharding, layouts, collectives, and halos
 - `operators/`: physics operator contracts and solver policies
+- `timestep/`: coupled stage orchestration and future stepper integration
 - `runtime/`: lifecycle, events, and observers
+- `io/`: serialization and future external sinks
 - `backend/`: lowering boundaries and JAX-specific design
 - `validation/`: legacy oracle policy, fixtures, and architecture tests
 
@@ -92,7 +95,10 @@ architecture/design_rules
 :caption: Data Model
 
 model/data_model
+model/static_model
 model/state_axes
+model/state_storage
+model/state_allocation
 model/policies
 ```
 
@@ -111,7 +117,11 @@ mesh/validation
 :caption: Parallelism
 
 parallelism/sharding
+parallelism/data_ownership
+parallelism/layout_resolution
 parallelism/runtime_layout
+parallelism/array_views
+parallelism/communication_requirements
 parallelism/collectives
 ```
 
@@ -124,6 +134,7 @@ math_ops/primitives
 kinetic/overview
 kinetic/rhs_contract
 kinetic/terms
+kinetic/communication
 operators/operator_contracts
 operators/field_equations
 operators/solver_policies
@@ -133,6 +144,7 @@ field_solver/ohm
 field_solver/equations
 field_solver/gmg
 field_solver/stage
+field_solver/placement
 field_solver/validation
 ```
 
@@ -140,9 +152,25 @@ field_solver/validation
 :maxdepth: 2
 :caption: Runtime
 
+timestep/stage
+timestep/stage_inputs
+timestep/stage_boundary
+timestep/rk
+runtime/step_runner
+runtime/execution
+runtime/sharded_rk_lifecycle
 runtime/lifecycle
 runtime/runtime_events
 runtime/observers
+runtime/reports
+```
+
+```{toctree}
+:maxdepth: 2
+:caption: IO
+
+io/events
+io/reports
 ```
 
 ```{toctree}
@@ -150,6 +178,11 @@ runtime/observers
 :caption: Backend
 
 backend/lowering
+backend/adapter
+backend/communication
+backend/local_adapter
+backend/local_execution
+backend/executable
 backend/jax
 ```
 

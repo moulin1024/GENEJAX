@@ -1,6 +1,6 @@
 # State Axes
 
-This page will define the global, local, and backend-distributed state layouts.
+State records distinguish logical axes from physical storage.
 
 ## Initial Global Axes
 
@@ -8,6 +8,11 @@ This page will define the global, local, and backend-distributed state layouts.
 distribution: phi, species, mesh, v_parallel, mu
 fields:       phi, mesh
 ```
+
+`StateAxes.storage` names the storage interpretation. The current skeleton uses
+`"local"` by default. In a single-process layout, local and global shapes are
+identical; in future multi-process layouts, `DynamicState.sharding_layout`
+describes how local storage maps back to global logical axes.
 
 ## Required Decisions
 
@@ -23,3 +28,11 @@ All future state contracts must explicitly say whether an API accepts:
 - global logical arrays
 - local physical shard arrays
 - backend-distributed arrays
+
+`DynamicState` carries optional `sharding_layout` metadata. Sharding-aware
+paths should now prefer `LocalArrayView` payloads so the state can say whether
+the distribution and fields are local, global, or backend-distributed.
+
+The fake allocation skeleton in `state.allocation` derives these views from a
+resolved `ShardingLayout`. It is a contract test tool, not a physical
+initializer.

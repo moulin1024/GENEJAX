@@ -37,7 +37,7 @@ Phase 0 is complete when a reviewer can answer:
 
 Phase 0 is now historical context. New implementation slices still need design
 pages first, but the refactor has moved into independently validated numerical
-components.
+components and production-path alignment.
 
 ## Phase 1: Mesh Generation And Contract Tests
 
@@ -129,3 +129,24 @@ Implementation order:
 8. output/profile/memory observers
 
 Each step must keep the same runtime path for production and diagnostics.
+
+## Active Alignment Track: Current GeneJAX Run Path
+
+The active track aligns `genejax_refactor` with the current Python GeneJAX
+commands before attempting broader GENEX/PARALLAX parity.  The first target is
+the `TCV direct 1-level` case, single-process RK4, and direct field-solver
+policy.
+
+Implementation checkpoints:
+
+- `genejax-refactor-run` resolves the same namelist, mesh, equilibrium, and
+  default output paths as `python -m genejax.run`.
+- A real numeric `DynamicState` is allocated from run config, mesh dimensions,
+  species profiles, and velocity-space grids.
+- The runtime loop emits deterministic events and writes refactor-native
+  summary, diagnostics, and checkpoint artifacts under `genejax_refactor_run/`.
+- The first pytest gate checks request resolution, static-model filling, real
+  state allocation, output emission, and mesh runtime-surface reading.
+- The next oracle gate compares one-step `phi` and `apar` against current
+  GeneJAX within the documented tolerance.  The ten-step final checkpoint
+  comparison remains a milestone command until the one-step gate is stable.

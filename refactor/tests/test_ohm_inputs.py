@@ -158,6 +158,7 @@ def _ohm_arrays(jnp):
 def _reference_ohm_inputs(pre_dynamic_rhs: np.ndarray, dfdvp: np.ndarray, arrays: dict[str, np.ndarray]):
     weights = np.pi * arrays["vp_weights"][:, None] * arrays["mu_weights"][None, :]
     weights_vp = weights * arrays["vp"][:, None]
+    weights_vp2 = weights_vp * arrays["vp"][:, None]
 
     def reduce(values, species_weights, velocity_weights, species_factor=None):
         if species_factor is None:
@@ -171,10 +172,10 @@ def _reference_ohm_inputs(pre_dynamic_rhs: np.ndarray, dfdvp: np.ndarray, arrays
             optimize=True,
         )
 
-    lambda_base = reduce(dfdvp, arrays["lambda_prefactors"], weights)
-    lambda_curl = reduce(dfdvp, arrays["lambda_prefactors"], weights_vp, arrays["prefac_bps"])
-    b_base = reduce(pre_dynamic_rhs, arrays["b_prefactors"], weights)
-    b_curl = reduce(pre_dynamic_rhs, arrays["b_prefactors"], weights_vp, arrays["prefac_bps"])
+    lambda_base = reduce(dfdvp, arrays["lambda_prefactors"], weights_vp)
+    lambda_curl = reduce(dfdvp, arrays["lambda_prefactors"], weights_vp2, arrays["prefac_bps"])
+    b_base = reduce(pre_dynamic_rhs, arrays["b_prefactors"], weights_vp)
+    b_curl = reduce(pre_dynamic_rhs, arrays["b_prefactors"], weights_vp2, arrays["prefac_bps"])
     lambda_full = arrays["abs_b"][None, :] * lambda_base + arrays["curl_normb_y"][None, :] * lambda_curl
     lambda_full = np.where(arrays["is_compute"][None, :] == 1.0, lambda_full, 0.0)
     lambda_full = np.where(

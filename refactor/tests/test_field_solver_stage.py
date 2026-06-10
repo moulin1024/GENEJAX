@@ -11,7 +11,7 @@ from genejax_refactor.field_solver.equations import (
 from genejax_refactor.field_solver.hierarchy import jaxify_hierarchy, make_static_from_levels
 from genejax_refactor.field_solver.inputs import MaxwellFieldInputs, OhmInputs
 from genejax_refactor.field_solver.operators import field_matvec_batched
-from genejax_refactor.field_solver.stage import GMGPolicy, solve_field_stage
+from genejax_refactor.field_solver.stage import FieldSolverPlacement, GMGPolicy, solve_field_stage
 from genejax_refactor.field_solver.validation.annulus_mms import (
     AnnulusMMSConfig,
     build_annulus_hierarchy,
@@ -84,3 +84,4 @@ def test_field_stage_solves_maxwell_and_ohm_requests() -> None:
     assert np.all(np.asarray(outputs.diagnostics.ampere.iterations) <= 80)
     assert outputs.diagnostics.ohm is not None
     assert np.all(np.asarray(outputs.diagnostics.ohm.iterations) <= 80)
+    assert outputs.diagnostics.placement == FieldSolverPlacement()

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import jax.numpy as jnp
+
 from genejax_refactor.kinetic.terms.static_vlasov.advection import (
     static_vlasov_field_vp_advection,
     static_vlasov_phi_advection,
@@ -25,6 +27,25 @@ def build_static_vlasov_rhs(
     """Build the currently migrated static Vlasov RHS contribution."""
 
     plan = StaticVlasovPlan.from_inputs(inputs) if plan is None else plan
+    if inputs.static_arrays.get("production_static_rhs"):
+        rhs = inputs.static_arrays["static_toroidal_kernel"](
+            jnp.asarray(inputs.distribution, dtype=jnp.float64),
+            jnp.asarray(inputs.fields["phi"], dtype=jnp.float64),
+            jnp.asarray(inputs.fields["apar"], dtype=jnp.float64),
+            jnp.asarray(inputs.fields["bpar"], dtype=jnp.float64),
+            inputs.static_arrays["static_species_params"],
+            inputs.static_arrays["static_arrays"],
+            inputs.static_arrays["static_prefactors"],
+        )
+        return KineticTermResult(
+            rhs=rhs,
+            diagnostics=StaticVlasovDiagnostics(
+                subterms=plan.subterms,
+                math_ops=("production_static_toroidal_kernel",),
+                reused_dfdvp=dfdvp is not None,
+                reused_dfdphi=dfdphi is not None,
+            ),
+        )
     vp = required_static_array(inputs, "vp")
     rhs = None
     math_ops = []

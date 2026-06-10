@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
+
+from genejax_refactor.field_solver.placement import FieldSolverPlacement
 
 
 @dataclass(frozen=True)
@@ -22,6 +24,7 @@ class FieldSolveDiagnostics:
     quasineutrality: EquationSolveDiagnostics
     ampere: EquationSolveDiagnostics
     ohm: EquationSolveDiagnostics | None = None
+    placement: FieldSolverPlacement = field(default_factory=FieldSolverPlacement)
 
 
 @dataclass(frozen=True)
@@ -42,4 +45,3 @@ class FieldSolveOutputs:
     bpar: Any
     epar: Any | None
     diagnostics: FieldSolveDiagnostics
-

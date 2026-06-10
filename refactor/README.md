@@ -47,13 +47,21 @@ documented to site-quality depth.
 
 ## Current Phase
 
-The refactor is currently in the design-only phase:
+The refactor has moved beyond the original design-only phase.  It now contains
+independently tested mesh, field-solver, kinetic-term, backend, sharding,
+timestep, runtime-event, and observer slices.  The active implementation target
+is production-path alignment with the current Python GeneJAX commands:
 
-- source files are placeholders
-- package README files define ownership and forbidden imports
-- implementation code is intentionally absent
-- legacy GeneJAX is used only for reading and future fixture generation
-- the immediate target is a coherent documentation site, not executable code
+```text
+python -m genejax.mesh params_in.txt
+python -m genejax.run params_in.txt
+```
+
+The first aligned run path is deliberately narrow: single-process RK4,
+`TCV direct 1-level` inputs, direct field-solver policy, real numeric state
+allocation, deterministic runtime events, and refactor-native output under
+`genejax_refactor_run/`.  Existing GeneJAX remains an oracle through subprocess
+runs, fixtures, or frozen reports; refactor source must not import it.
 
 ## Preview The Documentation
 

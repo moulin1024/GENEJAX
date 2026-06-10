@@ -1,0 +1,334 @@
+"""Low-level JAX stencils used by the static Vlasov kernels.
+
+Pure array-in/array-out functions: 4th-order centered differences in (x, z, vp),
+plane-mapping y-stencils, the Arakawa Poisson bracket, and hyperdiffusion terms.
+"""
+
+from __future__ import annotations
+
+import jax.numpy as jnp
+
+
+def take_at(values, indices):
+    return values[indices]
+
+
+def xz_first_derivatives(values, neighbor, prefac):
+    arr = values
+    d_dx = prefac * (
+        -take_at(arr, neighbor[(2, 0)]) / 12.0
+        + 2.0 * take_at(arr, neighbor[(1, 0)]) / 3.0
+        - 2.0 * take_at(arr, neighbor[(-1, 0)]) / 3.0
+        + take_at(arr, neighbor[(-2, 0)]) / 12.0
+    )
+    d_dz = prefac * (
+        -take_at(arr, neighbor[(0, 2)]) / 12.0
+        + 2.0 * take_at(arr, neighbor[(0, 1)]) / 3.0
+        - 2.0 * take_at(arr, neighbor[(0, -1)]) / 3.0
+        + take_at(arr, neighbor[(0, -2)]) / 12.0
+    )
+    return d_dx, d_dz
+
+
+def xz_second_order_derivatives(values, neighbor, prefac):
+    arr = values
+    d_dx = 0.5 * prefac * (take_at(arr, neighbor[(1, 0)]) - take_at(arr, neighbor[(-1, 0)]))
+    d_dz = 0.5 * prefac * (take_at(arr, neighbor[(0, 1)]) - take_at(arr, neighbor[(0, -1)]))
+    return d_dx, d_dz
+
+
+def xz_distribution_stencils(
+    values,
+    neighbor,
+    prefac_cd_xz,
+    prefac_hyp_xz,
+    prefac_buffer,
+    *,
+    with_hyp_xz: bool,
+    with_buffer_diffusion: bool,
+):
+
+    f = values
+    f_xm2 = take_at(f, neighbor[(-2, 0)])
+    f_xm1 = take_at(f, neighbor[(-1, 0)])
+    f_xp1 = take_at(f, neighbor[(1, 0)])
+    f_xp2 = take_at(f, neighbor[(2, 0)])
+    f_zm2 = take_at(f, neighbor[(0, -2)])
+    f_zm1 = take_at(f, neighbor[(0, -1)])
+    f_zp1 = take_at(f, neighbor[(0, 1)])
+    f_zp2 = take_at(f, neighbor[(0, 2)])
+    d_dx = prefac_cd_xz * (
+        -f_xp2 / 12.0 + 2.0 * f_xp1 / 3.0 - 2.0 * f_xm1 / 3.0 + f_xm2 / 12.0
+    )
+    d_dz = prefac_cd_xz * (
+        -f_zp2 / 12.0 + 2.0 * f_zp1 / 3.0 - 2.0 * f_zm1 / 3.0 + f_zm2 / 12.0
+    )
+    if with_hyp_xz:
+        hyp_x = (
+            f_xm2
+            - 8.0 * f_xm1
+            + 2.0 * take_at(f, neighbor[(-1, 1)])
+            + 20.0 * f
+            + 2.0 * take_at(f, neighbor[(1, -1)])
+            - 8.0 * f_xp1
+            + f_xp2
+        )
+        hyp_z = (
+            f_zm2
+            - 8.0 * f_zm1
+            + 2.0 * take_at(f, neighbor[(-1, -1)])
+            + 2.0 * take_at(f, neighbor[(1, 1)])
+            - 8.0 * f_zp1
+            + f_zp2
+        )
+        hyp_xz = -prefac_hyp_xz * (hyp_x + hyp_z)
+    else:
+        hyp_xz = jnp.zeros_like(f)
+    if with_buffer_diffusion:
+        dif_xz = prefac_buffer * (f_xm1 + f_xp1 + f_zm1 + f_zp1 - 4.0 * f)
+    else:
+        dif_xz = jnp.zeros_like(f)
+    return d_dx, d_dz, hyp_xz, dif_xz
+
+
+def xz_distribution_stencils_and_arakawa(
+    zeta_base,
+    values,
+    neighbor,
+    prefac_cd_xz,
+    prefac_hyp_xz,
+    prefac_buffer,
+    *,
+    with_hyp_xz: bool,
+    with_buffer_diffusion: bool,
+):
+
+    f = values
+    f_xm2 = take_at(f, neighbor[(-2, 0)])
+    f_xm1 = take_at(f, neighbor[(-1, 0)])
+    f_xp1 = take_at(f, neighbor[(1, 0)])
+    f_xp2 = take_at(f, neighbor[(2, 0)])
+    f_zm2 = take_at(f, neighbor[(0, -2)])
+    f_zm1 = take_at(f, neighbor[(0, -1)])
+    f_zp1 = take_at(f, neighbor[(0, 1)])
+    f_zp2 = take_at(f, neighbor[(0, 2)])
+    f_m1m1 = take_at(f, neighbor[(-1, -1)])
+    f_m1p1 = take_at(f, neighbor[(-1, 1)])
+    f_p1m1 = take_at(f, neighbor[(1, -1)])
+    f_p1p1 = take_at(f, neighbor[(1, 1)])
+
+    d_dx = prefac_cd_xz * (
+        -f_xp2 / 12.0 + 2.0 * f_xp1 / 3.0 - 2.0 * f_xm1 / 3.0 + f_xm2 / 12.0
+    )
+    d_dz = prefac_cd_xz * (
+        -f_zp2 / 12.0 + 2.0 * f_zp1 / 3.0 - 2.0 * f_zm1 / 3.0 + f_zm2 / 12.0
+    )
+    if with_hyp_xz:
+        hyp_x = f_xm2 - 8.0 * f_xm1 + 2.0 * f_m1p1 + 20.0 * f + 2.0 * f_p1m1 - 8.0 * f_xp1 + f_xp2
+        hyp_z = f_zm2 - 8.0 * f_zm1 + 2.0 * f_m1m1 + 2.0 * f_p1p1 - 8.0 * f_zp1 + f_zp2
+        hyp_xz = -prefac_hyp_xz * (hyp_x + hyp_z)
+    else:
+        hyp_xz = jnp.zeros_like(f)
+    if with_buffer_diffusion:
+        dif_xz = prefac_buffer * (f_xm1 + f_xp1 + f_zm1 + f_zp1 - 4.0 * f)
+    else:
+        dif_xz = jnp.zeros_like(f)
+
+    z_xm1 = take_at(zeta_base, neighbor[(-1, 0)])
+    z_xp1 = take_at(zeta_base, neighbor[(1, 0)])
+    z_zm1 = take_at(zeta_base, neighbor[(0, -1)])
+    z_zp1 = take_at(zeta_base, neighbor[(0, 1)])
+    z_m1m1 = take_at(zeta_base, neighbor[(-1, -1)])
+    z_m1p1 = take_at(zeta_base, neighbor[(-1, 1)])
+    z_p1m1 = take_at(zeta_base, neighbor[(1, -1)])
+    z_p1p1 = take_at(zeta_base, neighbor[(1, 1)])
+    jplusplus = (z_xp1 - z_xm1) * (f_zp1 - f_zm1) - (z_zp1 - z_zm1) * (f_xp1 - f_xm1)
+    jpluscross = (
+        z_xp1 * (f_p1p1 - f_p1m1)
+        - z_xm1 * (f_m1p1 - f_m1m1)
+        - z_zp1 * (f_p1p1 - f_m1p1)
+        + z_zm1 * (f_p1m1 - f_m1m1)
+    )
+    jcrossplus = (
+        z_p1p1 * (f_zp1 - f_xp1)
+        - z_m1m1 * (f_xm1 - f_zm1)
+        - z_m1p1 * (f_zp1 - f_xm1)
+        + z_p1m1 * (f_xp1 - f_zm1)
+    )
+    return jplusplus + jpluscross + jcrossplus, d_dx, d_dz, hyp_xz, dif_xz
+
+
+def vp_terms_all(distribution, prefac_cd_vp, prefac_hyp_vp, *, with_hyp_vp: bool):
+
+    zero1 = jnp.zeros_like(distribution[:, :1, :])
+    zero2 = jnp.zeros_like(distribution[:, :2, :])
+    right1 = jnp.concatenate((distribution[:, 1:, :], zero1), axis=1)
+    right2 = jnp.concatenate((distribution[:, 2:, :], zero2), axis=1)
+    left1 = jnp.concatenate((zero1, distribution[:, :-1, :]), axis=1)
+    left2 = jnp.concatenate((zero2, distribution[:, :-2, :]), axis=1)
+    dfdvp = prefac_cd_vp * (
+        -right2 / 12.0
+        + 2.0 * right1 / 3.0
+        - 2.0 * left1 / 3.0
+        + left2 / 12.0
+    )
+    if with_hyp_vp:
+        hyp_vp = -prefac_hyp_vp * (
+            left2
+            - 4.0 * left1
+            + 6.0 * distribution
+            - 4.0 * right1
+            + right2
+        )
+    else:
+        hyp_vp = jnp.zeros_like(distribution)
+    return dfdvp, hyp_vp
+
+
+def vp_terms_mu(distribution_mu, prefac_cd_vp, prefac_hyp_vp, *, with_hyp_vp: bool):
+
+    zero1 = jnp.zeros_like(distribution_mu[..., :1])
+    zero2 = jnp.zeros_like(distribution_mu[..., :2])
+    right1 = jnp.concatenate((distribution_mu[..., 1:], zero1), axis=-1)
+    right2 = jnp.concatenate((distribution_mu[..., 2:], zero2), axis=-1)
+    left1 = jnp.concatenate((zero1, distribution_mu[..., :-1]), axis=-1)
+    left2 = jnp.concatenate((zero2, distribution_mu[..., :-2]), axis=-1)
+    dfdvp = prefac_cd_vp * (
+        -right2 / 12.0
+        + 2.0 * right1 / 3.0
+        - 2.0 * left1 / 3.0
+        + left2 / 12.0
+    )
+    if with_hyp_vp:
+        hyp_vp = -prefac_hyp_vp * (
+            left2
+            - 4.0 * left1
+            + 6.0 * distribution_mu
+            - 4.0 * right1
+            + right2
+        )
+    else:
+        hyp_vp = jnp.zeros_like(distribution_mu)
+    return dfdvp, hyp_vp
+
+
+def arakawa(zeta_base, psi_base, neighbor):
+    z = {(ox, oz): take_at(zeta_base, neighbor[(ox, oz)]) for oz in (-1, 0, 1) for ox in (-1, 0, 1)}
+    p = {(ox, oz): take_at(psi_base, neighbor[(ox, oz)]) for oz in (-1, 0, 1) for ox in (-1, 0, 1)}
+    jplusplus = (z[(1, 0)] - z[(-1, 0)]) * (p[(0, 1)] - p[(0, -1)]) - (
+        z[(0, 1)] - z[(0, -1)]
+    ) * (p[(1, 0)] - p[(-1, 0)])
+    jpluscross = (
+        z[(1, 0)] * (p[(1, 1)] - p[(1, -1)])
+        - z[(-1, 0)] * (p[(-1, 1)] - p[(-1, -1)])
+        - z[(0, 1)] * (p[(1, 1)] - p[(-1, 1)])
+        + z[(0, -1)] * (p[(1, -1)] - p[(-1, -1)])
+    )
+    jcrossplus = (
+        z[(1, 1)] * (p[(0, 1)] - p[(1, 0)])
+        - z[(-1, -1)] * (p[(-1, 0)] - p[(0, -1)])
+        - z[(-1, 1)] * (p[(0, 1)] - p[(-1, 0)])
+        + z[(1, -1)] * (p[(1, 0)] - p[(0, -1)])
+    )
+    return jplusplus + jpluscross + jcrossplus
+
+
+def y_stencils(values, maps):
+    return {
+        "mm": padded_map_apply(values, maps["mm"]),
+        "m": padded_map_apply(values, maps["m"]),
+        "p": padded_map_apply(values, maps["p"]),
+        "pp": padded_map_apply(values, maps["pp"]),
+    }
+
+
+def y_stencils_toroidal(values, maps, phi_index):
+    n_phi = values.shape[0]
+    return {
+        "mm": padded_map_apply(values[(phi_index - 2) % n_phi], maps["mm"]),
+        "m": padded_map_apply(values[(phi_index - 1) % n_phi], maps["m"]),
+        "p": padded_map_apply(values[(phi_index + 1) % n_phi], maps["p"]),
+        "pp": padded_map_apply(values[(phi_index + 2) % n_phi], maps["pp"]),
+    }
+
+
+def padded_map_apply(values, padded_map):
+
+    gathered = values[padded_map["indices"]]
+    weights = padded_map["data"]
+    if values.ndim == 1:
+        return jnp.sum(weights * gathered, axis=1)
+    return jnp.sum(weights[:, :, None] * gathered, axis=1)
+
+
+def y_first_hyper(center, maps, prefac, *, with_hyp_y: bool):
+
+    p = y_prefac_for(center, prefac)
+    if center.ndim == 1:
+        out_shape = center.shape
+    else:
+        out_shape = center.shape
+    dfdy = p["cd_o"] * center
+    hyp_y = p["hyp_o"] * center if with_hyp_y else jnp.zeros(out_shape, dtype=center.dtype)
+    for name, cd_key, hyp_key in (
+        ("mm", "cd_mm", "hyp_mm"),
+        ("m", "cd_m", "hyp_m"),
+        ("p", "cd_p", "hyp_p"),
+        ("pp", "cd_pp", "hyp_pp"),
+    ):
+        mapped = padded_map_apply(center, maps[name])
+        dfdy = dfdy + p[cd_key] * mapped
+        if with_hyp_y:
+            hyp_y = hyp_y + p[hyp_key] * mapped
+    return dfdy, -hyp_y
+
+
+def y_first_hyper_toroidal(center, values, maps, prefac, phi_index, *, with_hyp_y: bool):
+
+    p = y_prefac_for(center, prefac)
+    mapped = y_stencils_toroidal(values, maps, phi_index)
+    dfdy = (
+        p["cd_mm"] * mapped["mm"]
+        + p["cd_m"] * mapped["m"]
+        + p["cd_o"] * center
+        + p["cd_p"] * mapped["p"]
+        + p["cd_pp"] * mapped["pp"]
+    )
+    if not with_hyp_y:
+        return dfdy, jnp.zeros_like(center)
+    hyp_y = -(
+        p["hyp_mm"] * mapped["mm"]
+        + p["hyp_m"] * mapped["m"]
+        + p["hyp_o"] * center
+        + p["hyp_p"] * mapped["p"]
+        + p["hyp_pp"] * mapped["pp"]
+    )
+    return dfdy, hyp_y
+
+
+def y_prefac_for(values, prefac):
+    if values.ndim == 1:
+        return prefac
+    return {key: value[:, None] for key, value in prefac.items()}
+
+
+def y_first(center, mapped, prefac):
+    p = y_prefac_for(center, prefac)
+    return (
+        p["cd_mm"] * mapped["mm"]
+        + p["cd_m"] * mapped["m"]
+        + p["cd_o"] * center
+        + p["cd_p"] * mapped["p"]
+        + p["cd_pp"] * mapped["pp"]
+    )
+
+
+def y_hyper(center, mapped, prefac):
+    p = y_prefac_for(center, prefac)
+    return -(
+        p["hyp_mm"] * mapped["mm"]
+        + p["hyp_m"] * mapped["m"]
+        + p["hyp_o"] * center
+        + p["hyp_p"] * mapped["p"]
+        + p["hyp_pp"] * mapped["pp"]
+    )

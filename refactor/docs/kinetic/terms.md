@@ -13,6 +13,10 @@ Each term declares:
 - name
 - required fields
 - mathematical primitives it expects
+- optional backend-neutral communication requirements
+
+Communication requirements are declarations. They do not execute collectives or
+halo exchange. See [Kinetic Communication](communication.md).
 
 ## Static Vlasov
 
@@ -71,6 +75,11 @@ The `vp_advection` subterm requires:
 It may reuse a precomputed `dfdvp`; otherwise it calls
 `math_ops.stencils.centered_vp_derivative_4th`.
 
+The sharded RK real-field-stage smoke test includes a nonzero `vp_advection`
+variant with precomputed `dfdvp`. It verifies the typed static contribution
+inside the same runtime path that runs real field-stage solves, while
+intentionally avoiding `phi` halo exchange.
+
 The optional `phi_advection` subterm requires:
 
 - `static_arrays["dphi"]`
@@ -79,9 +88,20 @@ The optional `phi_advection` subterm requires:
 It may reuse a precomputed `dfdphi`; otherwise it calls
 `math_ops.stencils.centered_periodic_derivative_4th` along the phi axis.
 
+The sharded RK real-field-stage smoke test includes a `phi_advection` variant
+with precomputed `dfdphi` and clipped halo exchange. The test uses
+`StaticVlasovPlan(include_phi_advection=True, phi_halo_width=2,
+phi_halo_boundary="none")` so the stage communication plan contains
+`halo_exchange` before the field-solver gathers. The real stage evaluator then
+receives a halo-visible distribution in `static_inputs`, proving that the halo
+payload is consumed by the static Vlasov boundary rather than only appearing in
+the communication report. Periodic halo exchange remains outside the current
+vertical path.
+
 Diagnostics:
 
 - `StaticVlasovSubterms` records enabled subterms.
+- `StaticVlasovSubterms.communication` records declared communication needs.
 - `StaticVlasovDiagnostics` records subterms, math primitive names, and whether
   `dfdvp` or `dfdphi` were supplied by the caller.
 
@@ -134,6 +154,9 @@ Implemented subterms:
 
 - `relaxation`: computes `nu * (target - distribution)`
 
+`CollisionSubterms.communication` records declared communication needs. The
+default plan is empty.
+
 `CollisionPlan` is the preferred contract for choosing inputs:
 
 - `include_relaxation`
@@ -144,6 +167,11 @@ The default plan expects:
 
 - `static_arrays["collision_target"]`
 - `static_arrays["collision_frequency"]`
+
+The sharded RK real-field-stage smoke test includes a nonzero relaxation
+variant. It keeps static Vlasov zero, runs the real Ohm adapter and GMG field
+stage, and verifies the typed collision contribution and full-RHS composition
+inside the sharded runtime lifecycle.
 
 Architecture tests enforce this boundary:
 
@@ -171,6 +199,9 @@ Package layout:
 Implemented subterms:
 
 - `epar`: computes `epar_coefficient * epar`
+
+`InductionSubterms.communication` records declared communication needs. The
+default plan is empty.
 
 `InductionPlan` is the preferred contract for choosing inputs:
 

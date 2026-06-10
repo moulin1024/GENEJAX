@@ -11,13 +11,14 @@ from genejax_refactor.math_ops.reductions import reduce_species_velocity
 from genejax_refactor.math_ops.stencils import (
     centered_vp_derivative_4th as _centered_vp_derivative_4th,
 )
+from genejax_refactor.math_ops.stencils import shifted_vp_derivative_reduction
 
 
 def build_ohm_inputs_from_distribution(distribution, pre_dynamic_rhs, arrays) -> OhmInputs:
-    """Build Ohm inputs using an internal fourth-order ``d f / d vp``."""
+    """Build Ohm inputs using the current GeneJAX reduced ``vp`` derivative path."""
 
-    dfdvp = centered_vp_derivative_4th(distribution, arrays["vp"])
-    return build_ohm_inputs_from_dfdvp(pre_dynamic_rhs, dfdvp, arrays)
+    lambda_ohm, b_ohm = ohm_inputs_from_distribution_kernel(distribution, pre_dynamic_rhs, arrays)
+    return OhmInputs(lambda_ohm=lambda_ohm, b_ohm=b_ohm)
 
 
 def build_ohm_inputs_from_dfdvp(pre_dynamic_rhs, dfdvp, arrays) -> OhmInputs:
@@ -43,7 +44,7 @@ def ohm_inputs_kernel(pre_dynamic_rhs, dfdvp, arrays):
     curl_normb_y = arrays["curl_normb_y"]
     is_compute = arrays["is_compute"]
     not_in_target = arrays["not_in_target"]
-    velocity_area_vp = ohm_velocity_weights(arrays["vp_weights"], arrays["mu_weights"])
+    velocity_area_vp = ohm_velocity_weights(arrays["vp"], arrays["vp_weights"], arrays["mu_weights"])
     velocity_area_vp2 = velocity_area_vp * arrays["vp"][:, None]
 
     lambda_base = reduce_species_velocity(dfdvp, lambda_prefactors, velocity_area_vp)
@@ -85,16 +86,93 @@ def ohm_inputs_kernel(pre_dynamic_rhs, dfdvp, arrays):
     )
 
 
+def ohm_inputs_from_distribution_kernel(distribution, pre_dynamic_rhs, arrays):
+    """Compute Ohm buffers without materializing the full ``df/dvp`` array."""
+
+    b_prefactors = arrays["b_prefactors"]
+    prefac_bps = arrays["prefac_bps"]
+    abs_b = arrays["abs_b"]
+    curl_normb_y = arrays["curl_normb_y"]
+    is_compute = arrays["is_compute"]
+    not_in_target = arrays["not_in_target"]
+    vp = arrays["vp"]
+    velocity_area_vp = ohm_velocity_weights(vp, arrays["vp_weights"], arrays["mu_weights"])
+    velocity_area_vp2 = velocity_area_vp * vp[:, None]
+
+    lambda_base, lambda_curl = ohm_lambda_components_from_distribution(distribution, arrays)
+    b_base = reduce_species_velocity(pre_dynamic_rhs, b_prefactors, velocity_area_vp)
+    b_curl = reduce_species_velocity(
+        pre_dynamic_rhs,
+        b_prefactors,
+        velocity_area_vp2,
+        species_factor=prefac_bps,
+    )
+
+    if distribution.ndim == 6:
+        tile_shape = distribution.shape[2:4]
+        abs_b = mesh_array_to_tile(abs_b, arrays, tile_shape=tile_shape)
+        curl_normb_y = mesh_array_to_tile(curl_normb_y, arrays, tile_shape=tile_shape)
+        is_compute = mesh_array_to_tile(is_compute, arrays, tile_shape=tile_shape)
+        not_in_target = mesh_array_to_tile(not_in_target, arrays, tile_shape=tile_shape)
+    elif distribution.ndim != 5:
+        raise ValueError(
+            "distribution must have shape (n_phi, n_species, n_mesh, n_vp, n_mu) "
+            "or (n_phi, n_species, n_i, n_j, n_vp, n_mu)"
+        )
+
+    return finish_ohm_inputs(
+        lambda_base,
+        lambda_curl,
+        b_base,
+        b_curl,
+        abs_b,
+        curl_normb_y,
+        is_compute,
+        not_in_target,
+    )
+
+
+def ohm_lambda_components_from_distribution(distribution, arrays):
+    """Return current GeneJAX Ohm lambda base/curl components."""
+
+    lambda_prefactors = arrays["lambda_prefactors"]
+    prefac_bps = arrays["prefac_bps"]
+    vp = arrays["vp"]
+    velocity_area_vp = ohm_velocity_weights(vp, arrays["vp_weights"], arrays["mu_weights"])
+    velocity_area_vp2 = velocity_area_vp * vp[:, None]
+
+    lambda_base = shifted_vp_derivative_reduction(
+        distribution,
+        vp,
+        lambda target_v, source: reduce_species_velocity(
+            source,
+            lambda_prefactors,
+            velocity_area_vp[target_v, :],
+        ),
+    )
+    lambda_curl = shifted_vp_derivative_reduction(
+        distribution,
+        vp,
+        lambda target_v, source: reduce_species_velocity(
+            source,
+            lambda_prefactors,
+            velocity_area_vp2[target_v, :],
+            species_factor=prefac_bps,
+        ),
+    )
+    return lambda_base, lambda_curl
+
+
 def centered_vp_derivative_4th(values, vp):
     """Backward-compatible alias for the math-ops stencil."""
 
     return _centered_vp_derivative_4th(values, vp)
 
 
-def ohm_velocity_weights(vp_weights, mu_weights):
-    """Backward-compatible alias for velocity-area weights."""
+def ohm_velocity_weights(vp, vp_weights, mu_weights):
+    """Return the current GeneJAX Ohm-law gyro-``vp`` moment weights."""
 
-    return velocity_area_weights(vp_weights, mu_weights)
+    return vp[:, None] * velocity_area_weights(vp_weights, mu_weights)
 
 
 def finish_ohm_inputs(

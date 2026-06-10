@@ -7,6 +7,7 @@ from genejax_refactor.kinetic.terms.induction.contract import (
     InductionPlan,
 )
 from genejax_refactor.kinetic.terms.induction.epar import (
+    dynamic_induction_rhs_from_distribution,
     expand_epar_for_distribution,
     induction_epar_rhs,
 )
@@ -25,9 +26,19 @@ def build_induction_rhs(
     math_ops: list[str] = []
 
     if plan.include_epar:
-        epar = expand_epar_for_distribution(_required_field(inputs, plan.field_name), inputs.distribution)
-        coefficient = _required_static_array(inputs, plan.coefficient_name)
-        rhs = induction_epar_rhs(epar, coefficient)
+        epar_field = _required_field(inputs, plan.field_name)
+        if inputs.static_arrays.get("production_dynamic_rhs"):
+            rhs = dynamic_induction_rhs_from_distribution(
+                inputs.distribution,
+                epar_field,
+                inputs.static_arrays["dynamic_arrays"],
+            )
+            math_ops.append("production_dynamic_induction_kernel")
+        else:
+            epar = expand_epar_for_distribution(epar_field, inputs.distribution)
+            coefficient = _required_static_array(inputs, plan.coefficient_name)
+            rhs = induction_epar_rhs(epar, coefficient)
+            math_ops.append("induction_epar_rhs")
 
     if rhs is None:
         raise ValueError("induction plan must enable at least one subterm")

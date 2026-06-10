@@ -13,6 +13,7 @@ from genejax_refactor.field_solver.equations import (
 )
 from genejax_refactor.field_solver.gmg import solve_field_operator_gmg_batched
 from genejax_refactor.field_solver.inputs import MaxwellFieldInputs, OhmInputs
+from genejax_refactor.field_solver.placement import FieldSolverPlacement
 from genejax_refactor.field_solver.stage.policies import GMGPolicy
 from genejax_refactor.field_solver.stage.types import (
     EquationSolveDiagnostics,
@@ -30,11 +31,13 @@ def solve_field_stage(
     ohm_inputs: OhmInputs | None = None,
     policy: GMGPolicy | None = None,
     initial_guess: FieldInitialGuess | None = None,
+    placement: FieldSolverPlacement | None = None,
 ) -> FieldSolveOutputs:
     """Solve Maxwell fields and optional Ohm field for one stage."""
 
     policy = GMGPolicy() if policy is None else policy
     initial_guess = FieldInitialGuess() if initial_guess is None else initial_guess
+    placement = FieldSolverPlacement() if placement is None else placement
     phi, apar, bpar, maxwell_diagnostics = solve_maxwell_fields(
         field_inputs,
         static,
@@ -61,6 +64,7 @@ def solve_field_stage(
             quasineutrality=maxwell_diagnostics.quasineutrality,
             ampere=maxwell_diagnostics.ampere,
             ohm=ohm_diagnostics,
+            placement=placement,
         ),
     )
 

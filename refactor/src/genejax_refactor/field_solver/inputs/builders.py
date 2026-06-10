@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import jax
 import jax.numpy as jnp
 
 from genejax_refactor.field_solver.inputs.types import MaxwellFieldInputs, OhmInputs
@@ -13,7 +14,7 @@ from genejax_refactor.math_ops.quadrature import field_velocity_moments as _fiel
 def build_maxwell_field_inputs(distribution, arrays) -> MaxwellFieldInputs:
     """Build Maxwell field inputs from a distribution and static arrays."""
 
-    co_qn, b_qn, b_amps_law, b_bpar = maxwell_field_inputs_kernel(distribution, arrays)
+    co_qn, b_qn, b_amps_law, b_bpar = _jitted_maxwell_field_inputs_kernel(distribution, arrays)
     return MaxwellFieldInputs(
         co_qn=co_qn,
         b_qn=b_qn,
@@ -95,6 +96,9 @@ def maxwell_field_inputs_kernel(distribution, arrays):
     b_qn = jnp.where(is_compute[None, ...] == 1.0, b_qn, 0.0)
     b_amps_law = jnp.where(is_compute[None, ...] == 1.0, b_amps_law, 0.0)
     return co_qn, b_qn, b_amps_law, b_bpar
+
+
+_jitted_maxwell_field_inputs_kernel = jax.jit(maxwell_field_inputs_kernel)
 
 
 def mesh_array_to_tile(values, arrays, *, tile_shape):

@@ -5,6 +5,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from genejax_refactor.kinetic.types import KineticTermInputs, KineticTermRequest
+from genejax_refactor.sharding.requirements import (
+    CommunicationPlan,
+    ReductionOp,
+    requires_reduction,
+)
 
 COLLISION_TERM = KineticTermRequest(
     name="collision",
@@ -18,6 +23,7 @@ class CollisionSubterms:
     """Collision subterms included in one RHS contribution."""
 
     relaxation: bool = True
+    communication: CommunicationPlan = CommunicationPlan()
 
     @property
     def names(self) -> tuple[str, ...]:
@@ -46,7 +52,22 @@ class CollisionPlan:
     def subterms(self) -> CollisionSubterms:
         """Subterm flags implied by this plan."""
 
-        return CollisionSubterms(relaxation=self.include_relaxation)
+        return CollisionSubterms(
+            relaxation=self.include_relaxation,
+            communication=self.communication,
+        )
+
+    @property
+    def communication(self) -> CommunicationPlan:
+        """Communication required by enabled collision subterms."""
+
+        if not self.include_relaxation:
+            return CommunicationPlan()
+        reduction = _communication_reduction(self.target_name)
+        if reduction is None:
+            return CommunicationPlan()
+        axis, operation = reduction
+        return CommunicationPlan((requires_reduction(axis, operation=operation),))
 
 
 @dataclass(frozen=True)
@@ -57,3 +78,16 @@ class CollisionDiagnostics:
     math_ops: tuple[str, ...]
     target_name: str
     frequency_name: str
+
+
+def _communication_reduction(name: str) -> tuple[str, ReductionOp] | None:
+    prefix = "communication:"
+    if not name.startswith(prefix):
+        return None
+    parts = name[len(prefix) :].split(":")
+    if len(parts) != 2:
+        raise ValueError("communication reduction names must be communication:<axis>:<op>")
+    axis, operation = parts
+    if operation not in ("sum", "max", "min"):
+        raise ValueError("invalid communication reduction operation")
+    return axis, operation
