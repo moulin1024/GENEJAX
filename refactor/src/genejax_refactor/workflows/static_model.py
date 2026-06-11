@@ -204,12 +204,13 @@ def _read_field_hierarchy(ds) -> tuple[dict[str, Any], ...]:
 
 
 def _read_field_level(level) -> dict[str, np.ndarray | float]:
-    item = {
+    item: dict[str, Any] = {
         "cart_i": np.asarray(level.variables["cart_i"][:], dtype=np.int32),
         "cart_j": np.asarray(level.variables["cart_j"][:], dtype=np.int32),
         "pinfo": np.asarray(level.variables["pinfo"][:], dtype=np.int32),
-        "spacing": float(level.spacing_f),
     }
+    if "spacing" in level.variables:
+        item["spacing"] = float(level.variables["spacing"][:])
     for name in ("inner_indices", "boundary_indices", "ghost_indices", "index_neighbor", "district"):
         if name in level.variables:
             item[name] = np.asarray(level.variables[name][:], dtype=np.int32)

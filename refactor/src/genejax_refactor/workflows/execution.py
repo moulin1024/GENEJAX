@@ -60,6 +60,48 @@ class RunArtifacts:
     output_manifest: tuple[dict[str, Any], ...] = ()
 
 
+@dataclass(frozen=True)
+class StepContext:
+    """Plan and step function ready for direct benchmarking."""
+
+    plan: RuntimePlan
+    step_function: Any
+    state: DynamicState
+
+
+def build_step_context(
+    request: RunRequest,
+    *,
+    static_model: StaticModel,
+    initial_state: DynamicState,
+) -> StepContext:
+    """Return a ready-to-use plan and step function without running any steps.
+
+    Intended for benchmarking: the caller can run warmup steps to trigger JIT
+    compilation, then time subsequent steps with jax.block_until_ready().
+    """
+    jax_context = _jax_process_context_for_request(request)
+    sharding_parts = _effective_sharding_parts(request, jax_context=jax_context)
+    plan = RuntimePlan(
+        static_model=_runtime_static_model_for_request(static_model, request),
+        dt=request.dt,
+        cached_collision_logarithm=_cached_collision_logarithm(static_model, initial_state),
+        sharding_spec=axis_sharding_spec(request.sharding, parts=sharding_parts)
+        if is_axis_sharded_request(request)
+        else None,
+        metadata=(
+            ("collision_logarithm_policy", "fixed_initial"),
+            ("runtime", request.sharding),
+            ("field_solver", request.field_solver),
+        ),
+    )
+    return StepContext(
+        plan=plan,
+        step_function=_step_function_for_request(request),
+        state=initial_state,
+    )
+
+
 def execute_run(
     request: RunRequest,
     *,
