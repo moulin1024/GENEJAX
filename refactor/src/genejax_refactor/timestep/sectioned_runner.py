@@ -10,6 +10,12 @@ import jax.numpy as jnp
 from genejax_refactor.field_solver.inputs import MaxwellFieldInputs
 from genejax_refactor.field_solver.inputs.builders import maxwell_field_inputs_kernel
 from genejax_refactor.field_solver.ohm import build_jitted_ohm_input_runner
+from genejax_refactor.field_solver.runtime import (
+    field_initial_guess_from_outputs,
+    field_initial_guess_from_state,
+    field_solver_for_model,
+    solve_fields_for_state,
+)
 from genejax_refactor.field_solver.stage import FieldSolveDiagnostics, FieldSolveOutputs
 from genejax_refactor.kinetic import build_dynamic_kinetic_rhs, build_pre_dynamic_kinetic_rhs
 from genejax_refactor.kinetic.terms.collision.contract import CollisionDiagnostics
@@ -26,12 +32,6 @@ from genejax_refactor.numerics.time_integration import CLASSICAL_RK4, StepResult
 from genejax_refactor.runtime import RuntimePlan
 from genejax_refactor.state import DynamicState, FieldState
 from genejax_refactor.timestep.stage import KineticFieldStageDiagnostics
-from genejax_refactor.workflows.field_runtime import (
-    field_initial_guess_from_outputs,
-    field_initial_guess_from_state,
-    field_solver_for_model,
-    solve_fields_for_state,
-)
 
 
 class SectionedRk4Runner:

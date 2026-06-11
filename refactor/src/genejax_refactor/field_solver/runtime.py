@@ -1,4 +1,4 @@
-"""Runtime field-solve helpers for workflow orchestration."""
+"""Runtime field-solve helpers shared by workflows and timestep runners."""
 
 from __future__ import annotations
 

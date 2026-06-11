@@ -1,0 +1,68 @@
+"""Worker process for explicit local JAX distributed workflow gates."""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import jax
+
+from genejax_refactor.workflows import RunRequest, run_case
+from test_run_workflow import _relative_l2
+
+
+def main() -> int:
+    process_id = int(sys.argv[1])
+    coordinator = sys.argv[2]
+    case_dir = Path(sys.argv[3])
+    out_dir = Path(sys.argv[4])
+    axis = sys.argv[5]
+    bind_address = "0.0.0.0:" + coordinator.rsplit(":", 1)[1]
+
+    jax.distributed.initialize(
+        coordinator_address=coordinator,
+        coordinator_bind_address=bind_address,
+        num_processes=2,
+        process_id=process_id,
+    )
+
+    params = case_dir / "params_in.txt"
+    single = run_case(
+        RunRequest.from_paths(
+            params,
+            output_dir=out_dir / f"single_p{process_id}",
+            field_solver="direct",
+        )
+    )
+    distributed = run_case(
+        RunRequest.from_paths(
+            params,
+            output_dir=out_dir / "distributed",
+            field_solver="direct",
+            field_solve_distribution="source_reduce",
+            sharding=axis,
+            distributed_backend="jax",
+            jax_mode="distributed",
+        )
+    )
+
+    report = dict(distributed.report.metadata)
+    assert jax.process_count() == 2, jax.process_count()
+    assert jax.process_index() == process_id, (jax.process_index(), process_id)
+    assert report["jax_process_count"] == 2, report
+    assert report["jax_process_index"] == process_id, report
+    assert report["runtime_storage"] == "process_local", report
+    rel = _relative_l2(distributed.run_result.state.distribution, single.run_result.state.distribution)
+    assert rel <= 1.0e-10, rel
+
+    summary = out_dir / "distributed" / "genejax_refactor_run_summary.json"
+    if process_id == 0:
+        assert summary.exists(), summary
+    else:
+        assert not summary.exists(), summary
+    print(f"axis={axis} process={process_id} rel_l2={rel:.3e} primary={process_id == 0}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

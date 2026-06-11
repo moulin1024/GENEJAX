@@ -13,7 +13,8 @@ core production run path:
 - GMG is guarded by the refactor-native MMS solver-quality audit
 - JAX distributed supports process-local `phi`, `v_parallel`, `mu`, and
   `species` distribution-axis sharding; GMG is the default sharded solver unless
-  `direct` is explicitly requested
+  `direct` is explicitly requested.  The explicit two-process gate covers all
+  four axes, including uneven `mu` shards.
 - output cadence, checkpoint restart, runtime report, and diagnostics are stable
 - runtime source does not import legacy `genejax`
 
@@ -95,5 +96,6 @@ python -m ruff check .
 python -m pytest
 GENEJAX_REFACTOR_GENEX_MILESTONE=1 python -m pytest tests/test_run_workflow.py::test_tcv_direct_10step_genex_milestone_gate -q
 JAX_DISTRIBUTED=1 python -m pytest -m jax_distributed tests/test_run_workflow_jax_distributed.py -q
+JAX_DISTRIBUTED_MULTIPROCESS=1 python -m pytest tests/test_run_workflow_jax_distributed_multiprocess.py -q
 LC_ALL=en_US.UTF-8 LANG=en_US.UTF-8 python -m sphinx -b html docs /private/tmp/genejax_refactor_docs_check
 ```

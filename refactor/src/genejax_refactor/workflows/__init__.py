@@ -1,7 +1,7 @@
 """High-level workflow assembly for refactor entry points."""
 
+from genejax_refactor.field_solver.runtime import solve_fields_for_state
 from genejax_refactor.workflows.execution import RunArtifacts
-from genejax_refactor.workflows.field_runtime import solve_fields_for_state
 from genejax_refactor.workflows.initial_state import allocate_initial_state_from_request
 from genejax_refactor.workflows.request import RunPaths, RunRequest
 from genejax_refactor.workflows.run import run_case

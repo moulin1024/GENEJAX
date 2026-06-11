@@ -365,6 +365,7 @@ def test_backend_lowering_boundaries() -> None:
                 assert module.startswith(allowed), f"{path} imports forbidden module {module}"
             if path.name not in (
                 "jax_backend.py",
+                "jax_collective_shapes.py",
                 "jax_collectives.py",
                 "jax_data.py",
                 "jax_process.py",
@@ -384,6 +385,7 @@ def test_backend_file_growth_budget() -> None:
         "executable.py": 100,
         "fake_comm.py": 100,
         "jax_backend.py": 220,
+        "jax_collective_shapes.py": 160,
         "jax_collectives.py": 100,
         "jax_data.py": 220,
         "jax_process.py": 100,
@@ -407,6 +409,12 @@ def test_backend_file_growth_budget() -> None:
 
 def test_runtime_does_not_import_io() -> None:
     _assert_no_import_prefixes(SOURCE_ROOT / "runtime", ("genejax_refactor.io",))
+
+
+def test_exec_layers_do_not_import_workflows() -> None:
+    forbidden = ("genejax_refactor.workflows",)
+    for package in ("field_solver", "runtime", "timestep"):
+        _assert_no_import_prefixes(SOURCE_ROOT / package, forbidden)
 
 
 def test_runtime_observers_are_solver_neutral() -> None:

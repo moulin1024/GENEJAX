@@ -7,6 +7,12 @@ from dataclasses import replace
 import jax.numpy as jnp
 
 from genejax_refactor.field_solver.inputs import build_maxwell_field_inputs
+from genejax_refactor.field_solver.runtime import (
+    field_initial_guess_from_outputs,
+    field_initial_guess_from_state,
+    field_solver_for_model,
+    solve_fields_for_state,
+)
 from genejax_refactor.model import StageContext
 from genejax_refactor.numerics.time_integration import CLASSICAL_RK4, StepResult
 from genejax_refactor.runtime import RuntimePlan
@@ -16,12 +22,6 @@ from genejax_refactor.timestep.stage import evaluate_kinetic_field_stage
 from genejax_refactor.timestep.stage_inputs import (
     StageInputOverlays,
     build_kinetic_field_stage_inputs,
-)
-from genejax_refactor.workflows.field_runtime import (
-    field_initial_guess_from_outputs,
-    field_initial_guess_from_state,
-    field_solver_for_model,
-    solve_fields_for_state,
 )
 
 

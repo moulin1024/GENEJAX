@@ -20,6 +20,11 @@ from genejax_refactor.field_solver.distributed import (
     reduce_ohm_sources,
     slice_field_source_arrays_for_layout,
 )
+from genejax_refactor.field_solver.runtime import (
+    field_initial_guess_from_outputs,
+    field_initial_guess_from_state,
+    field_solver_for_model,
+)
 from genejax_refactor.kinetic import (
     build_dynamic_kinetic_rhs,
     build_pre_dynamic_kinetic_rhs,
@@ -43,11 +48,6 @@ from genejax_refactor.timestep.stage import (
 from genejax_refactor.timestep.stage_inputs import (
     StageInputOverlays,
     build_kinetic_field_stage_inputs,
-)
-from genejax_refactor.workflows.field_runtime import (
-    field_initial_guess_from_outputs,
-    field_initial_guess_from_state,
-    field_solver_for_model,
 )
 
 

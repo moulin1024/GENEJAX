@@ -70,9 +70,10 @@ rank split/gather, primary-writer materialization, and single-process parity
 checks; the CLI default field solver is GMG for sharded runs unless `direct` is
 requested explicitly.  JAX is the
 first distributed backend target; MPI is intentionally not part of this route.
-The JAX backend now records process topology and primary-writer status for
-`jax_mode="distributed"`, while true rank-local distributed stage execution and
-distributed field solves remain open.
+The JAX backend records process topology and primary-writer status for
+`jax_mode="distributed"`, and the process-local direct/source-reduce path is
+audited with a local two-process gate over `phi`, `vp`, `mu`, and `sp`.  R-Z
+domain decomposition and distributed GMG remain deferred.
 
 The v1 completion contract is frozen in
 `docs/overview/refactor_v1_completion_plan.md`.  That document is the single
@@ -82,6 +83,14 @@ Generate a static alignment snapshot with:
 
 ```bash
 genejax-refactor-alignment-status --output alignment_status.json
+```
+
+Run the explicit local two-process JAX distributed gate with:
+
+```bash
+cd refactor
+JAX_DISTRIBUTED_MULTIPROCESS=1 python -m pytest \
+  tests/test_run_workflow_jax_distributed_multiprocess.py -q
 ```
 
 ## Preview The Documentation

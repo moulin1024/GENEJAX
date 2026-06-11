@@ -11,6 +11,11 @@ from genejax_refactor.backend import (
     execute_jax_communication_actions,
     execute_local_communication_actions,
 )
+from genejax_refactor.field_solver.runtime import (
+    field_initial_guess_from_outputs,
+    field_initial_guess_from_state,
+    solve_fields_for_state,
+)
 from genejax_refactor.numerics.time_integration import StepResult
 from genejax_refactor.runtime import RuntimePlan, prepare_execution, step_sharded_kinetic_field_rk
 from genejax_refactor.runtime.materialization import (
@@ -25,11 +30,6 @@ from genejax_refactor.sharding import (
 )
 from genejax_refactor.state import DynamicState
 from genejax_refactor.timestep.direct_runner import evaluate_direct_stage, state_update
-from genejax_refactor.workflows.field_runtime import (
-    field_initial_guess_from_outputs,
-    field_initial_guess_from_state,
-    solve_fields_for_state,
-)
 
 
 def step_axis_sharded_case(plan: RuntimePlan, state: DynamicState):

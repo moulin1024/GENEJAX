@@ -23,6 +23,11 @@ choice. This is not yet an R-Z domain-decomposed distributed field solver.
 - run `--jax-mode distributed` through a process-local field-solve runtime branch:
   the timestep state carries only the current process shard, and primary output
   materializes a global state before writing files
+- pass the explicit local two-process gate for `phi`, `v_parallel`, `mu`, and
+  `species` direct/source-reduce runs.  Uneven process-local shards, such as the
+  current `mu=3` two-process smoke case, are materialized by padding shards to the
+  maximum local extent before `process_allgather`, then trimming each gathered
+  shard back to its owned range before concatenation.
 
 The prototype performs payload transformation with `jax.numpy` operations:
 concatenate for gather, slice for clipped halos, direct reductions for
@@ -63,6 +68,20 @@ The production distributed axes are `phi`, `v_parallel`, `mu`, and `species`.
 `mesh`/R-Z domain decomposition is deferred to a field-solver/domain-decomposition
 track and is not an audited JAX distributed surface.
 
+The opt-in two-process gate is:
+
+```bash
+JAX_DISTRIBUTED_MULTIPROCESS=1 python -m pytest \
+  tests/test_run_workflow_jax_distributed_multiprocess.py -q
+```
+
+The lighter API smoke gate remains:
+
+```bash
+JAX_DISTRIBUTED=1 python -m pytest -m jax_distributed \
+  tests/test_run_workflow_jax_distributed.py -q
+```
+
 ## Field-Solver Boundary
 
 The field-solver distribution policy accepts:
@@ -77,7 +96,6 @@ The field-solver distribution policy accepts:
 
 - JIT or compilation strategy
 - periodic halo exchange
-- fully local RHS evaluation without compatibility full-distribution materialization
 - distributed field solve, instead of owner/global solve
 
 ## Forbidden Responsibilities

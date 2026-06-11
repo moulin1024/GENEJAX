@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import jax
 
+from genejax_refactor.field_solver.runtime import solve_fields_for_state
 from genejax_refactor.workflows.execution import (
     RunArtifacts,
     execute_run,
     runtime_layout_for_request,
 )
-from genejax_refactor.workflows.field_runtime import solve_fields_for_state
 from genejax_refactor.workflows.initial_state import allocate_initial_state_from_request
 from genejax_refactor.workflows.request import RunRequest
 from genejax_refactor.workflows.static_model import build_static_model_from_request
