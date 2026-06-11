@@ -16,6 +16,11 @@ from genejax_refactor.backend.errors import (
 from genejax_refactor.backend.executable import build_executable_stage
 from genejax_refactor.backend.fake_comm import FakeCommunicationExecutor
 from genejax_refactor.backend.jax_backend import JaxCommunicationAdapter, jax_backend_capabilities
+from genejax_refactor.backend.jax_collectives import (
+    jax_broadcast_from_primary,
+    jax_process_all_gather_axis_array,
+    jax_process_reduce_sum,
+)
 from genejax_refactor.backend.jax_runner import (
     JaxCommunicationRunResult,
     apply_jax_communication_actions,
@@ -88,6 +93,9 @@ __all__ = [
     "apply_jax_communication_actions",
     "apply_local_communication_actions",
     "jax_backend_capabilities",
+    "jax_broadcast_from_primary",
+    "jax_process_all_gather_axis_array",
+    "jax_process_reduce_sum",
     "local_backend_capabilities",
     "broadcast_global_array",
     "exchange_halo_rank_arrays",

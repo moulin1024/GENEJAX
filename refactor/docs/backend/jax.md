@@ -1,7 +1,10 @@
 # JAX Backend
 
 This page defines the JAX-specific lowering boundary. The current implementation
-is a data-movement prototype, not a full distributed runtime.
+is the first distributed-backend route for the refactor: it supports JAX-backed
+single-axis communication/materialization and a `run_case` sharded field-solver
+path. GMG is the default sharded solver; direct remains an explicit audit/debug
+choice. This is not yet an R-Z domain-decomposed distributed field solver.
 
 ## Current Responsibilities
 
@@ -11,6 +14,15 @@ is a data-movement prototype, not a full distributed runtime.
 - reduce `sum`, `max`, and `min` over a declared axis
 - build clipped halo-visible backend arrays for `none` and `clamped`
 - execute shared communication actions from prepared rank executions
+- build `jax.sharding.Mesh` / `NamedSharding` objects for single-axis array
+  placement when enough devices are visible
+- report JAX process topology through `JaxProcessContext`: process index/count,
+  local devices, primary-writer status, and coordinator address
+- run `genejax-refactor-run --distributed-backend jax --sharding phi|vp|mu|sp`
+  through the GMG-default gather/materialize path
+- run `--jax-mode distributed` through a process-local field-solve runtime branch:
+  the timestep state carries only the current process shard, and primary output
+  materializes a global state before writing files
 
 The prototype performs payload transformation with `jax.numpy` operations:
 concatenate for gather, slice for clipped halos, direct reductions for
@@ -33,14 +45,40 @@ and returns the same `results`/`required_actions` shape as the local runner.
 - reduction supported
 - gather supported
 
+## Distributed Direct Runtime
+
+`RunRequest.distributed_backend="jax"` now distinguishes `jax_mode`:
+
+- `single_host`: use visible local devices and keep process index/count as
+  `0/1`.
+- `distributed`: read `jax.process_index()` and `jax.process_count()` from the
+  active JAX runtime.  Output writing is primary-only, so only process `0`
+  creates checkpoints, diagnostics, and reports.
+
+The distributed route is process-local for the dynamic state.  In compatibility
+mode the RK stage may still materialize the full distribution before the
+owner/global field solve; `source_reduce` is the field-source boundary that
+narrows this path without changing the public run request.
+The production distributed axes are `phi`, `v_parallel`, `mu`, and `species`.
+`mesh`/R-Z domain decomposition is deferred to a field-solver/domain-decomposition
+track and is not an audited JAX distributed surface.
+
+## Field-Solver Boundary
+
+The field-solver distribution policy accepts:
+
+- `owner_broadcast`: current owner/global solve and broadcast contract.
+- `source_reduce`: reduced field-source input contract.  It is executable in
+  process-local sharded runs and reports source-reduce diagnostics.
+- `distributed_solver`: reserved interface slot; it fails explicitly until a
+  distributed GMG or equivalent solver is implemented.
+
 ## Still Pending
 
-- real device mesh construction
-- named sharding / partition specs
-- real cross-device collectives
 - JIT or compilation strategy
 - periodic halo exchange
-- multi-process initialization
+- fully local RHS evaluation without compatibility full-distribution materialization
+- distributed field solve, instead of owner/global solve
 
 ## Forbidden Responsibilities
 
@@ -52,6 +90,6 @@ and returns the same `results`/`required_actions` shape as the local runner.
 
 ## Open Questions
 
-- Which JAX sharding API is the first target?
 - How are compile artifacts reported?
-- How are multi-process initialization details isolated?
+- Which harness owns `jax.distributed.initialize(...)` in production?
+- When does the field solver move from `source_reduce` to a distributed solver?

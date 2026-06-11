@@ -25,10 +25,19 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--gmg-preconditioner-precision", choices=("fp32", "fp64"), default="fp32")
     parser.add_argument(
         "--field-solve-distribution",
-        choices=("owner_broadcast", "equation_split"),
+        choices=("owner_broadcast", "equation_split", "source_reduce", "distributed_solver"),
         default="owner_broadcast",
     )
-    parser.add_argument("--sharding", choices=("single_process",), default="single_process")
+    parser.add_argument(
+        "--sharding",
+        choices=("single", "single_process", "phi", "vp", "v_parallel", "mu", "sp", "species"),
+        default="single",
+    )
+    parser.add_argument("--distributed-backend", choices=("local", "jax"), default="local")
+    parser.add_argument("--jax-mode", choices=("single_host", "distributed"), default="single_host")
+    parser.add_argument("--jax-axis", choices=("phi", "vp", "v_parallel", "mu", "sp", "species"), default=None)
+    parser.add_argument("--jax-process-count", default="auto")
+    parser.add_argument("--jax-coordinator-address", default=None)
     parser.add_argument("--restart-dir", type=Path, default=None)
     return parser.parse_args()
 
@@ -46,7 +55,11 @@ def main() -> int:
         iterative_maxiter=args.iterative_maxiter,
         gmg_preconditioner_precision=args.gmg_preconditioner_precision,
         field_solve_distribution=args.field_solve_distribution,
-        sharding=args.sharding,
+        sharding=args.jax_axis if args.jax_axis is not None else args.sharding,
+        distributed_backend=args.distributed_backend,
+        jax_mode=args.jax_mode,
+        jax_process_count=args.jax_process_count,
+        jax_coordinator_address=args.jax_coordinator_address,
         restart_dir=args.restart_dir,
     )
     artifacts = run_case(request)

@@ -41,6 +41,17 @@ the stage evaluator and a compact audit report. The report answers:
 - static Vlasov and collision plans can declare halo/reduction requirements
 - gather/halo/reduction results represented by `AppliedCommunicationContext`
 - stage input builder applies the context before physics terms consume data
+- `run_case(..., sharding="phi"|"vp"|"mu"|"sp")` now uses single-axis
+  splitting, per-stage gather or source-reduce, primary-writer materialization,
+  and the same output/report path as single-process runs. GMG is the default
+  sharded field solver; direct remains an explicit audit/debug option.
+- `run_case(..., distributed_backend="jax")` uses the same stage lifecycle with
+  JAX-backed communication payloads
+- `RunRequest.jax_mode="distributed"` records real JAX process index/count and
+  primary-writer status in the runtime report; only process `0` writes outputs
+- `RunRequest.jax_mode="distributed"` now enters a process-local field-solve runtime
+  branch: the loop state stores only this process's shard, and output
+  materialization rebuilds a global primary-writer state
 - prepared reference tests can call the real `evaluate_kinetic_field_stage`
   orchestration with fake field-solver hooks
 - a real-field-stage smoke test runs the sharded RK lifecycle with the migrated
@@ -105,6 +116,9 @@ composition remains intact.
 
 ## Pending Work
 
-- field output broadcast application into concrete field views
-- single-process reference comparison on larger fixtures
+- single-process reference comparison on larger fixtures and longer runs
+- fully local RHS term evaluation without compatibility full-distribution
+  materialization
+- R-Z domain decomposition for the field mesh
+- distributed field solve instead of owner/global solve
 - periodic halo exchange in sharded RK tests

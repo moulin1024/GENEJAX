@@ -7,8 +7,6 @@ mesh/run command shape as the migration interface.
 
 ## Architecture
 
-- How much of the current direct field solve should be connected before GMG is
-  promoted from independent slice to production runtime policy?
 - Which public workflow records should remain stable after the first run CLI?
 
 ## Data Model
@@ -17,7 +15,11 @@ mesh/run command shape as the migration interface.
 
 ## Parallelism
 
-- Are halos represented in `RuntimeLayout` or in a separate communication plan?
+- Which JAX sharded surfaces move beyond the current direct gather/materialize
+  path first: source-reduced field inputs, rank-local stage evaluation, or a
+  distributed field solver?
+- Which production harness should own `jax.distributed.initialize(...)` and pass
+  coordinator/process arguments into the refactor CLI?
 
 ## Mesh Generation
 
@@ -27,6 +29,8 @@ mesh/run command shape as the migration interface.
 ## Operators And Solvers
 
 - Which diagnostics must be common across direct and multigrid solvers?
+- What additional MMS cases are needed before GMG becomes a default production
+  recommendation?
 
 ## Runtime
 

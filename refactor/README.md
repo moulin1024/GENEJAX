@@ -64,8 +64,19 @@ output cadence, deterministic runtime events, and refactor-native output under
 direct fixture output; GMG correctness is guarded by the standalone MMS audit
 rather than the GENEX GMG fixture.  Existing GeneJAX remains useful for
 migration-regression checks through subprocess runs, fixtures, or frozen reports;
-refactor source must not import it.  Sharded/distributed production execution
-remains the main open alignment item.
+refactor source must not import it.  Local and JAX-backed single-axis
+distribution-axis execution are wired through the same `run_case` workflow with
+rank split/gather, primary-writer materialization, and single-process parity
+checks; the CLI default field solver is GMG for sharded runs unless `direct` is
+requested explicitly.  JAX is the
+first distributed backend target; MPI is intentionally not part of this route.
+The JAX backend now records process topology and primary-writer status for
+`jax_mode="distributed"`, while true rank-local distributed stage execution and
+distributed field solves remain open.
+
+The v1 completion contract is frozen in
+`docs/overview/refactor_v1_completion_plan.md`.  That document is the single
+source of truth for the remaining milestones, gates, and deferred surfaces.
 
 Generate a static alignment snapshot with:
 

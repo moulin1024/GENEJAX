@@ -1,0 +1,319 @@
+"""Runtime execution assembly for run workflows."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import Any
+
+import jax
+import jax.numpy as jnp
+
+from genejax_refactor.backend import jax_process_all_gather_axis_array
+from genejax_refactor.backend.jax_process import current_jax_process_context
+from genejax_refactor.field_solver import FieldSolverPlacement
+from genejax_refactor.io.state import VelocityGrid
+from genejax_refactor.kinetic.collision_operator import collision_coulomb_logarithm
+from genejax_refactor.model import StaticModel
+from genejax_refactor.runtime import (
+    EventCounter,
+    RuntimePlan,
+    RuntimeReport,
+    RuntimeRunResult,
+    build_runtime_report,
+    run_steps,
+)
+from genejax_refactor.runtime.materialization import (
+    axis_sharding_spec,
+    distribution_axis_index,
+    local_rank_layouts,
+    local_state_for_process,
+    materialize_global_state_from_process_outputs,
+    primary_axis_layout,
+    process_local_context,
+)
+from genejax_refactor.sharding import (
+    ShardingLayout,
+    single_process_layout,
+)
+from genejax_refactor.state import DynamicState, FieldState
+from genejax_refactor.timestep.axis_sharded_runner import step_axis_sharded_case
+from genejax_refactor.timestep.direct_runner import step_direct_case
+from genejax_refactor.timestep.process_local_runner import step_process_local_case
+from genejax_refactor.workflows.initial_state import (
+    initial_state_source,
+    restart_storage_mode,
+)
+from genejax_refactor.workflows.output import state_all_finite, write_run_outputs
+from genejax_refactor.workflows.request import RunRequest, is_axis_sharded_request
+
+jax.config.update("jax_enable_x64", True)
+
+
+@dataclass(frozen=True)
+class RunArtifacts:
+    """Materialized outputs from one refactor run."""
+
+    run_result: RuntimeRunResult
+    report: RuntimeReport
+    output_dir: Path
+    output_manifest: tuple[dict[str, Any], ...] = ()
+
+
+def execute_run(
+    request: RunRequest,
+    *,
+    static_model: StaticModel,
+    initial_state: DynamicState,
+) -> RunArtifacts:
+    """Execute a prepared run request from an already-built model/state."""
+
+    jax_context = _jax_process_context_for_request(request)
+    sharding_parts = _effective_sharding_parts(request, jax_context=jax_context)
+    process_context = (
+        _process_local_runtime_context(static_model, request, jax_context)
+        if _is_jax_process_local_request(request)
+        else None
+    )
+    runtime_initial_state = (
+        local_state_for_process(initial_state, axis=request.sharding, context=process_context)
+        if process_context is not None
+        else initial_state
+    )
+    plan = RuntimePlan(
+        static_model=_runtime_static_model_for_request(static_model, request),
+        dt=request.dt,
+        cached_collision_logarithm=_cached_collision_logarithm(static_model, initial_state),
+        sharding_spec=axis_sharding_spec(request.sharding, parts=sharding_parts)
+        if is_axis_sharded_request(request)
+        else None,
+        metadata=(
+            ("collision_logarithm_policy", "fixed_initial"),
+            ("runtime", request.sharding),
+            ("distributed_backend", request.distributed_backend),
+            ("jax_mode", request.jax_mode),
+            ("field_solver", request.field_solver),
+            ("initial_state_source", initial_state_source(request)),
+            ("sharding_parts", sharding_parts),
+            ("runtime_storage", "process_local" if process_context is not None else "global_primary_materialized"),
+            *(() if process_context is None else process_context.metadata()),
+        ),
+    )
+    counter = EventCounter()
+    run_result = run_steps(
+        plan,
+        runtime_initial_state,
+        num_steps=request.n_timesteps,
+        step_function=_step_function_for_request(request),
+        observers=(counter,),
+    )
+    output_run_result = (
+        _materialize_process_local_run_result(run_result, axis=request.sharding, context=process_context)
+        if process_context is not None
+        else run_result
+    )
+    report = build_runtime_report(
+        output_run_result,
+        event_summary=counter.summary(),
+        metadata=(
+            ("schema", "genejax_refactor.run_report.v1"),
+            ("field_solver", request.field_solver),
+            ("runtime", request.sharding),
+            ("distributed_backend", request.distributed_backend),
+            ("jax_mode", request.jax_mode),
+            ("initial_state_source", initial_state_source(request)),
+            ("restart_storage", restart_storage_mode(request, process_context=process_context)),
+            ("collision_logarithm_policy", "fixed_initial"),
+            ("params", str(request.paths.params)),
+            ("audit_tolerance", 1.0e-10),
+            ("all_finite", state_all_finite(output_run_result.state)),
+            ("sharding_process_count", sharding_parts if is_axis_sharded_request(request) else 1),
+            ("sharding_axis", request.sharding if is_axis_sharded_request(request) else "none"),
+            ("sharding_materialization", "gather_to_primary" if is_axis_sharded_request(request) else "none"),
+            ("output_materialization", "global_primary_materialized" if process_context is not None else "global"),
+            ("runtime_storage", "process_local" if process_context is not None else "global_primary_materialized"),
+            *jax_context.metadata(),
+            *(() if process_context is None else process_context.metadata()),
+        ),
+    )
+    output_manifest = write_run_outputs(
+        request,
+        initial_state,
+        output_run_result,
+        report,
+        primary_writer=jax_context.primary_writer,
+    )
+    return RunArtifacts(
+        run_result=output_run_result,
+        report=report,
+        output_dir=request.paths.output_dir,
+        output_manifest=output_manifest,
+    )
+
+
+def _step_function_for_request(request: RunRequest):
+    if _is_jax_process_local_request(request):
+        return _step_process_local_runner
+    if is_axis_sharded_request(request):
+        return step_axis_sharded_case
+    return step_direct_case
+
+
+def _step_process_local_runner(plan: RuntimePlan, state: DynamicState):
+    return step_process_local_case(plan, state, global_step=step_direct_case)
+
+
+def _materialize_process_local_run_result(run_result: RuntimeRunResult, *, axis: str, context):
+    return replace(
+        run_result,
+        state=_materialize_process_local_state(run_result.state, axis=axis, context=context),
+        step_results=tuple(
+            replace(
+                step_result,
+                state=_materialize_process_local_state(step_result.state, axis=axis, context=context),
+            )
+            for step_result in run_result.step_results
+        ),
+    )
+
+
+def _materialize_process_local_state(state: DynamicState, *, axis: str, context) -> DynamicState:
+    global_distribution = jax_process_all_gather_axis_array(
+        state.distribution,
+        axis_index=distribution_axis_index(axis),
+        process_count=context.process_count,
+    )
+    fields = _materialized_process_local_fields(state.fields, axis=axis, context=context)
+    return materialize_global_state_from_process_outputs(
+        state,
+        axis=axis,
+        context=context,
+        global_distribution=global_distribution,
+        fields=fields,
+    )
+
+
+def _materialized_process_local_fields(fields: FieldState, *, axis: str, context) -> FieldState:
+    if axis != "phi":
+        return fields
+    return FieldState(
+        phi=_gather_phi_field(fields.phi, context=context),
+        apar=_gather_phi_field(fields.apar, context=context),
+        bpar=_gather_phi_field(fields.bpar, context=context),
+        epar=_gather_phi_field(fields.epar, context=context),
+    )
+
+
+def _gather_phi_field(value, *, context):
+    if value is None:
+        return None
+    return jax_process_all_gather_axis_array(value, axis_index=0, process_count=context.process_count)
+
+
+def _cached_collision_logarithm(static_model: StaticModel, state: DynamicState):
+    collision = static_model.kinetic_static_arrays.get("collision", {})
+    if not collision.get("production_collision_rhs"):
+        return None
+    return collision_coulomb_logarithm(
+        jnp.asarray(state.distribution, dtype=jnp.float64),
+        collision["collision_arrays"],
+        collision["collision_params"],
+    )
+
+
+def _runtime_static_model_for_request(static_model: StaticModel, request: RunRequest) -> StaticModel:
+    if not is_axis_sharded_request(request):
+        return static_model
+    return replace(
+        static_model,
+        sharding_spec=axis_sharding_spec(request.sharding, parts=_effective_sharding_parts(request)),
+        field_solver_placement=FieldSolverPlacement(mode="delegated"),
+    )
+
+
+def _jax_process_context_for_request(request: RunRequest):
+    if request.distributed_backend != "jax":
+        return current_jax_process_context(mode="single_host")
+    return current_jax_process_context(
+        mode=request.jax_mode,
+        coordinator_address=request.jax_coordinator_address,
+    )
+
+
+def _is_jax_process_local_request(request: RunRequest) -> bool:
+    return (
+        request.distributed_backend == "jax"
+        and request.jax_mode == "distributed"
+        and is_axis_sharded_request(request)
+    )
+
+
+def _process_local_runtime_context(static_model: StaticModel, request: RunRequest, jax_context):
+    return process_local_context(
+        _axis_sizes_from_model(static_model),
+        axis=request.sharding,
+        process_index=int(jax_context.process_index),
+        process_count=_effective_sharding_parts(request, jax_context=jax_context),
+        primary_writer=bool(jax_context.primary_writer),
+    )
+
+
+def _effective_sharding_parts(request: RunRequest, *, jax_context=None) -> int:
+    if not is_axis_sharded_request(request):
+        return 1
+    if request.distributed_backend == "jax" and request.jax_mode == "distributed":
+        context = _jax_process_context_for_request(request) if jax_context is None else jax_context
+        return int(context.process_count)
+    if request.distributed_backend == "jax" and request.jax_process_count != "auto":
+        return int(request.jax_process_count)
+    return 2
+
+
+def runtime_layout_for_request(
+    request: RunRequest,
+    *,
+    mesh: dict[str, Any],
+    velocity: VelocityGrid,
+) -> ShardingLayout:
+    """Return the global or primary local layout implied by the run request."""
+
+    axis_sizes = _axis_sizes_from_request(request, mesh=mesh, velocity=velocity)
+    if request.sharding == "single":
+        return single_process_layout(axis_sizes)
+    if not is_axis_sharded_request(request):
+        raise NotImplementedError(f"unsupported sharding mode: {request.sharding!r}")
+    return primary_axis_layout(
+        local_rank_layouts(
+            axis_sizes,
+            axis=request.sharding,
+            parts=_effective_sharding_parts(request),
+        )[0],
+        axis=request.sharding,
+    )
+
+
+def _axis_sizes_from_request(
+    request: RunRequest,
+    *,
+    mesh: dict[str, Any],
+    velocity: VelocityGrid,
+) -> dict[str, int]:
+    return {
+        "phi": int(mesh["n_phi"]),
+        "species": len(request.run.species),
+        "mesh": int(mesh["n_mesh"]),
+        "v_parallel": int(velocity.vp.size),
+        "mu": int(velocity.mu.size),
+    }
+
+
+def _axis_sizes_from_model(static_model: StaticModel) -> dict[str, int]:
+    mesh = static_model.mesh
+    velocity = static_model.velocity_grid
+    return {
+        "phi": int(mesh["n_phi"]),
+        "species": len(static_model.species),
+        "mesh": int(mesh["n_mesh"]),
+        "v_parallel": int(velocity.vp.size),
+        "mu": int(velocity.mu.size),
+    }

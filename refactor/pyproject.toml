@@ -47,6 +47,7 @@ testpaths = ["tests"]
 pythonpath = ["src"]
 markers = [
   "milestone: longer-running production alignment milestone gates",
+  "jax_distributed: opt-in JAX distributed smoke tests",
 ]
 
 [tool.ruff]

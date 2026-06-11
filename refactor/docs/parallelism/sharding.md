@@ -21,19 +21,20 @@ distribution: phi, species, mesh, v_parallel, mu
 fields:       phi, mesh
 ```
 
-The initial supported partition axis is `phi`. Other axes remain globally
-visible in the contract so future partitioning does not require changing state
-names.
+The current production distributed axes are `phi`, `v_parallel`, `mu`, and
+`species`.  The `mesh` axis remains part of the state contract, but mesh/R-Z
+domain decomposition is deferred to a field-solver/domain-decomposition track.
 
 ## ShardingSpec
 
 `ShardingSpec` describes requested global partitioning:
 
 - `phi`
-- `mesh`
 - `species`
 - `v_parallel`
 - `mu`
+- `mesh` (planned for field-solver/domain decomposition, not a current
+  production direct-run axis)
 
 The first vertical slice may require every value except `phi` to be `1`, but
 those dimensions still belong in the specification from day one.

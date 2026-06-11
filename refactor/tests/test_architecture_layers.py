@@ -6,6 +6,14 @@ from pathlib import Path
 SOURCE_ROOT = Path(__file__).resolve().parents[1] / "src" / "genejax_refactor"
 
 
+def test_refactor_source_does_not_import_legacy_genejax() -> None:
+    for path in SOURCE_ROOT.rglob("*.py"):
+        for module in _imported_modules(path):
+            assert module != "genejax" and not module.startswith("genejax."), (
+                f"{path} imports legacy module {module}"
+            )
+
+
 def test_math_ops_layer_has_no_domain_imports() -> None:
     forbidden = (
         "genejax_refactor.kinetic",
@@ -355,7 +363,13 @@ def test_backend_lowering_boundaries() -> None:
         for module in _imported_modules(path):
             if module.startswith("genejax_refactor."):
                 assert module.startswith(allowed), f"{path} imports forbidden module {module}"
-            if path.name not in ("jax_backend.py", "jax_data.py"):
+            if path.name not in (
+                "jax_backend.py",
+                "jax_collectives.py",
+                "jax_data.py",
+                "jax_process.py",
+                "jax_sharding.py",
+            ):
                 assert not module.startswith(forbidden), f"{path} imports forbidden module {module}"
 
 
@@ -370,7 +384,10 @@ def test_backend_file_growth_budget() -> None:
         "executable.py": 100,
         "fake_comm.py": 100,
         "jax_backend.py": 220,
+        "jax_collectives.py": 100,
         "jax_data.py": 220,
+        "jax_process.py": 100,
+        "jax_sharding.py": 120,
         "jax_runner.py": 120,
         "local_adapter.py": 140,
         "local_execution.py": 140,
@@ -390,6 +407,16 @@ def test_backend_file_growth_budget() -> None:
 
 def test_runtime_does_not_import_io() -> None:
     _assert_no_import_prefixes(SOURCE_ROOT / "runtime", ("genejax_refactor.io",))
+
+
+def test_runtime_observers_are_solver_neutral() -> None:
+    forbidden = (
+        "genejax_refactor.field_solver",
+        "genejax_refactor.kinetic",
+        "genejax_refactor.timestep",
+        "genejax_refactor.workflows",
+    )
+    _assert_no_import_prefixes(SOURCE_ROOT / "runtime" / "observers.py", forbidden)
 
 
 def test_io_runtime_output_serializers_depend_only_on_runtime() -> None:

@@ -46,16 +46,17 @@ steppers, and observers are separate variation axes.
 
 1. [Goals](overview/goals.md)
 2. [Documentation Standard](overview/documentation_standard.md)
-3. [Roadmap](overview/roadmap.md)
-4. [Architecture](architecture/architecture.md)
-5. [Package Map](architecture/package_map.md)
-6. [Design Rules](architecture/design_rules.md)
-7. [Data Model](model/data_model.md)
-8. [Sharding](parallelism/sharding.md)
-9. [Mesh Generation](mesh/overview.md)
-10. [Field Solver](field_solver/overview.md)
-11. [Runtime Events](runtime/runtime_events.md)
-12. [Open Questions](open_questions.md)
+3. [Refactor v1 Completion Plan](overview/refactor_v1_completion_plan.md)
+4. [Roadmap](overview/roadmap.md)
+5. [Architecture](architecture/architecture.md)
+6. [Package Map](architecture/package_map.md)
+7. [Design Rules](architecture/design_rules.md)
+8. [Data Model](model/data_model.md)
+9. [Sharding](parallelism/sharding.md)
+10. [Mesh Generation](mesh/overview.md)
+11. [Field Solver](field_solver/overview.md)
+12. [Runtime Events](runtime/runtime_events.md)
+13. [Open Questions](open_questions.md)
 
 ## Site Sections
 
@@ -79,6 +80,7 @@ steppers, and observers are separate variation axes.
 
 overview/goals
 overview/documentation_standard
+overview/refactor_v1_completion_plan
 overview/roadmap
 open_questions
 ```
