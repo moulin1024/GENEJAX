@@ -250,11 +250,15 @@ def _materialized_process_local_fields(fields: FieldState, *, axis: str, context
 def _gather_phi_field(value, *, context):
     if value is None:
         return None
+    global_size = context.local_layout.axis("phi").global_size
+    if int(value.shape[0]) == int(global_size):
+        # Already global — owner_broadcast path keeps fields at global size.
+        return value
     return jax_process_all_gather_axis_array(
         value,
         axis_index=0,
         process_count=context.process_count,
-        global_axis_size=context.local_layout.axis("phi").global_size,
+        global_axis_size=global_size,
     )
 
 
