@@ -134,14 +134,18 @@ def _worker(
     # --- platform / GPU binding ---
     os.environ["JAX_ENABLE_X64"] = "1"
     if platform == "gpu":
-        # Prevent JAX from pre-allocating all GPU memory on startup.
         os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
         os.environ.setdefault("TF_GPU_ALLOCATOR", "cuda_malloc_async")
-        # If local_device_ids is given, restrict visibility to the assigned GPU.
-        if local_device_ids is not None:
+        # CUDA_VISIBLE_DEVICES may already be set by the sbatch launcher (e.g.
+        # CUDA_VISIBLE_DEVICES=${SLURM_LOCALID}).  If not, set it from local_device_ids.
+        # Either way, after the restriction only one GPU is visible → tell JAX device 0.
+        if "CUDA_VISIBLE_DEVICES" not in os.environ and local_device_ids is not None:
             os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(str(d) for d in local_device_ids)
+        # After CUDA_VISIBLE_DEVICES the process sees exactly one GPU as local device 0.
+        jax_local_device_ids: tuple[int, ...] | None = (0,) if platform == "gpu" else None
     else:
         os.environ["JAX_PLATFORMS"] = "cpu"
+        jax_local_device_ids = None
 
     if rank != 0:
         os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "3")
@@ -155,7 +159,7 @@ def _worker(
             coordinator_address=coordinator_address,
             num_processes=num_processes,
             process_id=rank,
-            local_device_ids=local_device_ids,
+            local_device_ids=jax_local_device_ids,
         )
 
         import jax
