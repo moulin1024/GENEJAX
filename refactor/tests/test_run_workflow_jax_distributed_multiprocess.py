@@ -13,14 +13,14 @@ from test_run_workflow import _write_case
 
 
 @pytest.mark.jax_distributed
-@pytest.mark.parametrize("axis", ["phi", "vp", "mu", "sp"])
+@pytest.mark.parametrize("axis", ["phi", "v_parallel", "mu", "species"])
 def test_jax_distributed_two_process_axis_gate(tmp_path: Path, axis: str) -> None:
     if os.environ.get("JAX_DISTRIBUTED_MULTIPROCESS") != "1":
         pytest.skip("set JAX_DISTRIBUTED_MULTIPROCESS=1 to run the two-process JAX gate")
     pytest.importorskip("jax")
 
     del tmp_path
-    tmp_root = Path(tempfile.mkdtemp(prefix=f"genejax_refactor_jaxdist_{axis}_", dir="/private/tmp"))
+    tmp_root = Path(tempfile.mkdtemp(prefix=f"genejax_refactor_jaxdist_{axis}_", dir="/tmp"))
     case_dir = tmp_root / "case"
     case_dir.mkdir(parents=True, exist_ok=True)
     params = _write_case(case_dir, n_timesteps=1)

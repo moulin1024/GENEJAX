@@ -27,6 +27,7 @@ def build_runtime_report(
     *,
     event_summary: EventSummary | None = None,
     metadata: tuple[tuple[str, Any], ...] = (),
+    step_count: int | None = None,
 ) -> RuntimeReport:
     """Build a compact report from runtime result data."""
 
@@ -37,7 +38,7 @@ def build_runtime_report(
     return RuntimeReport(
         final_step=run_result.state.step,
         final_time=run_result.state.time,
-        step_count=len(run_result.step_results),
+        step_count=len(run_result.step_results) if step_count is None else int(step_count),
         event_count=summary.total,
         event_counts=summary.counts,
         sharding=_sharding_summary(run_result),

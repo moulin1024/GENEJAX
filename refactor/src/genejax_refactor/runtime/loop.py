@@ -19,6 +19,8 @@ def run_steps(
     num_steps: int,
     step_function: Callable[[RuntimePlan, DynamicState], Any],
     observers: Iterable[RuntimeObserver] | ObserverSet = (),
+    retain_step_results: bool = True,
+    step_callback: Callable[[RuntimeStepResult], None] | None = None,
 ) -> RuntimeRunResult:
     """Run ``num_steps`` injected timesteps and aggregate lifecycle events."""
 
@@ -44,7 +46,10 @@ def run_steps(
             step_function=step_function,
             observers=observer_set,
         )
-        step_results.append(step_result)
+        if retain_step_results:
+            step_results.append(step_result)
+        if step_callback is not None:
+            step_callback(step_result)
         events.extend(step_result.events)
         state = step_result.state
 

@@ -11,6 +11,7 @@ import jax.numpy as jnp
 from genejax_refactor.backend import (
     jax_broadcast_from_primary,
     jax_process_all_gather_axis_array,
+    jax_process_halo_axis_array,
     jax_process_reduce_sum,
 )
 from genejax_refactor.field_solver.distributed import (
@@ -25,18 +26,21 @@ from genejax_refactor.field_solver.runtime import (
     field_initial_guess_from_state,
     field_solver_for_model,
 )
+from genejax_refactor.field_solver.ohm import build_ohm_inputs_from_dfdvp
 from genejax_refactor.kinetic import (
     build_dynamic_kinetic_rhs,
     build_pre_dynamic_kinetic_rhs,
     combine_full_kinetic_terms,
 )
+from genejax_refactor.math_ops.stencils import (
+    centered_periodic_derivative_4th,
+    centered_vp_derivative_4th,
+)
 from genejax_refactor.model import StageContext, StaticModel
 from genejax_refactor.numerics.time_integration import CLASSICAL_RK4, StepResult
 from genejax_refactor.runtime import RuntimePlan
 from genejax_refactor.runtime.materialization import (
-    distribution_axis_index,
-    local_state_for_process,
-    materialize_global_state_from_process_outputs,
+    assert_process_local_distribution,
     process_local_stage_diagnostics,
 )
 from genejax_refactor.state import DynamicState, FieldState
@@ -63,6 +67,8 @@ def step_process_local_case(
     axis = _metadata_value(plan.metadata, "runtime")
     process_count = int(_metadata_value(plan.metadata, "sharding_parts"))
     field_distribution = static_model.policies["field"].get("field_solve_distribution", "owner_broadcast")
+    context = _process_local_runtime_context_for_state(static_model, axis=axis, state=state)
+    assert_process_local_distribution(state, context=context)
     if process_count == 1:
         result = global_step(plan, state)
         return result._replace(
@@ -80,38 +86,7 @@ def step_process_local_case(
         )
     if field_distribution == "source_reduce":
         return step_process_local_source_reduce_case(plan, state, axis=axis, process_count=process_count)
-
-    context = _process_local_runtime_context_for_state(static_model, axis=axis, state=state)
-    global_distribution = jax_process_all_gather_axis_array(
-        state.distribution,
-        axis_index=distribution_axis_index(axis),
-        process_count=process_count,
-    )
-    global_state = materialize_global_state_from_process_outputs(
-        state,
-        axis=axis,
-        context=context,
-        global_distribution=global_distribution,
-        fields=state.fields,
-    )
-    global_result = global_step(plan, global_state)
-    local_next_state = local_state_for_process(global_result.state, axis=axis, context=context)
-    diagnostics = process_local_stage_diagnostics(
-        process_count=process_count,
-        field_solve_distribution=field_distribution,
-    )
-    return StepResult(
-        state=local_next_state,
-        derivative=local_state_for_process(
-            replace(global_result.state, distribution=global_result.derivative),
-            axis=axis,
-            context=context,
-        ).distribution,
-        stage_diagnostics=(
-            *tuple(global_result.stage_diagnostics),
-            {"process_local": dict(diagnostics.metadata())},
-        ),
-    )
+    raise ValueError("process-local distributed runtime requires field_solve_distribution='source_reduce'")
 
 
 def step_process_local_source_reduce_case(
@@ -125,6 +100,7 @@ def step_process_local_source_reduce_case(
 
     static_model = plan.static_model
     context = _process_local_runtime_context_for_state(static_model, axis=axis, state=state)
+    assert_process_local_distribution(state, context=context)
     accumulated = state
     previous_derivative = None
     previous_field_guess = field_initial_guess_from_state(_state_with_local_fields(state, axis=axis, context=context))
@@ -239,20 +215,30 @@ def evaluate_process_local_source_reduce_stage(
         ),
         overlays=StageInputOverlays(static_arrays={"collision": collision}),
     )
+    dfdvp, dfdphi = _local_owned_derivatives(
+        stage_state,
+        static_model,
+        axis=axis,
+        context=context,
+        process_count=process_count,
+    )
     pre_dynamic = build_pre_dynamic_kinetic_rhs(
         inputs.static_inputs,
         inputs.collision_inputs,
         static_plan=static_model.plans["static_vlasov"],
         collision_plan=static_model.plans["collision"],
+        dfdvp=dfdvp,
+        dfdphi=dfdphi,
     )
     local_field_inputs = compute_local_maxwell_source(
         inputs.distribution,
         _local_source_arrays(static_model.field_inputs_static, context=context, axis=axis),
     )
-    local_ohm_inputs = compute_local_ohm_source(
-        inputs.distribution,
-        pre_dynamic.pre_dynamic,
-        _local_source_arrays(static_model.ohm_arrays, context=context, axis=axis),
+    local_ohm_arrays = _local_source_arrays(static_model.ohm_arrays, context=context, axis=axis)
+    local_ohm_inputs = (
+        build_ohm_inputs_from_dfdvp(pre_dynamic.pre_dynamic, dfdvp, local_ohm_arrays)
+        if dfdvp is not None
+        else compute_local_ohm_source(inputs.distribution, pre_dynamic.pre_dynamic, local_ohm_arrays)
     )
     field_inputs = _reduce_or_gather_maxwell_sources(
         local_field_inputs,
@@ -270,7 +256,7 @@ def evaluate_process_local_source_reduce_stage(
         static_model.field_caches,
         ohm_inputs=ohm_inputs,
         policy=inputs.field_policy,
-        initial_guess=field_guess,
+        initial_guess=_global_field_guess_or_none(field_guess, axis=axis, context=context),
         placement=inputs.field_solver_placement,
     )
     fields = _broadcast_field_outputs(fields, process_count=process_count)
@@ -321,7 +307,7 @@ def solve_process_local_maxwell_fields_for_state(
         field_inputs,
         static_model.field_static,
         static_model.field_caches,
-        initial_guess=initial_guess,
+        initial_guess=_global_field_guess_or_none(initial_guess, axis=axis, context=context),
     )
     fields = _broadcast_field_outputs(fields, process_count=process_count)
     local_fields = _fields_for_local_axis(fields, axis=axis, context=context)
@@ -421,7 +407,99 @@ def _fields_for_local_axis(fields, *, axis: str, context) -> FieldState:
 def _slice_phi_field(value, start: int, end: int):
     if value is None:
         return None
-    return jnp.asarray(value, dtype=jnp.float64)[start:end]
+    array = jnp.asarray(value, dtype=jnp.float64)
+    local_size = int(end) - int(start)
+    if int(array.shape[0]) == local_size:
+        return array
+    return array[start:end]
+
+
+def _local_owned_derivatives(
+    state: DynamicState,
+    static_model: StaticModel,
+    *,
+    axis: str,
+    context,
+    process_count: int,
+):
+    if axis == "v_parallel":
+        return (
+            _owned_vp_derivative(state.distribution, static_model, context=context, process_count=process_count),
+            None,
+        )
+    static_plan = static_model.plans["static_vlasov"]
+    if axis == "phi" and static_plan.include_phi_advection:
+        return (
+            None,
+            _owned_phi_derivative(state.distribution, static_model, context=context, process_count=process_count),
+        )
+    return None, None
+
+
+def _owned_vp_derivative(distribution, static_model: StaticModel, *, context, process_count: int):
+    width = 2
+    halo = jax_process_halo_axis_array(
+        distribution,
+        axis_index=3,
+        process_index=context.process_index,
+        process_count=process_count,
+        width=width,
+        boundary="none",
+    )
+    derivative = centered_vp_derivative_4th(
+        halo,
+        jnp.asarray(static_model.velocity_grid.vp, dtype=jnp.float64),
+    )
+    partition = context.local_layout.axis("v_parallel")
+    return _slice_axis(
+        derivative,
+        axis_index=3,
+        start=width,
+        end=width + int(partition.local_end - partition.local_start),
+    )
+
+
+def _owned_phi_derivative(distribution, static_model: StaticModel, *, context, process_count: int):
+    width = 2
+    halo = jax_process_halo_axis_array(
+        distribution,
+        axis_index=0,
+        process_index=context.process_index,
+        process_count=process_count,
+        width=width,
+        boundary="periodic",
+    )
+    static_arrays = static_model.kinetic_static_arrays.get("static", static_model.kinetic_static_arrays)
+    derivative = centered_periodic_derivative_4th(
+        halo,
+        static_arrays["dphi"],
+        axis=0,
+    )
+    partition = context.local_layout.axis("phi")
+    return _slice_axis(
+        derivative,
+        axis_index=0,
+        start=width,
+        end=width + int(partition.local_end - partition.local_start),
+    )
+
+
+def _slice_axis(array, *, axis_index: int, start: int, end: int):
+    selectors = [slice(None)] * array.ndim
+    selectors[int(axis_index)] = slice(int(start), int(end))
+    return array[tuple(selectors)]
+
+
+def _global_field_guess_or_none(initial_guess, *, axis: str, context):
+    if initial_guess is None or axis != "phi":
+        return initial_guess
+    global_size = int(context.local_layout.axis(axis).global_size)
+    for value in (initial_guess.phi, initial_guess.apar, initial_guess.epar):
+        if value is None:
+            continue
+        if int(value.shape[0]) != global_size:
+            return None
+    return initial_guess
 
 
 def _local_kinetic_static_arrays(static_model: StaticModel, *, context, axis: str) -> dict[str, Any]:

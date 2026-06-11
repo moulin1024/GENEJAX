@@ -9,6 +9,7 @@ from genejax_refactor.backend import jax_collectives  # noqa: E402
 from genejax_refactor.backend.jax_collectives import (  # noqa: E402
     jax_broadcast_from_primary,
     jax_process_all_gather_axis_array,
+    jax_process_halo_axis_array,
     jax_process_reduce_sum,
 )
 
@@ -75,3 +76,23 @@ def test_jax_process_all_gather_axis_array_trims_padded_uneven_shards(monkeypatc
         np.asarray(result),
         np.asarray([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]),
     )
+
+
+def test_jax_process_halo_axis_array_exchanges_boundary_slabs(monkeypatch) -> None:
+    gathered = iter(
+        (
+            np.asarray([[0.0, 1.0], [10.0, 11.0], [20.0, 21.0]]),
+            np.asarray([[1.0, 2.0], [11.0, 12.0], [21.0, 22.0]]),
+        )
+    )
+    monkeypatch.setattr(jax_collectives, "_process_allgather", lambda array, *, tiled: next(gathered))
+
+    result = jax_process_halo_axis_array(
+        np.asarray([10.0, 11.0, 12.0]),
+        axis_index=0,
+        process_index=1,
+        process_count=3,
+        width=2,
+    )
+
+    np.testing.assert_array_equal(np.asarray(result), np.asarray([1.0, 2.0, 10.0, 11.0, 12.0, 20.0, 21.0]))

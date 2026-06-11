@@ -35,7 +35,7 @@ class ProcessLocalRuntimeContext:
     process_count: int
     local_layout: ShardingLayout
     primary_writer: bool
-    materialization_mode: str = "jax_process_all_gather"
+    materialization_mode: str = "process_local_no_distribution_gather"
 
     @property
     def process_local_slice(self) -> tuple[int, int]:
@@ -102,6 +102,24 @@ def process_local_stage_diagnostics(
     )
 
 
+def assert_process_local_distribution(
+    state: DynamicState,
+    *,
+    context: ProcessLocalRuntimeContext,
+) -> None:
+    """Raise if ``state.distribution`` is not shaped like the current process shard."""
+
+    shape = getattr(state.distribution, "shape", None)
+    if shape is None:
+        raise ValueError("process-local distribution must expose a shape")
+    expected = context.local_layout.local_shape(state.axes.distribution)
+    if tuple(shape) != tuple(expected):
+        raise ValueError(
+            "process-local distribution shape mismatch: "
+            f"expected {tuple(expected)} for process {context.process_index}, got {tuple(shape)}"
+        )
+
+
 def phi_sharding_spec(*, parts: int = 2) -> ShardingSpec:
     """Return the v1 local phi-axis sharding request."""
 
@@ -147,7 +165,7 @@ def process_local_context(
     process_index: int,
     process_count: int,
     primary_writer: bool,
-    materialization_mode: str = "jax_process_all_gather",
+    materialization_mode: str = "process_local_no_distribution_gather",
 ) -> ProcessLocalRuntimeContext:
     """Build the process-local runtime context for one JAX process."""
 
@@ -352,7 +370,7 @@ def _with_process_local_metadata(layout: ShardingLayout, *, axis: str) -> Shardi
             ("mode", axis),
             ("primary_writer", layout.process_index == 0),
             ("storage", "process_local"),
-            ("materialization", "jax_process_all_gather"),
+            ("materialization", "process_local_no_distribution_gather"),
             ("local_start", partition.local_start),
             ("local_end", partition.local_end),
         ),

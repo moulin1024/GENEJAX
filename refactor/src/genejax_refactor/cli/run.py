@@ -6,8 +6,6 @@ import argparse
 import json
 from pathlib import Path
 
-import numpy as np
-
 from genejax_refactor.io import serialize_runtime_report
 from genejax_refactor.workflows import RunRequest, run_case
 
@@ -38,6 +36,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--jax-axis", choices=("phi", "vp", "v_parallel", "mu", "sp", "species"), default=None)
     parser.add_argument("--jax-process-count", default="auto")
     parser.add_argument("--jax-coordinator-address", default=None)
+    parser.add_argument("--output-distribution", choices=("auto", "sharded", "global"), default="auto")
     parser.add_argument("--restart-dir", type=Path, default=None)
     return parser.parse_args()
 
@@ -60,22 +59,12 @@ def main() -> int:
         jax_mode=args.jax_mode,
         jax_process_count=args.jax_process_count,
         jax_coordinator_address=args.jax_coordinator_address,
+        output_distribution=args.output_distribution,
         restart_dir=args.restart_dir,
     )
     artifacts = run_case(request)
     print(json.dumps(serialize_runtime_report(artifacts.report), indent=2), flush=True)
-    return 0 if _final_state_is_finite(artifacts.run_result.state) else 1
-
-
-def _final_state_is_finite(state) -> bool:
-    arrays = (
-        state.distribution,
-        state.fields.phi,
-        state.fields.apar,
-        state.fields.bpar,
-        state.fields.epar,
-    )
-    return bool(all(np.all(np.isfinite(np.asarray(array))) for array in arrays))
+    return 0 if bool(dict(artifacts.report.metadata).get("all_finite", False)) else 1
 
 
 if __name__ == "__main__":

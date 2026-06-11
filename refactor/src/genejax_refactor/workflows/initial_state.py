@@ -12,7 +12,11 @@ from netCDF4 import Dataset
 
 from genejax_refactor.io.state import RunConfig, SpeciesConfig, VelocityGrid
 from genejax_refactor.model import StaticModel
-from genejax_refactor.runtime.materialization import local_rank_layouts, primary_axis_layout
+from genejax_refactor.runtime.materialization import (
+    assert_process_local_distribution,
+    local_rank_layouts,
+    primary_axis_layout,
+)
 from genejax_refactor.sharding import ShardingLayout, single_process_layout
 from genejax_refactor.state import DynamicState, FieldState
 from genejax_refactor.workflows.request import RunRequest, is_axis_sharded_request
@@ -25,25 +29,53 @@ def allocate_initial_state_from_request(
     static_model: StaticModel,
     *,
     layout_builder: LayoutBuilder | None = None,
+    process_context=None,
 ) -> DynamicState:
     """Allocate a real numeric initial state for the run path."""
 
     layout_builder = default_runtime_layout_for_request if layout_builder is None else layout_builder
     mesh = static_model.mesh
     velocity = static_model.velocity_grid
-    restart = _restart_state_from_request(request, static_model, layout_builder=layout_builder)
+    restart = _restart_state_from_request(
+        request,
+        static_model,
+        layout_builder=layout_builder,
+        process_context=process_context,
+    )
     if restart is not None:
+        if process_context is not None:
+            assert_process_local_distribution(restart, context=process_context)
         return restart
-    distribution = _initial_distribution(request.run.species, mesh, velocity, request.run)
-    zero_field = np.zeros((mesh["n_phi"], mesh["n_mesh"]), dtype=np.float64)
-    layout = layout_builder(request, mesh=mesh, velocity=velocity)
-    return DynamicState(
+    layout = (
+        process_context.local_layout
+        if process_context is not None
+        else layout_builder(request, mesh=mesh, velocity=velocity)
+    )
+    slices = _local_distribution_slices(
+        process_context,
+        mesh=mesh,
+        species_count=len(request.run.species),
+        velocity=velocity,
+    )
+    distribution = _initial_distribution(
+        request.run.species,
+        mesh,
+        velocity,
+        request.run,
+        **slices,
+    )
+    field_phi_size = distribution.shape[0] if process_context is not None and process_context.axis == "phi" else int(mesh["n_phi"])
+    zero_field = np.zeros((field_phi_size, mesh["n_mesh"]), dtype=np.float64)
+    state = DynamicState(
         time=0.0,
         step=0,
         distribution=distribution,
         fields=FieldState(phi=zero_field, apar=zero_field, bpar=zero_field, epar=zero_field),
         sharding_layout=layout,
     )
+    if process_context is not None:
+        assert_process_local_distribution(state, context=process_context)
+    return state
 
 
 def initial_state_source(request: RunRequest) -> str:
@@ -59,7 +91,7 @@ def restart_storage_mode(request: RunRequest, *, process_context) -> str:
         return "none"
     if process_context is None:
         return "global_checkpoint"
-    return "global_checkpoint_to_process_local"
+    return "sharded_or_legacy_checkpoint_to_process_local"
 
 
 def default_runtime_layout_for_request(
@@ -97,6 +129,15 @@ def _initial_distribution(
     mesh: dict[str, Any],
     velocity: VelocityGrid,
     run: RunConfig | None = None,
+    *,
+    phi_start: int = 0,
+    phi_end: int | None = None,
+    species_start: int = 0,
+    species_end: int | None = None,
+    vp_start: int = 0,
+    vp_end: int | None = None,
+    mu_start: int = 0,
+    mu_end: int | None = None,
 ) -> np.ndarray:
     if run is None:
         raise ValueError("run config is required for current GeneJAX-compatible initialization")
@@ -131,9 +172,34 @@ def _initial_distribution(
             )
         )
     f_plane = _apply_quasineutrality_correction_jax(distributions, species, mesh, velocity, run)
-    f = jnp.broadcast_to(f_plane[None, ...], (int(mesh["n_phi"]),) + f_plane.shape)
+    if phi_end is None:
+        phi_end = int(mesh["n_phi"])
+    if species_end is None:
+        species_end = len(species)
+    if vp_end is None:
+        vp_end = int(velocity.vp.size)
+    if mu_end is None:
+        mu_end = int(velocity.mu.size)
+    f_plane = f_plane[
+        int(species_start) : int(species_end),
+        :,
+        int(vp_start) : int(vp_end),
+        int(mu_start) : int(mu_end),
+    ]
+    local_n_phi = int(phi_end) - int(phi_start)
+    if local_n_phi <= 0:
+        raise ValueError("local phi slice must contain at least one plane")
+    f = jnp.broadcast_to(f_plane[None, ...], (local_n_phi,) + f_plane.shape)
     if _uses_deterministic_initial_noise(run):
-        f = _apply_full_toroidal_deterministic_noise_jax(f, mesh, run)
+        f = _apply_full_toroidal_deterministic_noise_jax(
+            f,
+            mesh,
+            run,
+            phi_start=phi_start,
+            species_start=species_start,
+            vp_start=vp_start,
+            mu_start=mu_start,
+        )
     return np.asarray(f, dtype=np.float64)
 
 
@@ -232,17 +298,28 @@ def _apply_quasineutrality_correction_jax(
     return jnp.where(electron_mask[:, None, None, None], f * ratio[None, :, None, None], f)
 
 
-def _apply_full_toroidal_deterministic_noise_jax(f, mesh: dict[str, Any], run: RunConfig):
+def _apply_full_toroidal_deterministic_noise_jax(
+    f,
+    mesh: dict[str, Any],
+    run: RunConfig,
+    *,
+    phi_start: int = 0,
+    species_start: int = 0,
+    vp_start: int = 0,
+    mu_start: int = 0,
+):
     noise_level = float(run.initial_condition.noise_level)
     if noise_level == 0.0:
         return f
     n_phi, n_sp, n_mesh, n_vp, n_mu = f.shape
     seed = jnp.asarray(int(run.initial_condition.noise_seed), dtype=jnp.int64)
-    species = jnp.arange(1, n_sp + 1, dtype=jnp.int64)[None, :, None, None, None]
-    phi = jnp.arange(1, n_phi + 1, dtype=jnp.int64)[:, None, None, None, None]
+    species = jnp.arange(int(species_start) + 1, int(species_start) + n_sp + 1, dtype=jnp.int64)[
+        None, :, None, None, None
+    ]
+    phi = jnp.arange(int(phi_start) + 1, int(phi_start) + n_phi + 1, dtype=jnp.int64)[:, None, None, None, None]
     point = jnp.arange(1, n_mesh + 1, dtype=jnp.int64)[None, None, :, None, None]
-    vp = jnp.arange(1, n_vp + 1, dtype=jnp.int64)[None, None, None, :, None]
-    mu = jnp.arange(1, n_mu + 1, dtype=jnp.int64)[None, None, None, None, :]
+    vp = jnp.arange(int(vp_start) + 1, int(vp_start) + n_vp + 1, dtype=jnp.int64)[None, None, None, :, None]
+    mu = jnp.arange(int(mu_start) + 1, int(mu_start) + n_mu + 1, dtype=jnp.int64)[None, None, None, None, :]
     key = seed + species * 1000003 + phi * 10007 + point * 101 + vp * 17 + mu
     random_int = jnp.mod(key * 1103515245 + 12345, 2147483648)
     noise = random_int.astype(jnp.float64) / jnp.asarray(2147483648.0, dtype=jnp.float64)
@@ -256,22 +333,74 @@ def _uses_deterministic_initial_noise(run: RunConfig) -> bool:
     return str(run.initial_condition.initial_perturbation).strip().lower() in {"deterministic_noise", "noise"}
 
 
+def _local_distribution_slices(
+    process_context,
+    *,
+    mesh: dict[str, Any],
+    species_count: int,
+    velocity: VelocityGrid,
+) -> dict[str, int]:
+    slices = {
+        "phi_start": 0,
+        "phi_end": int(mesh["n_phi"]),
+        "species_start": 0,
+        "species_end": int(species_count),
+        "vp_start": 0,
+        "vp_end": int(velocity.vp.size),
+        "mu_start": 0,
+        "mu_end": int(velocity.mu.size),
+    }
+    if process_context is None:
+        return slices
+    key = _slice_key_for_axis(process_context.axis)
+    partition = process_context.local_layout.axis(process_context.axis)
+    slices[f"{key}_start"] = int(partition.local_start)
+    slices[f"{key}_end"] = int(partition.local_end)
+    return slices
+
+
+def _slice_key_for_axis(axis: str) -> str:
+    if axis == "v_parallel":
+        return "vp"
+    return axis
+
+
 def _restart_state_from_request(
     request: RunRequest,
     static_model: StaticModel,
     *,
     layout_builder: LayoutBuilder,
+    process_context=None,
 ) -> DynamicState | None:
     if not request.run.time_loop.start_from_checkpoint:
         return None
     if request.restart_dir is None:
         raise ValueError("start_from_checkpoint requires restart_dir")
-    checkpoint = _resolve_restart_checkpoint(request.restart_dir)
-    distribution, time, step = _read_checkpoint_netcdf(checkpoint, steps_checkpoint=request.run.time_loop.steps_checkpoint)
     mesh = static_model.mesh
     velocity = static_model.velocity_grid
-    zero_field = np.zeros((mesh["n_phi"], mesh["n_mesh"]), dtype=np.float64)
-    layout = layout_builder(request, mesh=mesh, velocity=velocity)
+    if process_context is not None:
+        layout = process_context.local_layout
+        partition = layout.axis(process_context.axis)
+        sharded_checkpoint = _resolve_sharded_restart_checkpoint(request.restart_dir, process_index=process_context.process_index)
+        if sharded_checkpoint is not None:
+            distribution, time, step = _read_checkpoint_netcdf(
+                sharded_checkpoint,
+                steps_checkpoint=request.run.time_loop.steps_checkpoint,
+            )
+        else:
+            checkpoint = _resolve_restart_checkpoint(request.restart_dir)
+            distribution, time, step = _read_checkpoint_netcdf(
+                checkpoint,
+                steps_checkpoint=request.run.time_loop.steps_checkpoint,
+                axis_slice=(process_context.axis, int(partition.local_start), int(partition.local_end)),
+            )
+        n_phi_local = int(distribution.shape[0])
+    else:
+        checkpoint = _resolve_restart_checkpoint(request.restart_dir)
+        distribution, time, step = _read_checkpoint_netcdf(checkpoint, steps_checkpoint=request.run.time_loop.steps_checkpoint)
+        layout = layout_builder(request, mesh=mesh, velocity=velocity)
+        n_phi_local = int(mesh["n_phi"])
+    zero_field = np.zeros((n_phi_local, mesh["n_mesh"]), dtype=np.float64)
     return DynamicState(
         time=float(time),
         step=int(step),
@@ -294,11 +423,51 @@ def _resolve_restart_checkpoint(restart_dir: Path) -> Path:
     raise FileNotFoundError(f"restart checkpoint not found under {path}")
 
 
-def _read_checkpoint_netcdf(path: Path, *, steps_checkpoint: int) -> tuple[np.ndarray, float, int]:
+def _resolve_sharded_restart_checkpoint(restart_dir: Path, *, process_index: int) -> Path | None:
+    path = Path(restart_dir)
+    rank_dir = path / f"rank_{int(process_index):05d}"
+    if rank_dir.is_dir():
+        candidates = sorted(rank_dir.glob("part_*/checkpoint_1.nc"))
+        if candidates:
+            return candidates[-1]
+        checkpoint = rank_dir / "checkpoint_1.nc"
+        if checkpoint.exists():
+            return checkpoint
+    candidates = sorted(path.glob(f"part_*/checkpoint_rank_{int(process_index):05d}.nc"))
+    if candidates:
+        return candidates[-1]
+    return None
+
+
+def _read_checkpoint_netcdf(
+    path: Path,
+    *,
+    steps_checkpoint: int,
+    axis_slice: tuple[str, int, int] | None = None,
+) -> tuple[np.ndarray, float, int]:
     with Dataset(path) as ds:
-        distribution = np.asarray(ds["dist_func"][0], dtype=np.float64).transpose(3, 0, 4, 2, 1)
+        if axis_slice is None:
+            raw = ds["dist_func"][0]
+        else:
+            axis, start, end = axis_slice
+            raw = _read_checkpoint_axis_slice(ds["dist_func"], axis=axis, start=start, end=end)
+        distribution = np.asarray(raw, dtype=np.float64).transpose(3, 0, 4, 2, 1)
         time = float(np.asarray(ds["time"][0], dtype=np.float64))
     return distribution, time, _infer_restart_step(path, steps_checkpoint=steps_checkpoint)
+
+
+def _read_checkpoint_axis_slice(variable, *, axis: str, start: int, end: int):
+    start = int(start)
+    end = int(end)
+    if axis == "phi":
+        return variable[0, :, :, :, start:end, :]
+    if axis == "species":
+        return variable[0, start:end, :, :, :, :]
+    if axis == "v_parallel":
+        return variable[0, :, :, start:end, :, :]
+    if axis == "mu":
+        return variable[0, :, start:end, :, :, :]
+    raise ValueError(f"unsupported checkpoint sharding axis: {axis!r}")
 
 
 def _infer_restart_step(path: Path, *, steps_checkpoint: int) -> int:

@@ -6,9 +6,10 @@ import sys
 from pathlib import Path
 
 import jax
+import numpy as np
 
 from genejax_refactor.workflows import RunRequest, run_case
-from test_run_workflow import _relative_l2
+from test_run_workflow import _slice_distribution_axis
 
 
 def main() -> int:
@@ -52,15 +53,28 @@ def main() -> int:
     assert report["jax_process_count"] == 2, report
     assert report["jax_process_index"] == process_id, report
     assert report["runtime_storage"] == "process_local", report
-    rel = _relative_l2(distributed.run_result.state.distribution, single.run_result.state.distribution)
-    assert rel <= 1.0e-10, rel
+    assert report["distribution_storage"] == "process_local", report
+    assert report["output_distribution"] == "sharded", report
+    assert report["global_distribution_gather_count"] == 0, report
+    start, end = report["process_local_slice"]
+    np.testing.assert_allclose(
+        distributed.run_result.state.distribution,
+        _slice_distribution_axis(single.run_result.state.distribution, axis, start, end),
+        rtol=1.0e-10,
+        atol=1.0e-12,
+    )
+    assert distributed.run_result.step_results == ()
 
     summary = out_dir / "distributed" / "genejax_refactor_run_summary.json"
+    shard = out_dir / "distributed" / f"rank_{process_id:05d}" / "part_1" / "checkpoint_1.nc"
+    rank_manifest = out_dir / "distributed" / f"rank_{process_id:05d}" / "manifest.json"
+    assert shard.exists(), shard
+    assert rank_manifest.exists(), rank_manifest
     if process_id == 0:
         assert summary.exists(), summary
     else:
         assert not summary.exists(), summary
-    print(f"axis={axis} process={process_id} rel_l2={rel:.3e} primary={process_id == 0}")
+    print(f"axis={axis} process={process_id} local_slice={start}:{end} primary={process_id == 0}")
     return 0
 
 

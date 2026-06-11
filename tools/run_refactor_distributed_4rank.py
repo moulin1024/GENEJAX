@@ -67,6 +67,24 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
     parser.add_argument("--field-solver", choices=("direct", "gmg"), default="gmg")
     parser.add_argument(
+        "--sharding",
+        choices=("phi", "v_parallel", "vp", "mu", "species", "sp"),
+        default="phi",
+        help="Distribution axis to shard across JAX processes.",
+    )
+    parser.add_argument(
+        "--field-solve-distribution",
+        choices=("source_reduce", "owner_broadcast", "equation_split"),
+        default="source_reduce",
+        help="Distributed field-solve mode. JAX distributed v1 supports source_reduce only.",
+    )
+    parser.add_argument(
+        "--output-distribution",
+        choices=("auto", "sharded", "global"),
+        default="auto",
+        help="Distribution checkpoint mode. JAX distributed auto resolves to sharded.",
+    )
+    parser.add_argument(
         "--preconditioner-precision",
         choices=("fp32", "fp64"),
         default="fp32",
@@ -121,6 +139,9 @@ def _worker(
     equilibrium: Path,
     output_dir: Path,
     field_solver: str,
+    sharding: str,
+    field_solve_distribution: str,
+    output_distribution: str,
     gmg_preconditioner_precision: str,
     n_timesteps_override: int | None,
     platform: str,
@@ -174,13 +195,10 @@ def _worker(
 
         from dataclasses import replace
 
-        from genejax_refactor.field_solver.runtime import solve_fields_for_state
         from genejax_refactor.workflows import (
             RunRequest,
-            allocate_initial_state_from_request,
-            build_static_model_from_request,
+            run_case,
         )
-        from genejax_refactor.workflows.execution import execute_run, runtime_layout_for_request
 
         request = RunRequest.from_paths(
             params,
@@ -188,8 +206,10 @@ def _worker(
             equilibrium=equilibrium,
             output_dir=output_dir,
             field_solver=field_solver,
+            field_solve_distribution=field_solve_distribution,
+            output_distribution=output_distribution,
             gmg_preconditioner_precision=gmg_preconditioner_precision,
-            sharding="phi",
+            sharding=sharding,
             distributed_backend="jax",
             jax_mode="distributed",
             jax_coordinator_address=coordinator_address,
@@ -208,27 +228,15 @@ def _worker(
             print(
                 f"{prefix} n_timesteps={request.n_timesteps} "
                 f"field_solver={request.field_solver} "
+                f"field_solve_distribution={request.field_solve_distribution} "
                 f"sharding={request.sharding}",
                 flush=True,
             )
 
         t0 = time.perf_counter()
 
-        print(f"{prefix} building static model ...", flush=True)
-        static_model = build_static_model_from_request(request)
-
-        print(f"{prefix} allocating initial state ...", flush=True)
-        initial_state = solve_fields_for_state(
-            static_model,
-            allocate_initial_state_from_request(
-                request,
-                static_model,
-                layout_builder=runtime_layout_for_request,
-            ),
-        )
-
         print(f"{prefix} running {request.n_timesteps} step(s) ...", flush=True)
-        artifacts = execute_run(request, static_model=static_model, initial_state=initial_state)
+        artifacts = run_case(request)
 
         elapsed = time.perf_counter() - t0
         print(f"{prefix} done in {elapsed:.2f}s", flush=True)
@@ -412,6 +420,9 @@ def _run_local(args: argparse.Namespace) -> int:
         equilibrium=equilibrium,
         output_dir=output_dir,
         field_solver=args.field_solver,
+        sharding=args.sharding,
+        field_solve_distribution=args.field_solve_distribution,
+        output_distribution=args.output_distribution,
         gmg_preconditioner_precision=args.gmg_preconditioner_precision,
         n_timesteps_override=args.n_timesteps,
         platform=args.platform,
@@ -460,6 +471,9 @@ def _run_local(args: argparse.Namespace) -> int:
         "equilibrium": str(equilibrium),
         "output_dir": str(output_dir),
         "field_solver": args.field_solver,
+        "sharding": args.sharding,
+        "field_solve_distribution": args.field_solve_distribution,
+        "output_distribution": args.output_distribution,
         "gmg_preconditioner_precision": args.gmg_preconditioner_precision,
         "n_timesteps_override": args.n_timesteps,
         "wall_elapsed_s": round(wall_elapsed, 4),
@@ -514,6 +528,9 @@ def _run_cluster(args: argparse.Namespace) -> int:
         equilibrium=args.equilibrium.resolve(),
         output_dir=args.output_dir.resolve(),
         field_solver=args.field_solver,
+        sharding=args.sharding,
+        field_solve_distribution=args.field_solve_distribution,
+        output_distribution=args.output_distribution,
         gmg_preconditioner_precision=args.gmg_preconditioner_precision,
         n_timesteps_override=args.n_timesteps,
         platform=args.platform,

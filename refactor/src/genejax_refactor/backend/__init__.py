@@ -19,6 +19,7 @@ from genejax_refactor.backend.jax_backend import JaxCommunicationAdapter, jax_ba
 from genejax_refactor.backend.jax_collectives import (
     jax_broadcast_from_primary,
     jax_process_all_gather_axis_array,
+    jax_process_halo_axis_array,
     jax_process_reduce_sum,
 )
 from genejax_refactor.backend.jax_runner import (
@@ -95,6 +96,7 @@ __all__ = [
     "jax_backend_capabilities",
     "jax_broadcast_from_primary",
     "jax_process_all_gather_axis_array",
+    "jax_process_halo_axis_array",
     "jax_process_reduce_sum",
     "local_backend_capabilities",
     "broadcast_global_array",

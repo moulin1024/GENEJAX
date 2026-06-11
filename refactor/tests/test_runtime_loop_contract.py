@@ -73,6 +73,46 @@ def test_run_steps_allows_zero_steps() -> None:
     assert result.events[-1].step == 9
 
 
+def test_run_steps_can_stream_without_retaining_step_states() -> None:
+    initial_state = DynamicState(time=0.0, step=0, distribution=10)
+    plan = RuntimePlan(static_model=StaticModel(), dt=0.5)
+    streamed = []
+
+    def fake_step_function(plan_arg, state_arg):
+        return SimpleNamespace(
+            state=DynamicState(
+                time=state_arg.time + plan_arg.dt,
+                step=state_arg.step + 1,
+                distribution=state_arg.distribution + 1,
+            ),
+            stage_diagnostics={"from_step": state_arg.step},
+        )
+
+    result = run_steps(
+        plan,
+        initial_state,
+        num_steps=3,
+        step_function=fake_step_function,
+        retain_step_results=False,
+        step_callback=lambda step_result: streamed.append((step_result.state.step, step_result.state.distribution)),
+    )
+
+    assert result.state.step == 3
+    assert result.state.distribution == 13
+    assert result.step_results == ()
+    assert streamed == [(1, 11), (2, 12), (3, 13)]
+    assert [event.name for event in result.events] == [
+        "run_started",
+        "step_started",
+        "step_finished",
+        "step_started",
+        "step_finished",
+        "step_started",
+        "step_finished",
+        "run_finished",
+    ]
+
+
 def test_run_steps_rejects_negative_step_count() -> None:
     state = DynamicState(time=0.0, step=0, distribution=None)
     plan = RuntimePlan(static_model=StaticModel(), dt=0.25)

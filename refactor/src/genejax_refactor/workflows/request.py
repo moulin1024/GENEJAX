@@ -38,6 +38,7 @@ class RunRequest:
     jax_mode: str = "single_host"
     jax_process_count: str | int = "auto"
     jax_coordinator_address: str | None = None
+    output_distribution: str = "auto"
     restart_dir: Path | None = None
 
     @property
@@ -67,6 +68,7 @@ class RunRequest:
         jax_mode: str = "single_host",
         jax_process_count: str | int = "auto",
         jax_coordinator_address: str | None = None,
+        output_distribution: str = "auto",
         restart_dir: Path | None = None,
     ) -> RunRequest:
         params = Path(params)
@@ -91,6 +93,7 @@ class RunRequest:
             jax_mode=jax_mode,
             jax_process_count=jax_process_count,
             jax_coordinator_address=jax_coordinator_address,
+            output_distribution=output_distribution,
             restart_dir=restart,
         )
         return cls(
@@ -107,6 +110,7 @@ class RunRequest:
             jax_mode=_normalize_jax_mode(jax_mode),
             jax_process_count=_normalize_jax_process_count(jax_process_count),
             jax_coordinator_address=jax_coordinator_address,
+            output_distribution=_normalize_output_distribution(output_distribution),
             restart_dir=restart,
         )
 
@@ -177,6 +181,7 @@ def _validate_request(
     jax_mode: str,
     jax_process_count: str | int,
     jax_coordinator_address: str | None,
+    output_distribution: str,
     restart_dir: Path | None,
 ) -> None:
     if str(run.time_loop.time_stepping_scheme).lower() != "rk4":
@@ -221,6 +226,14 @@ def _validate_request(
         raise ValueError("jax_mode='distributed' requires distributed_backend='jax'")
     if jax_coordinator_address is not None and _normalize_distributed_backend(distributed_backend) != "jax":
         raise ValueError("jax_coordinator_address requires distributed_backend='jax'")
+    normalized_output = _normalize_output_distribution(output_distribution)
+    if normalized_output not in {"auto", "sharded", "global"}:
+        raise ValueError("output_distribution must be auto, sharded, or global")
+    if _normalize_distributed_backend(distributed_backend) == "jax" and _normalize_jax_mode(jax_mode) == "distributed":
+        if str(field_solve_distribution) != "source_reduce":
+            raise ValueError("JAX distributed process-local v1 requires field_solve_distribution='source_reduce'")
+        if normalized_output == "global":
+            raise ValueError("JAX distributed process-local v1 does not support global distribution output")
     if bool(run.time_loop.start_from_checkpoint) and restart_dir is None:
         raise ValueError("start_from_checkpoint requires restart_dir")
 
@@ -249,6 +262,10 @@ def _normalize_distributed_backend(distributed_backend: str) -> str:
 
 def _normalize_jax_mode(jax_mode: str) -> str:
     return str(jax_mode).strip().lower().replace("-", "_")
+
+
+def _normalize_output_distribution(output_distribution: str) -> str:
+    return str(output_distribution).strip().lower().replace("-", "_")
 
 
 def _normalize_jax_process_count(jax_process_count: str | int) -> str | int:
