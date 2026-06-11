@@ -5,6 +5,7 @@ import pytest
 
 pytest.importorskip("jax")
 
+from genejax_refactor.backend import jax_collectives  # noqa: E402
 from genejax_refactor.backend.jax_collectives import (  # noqa: E402
     jax_broadcast_from_primary,
     jax_process_all_gather_axis_array,
@@ -34,3 +35,43 @@ def test_jax_broadcast_from_primary_single_process_fallback() -> None:
     broadcast = jax_broadcast_from_primary(array, process_count=1)
 
     np.testing.assert_array_equal(np.asarray(broadcast), array)
+
+
+def test_jax_process_all_gather_axis_array_accepts_leading_process_axis(monkeypatch) -> None:
+    gathered = np.arange(2 * 3 * 4, dtype=np.float64).reshape(2, 3, 4)
+    monkeypatch.setattr(jax_collectives, "_process_allgather", lambda array, *, tiled: gathered)
+
+    result = jax_process_all_gather_axis_array(np.zeros((3, 4)), axis_index=0, process_count=2)
+
+    np.testing.assert_array_equal(np.asarray(result), gathered.reshape(6, 4))
+
+
+def test_jax_process_reduce_sum_accepts_leading_process_axis(monkeypatch) -> None:
+    gathered = np.arange(2 * 3 * 4, dtype=np.float64).reshape(2, 3, 4)
+    monkeypatch.setattr(jax_collectives, "_process_allgather", lambda array, *, tiled: gathered)
+
+    result = jax_process_reduce_sum(np.zeros((3, 4)), process_count=2)
+
+    np.testing.assert_array_equal(np.asarray(result), gathered.sum(axis=0))
+
+
+def test_jax_process_all_gather_axis_array_trims_padded_uneven_shards(monkeypatch) -> None:
+    gathered = np.asarray(
+        [
+            [[1.0, 2.0], [3.0, 4.0]],
+            [[5.0, 6.0], [0.0, 0.0]],
+        ]
+    )
+    monkeypatch.setattr(jax_collectives, "_process_allgather", lambda array, *, tiled: gathered)
+
+    result = jax_process_all_gather_axis_array(
+        np.ones((1, 2)),
+        axis_index=0,
+        process_count=2,
+        global_axis_size=3,
+    )
+
+    np.testing.assert_array_equal(
+        np.asarray(result),
+        np.asarray([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]),
+    )

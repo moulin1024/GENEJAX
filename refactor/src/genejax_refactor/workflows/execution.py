@@ -182,6 +182,7 @@ def _materialize_process_local_state(state: DynamicState, *, axis: str, context)
         state.distribution,
         axis_index=distribution_axis_index(axis),
         process_count=context.process_count,
+        global_axis_size=context.local_layout.axis(axis).global_size,
     )
     fields = _materialized_process_local_fields(state.fields, axis=axis, context=context)
     return materialize_global_state_from_process_outputs(
@@ -207,7 +208,12 @@ def _materialized_process_local_fields(fields: FieldState, *, axis: str, context
 def _gather_phi_field(value, *, context):
     if value is None:
         return None
-    return jax_process_all_gather_axis_array(value, axis_index=0, process_count=context.process_count)
+    return jax_process_all_gather_axis_array(
+        value,
+        axis_index=0,
+        process_count=context.process_count,
+        global_axis_size=context.local_layout.axis("phi").global_size,
+    )
 
 
 def _cached_collision_logarithm(static_model: StaticModel, state: DynamicState):
