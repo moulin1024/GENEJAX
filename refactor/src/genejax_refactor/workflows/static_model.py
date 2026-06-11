@@ -211,6 +211,8 @@ def _read_field_level(level) -> dict[str, np.ndarray | float]:
     }
     if "spacing" in level.variables:
         item["spacing"] = float(level.variables["spacing"][:])
+    elif "spacing_f" in level.ncattrs():
+        item["spacing"] = float(level.getncattr("spacing_f"))
     for name in ("inner_indices", "boundary_indices", "ghost_indices", "index_neighbor", "district"):
         if name in level.variables:
             item[name] = np.asarray(level.variables[name][:], dtype=np.int32)
@@ -243,7 +245,7 @@ def _field_solver_static_from_mesh(mesh: dict[str, Any], run: RunConfig):
             level["cart_i"],
             level["cart_j"],
             level["pinfo"],
-            spacing=base_spacing * float(2**level_index) if is_parallax_level else float(level["spacing"]),
+            spacing=float(level["spacing"]) if "spacing" in level else base_spacing * float(2**level_index),
             level_index=level_index,
             index_neighbor=level.get("index_neighbor"),
             inner_indices=level.get("inner_indices"),
