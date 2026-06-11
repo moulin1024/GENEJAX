@@ -67,10 +67,10 @@ echo "================================================="
 # Launch one Python process per rank.
 # SLURM sets SLURM_PROCID (global rank) and SLURM_LOCALID (rank within node)
 # for each task automatically — the Python script reads both.
-# GENEJAX_JAX_LOCAL_DEVICE_IDS pins each rank to its own GPU on the node.
+# CUDA_VISIBLE_DEVICES restricts each rank to one GPU; JAX then sees it as device 0.
 # ---------------------------------------------------------------------------
 srun bash -lc '
-  export GENEJAX_JAX_LOCAL_DEVICE_IDS=${SLURM_LOCALID}
+  export CUDA_VISIBLE_DEVICES=${SLURM_LOCALID}
 
   python tools/run_refactor_distributed_4rank.py \
     --cluster \
