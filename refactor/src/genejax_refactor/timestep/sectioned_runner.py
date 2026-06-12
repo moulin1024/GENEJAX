@@ -88,7 +88,7 @@ class SectionedRk4Runner:
                 static_plan=static_plan,
                 collision_plan=collision_plan,
             )
-            return pre_dynamic.static, pre_dynamic.collision, pre_dynamic.pre_dynamic
+            return pre_dynamic.pre_dynamic
 
         @jax.jit
         def dynamic_kernel(distribution, epar):
@@ -100,17 +100,32 @@ class SectionedRk4Runner:
             dynamic = build_dynamic_kinetic_rhs(induction_inputs, induction_plan=induction_plan)
             return dynamic.dynamic
 
-        @jax.jit
-        def state_update_kernel(distribution, derivative, scale):
+        def _rhs_combine(pre_dynamic_rhs, dynamic_rhs):
+            return pre_dynamic_rhs + dynamic_rhs
+
+        rhs_combine_kernel = jax.jit(_rhs_combine, donate_argnums=(0,))
+
+        def _state_update(distribution, derivative, scale):
             return (
                 jnp.asarray(distribution, dtype=jnp.float64)
                 + jnp.asarray(scale, dtype=jnp.float64) * jnp.asarray(derivative, dtype=jnp.float64)
             )
 
+        state_update_kernel = jax.jit(_state_update)
+        # The previous RK derivative is only needed to form the next stage
+        # distribution; donate it so large timestep buffers can be reused.
+        stage_update_kernel = jax.jit(_state_update, donate_argnums=(1,))
+        # After the first RK accumulation, the accumulated buffer is no longer
+        # needed as an input once the updated accumulated state is produced.
+        accumulated_update_kernel = jax.jit(_state_update, donate_argnums=(0,))
+
         self.field_inputs_kernel = field_inputs_kernel
         self.pre_dynamic_kernel = pre_dynamic_kernel
         self.dynamic_kernel = dynamic_kernel
+        self.rhs_combine_kernel = rhs_combine_kernel
         self.state_update_kernel = state_update_kernel
+        self.stage_update_kernel = stage_update_kernel
+        self.accumulated_update_kernel = accumulated_update_kernel
 
     def step(self, plan: RuntimePlan, state: DynamicState) -> StepResult:
         accumulated_distribution = jnp.asarray(state.distribution, dtype=jnp.float64)
@@ -128,11 +143,12 @@ class SectionedRk4Runner:
             else:
                 if previous_derivative is None:
                     raise RuntimeError("RK previous stage derivative is missing")
-                stage_distribution = self.state_update_kernel(
+                stage_distribution = self.stage_update_kernel(
                     state.distribution,
                     previous_derivative,
                     jnp.asarray(node * plan.dt, dtype=jnp.float64),
                 )
+                previous_derivative = None
                 stage_fields = FieldState(epar=previous_field_guess.epar)
 
             field_inputs = self._field_inputs(stage_distribution)
@@ -149,7 +165,7 @@ class SectionedRk4Runner:
                     bpar=maxwell_outputs.bpar,
                     epar=stage_fields.epar,
                 )
-            static_rhs, collision_rhs, pre_dynamic_rhs = self.pre_dynamic_kernel(
+            pre_dynamic_rhs = self.pre_dynamic_kernel(
                 stage_distribution,
                 stage_fields.phi,
                 stage_fields.apar,
@@ -160,6 +176,7 @@ class SectionedRk4Runner:
                 ohm_inputs,
                 initial_guess=previous_field_guess.epar,
             )
+            ohm_inputs = None
             fields = FieldSolveOutputs(
                 phi=maxwell_outputs.phi,
                 apar=maxwell_outputs.apar,
@@ -172,24 +189,21 @@ class SectionedRk4Runner:
                     placement=maxwell_outputs.diagnostics.placement,
                 ),
             )
+            stage_diagnostics.append(self._stage_diagnostics(fields.diagnostics))
             dynamic_rhs = self.dynamic_kernel(stage_distribution, fields.epar)
-            derivative = pre_dynamic_rhs + dynamic_rhs
-            accumulated_distribution = self.state_update_kernel(
+            derivative = self.rhs_combine_kernel(pre_dynamic_rhs, dynamic_rhs)
+            accumulated_update = (
+                self.state_update_kernel
+                if stage_index == 1
+                else self.accumulated_update_kernel
+            )
+            accumulated_distribution = accumulated_update(
                 accumulated_distribution,
                 derivative,
                 jnp.asarray(weight * plan.dt, dtype=jnp.float64),
             )
             previous_derivative = derivative
             previous_field_guess = field_initial_guess_from_outputs(fields)
-            stage_diagnostics.append(
-                self._stage_diagnostics(
-                    static_rhs,
-                    collision_rhs,
-                    pre_dynamic_rhs,
-                    dynamic_rhs,
-                    fields.diagnostics,
-                )
-            )
 
         next_state = replace(
             state,
@@ -202,10 +216,11 @@ class SectionedRk4Runner:
             self.static_model,
             next_state,
             initial_guess=previous_field_guess,
+            materialize=False,
         )
         return StepResult(
             state=final_state,
-            derivative=previous_derivative,
+            derivative=None,
             stage_diagnostics=tuple(stage_diagnostics),
         )
 
@@ -218,7 +233,7 @@ class SectionedRk4Runner:
             b_bpar=b_bpar,
         )
 
-    def _stage_diagnostics(self, static_rhs, collision_rhs, pre_dynamic_rhs, dynamic_rhs, field_diagnostics):
+    def _stage_diagnostics(self, field_diagnostics):
         static_diag = StaticVlasovDiagnostics(
             subterms=self.static_plan.subterms,
             math_ops=("production_static_toroidal_kernel",),

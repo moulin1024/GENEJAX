@@ -109,12 +109,13 @@ def step_axis_sharded_case(plan: RuntimePlan, state: DynamicState):
         static_model,
         next_state,
         initial_guess=previous_field_guess,
+        materialize=False,
     )
     rank_states = split_state_by_axis(final_state, layouts, axis=axis)
     final_state = gather_state_from_axis(rank_states, axis=axis, fields=final_state.fields)
     return StepResult(
         state=final_state,
-        derivative=sharded.stage_records[-1].output.full.total,
+        derivative=None,
         stage_diagnostics=tuple(
             {
                 "stage": record.stage_index,

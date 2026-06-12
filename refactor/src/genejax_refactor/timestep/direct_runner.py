@@ -88,10 +88,11 @@ def step_direct_case(plan: RuntimePlan, state: DynamicState) -> StepResult:
         static_model,
         next_state,
         initial_guess=previous_field_guess,
+        materialize=False,
     )
     return StepResult(
         state=final_state,
-        derivative=previous_derivative,
+        derivative=None,
         stage_diagnostics=tuple(stage_diagnostics),
     )
 

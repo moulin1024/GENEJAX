@@ -298,7 +298,7 @@ def _worker(
             _sync_global(f"distributed_refactor_warmup_{step_index}_start")
             t0 = time.perf_counter()
             step_result = step_context.step_function(step_context.plan, state)
-            _block_until_ready(step_result)
+            _block_until_ready(step_result.state)
             elapsed = time.perf_counter() - t0
             state = step_result.state
             warmup_times.append(elapsed)
@@ -310,7 +310,7 @@ def _worker(
             _sync_global(f"distributed_refactor_timed_{step_index}_start")
             t0 = time.perf_counter()
             step_result = step_context.step_function(step_context.plan, state)
-            _block_until_ready(step_result)
+            _block_until_ready(step_result.state)
             elapsed = time.perf_counter() - t0
             state = step_result.state
             timed_times.append(elapsed)

@@ -172,7 +172,7 @@ def step_process_local_source_reduce_case(
     )
     return StepResult(
         state=final_state,
-        derivative=previous_derivative,
+        derivative=None,
         stage_diagnostics=(
             *tuple(stage_diagnostics),
             {"process_local": dict(diagnostics.metadata())},
