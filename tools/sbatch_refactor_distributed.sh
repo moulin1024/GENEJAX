@@ -36,6 +36,7 @@ export PARAMS=${CASE}/params_in.txt
 export MESH=${CASE}/mesh.nc
 export EQUILIBRIUM=${CASE}/TCV-X21.nc
 export OUTPUT_DIR=${CASE}/refactor_output
+export WARMUP_STEPS=${WARMUP_STEPS:-1}
 
 # ---------------------------------------------------------------------------
 # JAX distributed coordinator
@@ -61,6 +62,7 @@ echo " params      : ${PARAMS}"
 echo " mesh        : ${MESH}"
 echo " equilibrium : ${EQUILIBRIUM}"
 echo " output_dir  : ${OUTPUT_DIR}"
+echo " warmup      : ${WARMUP_STEPS}"
 echo "================================================="
 
 # ---------------------------------------------------------------------------
@@ -80,5 +82,6 @@ srun bash -lc '
     --equilibrium  "${EQUILIBRIUM}" \
     --output-dir   "${OUTPUT_DIR}" \
     --field-solver gmg \
+    --warmup-steps "${WARMUP_STEPS}" \
     --preconditioner-precision fp32
   '

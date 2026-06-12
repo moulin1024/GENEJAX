@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Run the refactor audit case with 4 phi-sharded processes via JAX distributed.
+"""Benchmark refactor distributed timesteps via JAX distributed.
 
 TWO MODES
 ---------
@@ -13,13 +13,21 @@ Local mode (default):
 Cluster mode (--cluster, or any SLURM/MPI env variable present):
     The script IS the worker.  The job scheduler (srun, mpirun, ...) launches
     one copy per rank.  Rank/coordinator are read from environment variables.
+    The process count is taken from the scheduler, so this mode is not limited
+    to 4 ranks despite the historical filename.
 
     # SLURM sbatch script:
     #   #SBATCH --nodes=1
     #   #SBATCH --ntasks=4
     #   #SBATCH --gres=gpu:4
     #   srun python tools/run_refactor_distributed_4rank.py --cluster \\
-    #        --n-timesteps 10 --output-dir audit/output/refactor-4rank-phi
+    #        --warmup-steps 1 --n-timesteps 10 --output-dir audit/output/refactor-phi
+
+Timing
+------
+Setup, initial field solve, JAX compile/lowering, and warmup are excluded from
+the reported timed step average.  --warmup-steps controls untimed warmup;
+--n-timesteps controls the number of timed steps.
 
 Environment variables (cluster mode)
 --------------------------------------
@@ -94,7 +102,17 @@ def parse_args() -> argparse.Namespace:
         "--n-timesteps",
         type=int,
         default=None,
-        help="Override n_timesteps from params (default: use the value in params_in.txt).",
+        help=(
+            "Override timed n_timesteps from params (default: use the value in "
+            "params_in.txt).  Warmup steps are controlled separately by "
+            "--warmup-steps and are excluded from timed averages."
+        ),
+    )
+    parser.add_argument(
+        "--warmup-steps",
+        type=int,
+        default=1,
+        help="Number of untimed warmup steps to run after setup/JIT lowering (default: 1).",
     )
     parser.add_argument(
         "--platform",
@@ -144,6 +162,7 @@ def _worker(
     output_distribution: str,
     gmg_preconditioner_precision: str,
     n_timesteps_override: int | None,
+    warmup_steps: int,
     platform: str,
     local_device_ids: tuple[int, ...] | None = None,
     result_queue: multiprocessing.Queue | None = None,
@@ -195,10 +214,19 @@ def _worker(
 
         from dataclasses import replace
 
+        import numpy as np
+
         from genejax_refactor.workflows import (
             RunRequest,
-            run_case,
         )
+        from genejax_refactor.workflows.execution import (
+            build_step_context,
+            runtime_context_for_request,
+            runtime_layout_for_request,
+            solve_initial_fields_for_runtime_state,
+        )
+        from genejax_refactor.workflows.initial_state import allocate_initial_state_from_request
+        from genejax_refactor.workflows.static_model import build_static_model_from_request
 
         request = RunRequest.from_paths(
             params,
@@ -233,23 +261,106 @@ def _worker(
                 flush=True,
             )
 
-        t0 = time.perf_counter()
+        if int(request.n_timesteps) <= 0:
+            raise ValueError(f"n_timesteps must be positive for timing; got {request.n_timesteps}")
+        if int(warmup_steps) < 0:
+            raise ValueError(f"warmup_steps must be non-negative; got {warmup_steps}")
 
-        print(f"{prefix} running {request.n_timesteps} step(s) ...", flush=True)
-        artifacts = run_case(request)
+        _sync_global("distributed_refactor_setup_start")
+        setup_t0 = time.perf_counter()
+        static_model = build_static_model_from_request(request)
+        runtime_context = runtime_context_for_request(request, static_model)
+        initial_state = allocate_initial_state_from_request(
+            request,
+            static_model,
+            layout_builder=runtime_layout_for_request,
+            process_context=runtime_context.process_context,
+        )
+        initial_state = solve_initial_fields_for_runtime_state(
+            request,
+            static_model,
+            initial_state,
+            runtime_context=runtime_context,
+        )
+        step_context = build_step_context(
+            request,
+            static_model=static_model,
+            initial_state=initial_state,
+        )
+        state = step_context.state
+        _block_until_ready(state)
+        _sync_global("distributed_refactor_setup_done")
+        setup_elapsed = time.perf_counter() - setup_t0
+        print(f"{prefix} setup+initial_solve elapsed {setup_elapsed:.2f}s", flush=True)
 
-        elapsed = time.perf_counter() - t0
-        print(f"{prefix} done in {elapsed:.2f}s", flush=True)
+        warmup_times: list[float] = []
+        for step_index in range(int(warmup_steps)):
+            _sync_global(f"distributed_refactor_warmup_{step_index}_start")
+            t0 = time.perf_counter()
+            step_result = step_context.step_function(step_context.plan, state)
+            _block_until_ready(step_result)
+            elapsed = time.perf_counter() - t0
+            state = step_result.state
+            warmup_times.append(elapsed)
+            print(f"{prefix} warmup step {step_index + 1} elapsed {elapsed:.6f}s", flush=True)
 
-        result_data: dict[str, Any] = {"rank": rank, "elapsed_s": round(elapsed, 4)}
+        timed_times: list[float] = []
+        print(f"{prefix} timing {request.n_timesteps} step(s) ...", flush=True)
+        for step_index in range(int(request.n_timesteps)):
+            _sync_global(f"distributed_refactor_timed_{step_index}_start")
+            t0 = time.perf_counter()
+            step_result = step_context.step_function(step_context.plan, state)
+            _block_until_ready(step_result)
+            elapsed = time.perf_counter() - t0
+            state = step_result.state
+            timed_times.append(elapsed)
+            print(f"{prefix} timed step {step_index + 1} elapsed {elapsed:.6f}s", flush=True)
+        _sync_global("distributed_refactor_timing_done")
+
+        timed_total = float(sum(timed_times))
+        timed_mean = timed_total / float(len(timed_times))
+        timed_min = float(min(timed_times))
+        timed_max = float(max(timed_times))
+        warmup_total = float(sum(warmup_times))
+        global_summary = _global_timing_summary(
+            np.asarray([timed_mean, timed_total, timed_min, timed_max], dtype=np.float64),
+            process_count=num_processes,
+        )
+        print(
+            f"{prefix} timed avg {timed_mean:.6f}s/step "
+            f"(total {timed_total:.6f}s over {len(timed_times)} step(s); "
+            f"warmup excluded)",
+            flush=True,
+        )
         if rank == 0:
-            metadata = dict(artifacts.report.metadata)
+            print(
+                f"{prefix} global rank mean step avg {global_summary['rank_mean_step_s']:.6f}s; "
+                f"slowest rank avg {global_summary['rank_max_step_s']:.6f}s",
+                flush=True,
+            )
+
+        result_data: dict[str, Any] = {
+            "rank": rank,
+            "setup_initial_solve_s": round(setup_elapsed, 6),
+            "warmup_steps": int(warmup_steps),
+            "warmup_total_s": round(warmup_total, 6),
+            "timed_steps": int(request.n_timesteps),
+            "timed_total_s": round(timed_total, 6),
+            "timed_mean_step_s": round(timed_mean, 6),
+            "timed_min_step_s": round(timed_min, 6),
+            "timed_max_step_s": round(timed_max, 6),
+        }
+        if rank == 0:
             result_data.update({
-                "final_step": int(artifacts.report.final_step),
-                "step_count": int(artifacts.report.step_count),
-                "all_finite": bool(metadata.get("all_finite", True)),
+                "final_step": int(state.step),
+                "step_count": int(request.n_timesteps),
                 "output_dir": str(output_dir),
+                "global_timing_summary": global_summary,
             })
+            output_dir.mkdir(parents=True, exist_ok=True)
+            report_path = output_dir / "distributed_step_timing_rank0.json"
+            report_path.write_text(json.dumps(result_data, indent=2) + "\n", encoding="utf-8")
+            print(f"{prefix} timing report: {report_path}", flush=True)
         if result_queue is not None:
             result_queue.put(("ok", result_data))
         return 0
@@ -261,6 +372,76 @@ def _worker(
         if result_queue is not None:
             result_queue.put(("error", {"rank": rank, "error": str(exc), "traceback": tb}))
         return 1
+
+
+def _sync_global(name: str) -> None:
+    """Best-effort process barrier for distributed benchmark alignment."""
+
+    try:
+        import jax
+
+        if int(jax.process_count()) <= 1:
+            return
+        from jax.experimental import multihost_utils
+
+        multihost_utils.sync_global_devices(name)
+    except Exception as exc:  # pragma: no cover - best-effort timing alignment
+        print(f"[sync] {name!r} failed: {exc!r}", flush=True)
+
+
+def _block_until_ready(value: Any) -> None:
+    """Synchronize all JAX array leaves in a potentially nested result."""
+
+    from dataclasses import fields, is_dataclass
+
+    if hasattr(value, "block_until_ready"):
+        value.block_until_ready()
+        return
+    if isinstance(value, dict):
+        for item in value.values():
+            _block_until_ready(item)
+        return
+    if isinstance(value, (tuple, list)):
+        for item in value:
+            _block_until_ready(item)
+        return
+    if is_dataclass(value) and not isinstance(value, type):
+        for field in fields(value):
+            _block_until_ready(getattr(value, field.name))
+
+
+def _global_timing_summary(local_values, *, process_count: int) -> dict[str, float]:
+    """Aggregate [mean, total, min, max] timing values across JAX processes."""
+
+    import numpy as np
+
+    values = np.asarray(local_values, dtype=np.float64)
+    if int(process_count) <= 1:
+        per_rank = values[None, :]
+    else:
+        try:
+            from jax.experimental import multihost_utils
+
+            gathered = multihost_utils.process_allgather(values, tiled=False)
+            per_rank = np.asarray(gathered, dtype=np.float64)
+        except Exception as exc:  # pragma: no cover - best-effort benchmark summary
+            print(f"[timing] process_allgather failed: {exc!r}", flush=True)
+            per_rank = values[None, :]
+    per_rank = np.reshape(per_rank, (-1, 4))
+    rank_means = per_rank[:, 0]
+    rank_totals = per_rank[:, 1]
+    rank_mins = per_rank[:, 2]
+    rank_maxes = per_rank[:, 3]
+    return {
+        "rank_count": int(per_rank.shape[0]),
+        "rank_mean_step_s": float(np.mean(rank_means)),
+        "rank_min_step_s": float(np.min(rank_means)),
+        "rank_max_step_s": float(np.max(rank_means)),
+        "rank_mean_total_s": float(np.mean(rank_totals)),
+        "rank_max_total_s": float(np.max(rank_totals)),
+        "fastest_single_step_s": float(np.min(rank_mins)),
+        "slowest_single_step_s": float(np.max(rank_maxes)),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -403,10 +584,11 @@ def _run_local(args: argparse.Namespace) -> int:
     print(f"[launcher] output_dir:   {output_dir}", flush=True)
     print(f"[launcher] field_solver: {args.field_solver}", flush=True)
     print(
-        f"[launcher] n_timesteps:  "
+        f"[launcher] timed steps:  "
         f"{args.n_timesteps if args.n_timesteps is not None else '(from params)'}",
         flush=True,
     )
+    print(f"[launcher] warmup steps: {args.warmup_steps}", flush=True)
     print(f"[launcher] spawning {NUM_PROCESSES} worker processes ...\n", flush=True)
 
     ctx = multiprocessing.get_context("spawn")
@@ -425,6 +607,7 @@ def _run_local(args: argparse.Namespace) -> int:
         output_distribution=args.output_distribution,
         gmg_preconditioner_precision=args.gmg_preconditioner_precision,
         n_timesteps_override=args.n_timesteps,
+        warmup_steps=args.warmup_steps,
         platform=args.platform,
         result_queue=result_queue,
     )
@@ -476,6 +659,7 @@ def _run_local(args: argparse.Namespace) -> int:
         "output_distribution": args.output_distribution,
         "gmg_preconditioner_precision": args.gmg_preconditioner_precision,
         "n_timesteps_override": args.n_timesteps,
+        "warmup_steps": args.warmup_steps,
         "wall_elapsed_s": round(wall_elapsed, 4),
         "all_ok": all_ok,
         "primary_report": primary_report,
@@ -533,6 +717,7 @@ def _run_cluster(args: argparse.Namespace) -> int:
         output_distribution=args.output_distribution,
         gmg_preconditioner_precision=args.gmg_preconditioner_precision,
         n_timesteps_override=args.n_timesteps,
+        warmup_steps=args.warmup_steps,
         platform=args.platform,
         local_device_ids=local_device_ids,
         result_queue=None,
