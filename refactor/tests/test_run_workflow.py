@@ -37,6 +37,7 @@ from genejax_refactor.validation import build_alignment_status
 from genejax_refactor.workflows import (
     RunRequest,
     allocate_initial_state_from_request,
+    build_step_context,
     build_static_model_from_request,
     run_case,
     solve_fields_for_state,
@@ -72,6 +73,24 @@ def test_phi_sharding_accepts_default_gmg_solver(tmp_path: Path) -> None:
     request = RunRequest.from_paths(params, sharding="phi")
 
     assert request.field_solver == "gmg"
+
+
+def test_build_step_context_preserves_sharding_parts_metadata(tmp_path: Path) -> None:
+    params = _write_case(tmp_path, n_phi=4, n_vp=8, n_mu=2)
+    request = RunRequest.from_paths(params, field_solver="direct", sharding="phi")
+    static_model = build_static_model_from_request(request)
+    initial_state = solve_fields_for_state(
+        static_model,
+        allocate_initial_state_from_request(request, static_model),
+    )
+
+    context = build_step_context(
+        request,
+        static_model=static_model,
+        initial_state=initial_state,
+    )
+
+    assert dict(context.plan.metadata)["sharding_parts"] == 2
 
 
 def test_run_request_solver_knobs_map_to_gmg_policy() -> None:

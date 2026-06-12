@@ -113,7 +113,21 @@ def build_step_context(
         metadata=(
             ("collision_logarithm_policy", "fixed_initial"),
             ("runtime", request.sharding),
+            ("distributed_backend", request.distributed_backend),
+            ("jax_mode", request.jax_mode),
             ("field_solver", request.field_solver),
+            ("sharding_parts", sharding_parts),
+            (
+                "runtime_storage",
+                "process_local"
+                if runtime_context.process_context is not None
+                else "global_primary_materialized",
+            ),
+            (
+                "distribution_storage",
+                "process_local" if runtime_context.process_context is not None else "global",
+            ),
+            *(() if runtime_context.process_context is None else runtime_context.process_context.metadata()),
         ),
     )
     return StepContext(
