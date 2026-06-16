@@ -177,7 +177,7 @@ def solve_field_request(
     """Solve one unbatched field-equation request with the configured policy."""
 
     solution, info = solve_field_operator_gmg_batched(
-        request.coeffs[None, ...],
+        _batch_value(request.coeffs),
         request.rhs[None, ...],
         request.diag[None, ...],
         static,
@@ -196,24 +196,18 @@ def solve_field_request(
 
 def _batch_level_operators(level_operators: tuple[dict[str, object], ...]) -> tuple[dict[str, object], ...]:
     return tuple(
-        {
-            "coeffs": level["coeffs"][None, ...],
-            "diag": level["diag"][None, ...],
-        }
+        {key: _batch_value(value, key=key) for key, value in level.items()}
         for level in level_operators
     )
 
 
 def _stack_requests(requests: tuple[FieldEquationRequest, ...]) -> dict[str, object]:
     return {
-        "coeffs": jnp.stack([request.coeffs for request in requests], axis=0),
+        "coeffs": _stack_values(tuple(request.coeffs for request in requests)),
         "rhs": jnp.stack([request.rhs for request in requests], axis=0),
         "diag": jnp.stack([request.diag for request in requests], axis=0),
         "level_operators": tuple(
-            {
-                "coeffs": jnp.stack([request.level_operators[level_index]["coeffs"] for request in requests], axis=0),
-                "diag": jnp.stack([request.level_operators[level_index]["diag"] for request in requests], axis=0),
-            }
+            _stack_level_entries(tuple(request.level_operators[level_index] for request in requests))
             for level_index in range(len(requests[0].level_operators))
         ),
     }
@@ -270,7 +264,11 @@ def _solve_batched_field_system(
     return _unflatten_batch(solution, batch_shape), info
 
 
-def _flatten_batch(value, batch_shape: tuple[int, ...]):
+def _flatten_batch(value, batch_shape: tuple[int, ...], *, key: str | None = None):
+    if isinstance(value, dict):
+        return {item_key: _flatten_batch(item, batch_shape, key=item_key) for item_key, item in value.items()}
+    if _is_static_operator_key(key):
+        return value
     return value.reshape((int(prod(batch_shape)),) + value.shape[len(batch_shape) :])
 
 
@@ -280,12 +278,34 @@ def _unflatten_batch(value, batch_shape: tuple[int, ...]):
 
 def _flatten_level_operator_batch(level_operators, batch_shape: tuple[int, ...]):
     return tuple(
-        {
-            "coeffs": _flatten_batch(level["coeffs"], batch_shape),
-            "diag": _flatten_batch(level["diag"], batch_shape),
-        }
+        {key: _flatten_batch(value, batch_shape, key=key) for key, value in level.items()}
         for level in level_operators
     )
+
+
+def _batch_value(value, *, key: str | None = None):
+    if isinstance(value, dict):
+        return {item_key: _batch_value(item, key=item_key) for item_key, item in value.items()}
+    if _is_static_operator_key(key):
+        return value
+    return value[None, ...]
+
+
+def _stack_values(values: tuple[object, ...], *, key: str | None = None):
+    first = values[0]
+    if isinstance(first, dict):
+        return {item_key: _stack_values(tuple(value[item_key] for value in values), key=item_key) for item_key in first}
+    if _is_static_operator_key(key):
+        return first
+    return jnp.stack(values, axis=0)
+
+
+def _stack_level_entries(levels: tuple[dict[str, object], ...]) -> dict[str, object]:
+    return {key: _stack_values(tuple(level[key] for level in levels), key=key) for key in levels[0]}
+
+
+def _is_static_operator_key(key: str | None) -> bool:
+    return key is not None and key.endswith("_base")
 
 
 def _equation_diagnostics_from_info(info: dict[str, object]) -> EquationSolveDiagnostics:

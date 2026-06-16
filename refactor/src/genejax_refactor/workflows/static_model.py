@@ -46,6 +46,9 @@ def build_static_model_from_request(request: RunRequest) -> StaticModel:
         rho_over_l=float(request.run.normalization.rho_ref / request.run.normalization.l_ref),
     )
     kinetic_arrays = _kinetic_static_arrays(request.run, mesh, velocity)
+    collision_has_production_kernel = bool(
+        kinetic_arrays.get("collision", {}).get("production_collision_rhs")
+    )
     ohm_arrays = _ohm_arrays(request.run, mesh, velocity)
     field_policy = field_policy_for_request(request)
     if field_policy["solver"] == "gmg":
@@ -75,7 +78,7 @@ def build_static_model_from_request(request: RunRequest) -> StaticModel:
         field_caches=field_caches,
         plans={
             "static_vlasov": StaticVlasovPlan(include_vp_advection=True),
-            "collision": CollisionPlan(include_relaxation=True),
+            "collision": CollisionPlan(include_relaxation=not collision_has_production_kernel),
             "induction": InductionPlan(include_epar=True),
         },
         policies={"field": field_policy},

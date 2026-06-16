@@ -66,8 +66,7 @@ def test_sectioned_runner_final_field_solve_keeps_fields_on_device(monkeypatch) 
         diagnostics=SimpleNamespace(quasineutrality=None, ampere=None, placement=None),
     )
     runner.pre_dynamic_kernel = lambda *_args: np.ones((1, 1, 2, 1, 1), dtype=np.float64)
-    runner.dynamic_kernel = lambda *_args: np.ones((1, 1, 2, 1, 1), dtype=np.float64)
-    runner.rhs_combine_kernel = lambda pre_dynamic_rhs, dynamic_rhs: pre_dynamic_rhs + dynamic_rhs
+    runner.total_rhs_kernel = lambda pre_dynamic_rhs, *_args: pre_dynamic_rhs + 1.0
     runner.state_update_kernel = lambda distribution, derivative, scale: distribution + scale * derivative
     runner.stage_update_kernel = runner.state_update_kernel
     runner.accumulated_update_kernel = runner.state_update_kernel

@@ -8,7 +8,10 @@ import jax.numpy as jnp
 import numpy as np
 
 from genejax_refactor.field_solver.equations.types import FieldEquationStaticCaches
-from genejax_refactor.field_solver.operators import build_operator_hierarchy_from_components
+from genejax_refactor.field_solver.operators import (
+    build_operator_base_hierarchy_from_components,
+    build_operator_hierarchy_from_components,
+)
 
 BND_TYPE_DIRICHLET_ZERO = 1
 BND_TYPE_NEUMANN = 2
@@ -80,6 +83,8 @@ def build_field_equation_caches(
         amp_lambda_levels,
         static,
     )
+    ohm_co_levels = restrict_field_co_levels(jacobian, static)
+    ohm_xi_levels = restrict_field_inner_levels(ohm_xi_values, static)
     return FieldEquationStaticCaches(
         quasineutrality={
             "xi_levels": restrict_field_inner_levels(qn_xi, static),
@@ -91,8 +96,13 @@ def build_field_equation_caches(
             "levels": amp_levels,
         },
         ohm={
-            "co_levels": restrict_field_co_levels(jacobian, static),
-            "xi_levels": restrict_field_inner_levels(ohm_xi_values, static),
+            "co_levels": ohm_co_levels,
+            "xi_levels": ohm_xi_levels,
+            "base_levels": build_operator_base_hierarchy_from_components(
+                ohm_co_levels,
+                ohm_xi_levels,
+                static,
+            ),
         },
     )
 

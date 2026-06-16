@@ -5,6 +5,8 @@ from __future__ import annotations
 import jax
 import jax.numpy as jnp
 
+from genejax_refactor.field_solver.operators import is_base_lambda_operator
+
 
 def level_inner_weighted_jacobi_batched(
     level_coeffs,
@@ -21,7 +23,7 @@ def level_inner_weighted_jacobi_batched(
 
     level = static.field_solver_arrays["gmg_hierarchy"][int(level_index)]
     smoother_dtype = jnp.float32
-    level_coeffs = level_coeffs.astype(smoother_dtype)
+    level_coeffs = _operator_as_dtype(level_coeffs, smoother_dtype)
     rhs_inner = rhs[:, level["inner0"]].astype(smoother_dtype)
     safe_diag_inner = jnp.where(
         jnp.abs(diag[:, level["inner0"]]) > 1.0e-300,
@@ -56,7 +58,7 @@ def level_inner_weighted_jacobi_batched(
 
     def sweep(values, _):
         values_for_stencil = values.astype(smoother_dtype)
-        residual_inner = rhs_inner - jnp.sum(level_coeffs * values_for_stencil[:, inner_cols], axis=2)
+        residual_inner = rhs_inner - _stencil_inner_values(level_coeffs, values_for_stencil[:, inner_cols])
         correction_inner = omega_value * residual_inner / safe_diag_inner
         values = values.at[:, level["inner0"]].add(correction_inner.astype(values.dtype), unique_indices=True)
         return update_boundary_and_ghost(values), None
@@ -64,3 +66,16 @@ def level_inner_weighted_jacobi_batched(
     x, _ = jax.lax.scan(sweep, update_boundary_and_ghost(x), None, length=int(n_sweeps))
     return x
 
+
+def _stencil_inner_values(level_coeffs, stencil_values):
+    if is_base_lambda_operator(level_coeffs):
+        return jnp.sum(level_coeffs["coeffs_base"] * stencil_values, axis=2) + (
+            level_coeffs["lambda"] * stencil_values[:, :, 4]
+        )
+    return jnp.sum(level_coeffs * stencil_values, axis=2)
+
+
+def _operator_as_dtype(value, dtype):
+    if isinstance(value, dict):
+        return {key: _operator_as_dtype(item, dtype) for key, item in value.items()}
+    return value.astype(dtype)

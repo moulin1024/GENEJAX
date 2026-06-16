@@ -256,9 +256,8 @@ def padded_map_apply(values, padded_map):
 
     gathered = values[padded_map["indices"]]
     weights = padded_map["data"]
-    if values.ndim == 1:
-        return jnp.sum(weights * gathered, axis=1)
-    return jnp.sum(weights[:, :, None] * gathered, axis=1)
+    weight_shape = weights.shape + (1,) * (gathered.ndim - weights.ndim)
+    return jnp.sum(weights.reshape(weight_shape) * gathered, axis=1)
 
 
 def y_first_hyper(center, maps, prefac, *, with_hyp_y: bool):
@@ -286,30 +285,39 @@ def y_first_hyper(center, maps, prefac, *, with_hyp_y: bool):
 def y_first_hyper_toroidal(center, values, maps, prefac, phi_index, *, with_hyp_y: bool):
 
     p = y_prefac_for(center, prefac)
-    mapped = y_stencils_toroidal(values, maps, phi_index)
-    dfdy = (
-        p["cd_mm"] * mapped["mm"]
-        + p["cd_m"] * mapped["m"]
-        + p["cd_o"] * center
-        + p["cd_p"] * mapped["p"]
-        + p["cd_pp"] * mapped["pp"]
-    )
+    n_phi = values.shape[0]
+    dfdy = p["cd_o"] * center
     if not with_hyp_y:
+        for offset, map_name, cd_key in (
+            (-2, "mm", "cd_mm"),
+            (-1, "m", "cd_m"),
+            (1, "p", "cd_p"),
+            (2, "pp", "cd_pp"),
+        ):
+            values_plane = values[(phi_index + offset) % n_phi]
+            mapped = padded_map_apply(values_plane, maps[map_name])
+            dfdy = dfdy + p[cd_key] * mapped
         return dfdy, jnp.zeros_like(center)
-    hyp_y = -(
-        p["hyp_mm"] * mapped["mm"]
-        + p["hyp_m"] * mapped["m"]
-        + p["hyp_o"] * center
-        + p["hyp_p"] * mapped["p"]
-        + p["hyp_pp"] * mapped["pp"]
-    )
-    return dfdy, hyp_y
+
+    hyp_y = p["hyp_o"] * center
+    for offset, map_name, cd_key, hyp_key in (
+        (-2, "mm", "cd_mm", "hyp_mm"),
+        (-1, "m", "cd_m", "hyp_m"),
+        (1, "p", "cd_p", "hyp_p"),
+        (2, "pp", "cd_pp", "hyp_pp"),
+    ):
+        values_plane = values[(phi_index + offset) % n_phi]
+        mapped = padded_map_apply(values_plane, maps[map_name])
+        dfdy = dfdy + p[cd_key] * mapped
+        hyp_y = hyp_y + p[hyp_key] * mapped
+    return dfdy, -hyp_y
 
 
 def y_prefac_for(values, prefac):
     if values.ndim == 1:
         return prefac
-    return {key: value[:, None] for key, value in prefac.items()}
+    trailing_shape = (1,) * (values.ndim - 1)
+    return {key: value.reshape(value.shape + trailing_shape) for key, value in prefac.items()}
 
 
 def y_first(center, mapped, prefac):

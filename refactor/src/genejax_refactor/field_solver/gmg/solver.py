@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import jax.numpy as jnp
 
-from genejax_refactor.field_solver.gmg.krylov import batched_norm, bicgstab_batched
+from genejax_refactor.field_solver.gmg.krylov import (
+    batched_norm,
+    bicgstab_batched,
+)
 from genejax_refactor.field_solver.gmg.smoother import level_inner_weighted_jacobi_batched
 from genejax_refactor.field_solver.gmg.transfer import (
     project_boundary_correction_batched,
@@ -51,6 +54,14 @@ def solve_field_operator_gmg_batched(
     boundary_contribution = field_matvec_batched(coeffs, boundary_field, static)[:, inner0]
     rhs_inner = rhs[:, inner0] - boundary_contribution
     x0_inner = None if x0 is None else x0[:, inner0]
+    if preconditioner_precision == "fp64":
+        preconditioner_coeffs = coeffs
+        preconditioner_diag = diag
+        preconditioner_level_operators = level_operators
+    else:
+        preconditioner_coeffs = _operator_as_dtype(coeffs, jnp.float32)
+        preconditioner_diag = diag.astype(jnp.float32)
+        preconditioner_level_operators = _operator_hierarchy_as_dtype(level_operators, jnp.float32)
 
     def matvec(x):
         full_x = _full_field_from_inner_batched(x, static, boundary_values=None)
@@ -58,32 +69,25 @@ def solve_field_operator_gmg_batched(
 
     def preconditioner(x):
         full_x = _full_field_from_inner_batched(x, static, boundary_values=None)
-        if preconditioner_precision == "fp64":
-            return _gmg_vcycle_preconditioner_batched(
-                coeffs,
-                full_x,
-                diag,
-                static,
-                level_operators=level_operators,
-                presweeps_override=gmg_presweeps,
-                postsweeps_override=gmg_postsweeps,
-                coarsest_sweeps_override=gmg_coarsest_sweeps,
-            )[:, inner0]
-        return _gmg_vcycle_preconditioner_batched(
-            coeffs.astype(jnp.float32),
-            full_x.astype(jnp.float32),
-            diag.astype(jnp.float32),
+        if preconditioner_precision == "fp32":
+            full_x = full_x.astype(jnp.float32)
+        preconditioned = _gmg_vcycle_preconditioner_batched(
+            preconditioner_coeffs,
+            full_x,
+            preconditioner_diag,
             static,
-            level_operators=_operator_hierarchy_as_dtype(level_operators, jnp.float32),
+            level_operators=preconditioner_level_operators,
             presweeps_override=gmg_presweeps,
             postsweeps_override=gmg_postsweeps,
             coarsest_sweeps_override=gmg_coarsest_sweeps,
-        )[:, inner0].astype(x.dtype)
+        )[:, inner0]
+        return preconditioned.astype(x.dtype) if preconditioner_precision == "fp32" else preconditioned
 
+    x0_value = jnp.zeros_like(rhs_inner) if x0_inner is None else x0_inner
     solution, iterations = bicgstab_batched(
         matvec,
         rhs_inner,
-        x0=jnp.zeros_like(rhs_inner) if x0_inner is None else x0_inner,
+        x0=x0_value,
         tol=float(tol),
         atol=float(atol),
         maxiter=int(maxiter),
@@ -129,7 +133,11 @@ def _gmg_vcycle_preconditioner_batched(
 
     def vcycle(level_index: int, rhs_values, diag_values):
         x = jnp.zeros_like(rhs_values)
-        coeff_values = coeffs if int(level_index) == 0 and level_operators is None else level_operators[int(level_index)]["coeffs"]
+        coeff_values = (
+            coeffs
+            if int(level_index) == 0 and level_operators is None
+            else _level_operator_coeffs(level_operators[int(level_index)])
+        )
         if int(level_index) == n_levels - 1:
             return level_inner_weighted_jacobi_batched(
                 coeff_values,
@@ -151,7 +159,11 @@ def _gmg_vcycle_preconditioner_batched(
             n_sweeps=presweeps,
         )
         residual = rhs_values - _hierarchy_matvec_batched(static, int(level_index), x, level_operators=level_operators)
-        coarse_rhs = restrict_residual_to_coarse_batched(residual, levels[int(level_index)], levels[int(level_index) + 1])
+        coarse_rhs = restrict_residual_to_coarse_batched(
+            residual,
+            levels[int(level_index)],
+            levels[int(level_index) + 1],
+        )
         coarse_correction = vcycle(int(level_index) + 1, coarse_rhs, level_diag(int(level_index) + 1))
         fine_correction = project_boundary_correction_batched(
             prolongate_to_fine_batched(coarse_correction, levels[int(level_index)]),
@@ -172,7 +184,7 @@ def _gmg_vcycle_preconditioner_batched(
 
 
 def _hierarchy_matvec_batched(static, level_index: int, x, *, level_operators):
-    return level_field_matvec_batched(level_operators[int(level_index)]["coeffs"], x, static, int(level_index))
+    return level_field_matvec_batched(_level_operator_coeffs(level_operators[int(level_index)]), x, static, int(level_index))
 
 
 def _full_field_from_inner_batched(inner_values, static, *, boundary_values):
@@ -190,10 +202,16 @@ def _full_field_from_inner_batched(inner_values, static, *, boundary_values):
 def _operator_hierarchy_as_dtype(level_operators, dtype):
     if level_operators is None:
         return None
-    return tuple(
-        {
-            "coeffs": level["coeffs"].astype(dtype),
-            "diag": level["diag"].astype(dtype),
-        }
-        for level in level_operators
-    )
+    return tuple({key: _operator_as_dtype(value, dtype) for key, value in level.items()} for level in level_operators)
+
+
+def _level_operator_coeffs(level: dict[str, object]):
+    if "coeffs" in level:
+        return level["coeffs"]
+    return {"coeffs_base": level["coeffs_base"], "lambda": level["lambda"]}
+
+
+def _operator_as_dtype(value, dtype):
+    if isinstance(value, dict):
+        return {key: _operator_as_dtype(item, dtype) for key, item in value.items()}
+    return value.astype(dtype)

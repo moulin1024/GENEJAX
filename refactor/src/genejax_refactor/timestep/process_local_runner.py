@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import Any
 
+import jax
 import jax.numpy as jnp
 
 from genejax_refactor.backend import (
@@ -46,13 +47,19 @@ from genejax_refactor.runtime.materialization import (
 from genejax_refactor.state import DynamicState, FieldState
 from genejax_refactor.timestep.stage import (
     KineticFieldStageDiagnostics,
-    KineticFieldStageOutputs,
     stage_communication_plan,
 )
 from genejax_refactor.timestep.stage_inputs import (
     StageInputOverlays,
     build_kinetic_field_stage_inputs,
 )
+
+
+@dataclass(frozen=True)
+class _ProcessLocalStageOutputs:
+    derivative: Any
+    fields: Any
+    diagnostics: KineticFieldStageDiagnostics
 
 
 def step_process_local_case(
@@ -101,7 +108,7 @@ def step_process_local_source_reduce_case(
     static_model = plan.static_model
     context = _process_local_runtime_context_for_state(static_model, axis=axis, state=state)
     assert_process_local_distribution(state, context=context)
-    accumulated = state
+    accumulated_distribution = jnp.asarray(state.distribution, dtype=jnp.float64)
     previous_derivative = None
     previous_field_guess = field_initial_guess_from_state(_state_with_local_fields(state, axis=axis, context=context))
     stage_diagnostics = []
@@ -111,16 +118,22 @@ def step_process_local_source_reduce_case(
         start=1,
     ):
         stage_time = float(state.time + node * plan.dt)
+        stage_distribution = None
         if stage_index == 1:
             stage_state = state
         else:
             if previous_derivative is None:
                 raise RuntimeError("RK previous stage derivative is missing")
-            stage_state = _state_update(
-                state,
+            stage_distribution = _stage_update_distribution_kernel(
+                state.distribution,
                 previous_derivative,
-                node * plan.dt,
-                stage_time,
+                jnp.asarray(node * plan.dt, dtype=jnp.float64),
+            )
+            previous_derivative = None
+            stage_state = replace(
+                state,
+                distribution=stage_distribution,
+                time=float(stage_time),
             )
             stage_state = solve_process_local_maxwell_fields_for_state(
                 plan,
@@ -141,22 +154,32 @@ def step_process_local_source_reduce_case(
             stage_index=stage_index,
             field_guess=previous_field_guess,
         )
-        derivative = outputs.full.total
-        accumulated = _state_update(
-            accumulated,
+        derivative = outputs.derivative
+        diagnostics = outputs.diagnostics
+        previous_field_guess = field_initial_guess_from_outputs(outputs.fields)
+        outputs = None
+        stage_state = None
+        stage_distribution = None
+        accumulated_update = (
+            _state_update_distribution_kernel
+            if stage_index == 1
+            else _accumulated_update_distribution_kernel
+        )
+        accumulated_distribution = accumulated_update(
+            accumulated_distribution,
             derivative,
-            weight * plan.dt,
-            state.time,
+            jnp.asarray(weight * plan.dt, dtype=jnp.float64),
         )
         previous_derivative = derivative
-        previous_field_guess = field_initial_guess_from_outputs(outputs.fields)
-        stage_diagnostics.append(outputs.diagnostics)
+        derivative = None
+        stage_diagnostics.append(diagnostics)
 
     next_state = replace(
-        accumulated,
+        state,
+        distribution=accumulated_distribution,
         time=float(state.time + plan.dt),
         step=int(state.step + 1),
-        fields=replace(accumulated.fields, epar=previous_field_guess.epar),
+        fields=replace(state.fields, epar=previous_field_guess.epar),
     )
     final_state = solve_process_local_maxwell_fields_for_state(
         plan,
@@ -190,7 +213,7 @@ def evaluate_process_local_source_reduce_stage(
     stage_time: float,
     stage_index: int,
     field_guess,
-) -> KineticFieldStageOutputs:
+) -> _ProcessLocalStageOutputs:
     """Evaluate one local-shaped RK stage with source-reduced field inputs."""
 
     static_model = plan.static_model
@@ -245,11 +268,13 @@ def evaluate_process_local_source_reduce_stage(
         axis=axis,
         process_count=process_count,
     )
+    local_field_inputs = None
     ohm_inputs = _reduce_or_gather_ohm_sources(
         local_ohm_inputs,
         axis=axis,
         process_count=process_count,
     )
+    local_ohm_inputs = None
     fields = field_solver_for_model(static_model)(
         field_inputs,
         static_model.field_static,
@@ -259,26 +284,38 @@ def evaluate_process_local_source_reduce_stage(
         initial_guess=_global_field_guess_or_none(field_guess, axis=axis, context=context),
         placement=inputs.field_solver_placement,
     )
+    field_inputs = None
+    ohm_inputs = None
     fields = _broadcast_field_outputs(fields, process_count=process_count)
     local_fields = _fields_for_local_axis(fields, axis=axis, context=context)
+    field_diagnostics = fields.diagnostics
+    fields = None
     dynamic = build_dynamic_kinetic_rhs(
         _with_epar_field(inputs.induction_inputs, local_fields.epar),
         induction_plan=static_model.plans["induction"],
     )
     full = combine_full_kinetic_terms(pre_dynamic, dynamic)
-    return KineticFieldStageOutputs(
-        pre_dynamic=pre_dynamic,
-        ohm_inputs=ohm_inputs,
+    derivative = full.total
+    diagnostics = KineticFieldStageDiagnostics(
+        pre_dynamic=pre_dynamic.diagnostics,
+        field_solve=field_diagnostics,
+        dynamic=dynamic.diagnostics,
+        full=full.diagnostics,
+        communication_plan=stage_communication_plan(inputs),
+    )
+    pre_dynamic = None
+    dynamic = None
+    full = None
+    inputs = None
+    stage_state = None
+    local_static_model = None
+    local_kinetic_arrays = None
+    collision = None
+    local_ohm_arrays = None
+    return _ProcessLocalStageOutputs(
+        derivative=derivative,
         fields=local_fields,
-        dynamic=dynamic,
-        full=full,
-        diagnostics=KineticFieldStageDiagnostics(
-            pre_dynamic=pre_dynamic.diagnostics,
-            field_solve=fields.diagnostics,
-            dynamic=dynamic.diagnostics,
-            full=full.diagnostics,
-            communication_plan=stage_communication_plan(inputs),
-        ),
+        diagnostics=diagnostics,
     )
 
 
@@ -303,21 +340,25 @@ def solve_process_local_maxwell_fields_for_state(
         axis=axis,
         process_count=process_count,
     )
+    local_field_inputs = None
     fields = field_solver_for_model(static_model)(
         field_inputs,
         static_model.field_static,
         static_model.field_caches,
         initial_guess=_global_field_guess_or_none(initial_guess, axis=axis, context=context),
     )
+    field_inputs = None
     fields = _broadcast_field_outputs(fields, process_count=process_count)
     local_fields = _fields_for_local_axis(fields, axis=axis, context=context)
+    has_epar = fields.epar is not None
+    fields = None
     return replace(
         state,
         fields=FieldState(
             phi=local_fields.phi,
             apar=local_fields.apar,
             bpar=local_fields.bpar,
-            epar=state.fields.epar if fields.epar is None else local_fields.epar,
+            epar=local_fields.epar if has_epar else state.fields.epar,
         ),
     )
 
@@ -553,10 +594,25 @@ def _metadata_value(metadata: tuple[tuple[str, Any], ...], key: str) -> Any:
     raise KeyError(key)
 
 
+def _state_update_distribution(distribution, derivative, scale):
+    return (
+        jnp.asarray(distribution, dtype=jnp.float64)
+        + jnp.asarray(scale, dtype=jnp.float64) * jnp.asarray(derivative, dtype=jnp.float64)
+    )
+
+
+_state_update_distribution_kernel = jax.jit(_state_update_distribution)
+_stage_update_distribution_kernel = jax.jit(_state_update_distribution, donate_argnums=(1,))
+_accumulated_update_distribution_kernel = jax.jit(_state_update_distribution, donate_argnums=(0,))
+
+
 def _state_update(state: DynamicState, derivative, scale: float, time: float) -> DynamicState:
     return replace(
         state,
         time=float(time),
-        distribution=jnp.asarray(state.distribution, dtype=jnp.float64)
-        + jnp.asarray(scale, dtype=jnp.float64) * jnp.asarray(derivative, dtype=jnp.float64),
+        distribution=_state_update_distribution_kernel(
+            state.distribution,
+            derivative,
+            jnp.asarray(scale, dtype=jnp.float64),
+        ),
     )

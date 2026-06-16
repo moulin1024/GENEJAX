@@ -16,6 +16,7 @@ from genejax_refactor.field_solver.stage import (
     FieldSolverPlacement,
     GMGPolicy,
     build_jitted_gmg_field_stage_runner,
+    build_jitted_gmg_ohm_solve_runner,
     solve_field_stage,
 )
 from genejax_refactor.field_solver.validation.annulus_mms import (
@@ -60,7 +61,7 @@ def test_field_stage_solves_maxwell_and_ohm_requests() -> None:
         static,
     )
     ohm_rhs = field_matvec_batched(
-        jnp.broadcast_to(ohm_template.coeffs, exact.shape[:1] + ohm_template.coeffs.shape),
+        _broadcast_operator(ohm_template.coeffs, exact.shape[:1], jnp),
         exact,
         static,
     )
@@ -125,3 +126,57 @@ def test_field_stage_solves_maxwell_and_ohm_requests() -> None:
         rtol=1.0e-6,
         atol=1.0e-6,
     )
+
+
+def test_ohm_runner_smoke() -> None:
+    import jax
+    import jax.numpy as jnp
+
+    jax.config.update("jax_enable_x64", True)
+    config = AnnulusMMSConfig(n=32, levels=3)
+    host_levels = build_annulus_hierarchy(config)
+    levels = jaxify_hierarchy(tuple(host_levels), jnp)
+    static = make_static_from_levels(levels, jnp, presweeps=4, postsweeps=4, coarsest_sweeps=20)
+    jacobian = jnp.asarray(coefficient_values(host_levels[0], config), dtype=jnp.float64)
+    not_in_target = jnp.ones_like(jacobian)
+    caches = build_field_equation_caches(jacobian, not_in_target, static, rho_over_l=1.0)
+    n_points = int(static.field_solver_arrays["n_points"])
+    boundary0 = static.field_solver_arrays["boundary0"]
+    inner0 = np.asarray(static.field_solver_arrays["inner0"])
+
+    base = jnp.sin(jnp.linspace(0.0, 3.0, n_points, dtype=jnp.float64))
+    base = base.at[boundary0].set(0.0)
+    exact = jnp.stack([base, 1.125 * base], axis=0)
+    zero_source = jnp.zeros((n_points,), dtype=jnp.float64)
+    lambda_zero = jnp.zeros((n_points,), dtype=jnp.float64)
+    ohm_template = assemble_ohm_request(lambda_zero, zero_source, static, caches)
+    ohm_rhs = field_matvec_batched(
+        _broadcast_operator(ohm_template.coeffs, exact.shape[:1], jnp),
+        exact,
+        static,
+    )
+
+    runner = build_jitted_gmg_ohm_solve_runner(
+        static,
+        caches,
+        GMGPolicy(tol=1.0e-8, atol=1.0e-12, maxiter=80),
+    )
+    epar, diagnostics = runner(
+        OhmInputs(lambda_ohm=jnp.zeros_like(exact), b_ohm=ohm_rhs),
+        initial_guess=0.5 * exact,
+    )
+
+    relative_error = np.linalg.norm(np.asarray(epar[:, inner0] - exact[:, inner0])) / np.linalg.norm(
+        np.asarray(exact[:, inner0])
+    )
+    assert float(np.asarray(diagnostics.max_relative_residual)) < 1.0e-4
+    assert relative_error < 1.0e-4
+
+
+def _broadcast_operator(coeffs, batch_shape: tuple[int, ...], jnp):
+    if isinstance(coeffs, dict):
+        return {
+            key: value if key.endswith("_base") else jnp.broadcast_to(value, batch_shape + value.shape)
+            for key, value in coeffs.items()
+        }
+    return jnp.broadcast_to(coeffs, batch_shape + coeffs.shape)

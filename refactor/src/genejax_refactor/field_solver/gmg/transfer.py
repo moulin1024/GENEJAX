@@ -71,4 +71,3 @@ def csr_matvec_batched(csr: dict[str, object], x):
 
     values = csr["values"].astype(x.dtype)[None, :] * x[:, csr["indices"]]
     return jnp.zeros((x.shape[0], int(csr["n_rows"])), dtype=x.dtype).at[:, csr["row_ids"]].add(values)
-

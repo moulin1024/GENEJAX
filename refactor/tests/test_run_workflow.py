@@ -64,7 +64,10 @@ def test_run_request_defaults_match_genejax_run_path() -> None:
     assert request.sharding == "single"
     assert request.distributed_backend == "local"
     assert request.jax_mode == "single_host"
-    assert build_static_model_from_request(request).policies["field"]["policy"].atol == 1.0e-22
+    static_model = build_static_model_from_request(request)
+    assert static_model.policies["field"]["policy"].atol == 1.0e-22
+    assert static_model.kinetic_static_arrays["collision"].get("production_collision_rhs")
+    assert static_model.plans["collision"].include_relaxation is False
 
 
 def test_phi_sharding_accepts_default_gmg_solver(tmp_path: Path) -> None:

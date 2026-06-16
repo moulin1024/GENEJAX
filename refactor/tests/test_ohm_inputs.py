@@ -104,7 +104,7 @@ def test_dynamic_ohm_inputs_feed_field_stage() -> None:
     exact = exact.at[:, boundary0].set(0.0)
     zero = jnp.zeros((n_points,), dtype=jnp.float64)
     ohm_template = assemble_ohm_request(zero, zero, static, caches)
-    ohm_rhs = field_matvec_batched(ohm_template.coeffs[None, ...], exact, static)
+    ohm_rhs = field_matvec_batched(_broadcast_operator(ohm_template.coeffs, exact.shape[:1], jnp), exact, static)
 
     ohm_inputs = build_ohm_inputs_from_dfdvp(
         jnp.zeros((1, 1, n_points, 2, 2), dtype=jnp.float64),
@@ -153,6 +153,15 @@ def _ohm_arrays(jnp):
         "vp_weights": jnp.ones((5,), dtype=jnp.float64) * 0.2,
         "mu_weights": jnp.ones((4,), dtype=jnp.float64) * 0.15,
     }
+
+
+def _broadcast_operator(coeffs, batch_shape: tuple[int, ...], jnp):
+    if isinstance(coeffs, dict):
+        return {
+            key: value if key.endswith("_base") else jnp.broadcast_to(value, batch_shape + value.shape)
+            for key, value in coeffs.items()
+        }
+    return jnp.broadcast_to(coeffs, batch_shape + coeffs.shape)
 
 
 def _reference_ohm_inputs(pre_dynamic_rhs: np.ndarray, dfdvp: np.ndarray, arrays: dict[str, np.ndarray]):

@@ -13,9 +13,8 @@ import numpy as np
 from scipy import sparse
 
 from ._stencils import (
-    arakawa,
-    vp_terms_mu,
-    xz_distribution_stencils,
+    vp_terms_all,
+    xz_distribution_stencils_and_arakawa,
     xz_first_derivatives,
     xz_second_order_derivatives,
     y_first,
@@ -109,6 +108,7 @@ def static_operator_cache(
     y_prefac_np = numpy_cache["y_prefac"]
     maps_np = numpy_cache["maps"]
     masks = context.metadata.get("mesh_masks", {})
+    is_compute_np = np.asarray(masks.get("is_compute", np.ones(n_mesh)), dtype=np.float64)
     buf_zone = np.asarray(masks.get("buf_zone", np.zeros(n_mesh)), dtype=np.int32)
     scheme = context.run.numerical_scheme
     prefac_buffer = np.zeros(n_mesh, dtype=np.float64)
@@ -121,10 +121,7 @@ def static_operator_cache(
         "neighbor": {key: jnp.asarray(value, dtype=jnp.int32) for key, value in neighbor_np.items()},
         "maps": _jax_padded_maps(maps_np, n_mesh, jnp),
         "y_prefac": {key: jnp.asarray(value, dtype=jnp.float64) for key, value in y_prefac_np.items()},
-        "is_compute": jnp.asarray(
-            masks.get("is_compute", np.ones(n_mesh)),
-            dtype=jnp.float64,
-        ),
+        "is_compute": jnp.asarray(is_compute_np, dtype=jnp.float64),
         "abs_b": jnp.asarray(fields["absB"], dtype=jnp.float64),
         "curl_normb_y": jnp.asarray(geom["curl_normb_y"], dtype=jnp.float64),
         "inv_g": jnp.asarray(geom["inv_g"], dtype=jnp.float64),
@@ -433,8 +430,6 @@ def _jax_padded_maps(maps: dict[str, sparse.csr_matrix], n_mesh: int, jnp: Any) 
             "data": jnp.asarray(data, dtype=jnp.float64),
         }
     return result
-
-
 
 
 def prepare_field_terms(
@@ -818,45 +813,62 @@ def static_species_kernel(
 
     n_mu = f.shape[2]
     vp_row = arrays["vp"][None, :]
+    bps = arrays["abs_b"][:, None] + prefac_bps * arrays["curl_normb_y"][:, None] * vp_row
+    grad_h_x_base = charge * field_terms["dphidx"] + mass * field_terms["dh2dx"]
+    grad_h_y_base = charge * field_terms["dphidy"] + mass * field_terms["dh2dy"]
+    grad_h_z_base = charge * field_terms["dphidz"] + mass * field_terms["dh2dz"]
+    grad_h_x_mu = temp_scaling * arrays["dabs_bdx"]
+    grad_h_y_mu = temp_scaling * arrays["dabs_bdy"]
+    grad_h_z_mu = temp_scaling * arrays["dabs_bdz"]
+    if with_bpar:
+        grad_h_x_mu = grad_h_x_mu + prefac_bpar * field_terms["dbpdx"]
+        grad_h_y_mu = grad_h_y_mu + prefac_bpar * field_terms["dbpdy"]
+        grad_h_z_mu = grad_h_z_mu + prefac_bpar * field_terms["dbpdz"]
+    zeta_base_no_mu = (
+        charge * phi[..., None]
+        - prefac_flutter_xyz * apar[..., None] * vp_row
+        + mass * field_terms["h2"][..., None]
+    )
+    if f_toroidal is None:
+        dfdy_all, hyp_y_all = y_first_hyper(
+            f,
+            arrays["maps"],
+            arrays["y_prefac"],
+            with_hyp_y=with_hyp_y,
+        )
+    else:
+        dfdy_all, hyp_y_all = y_first_hyper_toroidal(
+            f,
+            f_toroidal,
+            arrays["maps"],
+            arrays["y_prefac"],
+            phi_index,
+            with_hyp_y=with_hyp_y,
+        )
+    if use_external_vp_terms:
+        dfdvp_stage_all = dfdvp_all
+        hyp_vp_stage_all = hyp_vp_all
+    else:
+        dfdvp_stage_all, hyp_vp_stage_all = vp_terms_all(
+            f,
+            prefactors["prefac_cd_vp"],
+            prefactors["prefac_hyp_vp"],
+            with_hyp_vp=with_hyp_vp,
+        )
 
     def mu_body(m_index):
         mu_value = arrays["mu"][m_index]
-        grad_h_x = (
-            temp_scaling * mu_value * arrays["dabs_bdx"]
-            + charge * field_terms["dphidx"]
-            + mass * field_terms["dh2dx"]
-            + prefac_bpar * mu_value * field_terms["dbpdx"]
-        )
-        grad_h_y = (
-            temp_scaling * mu_value * arrays["dabs_bdy"]
-            + charge * field_terms["dphidy"]
-            + mass * field_terms["dh2dy"]
-            + prefac_bpar * mu_value * field_terms["dbpdy"]
-        )
-        grad_h_z = (
-            temp_scaling * mu_value * arrays["dabs_bdz"]
-            + charge * field_terms["dphidz"]
-            + mass * field_terms["dh2dz"]
-            + prefac_bpar * mu_value * field_terms["dbpdz"]
-        )
+        grad_h_x = grad_h_x_base + mu_value * grad_h_x_mu
+        grad_h_y = grad_h_y_base + mu_value * grad_h_y_mu
+        grad_h_z = grad_h_z_base + mu_value * grad_h_z_mu
         f_mu = f[:, :, m_index]
-        if f_toroidal is None:
-            dfdy, hyp_y = y_first_hyper(
-                f_mu,
-                arrays["maps"],
-                arrays["y_prefac"],
-                with_hyp_y=with_hyp_y,
-            )
-        else:
-            dfdy, hyp_y = y_first_hyper_toroidal(
-                f_mu,
-                f_toroidal[:, :, :, m_index],
-                arrays["maps"],
-                arrays["y_prefac"],
-                phi_index,
-                with_hyp_y=with_hyp_y,
-            )
-        dfdx, dfdz, hyp_xz, dif_xz = xz_distribution_stencils(
+        dfdy = dfdy_all[:, :, m_index]
+        hyp_y = hyp_y_all[:, :, m_index]
+        zeta_base = zeta_base_no_mu
+        if with_bpar:
+            zeta_base = zeta_base + prefac_bpar * mu_value * bpar[..., None]
+        arakawa_bracket, dfdx, dfdz, hyp_xz, dif_xz = xz_distribution_stencils_and_arakawa(
+            zeta_base,
             f_mu,
             arrays["neighbor"],
             prefactors["prefac_cd_xz"],
@@ -865,26 +877,11 @@ def static_species_kernel(
             with_hyp_xz=with_hyp_xz,
             with_buffer_diffusion=with_buffer_diffusion,
         )
-        if use_external_vp_terms:
-            dfdvp = dfdvp_all[:, :, m_index]
-            hyp_vp = hyp_vp_all[:, :, m_index]
-        else:
-            dfdvp, hyp_vp = vp_terms_mu(
-                f_mu,
-                prefactors["prefac_cd_vp"],
-                prefactors["prefac_hyp_vp"],
-                with_hyp_vp=with_hyp_vp,
-            )
+        dfdvp = dfdvp_stage_all[:, :, m_index]
+        hyp_vp = hyp_vp_stage_all[:, :, m_index]
 
-        zeta_base = (
-            charge * phi[..., None]
-            - prefac_flutter_xyz * apar[..., None] * vp_row
-            + mass * field_terms["h2"][..., None]
-        )
-        if with_bpar:
-            zeta_base = zeta_base + prefac_bpar * mu_value * bpar[..., None]
         grad_h_y_flutter = grad_h_y[..., None] - prefac_flutter_xyz * field_terms["dady"][..., None] * vp_row
-        pb = prefactors["prefac_arakawa"] * arakawa(zeta_base, f_mu, arrays["neighbor"])
+        pb = prefactors["prefac_arakawa"] * arakawa_bracket
         pb = pb - dfdz * (
             -mu_value * temp_scaling * arrays["dabs_bdx"][:, None]
             + arrays["gyx"][:, None] * grad_h_y_flutter
@@ -923,7 +920,6 @@ def static_species_kernel(
         vp_adv = vp_adv - prefac_orth * curvature_grad[..., None] * vp_row * dfdvp
         vp_adv = vp_adv - prefac_flutter_vp * arrays["inv_g"][:, None] * flutter_grad[..., None] * dfdvp
 
-        bps = arrays["abs_b"][:, None] + prefac_bps * arrays["curl_normb_y"][:, None] * vp_row
         return (
             (bs_adv + bx_adv + vp_adv) / bps
             + hyp_xz

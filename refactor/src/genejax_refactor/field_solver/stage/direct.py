@@ -15,6 +15,7 @@ from genejax_refactor.field_solver.equations import (
     assemble_quasineutrality_request,
 )
 from genejax_refactor.field_solver.inputs import MaxwellFieldInputs
+from genejax_refactor.field_solver.operators import materialize_operator_coeffs
 from genejax_refactor.field_solver.stage.types import (
     EquationSolveDiagnostics,
     FieldSolveDiagnostics,
@@ -296,7 +297,7 @@ def _solve_csr_data_batch(data, rhs, static) -> tuple[np.ndarray, EquationSolveD
 
 def _request_csr_data(request, static):
     arrays = static.field_solver_arrays
-    coeffs = jnp.asarray(request.coeffs, dtype=jnp.float64)
+    coeffs = jnp.asarray(materialize_operator_coeffs(request.coeffs), dtype=jnp.float64)
     inner_values = jnp.take_along_axis(coeffs, jnp.asarray(arrays["inner_order"], dtype=jnp.int32), axis=1)
     data = jnp.zeros((int(arrays["nnz"]),), dtype=jnp.float64)
     data = data.at[jnp.asarray(arrays["inner_positions"], dtype=jnp.int32).reshape(-1)].set(inner_values.reshape(-1))
@@ -322,7 +323,7 @@ def _request_matrix(request, static) -> sparse.csr_matrix:
     values = []
     inner0 = np.asarray(arrays["inner0"], dtype=np.int64)
     fes0 = np.asarray(arrays["fes"], dtype=np.int64) - 1
-    coeffs = np.asarray(request.coeffs, dtype=np.float64)
+    coeffs = np.asarray(materialize_operator_coeffs(request.coeffs), dtype=np.float64)
     for local_row, point0 in enumerate(inner0):
         for stencil_index in range(5):
             rows.append(int(point0))

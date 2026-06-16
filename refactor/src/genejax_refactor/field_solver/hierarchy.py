@@ -230,29 +230,8 @@ def _field_equation_stencil_from_neighbors(index_neighbor: np.ndarray, inner0: n
 
 
 def _dirichlet_boundary_rows(index_neighbor: np.ndarray, pinfo: np.ndarray, boundary0: np.ndarray) -> dict[str, np.ndarray]:
-    ineigh = np.asarray(index_neighbor, dtype=np.int32)
-    pinfo = np.asarray(pinfo, dtype=np.int32)
-    sn = ineigh.shape[1] // 2
-    cols = np.zeros((boundary0.size, 3), dtype=np.int32)
-    nnz = np.zeros(boundary0.size, dtype=np.int32)
-    values = np.zeros((boundary0.size, 3), dtype=np.float64)
-    for row_index, point0 in enumerate(boundary0):
-        point1 = int(point0) + 1
-        nbx, nby = _normal_to_boundary(ineigh, pinfo, sn, point1)
-        upstream0, upstream1 = _find_points_upstream_normal(ineigh, sn, point1, nbx, nby)
-        if upstream0 != 0 and upstream1 == 0:
-            nnz[row_index] = 2
-            cols[row_index, :2] = (point1, upstream0)
-        elif upstream0 != 0 and upstream1 != 0:
-            nnz[row_index] = 3
-            cols[row_index, :3] = (point1, upstream0, upstream1)
-        else:
-            raise RuntimeError(
-                f"upstream points not found at boundary point {point1}: nbx={nbx}, nby={nby}, "
-                f"b1={upstream0}, b2={upstream1}"
-            )
-        values[row_index] = np.where(cols[row_index] == point1, 1.0, 0.0)
-    return {"cols": cols, "nnz": nnz, "values": values}
+    del index_neighbor, pinfo
+    return _identity_boundary_rows(boundary0)
 
 
 def _identity_boundary_rows(boundary0: np.ndarray) -> dict[str, np.ndarray]:
@@ -263,61 +242,6 @@ def _identity_boundary_rows(boundary0: np.ndarray) -> dict[str, np.ndarray]:
         "nnz": np.ones(boundary0.size, dtype=np.int32),
         "values": np.ones((boundary0.size, 1), dtype=np.float64),
     }
-
-
-def _normal_to_boundary(index_neighbor: np.ndarray, pinfo: np.ndarray, size_neighbor: int, ind: int) -> tuple[int, int]:
-    sn = int(size_neighbor)
-    row = int(ind) - 1
-    disc = np.zeros((3, 3), dtype=np.int32)
-    for jsh in (-1, 0, 1):
-        for ish in (-1, 0, 1):
-            lngb = int(index_neighbor[row, jsh + sn, ish + sn])
-            disc[ish + 1, jsh + 1] = _disc_value(pinfo, lngb)
-    return int(disc[2, 1] - disc[0, 1]), int(disc[1, 2] - disc[1, 0])
-
-
-def _disc_value(pinfo: np.ndarray, lngb: int) -> int:
-    if int(lngb) == 0:
-        return 0
-    value = int(pinfo[int(lngb) - 1])
-    if value == 1:
-        return 2
-    if value == 2:
-        return 1
-    return 0
-
-
-def _find_points_upstream_normal(
-    index_neighbor: np.ndarray,
-    size_neighbor: int,
-    point1: int,
-    nbx: int,
-    nby: int,
-) -> tuple[int, int]:
-    sn = int(size_neighbor)
-    row = int(point1) - 1
-
-    def neigh(i: int, j: int) -> int:
-        return int(index_neighbor[row, j + sn, i + sn])
-
-    abs_nbx = abs(int(nbx))
-    abs_nby = abs(int(nby))
-    if abs_nbx == 0:
-        if abs_nby == 2:
-            return neigh(0, nby // 2), 0
-    elif abs_nbx == 1:
-        if abs_nby == 1:
-            return neigh(nbx, nby), 0
-        if abs_nby == 2:
-            return neigh(0, nby // 2), neigh(nbx, nby // 2)
-    elif abs_nbx == 2:
-        if abs_nby == 0:
-            return neigh(nbx // 2, 0), 0
-        if abs_nby == 1:
-            return neigh(nbx // 2, 0), neigh(nbx // 2, nby)
-        if abs_nby == 2:
-            return neigh(nbx // 2, nby // 2), 0
-    return 0, 0
 
 
 def _allocate_eq_matrix(

@@ -97,4 +97,3 @@ def batched_vdot(a, b):
 
 def batched_norm(values):
     return jnp.sqrt(jnp.maximum(jnp.real(batched_vdot(values, values)), 0.0))
-

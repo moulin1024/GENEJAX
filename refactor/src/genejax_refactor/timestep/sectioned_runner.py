@@ -33,7 +33,6 @@ from genejax_refactor.runtime import RuntimePlan
 from genejax_refactor.state import DynamicState, FieldState
 from genejax_refactor.timestep.stage import KineticFieldStageDiagnostics
 
-
 class SectionedRk4Runner:
     """Model-bound RK4 runner with GeneJAX-style section JIT kernels."""
 
@@ -90,20 +89,16 @@ class SectionedRk4Runner:
             )
             return pre_dynamic.pre_dynamic
 
-        @jax.jit
-        def dynamic_kernel(distribution, epar):
+        def _total_rhs(pre_dynamic_rhs, distribution, epar):
             induction_inputs = KineticTermInputs(
                 distribution=distribution,
                 fields={"epar": epar},
                 static_arrays=induction_arrays,
             )
             dynamic = build_dynamic_kinetic_rhs(induction_inputs, induction_plan=induction_plan)
-            return dynamic.dynamic
+            return pre_dynamic_rhs + dynamic.dynamic
 
-        def _rhs_combine(pre_dynamic_rhs, dynamic_rhs):
-            return pre_dynamic_rhs + dynamic_rhs
-
-        rhs_combine_kernel = jax.jit(_rhs_combine, donate_argnums=(0,))
+        total_rhs_kernel = jax.jit(_total_rhs, donate_argnums=(0,))
 
         def _state_update(distribution, derivative, scale):
             return (
@@ -121,8 +116,7 @@ class SectionedRk4Runner:
 
         self.field_inputs_kernel = field_inputs_kernel
         self.pre_dynamic_kernel = pre_dynamic_kernel
-        self.dynamic_kernel = dynamic_kernel
-        self.rhs_combine_kernel = rhs_combine_kernel
+        self.total_rhs_kernel = total_rhs_kernel
         self.state_update_kernel = state_update_kernel
         self.stage_update_kernel = stage_update_kernel
         self.accumulated_update_kernel = accumulated_update_kernel
@@ -190,8 +184,7 @@ class SectionedRk4Runner:
                 ),
             )
             stage_diagnostics.append(self._stage_diagnostics(fields.diagnostics))
-            dynamic_rhs = self.dynamic_kernel(stage_distribution, fields.epar)
-            derivative = self.rhs_combine_kernel(pre_dynamic_rhs, dynamic_rhs)
+            derivative = self.total_rhs_kernel(pre_dynamic_rhs, stage_distribution, fields.epar)
             accumulated_update = (
                 self.state_update_kernel
                 if stage_index == 1
@@ -238,9 +231,12 @@ class SectionedRk4Runner:
             subterms=self.static_plan.subterms,
             math_ops=("production_static_toroidal_kernel",),
         )
+        collision_math_ops = ["production_bgk_collision_kernel"]
+        if self.collision_plan.include_relaxation:
+            collision_math_ops.append("collision_relaxation_rhs")
         collision_diag = CollisionDiagnostics(
             subterms=self.collision_plan.subterms,
-            math_ops=("production_bgk_collision_kernel", "collision_relaxation_rhs"),
+            math_ops=tuple(collision_math_ops),
             target_name=self.collision_plan.target_name,
             frequency_name=self.collision_plan.frequency_name,
         )
