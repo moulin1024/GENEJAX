@@ -389,25 +389,29 @@ def _sync_global(name: str) -> None:
         print(f"[sync] {name!r} failed: {exc!r}", flush=True)
 
 
-def _block_until_ready(value: Any) -> None:
+def _block_until_ready(value: Any, *, path: str = "value") -> None:
     """Synchronize all JAX array leaves in a potentially nested result."""
 
     from dataclasses import fields, is_dataclass
 
     if hasattr(value, "block_until_ready"):
-        value.block_until_ready()
+        try:
+            value.block_until_ready()
+        except Exception:
+            print(f"[block_until_ready] failed at {path}", flush=True)
+            raise
         return
     if isinstance(value, dict):
-        for item in value.values():
-            _block_until_ready(item)
+        for key, item in value.items():
+            _block_until_ready(item, path=f"{path}.{key}")
         return
     if isinstance(value, (tuple, list)):
-        for item in value:
-            _block_until_ready(item)
+        for index, item in enumerate(value):
+            _block_until_ready(item, path=f"{path}[{index}]")
         return
     if is_dataclass(value) and not isinstance(value, type):
         for field in fields(value):
-            _block_until_ready(getattr(value, field.name))
+            _block_until_ready(getattr(value, field.name), path=f"{path}.{field.name}")
 
 
 def _global_timing_summary(local_values, *, process_count: int) -> dict[str, float]:

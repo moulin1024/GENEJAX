@@ -14,12 +14,11 @@ from genejax_refactor.math_ops.quadrature import field_velocity_moments as _fiel
 def build_maxwell_field_inputs(distribution, arrays) -> MaxwellFieldInputs:
     """Build Maxwell field inputs from a distribution and static arrays."""
 
-    co_qn, b_qn, b_amps_law, b_bpar = _jitted_maxwell_field_inputs_kernel(distribution, arrays)
     return MaxwellFieldInputs(
-        co_qn=co_qn,
-        b_qn=b_qn,
-        b_amps_law=b_amps_law,
-        b_bpar=b_bpar,
+        co_qn=_jitted_maxwell_co_qn_kernel(distribution, arrays),
+        b_qn=_jitted_maxwell_b_qn_kernel(distribution, arrays),
+        b_amps_law=_jitted_maxwell_b_amps_law_kernel(distribution, arrays),
+        b_bpar=_jitted_maxwell_b_bpar_kernel(distribution, arrays),
     )
 
 
@@ -41,64 +40,162 @@ def maxwell_field_inputs_kernel(distribution, arrays):
     static arrays.
     """
 
+    return (
+        maxwell_co_qn_kernel(distribution, arrays),
+        maxwell_b_qn_kernel(distribution, arrays),
+        maxwell_b_amps_law_kernel(distribution, arrays),
+        maxwell_b_bpar_kernel(distribution, arrays),
+    )
+
+
+def maxwell_co_qn_kernel(distribution, arrays):
+    abs_b, curl_normb_y, jac_over_b2, _is_compute = _maxwell_mesh_factors(distribution, arrays)
+    moment_weight_0, moment_weight_vp, _moment_weight_vp2, _moment_weight_mu, _moment_weight_vp_mu = (
+        _field_velocity_weight_terms(
+            arrays["vp"],
+            arrays["mu"],
+            arrays["vp_weights"],
+            arrays["mu_weights"],
+        )
+    )
+    charge_density = _reduce_species_velocity(distribution, arrays["prefac_co_qn"], moment_weight_0)
+    current_density = _reduce_species_velocity(
+        distribution,
+        arrays["prefac_co_qn"],
+        moment_weight_vp,
+        species_factor=arrays["prefac_bps"],
+    )
+    return jac_over_b2[None, ...] * (abs_b[None, ...] * charge_density + curl_normb_y[None, ...] * current_density)
+
+
+def maxwell_b_qn_kernel(distribution, arrays):
+    abs_b, curl_normb_y, _jac_over_b2, is_compute = _maxwell_mesh_factors(distribution, arrays)
+    moment_weight_0, moment_weight_vp, _moment_weight_vp2, _moment_weight_mu, _moment_weight_vp_mu = (
+        _field_velocity_weight_terms(
+            arrays["vp"],
+            arrays["mu"],
+            arrays["vp_weights"],
+            arrays["mu_weights"],
+        )
+    )
+    charge_density = _reduce_species_velocity(distribution, arrays["charge"], moment_weight_0)
+    current_density = _reduce_species_velocity(
+        distribution,
+        arrays["charge"],
+        moment_weight_vp,
+        species_factor=arrays["prefac_bps"],
+    )
+    b_qn = abs_b[None, ...] * charge_density + curl_normb_y[None, ...] * current_density
+    return jnp.where(is_compute[None, ...] == 1.0, b_qn, 0.0)
+
+
+def maxwell_b_amps_law_kernel(distribution, arrays):
+    abs_b, curl_normb_y, _jac_over_b2, is_compute = _maxwell_mesh_factors(distribution, arrays)
+    _moment_weight_0, moment_weight_vp, moment_weight_vp2, _moment_weight_mu, _moment_weight_vp_mu = (
+        _field_velocity_weight_terms(
+            arrays["vp"],
+            arrays["mu"],
+            arrays["vp_weights"],
+            arrays["mu_weights"],
+        )
+    )
+    parallel_density = _reduce_species_velocity(distribution, arrays["prefac_b_amp"], moment_weight_vp)
+    parallel_current_density = _reduce_species_velocity(
+        distribution,
+        arrays["prefac_b_amp"],
+        moment_weight_vp2,
+        species_factor=arrays["prefac_bps"],
+    )
+    b_amps_law = abs_b[None, ...] * parallel_density + curl_normb_y[None, ...] * parallel_current_density
+    return jnp.where(is_compute[None, ...] == 1.0, b_amps_law, 0.0)
+
+
+def maxwell_b_bpar_kernel(distribution, arrays):
+    abs_b, curl_normb_y, _jac_over_b2, _is_compute = _maxwell_mesh_factors(distribution, arrays)
+    _moment_weight_0, _moment_weight_vp, _moment_weight_vp2, moment_weight_mu, moment_weight_vp_mu = (
+        _field_velocity_weight_terms(
+            arrays["vp"],
+            arrays["mu"],
+            arrays["vp_weights"],
+            arrays["mu_weights"],
+        )
+    )
+    magnetic_density = _reduce_species_velocity(distribution, arrays["prefac_b_bpar"], moment_weight_mu)
+    magnetic_current_density = _reduce_species_velocity(
+        distribution,
+        arrays["prefac_b_bpar"],
+        moment_weight_vp_mu,
+        species_factor=arrays["prefac_bps"],
+    )
+    return abs_b[None, ...] * magnetic_density + curl_normb_y[None, ...] * magnetic_current_density
+
+
+def _maxwell_mesh_factors(distribution, arrays):
     jacobian = arrays["jacobian"]
     abs_b = arrays["abs_b"]
     curl_normb_y = arrays["curl_normb_y"]
     is_compute = arrays["is_compute"]
-    charge = arrays["charge"]
-    prefac_co_qn = arrays["prefac_co_qn"]
-    prefac_b_amp = arrays["prefac_b_amp"]
-    prefac_b_bpar = arrays["prefac_b_bpar"]
-    prefac_bps = arrays["prefac_bps"]
     jac_over_b2 = jacobian / (abs_b * abs_b)
-
-    moments = field_velocity_moments(
-        distribution,
-        arrays["vp"],
-        arrays["mu"],
-        arrays["vp_weights"],
-        arrays["mu_weights"],
-    )
-    moment_0 = moments[..., 0]
-    moment_vp = moments[..., 1]
-    moment_vp2 = moments[..., 2]
-    moment_mu = moments[..., 3]
-    moment_vp_mu = moments[..., 4]
-
     if distribution.ndim == 6:
         tile_shape = distribution.shape[2:4]
         abs_b = mesh_array_to_tile(abs_b, arrays, tile_shape=tile_shape)
         curl_normb_y = mesh_array_to_tile(curl_normb_y, arrays, tile_shape=tile_shape)
         jac_over_b2 = mesh_array_to_tile(jac_over_b2, arrays, tile_shape=tile_shape)
         is_compute = mesh_array_to_tile(is_compute, arrays, tile_shape=tile_shape)
-        abs_factor = abs_b[None, None, :, :]
-        curl_factor = prefac_bps[None, :, None, None] * curl_normb_y[None, None, :, :]
-        species_mesh_axis = (None, slice(None), None, None)
     elif distribution.ndim == 5:
-        abs_factor = abs_b[None, None, :]
-        curl_factor = prefac_bps[None, :, None] * curl_normb_y[None, None, :]
-        species_mesh_axis = (None, slice(None), None)
+        pass
     else:
         raise ValueError(
             "distribution must have shape (n_phi, n_species, n_mesh, n_vp, n_mu) "
             "or (n_phi, n_species, n_i, n_j, n_vp, n_mu)"
         )
-
-    density_like = abs_factor * moment_0 + curl_factor * moment_vp
-    parallel_like = abs_factor * moment_vp + curl_factor * moment_vp2
-    magnetic_like = abs_factor * moment_mu + curl_factor * moment_vp_mu
-
-    co_qn = jnp.sum(prefac_co_qn[species_mesh_axis] * density_like, axis=1) * jac_over_b2[None, ...]
-    b_qn = jnp.sum(charge[species_mesh_axis] * density_like, axis=1)
-    b_amps_law = jnp.sum(prefac_b_amp[species_mesh_axis] * parallel_like, axis=1)
-    b_bpar = jnp.sum(prefac_b_bpar[species_mesh_axis] * magnetic_like, axis=1)
-
-    b_qn = jnp.where(is_compute[None, ...] == 1.0, b_qn, 0.0)
-    b_amps_law = jnp.where(is_compute[None, ...] == 1.0, b_amps_law, 0.0)
-    return co_qn, b_qn, b_amps_law, b_bpar
+    return abs_b, curl_normb_y, jac_over_b2, is_compute
 
 
 _jitted_maxwell_field_inputs_kernel = jax.jit(maxwell_field_inputs_kernel)
+_jitted_maxwell_co_qn_kernel = jax.jit(maxwell_co_qn_kernel)
+_jitted_maxwell_b_qn_kernel = jax.jit(maxwell_b_qn_kernel)
+_jitted_maxwell_b_amps_law_kernel = jax.jit(maxwell_b_amps_law_kernel)
+_jitted_maxwell_b_bpar_kernel = jax.jit(maxwell_b_bpar_kernel)
+
+
+def _field_velocity_weight_terms(vp, mu, vp_weights, mu_weights):
+    velocity_weight = jnp.pi * vp_weights[:, None] * mu_weights[None, :]
+    vp_axis = vp[:, None]
+    mu_axis = mu[None, :]
+    return (
+        velocity_weight,
+        velocity_weight * vp_axis,
+        velocity_weight * vp_axis * vp_axis,
+        velocity_weight * mu_axis,
+        velocity_weight * vp_axis * mu_axis,
+    )
+
+
+def _reduce_species_velocity(distribution, species_weight, velocity_weight, *, species_factor=None):
+    if distribution.ndim == 6:
+        if species_factor is None:
+            return jnp.einsum("s,psijvl,vl->pij", species_weight, distribution, velocity_weight, optimize=True)
+        return jnp.einsum(
+            "s,s,psijvl,vl->pij",
+            species_weight,
+            species_factor,
+            distribution,
+            velocity_weight,
+            optimize=True,
+        )
+    if distribution.ndim == 5:
+        if species_factor is None:
+            return jnp.einsum("s,psmvl,vl->pm", species_weight, distribution, velocity_weight, optimize=True)
+        return jnp.einsum(
+            "s,s,psmvl,vl->pm",
+            species_weight,
+            species_factor,
+            distribution,
+            velocity_weight,
+            optimize=True,
+        )
+    raise ValueError(f"unsupported distribution rank: {distribution.ndim}")
 
 
 def mesh_array_to_tile(values, arrays, *, tile_shape):

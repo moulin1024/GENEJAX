@@ -13,7 +13,7 @@ from genejax_refactor.field_solver.equations import (
     assemble_ampere_request,
     assemble_quasineutrality_request,
 )
-from genejax_refactor.field_solver.inputs import build_maxwell_field_inputs
+from genejax_refactor.field_solver.inputs import MaxwellFieldInputs, OhmInputs, build_maxwell_field_inputs
 from genejax_refactor.field_solver.ohm import build_ohm_inputs_from_kinetic_pre_dynamic
 from genejax_refactor.field_solver.stage.direct import solve_field_stage_direct
 from genejax_refactor.kinetic.terms.collision import build_collision_rhs
@@ -947,6 +947,25 @@ def test_process_local_runtime_paths_do_not_all_gather_distribution_source() -> 
 
     assert "jax_process_all_gather_axis_array(\n        state.distribution" not in source
     assert "global_distribution = jax_process_all_gather_axis_array" not in source
+
+
+def test_phi_source_reduce_keeps_field_sources_local() -> None:
+    from genejax_refactor.timestep.process_local_runner import (
+        _reduce_or_gather_maxwell_sources,
+        _reduce_or_gather_ohm_sources,
+    )
+
+    array = np.ones((2, 3), dtype=np.float64)
+    maxwell = MaxwellFieldInputs(
+        co_qn=array,
+        b_qn=array * 2.0,
+        b_amps_law=array * 3.0,
+        b_bpar=array * 4.0,
+    )
+    ohm = OhmInputs(lambda_ohm=array * 5.0, b_ohm=array * 6.0)
+
+    assert _reduce_or_gather_maxwell_sources(maxwell, axis="phi", process_count=4) is maxwell
+    assert _reduce_or_gather_ohm_sources(ohm, axis="phi", process_count=4) is ohm
 
 
 def test_non_primary_writer_does_not_create_output_directory(tmp_path: Path) -> None:

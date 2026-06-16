@@ -27,12 +27,15 @@ from genejax_refactor.field_solver.runtime import (
     field_initial_guess_from_state,
     field_solver_for_model,
 )
+from genejax_refactor.field_solver.stage import FieldInitialGuess
 from genejax_refactor.field_solver.ohm import build_ohm_inputs_from_dfdvp
 from genejax_refactor.kinetic import (
     build_dynamic_kinetic_rhs,
     build_pre_dynamic_kinetic_rhs,
-    combine_full_kinetic_terms,
 )
+from genejax_refactor.kinetic.terms.induction.contract import InductionDiagnostics
+from genejax_refactor.kinetic.terms.induction.epar import CENTERED_4TH_OFFSETS, vp_shift_slices
+from genejax_refactor.kinetic.types import KineticDynamicDiagnostics, KineticTermInputs
 from genejax_refactor.math_ops.stencils import (
     centered_periodic_derivative_4th,
     centered_vp_derivative_4th,
@@ -170,6 +173,11 @@ def step_process_local_source_reduce_case(
             derivative,
             jnp.asarray(weight * plan.dt, dtype=jnp.float64),
         )
+        try:
+            jax.block_until_ready(accumulated_distribution)
+        except Exception:
+            print(f"[process-local] failed blocking accumulated distribution after RK stage {stage_index}", flush=True)
+            raise
         previous_derivative = derivative
         derivative = None
         stage_diagnostics.append(diagnostics)
@@ -258,10 +266,13 @@ def evaluate_process_local_source_reduce_stage(
         _local_source_arrays(static_model.field_inputs_static, context=context, axis=axis),
     )
     local_ohm_arrays = _local_source_arrays(static_model.ohm_arrays, context=context, axis=axis)
+    pre_dynamic_rhs = pre_dynamic.pre_dynamic
+    pre_dynamic_diagnostics = pre_dynamic.diagnostics
+    pre_dynamic = None
     local_ohm_inputs = (
-        build_ohm_inputs_from_dfdvp(pre_dynamic.pre_dynamic, dfdvp, local_ohm_arrays)
+        build_ohm_inputs_from_dfdvp(pre_dynamic_rhs, dfdvp, local_ohm_arrays)
         if dfdvp is not None
-        else compute_local_ohm_source(inputs.distribution, pre_dynamic.pre_dynamic, local_ohm_arrays)
+        else compute_local_ohm_source(inputs.distribution, pre_dynamic_rhs, local_ohm_arrays)
     )
     field_inputs = _reduce_or_gather_maxwell_sources(
         local_field_inputs,
@@ -281,31 +292,45 @@ def evaluate_process_local_source_reduce_stage(
         static_model.field_caches,
         ohm_inputs=ohm_inputs,
         policy=inputs.field_policy,
-        initial_guess=_global_field_guess_or_none(field_guess, axis=axis, context=context),
+        initial_guess=_field_guess_for_source_solve(field_guess, axis=axis, context=context),
         placement=inputs.field_solver_placement,
     )
     field_inputs = None
     ohm_inputs = None
-    fields = _broadcast_field_outputs(fields, process_count=process_count)
-    local_fields = _fields_for_local_axis(fields, axis=axis, context=context)
+    if axis == "phi":
+        local_fields = fields
+    else:
+        fields = _broadcast_field_outputs(fields, process_count=process_count)
+        local_fields = _fields_for_local_axis(fields, axis=axis, context=context)
     field_diagnostics = fields.diagnostics
     fields = None
-    dynamic = build_dynamic_kinetic_rhs(
-        _with_epar_field(inputs.induction_inputs, local_fields.epar),
+    try:
+        jax.block_until_ready(local_fields.epar)
+    except Exception:
+        print(f"[process-local] failed blocking epar after field solve at RK stage {stage_index}", flush=True)
+        raise
+    derivative, dynamic_diagnostics = _process_local_total_rhs(
+        pre_dynamic_rhs,
+        inputs.induction_inputs.distribution,
+        local_fields.epar,
+        inputs.induction_inputs.static_arrays,
         induction_plan=static_model.plans["induction"],
     )
-    full = combine_full_kinetic_terms(pre_dynamic, dynamic)
-    derivative = full.total
+    pre_dynamic_rhs = None
+    try:
+        jax.block_until_ready(derivative)
+    except Exception:
+        print(f"[process-local] failed blocking derivative after RK stage {stage_index}", flush=True)
+        raise
     diagnostics = KineticFieldStageDiagnostics(
-        pre_dynamic=pre_dynamic.diagnostics,
+        pre_dynamic=pre_dynamic_diagnostics,
         field_solve=field_diagnostics,
-        dynamic=dynamic.diagnostics,
-        full=full.diagnostics,
+        dynamic=dynamic_diagnostics,
+        full=None,
         communication_plan=stage_communication_plan(inputs),
     )
-    pre_dynamic = None
-    dynamic = None
-    full = None
+    pre_dynamic_diagnostics = None
+    dynamic_diagnostics = None
     inputs = None
     stage_state = None
     local_static_model = None
@@ -345,11 +370,14 @@ def solve_process_local_maxwell_fields_for_state(
         field_inputs,
         static_model.field_static,
         static_model.field_caches,
-        initial_guess=_global_field_guess_or_none(initial_guess, axis=axis, context=context),
+        initial_guess=_field_guess_for_source_solve(initial_guess, axis=axis, context=context),
     )
     field_inputs = None
-    fields = _broadcast_field_outputs(fields, process_count=process_count)
-    local_fields = _fields_for_local_axis(fields, axis=axis, context=context)
+    if axis == "phi":
+        local_fields = fields
+    else:
+        fields = _broadcast_field_outputs(fields, process_count=process_count)
+        local_fields = _fields_for_local_axis(fields, axis=axis, context=context)
     has_epar = fields.epar is not None
     fields = None
     return replace(
@@ -387,16 +415,7 @@ def _axis_sizes_from_model(static_model: StaticModel) -> dict[str, int]:
 
 def _reduce_or_gather_maxwell_sources(local_source, *, axis: str, process_count: int):
     if axis == "phi":
-        return type(local_source)(
-            co_qn=jax_process_all_gather_axis_array(local_source.co_qn, axis_index=0, process_count=process_count),
-            b_qn=jax_process_all_gather_axis_array(local_source.b_qn, axis_index=0, process_count=process_count),
-            b_amps_law=jax_process_all_gather_axis_array(
-                local_source.b_amps_law,
-                axis_index=0,
-                process_count=process_count,
-            ),
-            b_bpar=jax_process_all_gather_axis_array(local_source.b_bpar, axis_index=0, process_count=process_count),
-        )
+        return local_source
     return reduce_maxwell_sources(
         local_source,
         reducer=lambda value: jax_process_reduce_sum(value, process_count=process_count),
@@ -405,14 +424,7 @@ def _reduce_or_gather_maxwell_sources(local_source, *, axis: str, process_count:
 
 def _reduce_or_gather_ohm_sources(local_source, *, axis: str, process_count: int):
     if axis == "phi":
-        return type(local_source)(
-            lambda_ohm=jax_process_all_gather_axis_array(
-                local_source.lambda_ohm,
-                axis_index=0,
-                process_count=process_count,
-            ),
-            b_ohm=jax_process_all_gather_axis_array(local_source.b_ohm, axis_index=0, process_count=process_count),
-        )
+        return local_source
     return reduce_ohm_sources(
         local_source,
         reducer=lambda value: jax_process_reduce_sum(value, process_count=process_count),
@@ -531,16 +543,26 @@ def _slice_axis(array, *, axis_index: int, start: int, end: int):
     return array[tuple(selectors)]
 
 
-def _global_field_guess_or_none(initial_guess, *, axis: str, context):
+def _field_guess_for_source_solve(initial_guess, *, axis: str, context):
     if initial_guess is None or axis != "phi":
         return initial_guess
-    global_size = int(context.local_layout.axis(axis).global_size)
-    for value in (initial_guess.phi, initial_guess.apar, initial_guess.epar):
-        if value is None:
-            continue
-        if int(value.shape[0]) != global_size:
-            return None
-    return initial_guess
+    return FieldInitialGuess(
+        phi=_local_phi_guess_or_none(initial_guess.phi, context=context),
+        apar=_local_phi_guess_or_none(initial_guess.apar, context=context),
+        epar=_local_phi_guess_or_none(initial_guess.epar, context=context),
+    )
+
+
+def _local_phi_guess_or_none(value, *, context):
+    if value is None:
+        return None
+    partition = context.local_layout.axis("phi")
+    local_size = int(partition.local_end - partition.local_start)
+    if int(value.shape[0]) == local_size:
+        return value
+    if int(value.shape[0]) == int(partition.global_size):
+        return value[int(partition.local_start) : int(partition.local_end)]
+    return None
 
 
 def _local_kinetic_static_arrays(static_model: StaticModel, *, context, axis: str) -> dict[str, Any]:
@@ -587,6 +609,35 @@ def _with_epar_field(induction_inputs, epar):
     return replace(induction_inputs, fields=fields)
 
 
+def _process_local_total_rhs(pre_dynamic_rhs, distribution, epar, induction_arrays, *, induction_plan):
+    if induction_arrays.get("production_dynamic_rhs") and distribution.ndim == 5 and epar is not None and epar.ndim == 2:
+        derivative = _total_rhs_with_production_dynamic_kernel(
+            pre_dynamic_rhs,
+            distribution,
+            epar,
+            induction_arrays["dynamic_arrays"],
+        )
+        diagnostics = KineticDynamicDiagnostics(
+            induction=InductionDiagnostics(
+                subterms=induction_plan.subterms,
+                math_ops=("production_dynamic_induction_kernel",),
+                field_name=induction_plan.field_name,
+                coefficient_name=induction_plan.coefficient_name,
+            )
+        )
+        return derivative, diagnostics
+
+    dynamic = build_dynamic_kinetic_rhs(
+        KineticTermInputs(
+            distribution=distribution,
+            fields={"epar": epar},
+            static_arrays=induction_arrays,
+        ),
+        induction_plan=induction_plan,
+    )
+    return _total_rhs_distribution_kernel(pre_dynamic_rhs, dynamic.dynamic), dynamic.diagnostics
+
+
 def _metadata_value(metadata: tuple[tuple[str, Any], ...], key: str) -> Any:
     for name, value in metadata:
         if name == key:
@@ -601,6 +652,33 @@ def _state_update_distribution(distribution, derivative, scale):
     )
 
 
+def _total_rhs_distribution(pre_dynamic_rhs, dynamic_rhs):
+    return pre_dynamic_rhs + dynamic_rhs
+
+
+def _total_rhs_with_production_dynamic(pre_dynamic_rhs, distribution, epar, arrays):
+    charge = arrays["charge"]
+    mass = arrays["mass"]
+    temp_scaling = arrays["temp_scaling"]
+    is_compute = arrays["is_compute"]
+    prefac_norm = charge / jnp.sqrt(2.0 * mass * temp_scaling)
+    prefactor = (
+        prefac_norm[None, :, None, None, None]
+        * epar[:, None, :, None, None]
+        * is_compute[None, None, :, None, None]
+    )
+    out = pre_dynamic_rhs
+    inv_dv = 1.0 / (arrays["vp"][1] - arrays["vp"][0])
+    for offset, coefficient in CENTERED_4TH_OFFSETS:
+        target_v, source_v = vp_shift_slices(offset)
+        out = out.at[:, :, :, target_v, :].add(
+            coefficient * inv_dv * prefactor * distribution[:, :, :, source_v, :]
+        )
+    return out
+
+
+_total_rhs_with_production_dynamic_kernel = jax.jit(_total_rhs_with_production_dynamic, donate_argnums=(0,))
+_total_rhs_distribution_kernel = jax.jit(_total_rhs_distribution, donate_argnums=(0,))
 _state_update_distribution_kernel = jax.jit(_state_update_distribution)
 _stage_update_distribution_kernel = jax.jit(_state_update_distribution, donate_argnums=(1,))
 _accumulated_update_distribution_kernel = jax.jit(_state_update_distribution, donate_argnums=(0,))
