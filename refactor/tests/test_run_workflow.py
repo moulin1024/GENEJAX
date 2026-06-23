@@ -4,6 +4,7 @@ import json
 import os
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -13,7 +14,11 @@ from genejax_refactor.field_solver.equations import (
     assemble_ampere_request,
     assemble_quasineutrality_request,
 )
-from genejax_refactor.field_solver.inputs import MaxwellFieldInputs, OhmInputs, build_maxwell_field_inputs
+from genejax_refactor.field_solver.inputs import (
+    MaxwellFieldInputs,
+    OhmInputs,
+    build_maxwell_field_inputs,
+)
 from genejax_refactor.field_solver.ohm import build_ohm_inputs_from_kinetic_pre_dynamic
 from genejax_refactor.field_solver.stage.direct import solve_field_stage_direct
 from genejax_refactor.kinetic.terms.collision import build_collision_rhs
@@ -37,8 +42,8 @@ from genejax_refactor.validation import build_alignment_status
 from genejax_refactor.workflows import (
     RunRequest,
     allocate_initial_state_from_request,
-    build_step_context,
     build_static_model_from_request,
+    build_step_context,
     run_case,
     solve_fields_for_state,
 )
@@ -64,6 +69,7 @@ def test_run_request_defaults_match_genejax_run_path() -> None:
     assert request.sharding == "single"
     assert request.distributed_backend == "local"
     assert request.jax_mode == "single_host"
+    assert request.time_scheme == "rk4"
     static_model = build_static_model_from_request(request)
     assert static_model.policies["field"]["policy"].atol == 1.0e-22
     assert static_model.kinetic_static_arrays["collision"].get("production_collision_rhs")
@@ -128,6 +134,21 @@ def test_run_request_accepts_source_reduce_field_distribution() -> None:
     assert request.field_solve_distribution == "source_reduce"
 
 
+def test_run_request_accepts_ab4_time_scheme() -> None:
+    params = Path(__file__).resolve().parents[2] / "data" / "audit_ref" / "default" / "params_in.txt"
+
+    request = RunRequest.from_paths(params, time_scheme="adams-bashforth-4")
+
+    assert request.time_scheme == "ab4"
+
+
+def test_ab4_rejects_axis_sharding(tmp_path: Path) -> None:
+    params = _write_case(tmp_path)
+
+    with pytest.raises(NotImplementedError, match="ab4"):
+        RunRequest.from_paths(params, time_scheme="ab4", sharding="phi")
+
+
 def test_process_local_source_reduce_diagnostics_disallow_full_distribution_gather() -> None:
     diagnostics = process_local_stage_diagnostics(
         process_count=2,
@@ -136,7 +157,7 @@ def test_process_local_source_reduce_diagnostics_disallow_full_distribution_gath
     metadata = dict(diagnostics.metadata())
 
     assert metadata["field_source_reduce_count"] == 1
-    assert metadata["field_broadcast_count"] == 1
+    assert metadata["field_broadcast_count"] == 0
     assert metadata["local_rhs_term_count"] == 1
     assert metadata["unsupported_global_term_count"] == 0
     assert metadata["full_distribution_gather_count"] == 0
@@ -313,6 +334,97 @@ def test_process_local_initial_state_allocates_only_local_axis_slice(
     assert state.fields.phi.shape == field_shape
     assert context.process_local_slice == expected_slice
     assert dict(state.sharding_layout.metadata)["storage"] == "process_local"
+
+
+def test_owned_vp_terms_hyperviscosity_flag_is_static() -> None:
+    import jax.numpy as jnp
+
+    from genejax_refactor.timestep.process_local_runner import _owned_vp_terms_from_halo
+
+    halo = jnp.asarray(np.arange(8, dtype=np.float64) ** 4).reshape((1, 1, 1, 8, 1))
+    distribution = halo[..., 2:6, :]
+    prefac_cd_vp = jnp.asarray(2.0, dtype=jnp.float64)
+    prefac_hyp_vp = jnp.asarray(3.0, dtype=jnp.float64)
+
+    dfdvp, hyp_disabled = _owned_vp_terms_from_halo(
+        halo,
+        distribution,
+        prefac_cd_vp,
+        prefac_hyp_vp,
+        with_hyp_vp=False,
+    )
+    _, hyp_enabled = _owned_vp_terms_from_halo(
+        halo,
+        distribution,
+        prefac_cd_vp,
+        prefac_hyp_vp,
+        with_hyp_vp=True,
+    )
+
+    width = 2
+    local_v = distribution.shape[3]
+    center = np.asarray(halo[..., width : width + local_v, :])
+    right1 = np.asarray(halo[..., width + 1 : width + 1 + local_v, :])
+    right2 = np.asarray(halo[..., width + 2 : width + 2 + local_v, :])
+    left1 = np.asarray(halo[..., width - 1 : width - 1 + local_v, :])
+    left2 = np.asarray(halo[..., width - 2 : width - 2 + local_v, :])
+    expected_dfdvp = 2.0 * (-right2 / 12.0 + 2.0 * right1 / 3.0 - 2.0 * left1 / 3.0 + left2 / 12.0)
+    expected_hyp = -3.0 * (left2 - 4.0 * left1 + 6.0 * center - 4.0 * right1 + right2)
+
+    np.testing.assert_allclose(dfdvp, expected_dfdvp)
+    np.testing.assert_allclose(hyp_disabled, np.zeros_like(distribution))
+    np.testing.assert_allclose(hyp_enabled, expected_hyp)
+
+
+def test_cached_collision_logarithm_uses_process_local_velocity_arrays(monkeypatch) -> None:
+    jnp = pytest.importorskip("jax.numpy")
+    from genejax_refactor.workflows import execution as execution_module
+
+    captured = {}
+
+    def fake_collision_coulomb_logarithm(distribution, arrays, params):
+        captured["distribution_shape"] = tuple(distribution.shape)
+        captured["vp_shape"] = tuple(arrays["vp"].shape)
+        captured["mu_shape"] = tuple(arrays["mu"].shape)
+        captured["params"] = params
+        return jnp.ones(distribution.shape[:3], dtype=jnp.float64)
+
+    static_model = SimpleNamespace(
+        kinetic_static_arrays={
+            "collision": {
+                "production_collision_rhs": True,
+                "collision_arrays": {
+                    "vp": jnp.arange(8, dtype=jnp.float64),
+                    "mu": jnp.arange(4, dtype=jnp.float64),
+                },
+                "collision_params": {"sentinel": True},
+            }
+        }
+    )
+    context = process_local_context(
+        {
+            "phi": 4,
+            "species": 2,
+            "mesh": 9,
+            "v_parallel": 8,
+            "mu": 4,
+        },
+        axis="v_parallel",
+        process_index=0,
+        process_count=4,
+        primary_writer=True,
+    )
+    state = SimpleNamespace(distribution=jnp.zeros((4, 2, 9, 2, 4), dtype=jnp.float64))
+
+    monkeypatch.setattr(execution_module, "collision_coulomb_logarithm", fake_collision_coulomb_logarithm)
+    collog = execution_module._cached_collision_logarithm(static_model, state, process_context=context)
+
+    assert collog is not None
+    assert collog.shape == state.distribution.shape[:3]
+    assert captured["distribution_shape"] == (4, 2, 9, 2, 4)
+    assert captured["vp_shape"] == (2,)
+    assert captured["mu_shape"] == (4,)
+    assert captured["params"] == {"sentinel": True}
 
 
 @pytest.mark.parametrize(
@@ -966,6 +1078,42 @@ def test_phi_source_reduce_keeps_field_sources_local() -> None:
 
     assert _reduce_or_gather_maxwell_sources(maxwell, axis="phi", process_count=4) is maxwell
     assert _reduce_or_gather_ohm_sources(ohm, axis="phi", process_count=4) is ohm
+
+
+def test_process_local_source_reduce_uses_replicated_field_solve_without_broadcast() -> None:
+    root = Path(__file__).resolve().parents[1]
+    source = (root / "src" / "genejax_refactor" / "timestep" / "process_local_runner.py").read_text(
+        encoding="utf-8"
+    )
+
+    assert "_broadcast_field_outputs" not in source
+    assert "jax_broadcast_from_primary" not in source
+
+
+def test_process_local_ohm_helper_returns_ohm_inputs() -> None:
+    jnp = pytest.importorskip("jax.numpy")
+    from genejax_refactor.timestep.process_local_runner import _compute_local_ohm_inputs
+
+    n_phi, n_species, n_mesh, n_vp, n_mu = 2, 2, 3, 5, 2
+    pre_dynamic = jnp.ones((n_phi, n_species, n_mesh, n_vp, n_mu), dtype=jnp.float64)
+    dfdvp = jnp.ones_like(pre_dynamic) * 0.5
+    arrays = {
+        "lambda_prefactors": jnp.ones((n_species,), dtype=jnp.float64),
+        "b_prefactors": jnp.ones((n_species,), dtype=jnp.float64),
+        "prefac_bps": jnp.ones((n_species,), dtype=jnp.float64),
+        "abs_b": jnp.ones((n_phi, n_mesh), dtype=jnp.float64),
+        "curl_normb_y": jnp.zeros((n_phi, n_mesh), dtype=jnp.float64),
+        "is_compute": jnp.ones((n_phi, n_mesh), dtype=jnp.float64),
+        "not_in_target": jnp.ones((n_phi, n_mesh), dtype=jnp.float64),
+        "vp": jnp.linspace(-1.0, 1.0, n_vp, dtype=jnp.float64),
+        "vp_weights": jnp.ones((n_vp,), dtype=jnp.float64),
+        "mu_weights": jnp.ones((n_mu,), dtype=jnp.float64),
+    }
+
+    ohm = _compute_local_ohm_inputs(pre_dynamic, pre_dynamic, dfdvp, arrays)
+
+    assert ohm.lambda_ohm.shape == (n_phi, n_mesh)
+    assert ohm.b_ohm.shape == (n_phi, n_mesh)
 
 
 def test_non_primary_writer_does_not_create_output_directory(tmp_path: Path) -> None:

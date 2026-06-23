@@ -4,31 +4,36 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+from functools import partial
 from typing import Any
 
 import jax
 import jax.numpy as jnp
 
 from genejax_refactor.backend import (
-    jax_broadcast_from_primary,
     jax_process_all_gather_axis_array,
     jax_process_halo_axis_array,
     jax_process_reduce_sum,
 )
 from genejax_refactor.field_solver.distributed import (
     compute_local_maxwell_source,
-    compute_local_ohm_source,
     reduce_maxwell_sources,
     reduce_ohm_sources,
     slice_field_source_arrays_for_layout,
 )
+from genejax_refactor.field_solver.inputs import OhmInputs, build_maxwell_field_inputs_vp_streaming
 from genejax_refactor.field_solver.runtime import (
     field_initial_guess_from_outputs,
     field_initial_guess_from_state,
     field_solver_for_model,
 )
 from genejax_refactor.field_solver.stage import FieldInitialGuess
-from genejax_refactor.field_solver.ohm import build_ohm_inputs_from_dfdvp
+from genejax_refactor.field_solver.ohm import ohm_inputs_kernel
+from genejax_refactor.field_solver.ohm.builders import (
+    finish_ohm_inputs,
+    ohm_inputs_from_distribution_kernel,
+    ohm_velocity_weights,
+)
 from genejax_refactor.kinetic import (
     build_dynamic_kinetic_rhs,
     build_pre_dynamic_kinetic_rhs,
@@ -36,9 +41,9 @@ from genejax_refactor.kinetic import (
 from genejax_refactor.kinetic.terms.induction.contract import InductionDiagnostics
 from genejax_refactor.kinetic.terms.induction.epar import CENTERED_4TH_OFFSETS, vp_shift_slices
 from genejax_refactor.kinetic.types import KineticDynamicDiagnostics, KineticTermInputs
+from genejax_refactor.math_ops.reductions import reduce_species_velocity
 from genejax_refactor.math_ops.stencils import (
     centered_periodic_derivative_4th,
-    centered_vp_derivative_4th,
 )
 from genejax_refactor.model import StageContext, StaticModel
 from genejax_refactor.numerics.time_integration import CLASSICAL_RK4, StepResult
@@ -246,7 +251,26 @@ def evaluate_process_local_source_reduce_stage(
         ),
         overlays=StageInputOverlays(static_arrays={"collision": collision}),
     )
-    dfdvp, dfdphi = _local_owned_derivatives(
+    local_field_arrays = _local_source_arrays(static_model.field_inputs_static, context=context, axis=axis)
+    local_field_inputs = (
+        build_maxwell_field_inputs_vp_streaming(inputs.distribution, local_field_arrays)
+        if axis == "v_parallel"
+        else compute_local_maxwell_source(inputs.distribution, local_field_arrays)
+    )
+    if axis == "v_parallel":
+        try:
+            jax.block_until_ready(
+                (
+                    local_field_inputs.co_qn,
+                    local_field_inputs.b_qn,
+                    local_field_inputs.b_amps_law,
+                    local_field_inputs.b_bpar,
+                )
+            )
+        except Exception:
+            print(f"[process-local] failed blocking vp-sharded Maxwell source at RK stage {stage_index}", flush=True)
+            raise
+    dfdvp, hyp_vp, dfdphi, vp_halo = _local_owned_derivatives(
         stage_state,
         static_model,
         axis=axis,
@@ -259,21 +283,42 @@ def evaluate_process_local_source_reduce_stage(
         static_plan=static_model.plans["static_vlasov"],
         collision_plan=static_model.plans["collision"],
         dfdvp=dfdvp,
+        hyp_vp=hyp_vp,
+        vp_halo=vp_halo,
         dfdphi=dfdphi,
-    )
-    local_field_inputs = compute_local_maxwell_source(
-        inputs.distribution,
-        _local_source_arrays(static_model.field_inputs_static, context=context, axis=axis),
     )
     local_ohm_arrays = _local_source_arrays(static_model.ohm_arrays, context=context, axis=axis)
     pre_dynamic_rhs = pre_dynamic.pre_dynamic
     pre_dynamic_diagnostics = pre_dynamic.diagnostics
     pre_dynamic = None
+    if axis == "v_parallel" and (dfdvp is not None or vp_halo is not None):
+        try:
+            jax.block_until_ready(pre_dynamic_rhs)
+        except Exception:
+            print(f"[process-local] failed blocking pre-dynamic RHS before vp-sharded Ohm inputs at RK stage {stage_index}", flush=True)
+            raise
+        dfdvp = None
+        hyp_vp = None
     local_ohm_inputs = (
-        build_ohm_inputs_from_dfdvp(pre_dynamic_rhs, dfdvp, local_ohm_arrays)
-        if dfdvp is not None
-        else compute_local_ohm_source(inputs.distribution, pre_dynamic_rhs, local_ohm_arrays)
+        _compute_vp_sharded_ohm_inputs(
+            inputs.distribution,
+            pre_dynamic_rhs,
+            local_ohm_arrays,
+            context=context,
+            process_count=process_count,
+            halo=vp_halo,
+        )
+        if axis == "v_parallel"
+        else _compute_local_ohm_inputs(
+            inputs.distribution,
+            pre_dynamic_rhs,
+            dfdvp,
+            local_ohm_arrays,
+        )
     )
+    if axis != "phi":
+        jax.block_until_ready((local_ohm_inputs.lambda_ohm, local_ohm_inputs.b_ohm))
+    vp_halo = None
     field_inputs = _reduce_or_gather_maxwell_sources(
         local_field_inputs,
         axis=axis,
@@ -297,11 +342,7 @@ def evaluate_process_local_source_reduce_stage(
     )
     field_inputs = None
     ohm_inputs = None
-    if axis == "phi":
-        local_fields = fields
-    else:
-        fields = _broadcast_field_outputs(fields, process_count=process_count)
-        local_fields = _fields_for_local_axis(fields, axis=axis, context=context)
+    local_fields = _fields_for_local_axis(fields, axis=axis, context=context)
     field_diagnostics = fields.diagnostics
     fields = None
     try:
@@ -356,9 +397,11 @@ def solve_process_local_maxwell_fields_for_state(
     """Solve Maxwell fields for a local shard using reduced field sources."""
 
     static_model = plan.static_model
-    local_field_inputs = compute_local_maxwell_source(
-        state.distribution,
-        _local_source_arrays(static_model.field_inputs_static, context=context, axis=axis),
+    local_field_arrays = _local_source_arrays(static_model.field_inputs_static, context=context, axis=axis)
+    local_field_inputs = (
+        build_maxwell_field_inputs_vp_streaming(state.distribution, local_field_arrays)
+        if axis == "v_parallel"
+        else compute_local_maxwell_source(state.distribution, local_field_arrays)
     )
     field_inputs = _reduce_or_gather_maxwell_sources(
         local_field_inputs,
@@ -373,11 +416,7 @@ def solve_process_local_maxwell_fields_for_state(
         initial_guess=_field_guess_for_source_solve(initial_guess, axis=axis, context=context),
     )
     field_inputs = None
-    if axis == "phi":
-        local_fields = fields
-    else:
-        fields = _broadcast_field_outputs(fields, process_count=process_count)
-        local_fields = _fields_for_local_axis(fields, axis=axis, context=context)
+    local_fields = _fields_for_local_axis(fields, axis=axis, context=context)
     has_epar = fields.epar is not None
     fields = None
     return replace(
@@ -431,13 +470,78 @@ def _reduce_or_gather_ohm_sources(local_source, *, axis: str, process_count: int
     )
 
 
-def _broadcast_field_outputs(fields, *, process_count: int):
-    return replace(
-        fields,
-        phi=jax_broadcast_from_primary(fields.phi, process_count=process_count),
-        apar=jax_broadcast_from_primary(fields.apar, process_count=process_count),
-        bpar=jax_broadcast_from_primary(fields.bpar, process_count=process_count),
-        epar=None if fields.epar is None else jax_broadcast_from_primary(fields.epar, process_count=process_count),
+def _compute_local_ohm_inputs(distribution, pre_dynamic_rhs, dfdvp, arrays) -> OhmInputs:
+    if dfdvp is not None:
+        lambda_ohm, b_ohm = _local_ohm_inputs_from_dfdvp(pre_dynamic_rhs, dfdvp, arrays)
+    else:
+        lambda_ohm, b_ohm = _local_ohm_inputs_from_distribution(distribution, pre_dynamic_rhs, arrays)
+    return OhmInputs(lambda_ohm=lambda_ohm, b_ohm=b_ohm)
+
+
+def _compute_vp_sharded_ohm_inputs(distribution, pre_dynamic_rhs, arrays, *, context, process_count: int, halo=None) -> OhmInputs:
+    if halo is None:
+        halo = _owned_vp_halo(distribution, context=context, process_count=process_count)
+    lambda_ohm, b_ohm = _local_ohm_inputs_from_vp_halo(halo, pre_dynamic_rhs, arrays)
+    return OhmInputs(lambda_ohm=lambda_ohm, b_ohm=b_ohm)
+
+
+@jax.jit
+def _local_ohm_inputs_from_dfdvp(pre_dynamic_rhs, dfdvp, arrays):
+    return ohm_inputs_kernel(pre_dynamic_rhs, dfdvp, arrays)
+
+
+@jax.jit
+def _local_ohm_inputs_from_distribution(distribution, pre_dynamic_rhs, arrays):
+    return ohm_inputs_from_distribution_kernel(distribution, pre_dynamic_rhs, arrays)
+
+
+@jax.jit
+def _local_ohm_inputs_from_vp_halo(distribution_halo, pre_dynamic_rhs, arrays):
+    lambda_prefactors = arrays["lambda_prefactors"]
+    b_prefactors = arrays["b_prefactors"]
+    prefac_bps = arrays["prefac_bps"]
+    vp = arrays["vp"]
+    velocity_area_vp = ohm_velocity_weights(vp, arrays["vp_weights"], arrays["mu_weights"])
+    velocity_area_vp2 = velocity_area_vp * vp[:, None]
+    inv_dv = 1.0 / (vp[1] - vp[0])
+    width = 2
+    local_v = int(pre_dynamic_rhs.shape[-2])
+
+    lambda_base = None
+    lambda_curl = None
+    for offset, coefficient in CENTERED_4TH_OFFSETS:
+        source_start = width + int(offset)
+        source = distribution_halo[..., source_start : source_start + local_v, :]
+        base_term = coefficient * inv_dv * reduce_species_velocity(
+            source,
+            lambda_prefactors,
+            velocity_area_vp,
+        )
+        curl_term = coefficient * inv_dv * reduce_species_velocity(
+            source,
+            lambda_prefactors,
+            velocity_area_vp2,
+            species_factor=prefac_bps,
+        )
+        lambda_base = base_term if lambda_base is None else lambda_base + base_term
+        lambda_curl = curl_term if lambda_curl is None else lambda_curl + curl_term
+
+    b_base = reduce_species_velocity(pre_dynamic_rhs, b_prefactors, velocity_area_vp)
+    b_curl = reduce_species_velocity(
+        pre_dynamic_rhs,
+        b_prefactors,
+        velocity_area_vp2,
+        species_factor=prefac_bps,
+    )
+    return finish_ohm_inputs(
+        lambda_base,
+        lambda_curl,
+        b_base,
+        b_curl,
+        arrays["abs_b"],
+        arrays["curl_normb_y"],
+        arrays["is_compute"],
+        arrays["not_in_target"],
     )
 
 
@@ -476,40 +580,65 @@ def _local_owned_derivatives(
     process_count: int,
 ):
     if axis == "v_parallel":
-        return (
-            _owned_vp_derivative(state.distribution, static_model, context=context, process_count=process_count),
-            None,
-        )
+        return None, None, None, _owned_vp_halo(state.distribution, context=context, process_count=process_count)
     static_plan = static_model.plans["static_vlasov"]
     if axis == "phi" and static_plan.include_phi_advection:
         return (
             None,
+            None,
             _owned_phi_derivative(state.distribution, static_model, context=context, process_count=process_count),
+            None,
         )
-    return None, None
+    return None, None, None, None
 
 
-def _owned_vp_derivative(distribution, static_model: StaticModel, *, context, process_count: int):
-    width = 2
-    halo = jax_process_halo_axis_array(
+def _owned_vp_halo(distribution, *, context, process_count: int):
+    return jax_process_halo_axis_array(
         distribution,
         axis_index=3,
         process_index=context.process_index,
         process_count=process_count,
-        width=width,
+        width=2,
         boundary="none",
     )
-    derivative = centered_vp_derivative_4th(
+
+
+def _owned_vp_terms(distribution, static_model: StaticModel, *, context, process_count: int):
+    halo = _owned_vp_halo(distribution, context=context, process_count=process_count)
+    static_arrays = static_model.kinetic_static_arrays.get("static", {})
+    prefactors = static_arrays.get("static_prefactors", {})
+    prefac_cd_vp = prefactors.get("prefac_cd_vp")
+    prefac_hyp_vp = prefactors.get("prefac_hyp_vp")
+    if prefac_cd_vp is None:
+        vp = jnp.asarray(static_model.velocity_grid.vp, dtype=jnp.float64)
+        prefac_cd_vp = 1.0 / (vp[1] - vp[0])
+    if prefac_hyp_vp is None:
+        prefac_hyp_vp = jnp.asarray(0.0, dtype=jnp.float64)
+    with_hyp_vp = bool(static_arrays.get("with_hyp_vp", False))
+    return _owned_vp_terms_from_halo(
         halo,
-        jnp.asarray(static_model.velocity_grid.vp, dtype=jnp.float64),
+        distribution,
+        jnp.asarray(prefac_cd_vp, dtype=jnp.float64),
+        jnp.asarray(prefac_hyp_vp, dtype=jnp.float64),
+        with_hyp_vp=with_hyp_vp,
     )
-    partition = context.local_layout.axis("v_parallel")
-    return _slice_axis(
-        derivative,
-        axis_index=3,
-        start=width,
-        end=width + int(partition.local_end - partition.local_start),
-    )
+
+
+@partial(jax.jit, static_argnames=("with_hyp_vp",))
+def _owned_vp_terms_from_halo(halo, distribution, prefac_cd_vp, prefac_hyp_vp, *, with_hyp_vp: bool):
+    width = 2
+    local_v = int(distribution.shape[3])
+    center = halo[..., width : width + local_v, :]
+    right1 = halo[..., width + 1 : width + 1 + local_v, :]
+    right2 = halo[..., width + 2 : width + 2 + local_v, :]
+    left1 = halo[..., width - 1 : width - 1 + local_v, :]
+    left2 = halo[..., width - 2 : width - 2 + local_v, :]
+    dfdvp = prefac_cd_vp * (-right2 / 12.0 + 2.0 * right1 / 3.0 - 2.0 * left1 / 3.0 + left2 / 12.0)
+    if with_hyp_vp:
+        hyp_vp = -prefac_hyp_vp * (left2 - 4.0 * left1 + 6.0 * center - 4.0 * right1 + right2)
+    else:
+        hyp_vp = jnp.zeros_like(distribution)
+    return dfdvp, hyp_vp
 
 
 def _owned_phi_derivative(distribution, static_model: StaticModel, *, context, process_count: int):

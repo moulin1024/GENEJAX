@@ -22,27 +22,57 @@ def build_static_vlasov_rhs(
     *,
     plan: StaticVlasovPlan | None = None,
     dfdvp=None,
+    hyp_vp=None,
+    vp_halo=None,
     dfdphi=None,
 ) -> KineticTermResult:
     """Build the currently migrated static Vlasov RHS contribution."""
 
     plan = StaticVlasovPlan.from_inputs(inputs) if plan is None else plan
     if inputs.static_arrays.get("production_static_rhs"):
-        rhs = inputs.static_arrays["static_toroidal_kernel"](
-            jnp.asarray(inputs.distribution, dtype=jnp.float64),
-            jnp.asarray(inputs.fields["phi"], dtype=jnp.float64),
-            jnp.asarray(inputs.fields["apar"], dtype=jnp.float64),
-            jnp.asarray(inputs.fields["bpar"], dtype=jnp.float64),
-            inputs.static_arrays["static_species_params"],
-            inputs.static_arrays["static_arrays"],
-            inputs.static_arrays["static_prefactors"],
-        )
+        if vp_halo is not None and "static_toroidal_kernel_with_vp_halo" in inputs.static_arrays:
+            rhs = inputs.static_arrays["static_toroidal_kernel_with_vp_halo"](
+                jnp.asarray(inputs.distribution, dtype=jnp.float64),
+                jnp.asarray(inputs.fields["phi"], dtype=jnp.float64),
+                jnp.asarray(inputs.fields["apar"], dtype=jnp.float64),
+                jnp.asarray(inputs.fields["bpar"], dtype=jnp.float64),
+                vp_halo,
+                inputs.static_arrays["static_species_params"],
+                inputs.static_arrays["static_arrays"],
+                inputs.static_arrays["static_prefactors"],
+            )
+            reused_dfdvp = True
+        elif dfdvp is not None and "static_toroidal_kernel_with_vp_terms" in inputs.static_arrays:
+            hyp_vp = jnp.zeros_like(dfdvp) if hyp_vp is None else hyp_vp
+            rhs = inputs.static_arrays["static_toroidal_kernel_with_vp_terms"](
+                jnp.asarray(inputs.distribution, dtype=jnp.float64),
+                jnp.asarray(inputs.fields["phi"], dtype=jnp.float64),
+                jnp.asarray(inputs.fields["apar"], dtype=jnp.float64),
+                jnp.asarray(inputs.fields["bpar"], dtype=jnp.float64),
+                dfdvp,
+                hyp_vp,
+                inputs.static_arrays["static_species_params"],
+                inputs.static_arrays["static_arrays"],
+                inputs.static_arrays["static_prefactors"],
+            )
+            reused_dfdvp = True
+        else:
+            rhs = inputs.static_arrays["static_toroidal_kernel"](
+                jnp.asarray(inputs.distribution, dtype=jnp.float64),
+                jnp.asarray(inputs.fields["phi"], dtype=jnp.float64),
+                jnp.asarray(inputs.fields["apar"], dtype=jnp.float64),
+                jnp.asarray(inputs.fields["bpar"], dtype=jnp.float64),
+                inputs.static_arrays["static_species_params"],
+                inputs.static_arrays["static_arrays"],
+                inputs.static_arrays["static_prefactors"],
+            )
+            reused_dfdvp = False
         return KineticTermResult(
             rhs=rhs,
             diagnostics=StaticVlasovDiagnostics(
                 subterms=plan.subterms,
                 math_ops=("production_static_toroidal_kernel",),
-                reused_dfdvp=dfdvp is not None,
+                reused_dfdvp=reused_dfdvp,
                 reused_dfdphi=dfdphi is not None,
             ),
         )

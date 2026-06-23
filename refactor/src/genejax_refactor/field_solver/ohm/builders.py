@@ -220,6 +220,14 @@ def finish_ohm_lambda(lambda_base, lambda_curl, abs_b, curl_normb_y, is_compute,
             1.0,
             lambda_full,
         )
+    if lambda_base.ndim == 2:
+        lambda_full = abs_b * lambda_base + curl_normb_y * lambda_curl
+        lambda_full = jnp.where(is_compute == 1.0, lambda_full, 0.0)
+        return jnp.where(
+            (is_compute != 1.0) & (not_in_target == 0.0),
+            1.0,
+            lambda_full,
+        )
     lambda_full = abs_b[None, :] * lambda_base + curl_normb_y[None, :] * lambda_curl
     lambda_full = jnp.where(is_compute[None, :] == 1.0, lambda_full, 0.0)
     return jnp.where(
@@ -235,5 +243,8 @@ def finish_ohm_rhs(b_base, b_curl, abs_b, curl_normb_y, is_compute):
     if b_base.ndim == 3:
         b_full = abs_b[None, :, :] * b_base + curl_normb_y[None, :, :] * b_curl
         return jnp.where(is_compute[None, :, :] == 1.0, b_full, 0.0)
+    if b_base.ndim == 2:
+        b_full = abs_b * b_base + curl_normb_y * b_curl
+        return jnp.where(is_compute == 1.0, b_full, 0.0)
     b_full = abs_b[None, :] * b_base + curl_normb_y[None, :] * b_curl
     return jnp.where(is_compute[None, :] == 1.0, b_full, 0.0)

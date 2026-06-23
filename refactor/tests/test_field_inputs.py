@@ -8,7 +8,11 @@ from genejax_refactor.field_solver.equations import (
     build_field_equation_caches,
 )
 from genejax_refactor.field_solver.hierarchy import jaxify_hierarchy, make_static_from_levels
-from genejax_refactor.field_solver.inputs import build_maxwell_field_inputs, build_ohm_inputs
+from genejax_refactor.field_solver.inputs import (
+    build_maxwell_field_inputs,
+    build_maxwell_field_inputs_vp_streaming,
+    build_ohm_inputs,
+)
 from genejax_refactor.field_solver.validation.annulus_mms import (
     AnnulusMMSConfig,
     build_annulus_hierarchy,
@@ -81,6 +85,24 @@ def test_ohm_inputs_wrap_precomputed_buffers() -> None:
 
     assert inputs.lambda_ohm is lambda_ohm
     assert inputs.b_ohm is b_ohm
+
+
+def test_vp_streaming_maxwell_field_inputs_match_default_builder() -> None:
+    import jax.numpy as jnp
+
+    arrays = _field_input_arrays(jnp)
+    distribution = (
+        jnp.arange(3 * 2 * 3 * 4 * 3, dtype=jnp.float64).reshape((3, 2, 3, 4, 3)) * 1.0e-3
+        + 0.125
+    )
+
+    expected = build_maxwell_field_inputs(distribution, arrays)
+    actual = build_maxwell_field_inputs_vp_streaming(distribution, arrays)
+
+    np.testing.assert_allclose(np.asarray(actual.co_qn), np.asarray(expected.co_qn), rtol=1.0e-12, atol=1.0e-12)
+    np.testing.assert_allclose(np.asarray(actual.b_qn), np.asarray(expected.b_qn), rtol=1.0e-12, atol=1.0e-12)
+    np.testing.assert_allclose(np.asarray(actual.b_amps_law), np.asarray(expected.b_amps_law), rtol=1.0e-12, atol=1.0e-12)
+    np.testing.assert_allclose(np.asarray(actual.b_bpar), np.asarray(expected.b_bpar), rtol=1.0e-12, atol=1.0e-12)
 
 
 def _field_input_arrays(jnp):

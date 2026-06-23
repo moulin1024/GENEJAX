@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import inspect
+
 import numpy as np
 import pytest
 
@@ -101,6 +103,99 @@ def test_build_static_vlasov_rhs_reports_reused_derivatives() -> None:
     assert isinstance(result.diagnostics, StaticVlasovDiagnostics)
     assert result.diagnostics.reused_dfdvp is True
     assert result.diagnostics.reused_dfdphi is True
+
+
+def test_production_static_vlasov_prefers_vp_halo_kernel() -> None:
+    import jax.numpy as jnp
+
+    calls = []
+    distribution = jnp.ones((2, 1, 3, 4, 1))
+    fields = {
+        "phi": jnp.ones((2, 3)),
+        "apar": jnp.ones((2, 3)) * 2.0,
+        "bpar": jnp.ones((2, 3)) * 3.0,
+    }
+    vp_halo = jnp.ones((2, 1, 3, 8, 1)) * 4.0
+    dfdvp = jnp.ones_like(distribution) * 5.0
+
+    def halo_kernel(f, phi, apar, bpar, halo, species_params, arrays, prefactors):
+        calls.append(("halo", halo.shape))
+        return f + halo[..., 2:6, :]
+
+    def terms_kernel(f, phi, apar, bpar, dfdvp_arg, hyp_vp, species_params, arrays, prefactors):
+        calls.append(("terms", dfdvp_arg.shape))
+        return f + dfdvp_arg
+
+    inputs = KineticTermInputs(
+        distribution=distribution,
+        fields=fields,
+        static_arrays={
+            "production_static_rhs": True,
+            "static_toroidal_kernel_with_vp_halo": halo_kernel,
+            "static_toroidal_kernel_with_vp_terms": terms_kernel,
+            "static_toroidal_kernel": lambda f, *args: f,
+            "static_species_params": jnp.ones((1, 5)),
+            "static_arrays": {},
+            "static_prefactors": {},
+        },
+    )
+
+    result = build_static_vlasov_rhs(inputs, dfdvp=dfdvp, vp_halo=vp_halo)
+
+    assert calls == [("halo", vp_halo.shape)]
+    assert result.diagnostics.reused_dfdvp is True
+    np.testing.assert_allclose(np.asarray(result.rhs), np.asarray(distribution + 4.0))
+
+
+def test_static_toroidal_kernel_accepts_vp_halo_stack() -> None:
+    from genejax_refactor.kinetic.static_operator import static_toroidal_kernel
+
+    assert "vp_halo_stack" in inspect.signature(static_toroidal_kernel).parameters
+
+
+def test_vp_halo_static_stencil_matches_zero_boundary_stencil() -> None:
+    import jax.numpy as jnp
+
+    from genejax_refactor.kinetic._stencils import vp_terms_all
+    from genejax_refactor.kinetic.static_operator import vp_terms_from_halo_all, vp_terms_from_halo_mu
+
+    distribution = jnp.asarray(np.arange(3 * 6 * 2, dtype=np.float64).reshape((3, 6, 2)))
+    halo = jnp.concatenate(
+        (
+            jnp.zeros_like(distribution[:, :2, :]),
+            distribution,
+            jnp.zeros_like(distribution[:, :2, :]),
+        ),
+        axis=1,
+    )
+
+    dfdvp, hyp_vp = vp_terms_from_halo_all(
+        halo,
+        distribution,
+        jnp.asarray(2.0, dtype=jnp.float64),
+        jnp.asarray(3.0, dtype=jnp.float64),
+        with_hyp_vp=True,
+    )
+    expected_dfdvp, expected_hyp_vp = vp_terms_all(
+        distribution,
+        jnp.asarray(2.0, dtype=jnp.float64),
+        jnp.asarray(3.0, dtype=jnp.float64),
+        with_hyp_vp=True,
+    )
+
+    np.testing.assert_allclose(np.asarray(dfdvp), np.asarray(expected_dfdvp))
+    np.testing.assert_allclose(np.asarray(hyp_vp), np.asarray(expected_hyp_vp))
+
+    mu_index = 1
+    dfdvp_mu, hyp_vp_mu = vp_terms_from_halo_mu(
+        halo[:, :, mu_index],
+        distribution[:, :, mu_index],
+        jnp.asarray(2.0, dtype=jnp.float64),
+        jnp.asarray(3.0, dtype=jnp.float64),
+        with_hyp_vp=True,
+    )
+    np.testing.assert_allclose(np.asarray(dfdvp_mu), np.asarray(expected_dfdvp[:, :, mu_index]))
+    np.testing.assert_allclose(np.asarray(hyp_vp_mu), np.asarray(expected_hyp_vp[:, :, mu_index]))
 
 
 def test_build_static_vlasov_field_coefficient_interpolates_fields() -> None:

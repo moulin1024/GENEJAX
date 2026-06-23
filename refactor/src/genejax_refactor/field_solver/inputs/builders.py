@@ -22,6 +22,18 @@ def build_maxwell_field_inputs(distribution, arrays) -> MaxwellFieldInputs:
     )
 
 
+def build_maxwell_field_inputs_vp_streaming(distribution, arrays) -> MaxwellFieldInputs:
+    """Build Maxwell inputs by streaming local ``v_parallel`` planes.
+
+    This is intended for process-local ``v_parallel`` shards, where reducing a
+    5D distribution through a single einsum can force XLA to allocate a large
+    broadcast temporary.
+    """
+
+    co_qn, b_qn, b_amps_law, b_bpar = _jitted_maxwell_field_inputs_vp_streaming_kernel(distribution, arrays)
+    return MaxwellFieldInputs(co_qn=co_qn, b_qn=b_qn, b_amps_law=b_amps_law, b_bpar=b_bpar)
+
+
 def build_ohm_inputs(lambda_ohm, b_ohm) -> OhmInputs:
     """Wrap precomputed Ohm-law buffers in the field-input contract."""
 
@@ -159,6 +171,87 @@ _jitted_maxwell_b_amps_law_kernel = jax.jit(maxwell_b_amps_law_kernel)
 _jitted_maxwell_b_bpar_kernel = jax.jit(maxwell_b_bpar_kernel)
 
 
+@jax.jit
+def _jitted_maxwell_field_inputs_vp_streaming_kernel(distribution, arrays):
+    if distribution.ndim != 5:
+        return maxwell_field_inputs_kernel(distribution, arrays)
+
+    abs_b, curl_normb_y, jac_over_b2, is_compute = _maxwell_mesh_factors(distribution, arrays)
+    moment_weight_0, moment_weight_vp, moment_weight_vp2, moment_weight_mu, moment_weight_vp_mu = (
+        _field_velocity_weight_terms(
+            arrays["vp"],
+            arrays["mu"],
+            arrays["vp_weights"],
+            arrays["mu_weights"],
+        )
+    )
+    phi_mesh_shape = distribution.shape[0], distribution.shape[2]
+    zero = jnp.zeros(phi_mesh_shape, dtype=distribution.dtype)
+    charge_density_co = zero
+    current_density_co = zero
+    charge_density = zero
+    current_density = zero
+    parallel_density = zero
+    parallel_current_density = zero
+    magnetic_density = zero
+    magnetic_current_density = zero
+
+    for v_index in range(int(distribution.shape[3])):
+        f_v = distribution[..., v_index, :]
+        charge_density_co = charge_density_co + _reduce_species_mu(
+            f_v,
+            arrays["prefac_co_qn"],
+            moment_weight_0[v_index],
+        )
+        current_density_co = current_density_co + _reduce_species_mu(
+            f_v,
+            arrays["prefac_co_qn"],
+            moment_weight_vp[v_index],
+            species_factor=arrays["prefac_bps"],
+        )
+        charge_density = charge_density + _reduce_species_mu(
+            f_v,
+            arrays["charge"],
+            moment_weight_0[v_index],
+        )
+        current_density = current_density + _reduce_species_mu(
+            f_v,
+            arrays["charge"],
+            moment_weight_vp[v_index],
+            species_factor=arrays["prefac_bps"],
+        )
+        parallel_density = parallel_density + _reduce_species_mu(
+            f_v,
+            arrays["prefac_b_amp"],
+            moment_weight_vp[v_index],
+        )
+        parallel_current_density = parallel_current_density + _reduce_species_mu(
+            f_v,
+            arrays["prefac_b_amp"],
+            moment_weight_vp2[v_index],
+            species_factor=arrays["prefac_bps"],
+        )
+        magnetic_density = magnetic_density + _reduce_species_mu(
+            f_v,
+            arrays["prefac_b_bpar"],
+            moment_weight_mu[v_index],
+        )
+        magnetic_current_density = magnetic_current_density + _reduce_species_mu(
+            f_v,
+            arrays["prefac_b_bpar"],
+            moment_weight_vp_mu[v_index],
+            species_factor=arrays["prefac_bps"],
+        )
+
+    co_qn = jac_over_b2[None, :] * (abs_b[None, :] * charge_density_co + curl_normb_y[None, :] * current_density_co)
+    b_qn = abs_b[None, :] * charge_density + curl_normb_y[None, :] * current_density
+    b_qn = jnp.where(is_compute[None, :] == 1.0, b_qn, 0.0)
+    b_amps_law = abs_b[None, :] * parallel_density + curl_normb_y[None, :] * parallel_current_density
+    b_amps_law = jnp.where(is_compute[None, :] == 1.0, b_amps_law, 0.0)
+    b_bpar = abs_b[None, :] * magnetic_density + curl_normb_y[None, :] * magnetic_current_density
+    return co_qn, b_qn, b_amps_law, b_bpar
+
+
 def _field_velocity_weight_terms(vp, mu, vp_weights, mu_weights):
     velocity_weight = jnp.pi * vp_weights[:, None] * mu_weights[None, :]
     vp_axis = vp[:, None]
@@ -196,6 +289,19 @@ def _reduce_species_velocity(distribution, species_weight, velocity_weight, *, s
             optimize=True,
         )
     raise ValueError(f"unsupported distribution rank: {distribution.ndim}")
+
+
+def _reduce_species_mu(distribution_v, species_weight, mu_weight, *, species_factor=None):
+    if species_factor is None:
+        return jnp.einsum("s,psml,l->pm", species_weight, distribution_v, mu_weight, optimize=True)
+    return jnp.einsum(
+        "s,s,psml,l->pm",
+        species_weight,
+        species_factor,
+        distribution_v,
+        mu_weight,
+        optimize=True,
+    )
 
 
 def mesh_array_to_tile(values, arrays, *, tile_shape):

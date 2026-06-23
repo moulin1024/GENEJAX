@@ -13,7 +13,10 @@ import numpy as np
 from genejax_refactor.backend import jax_process_reduce_sum
 from genejax_refactor.backend.jax_process import current_jax_process_context
 from genejax_refactor.field_solver import FieldSolverPlacement
-from genejax_refactor.field_solver.runtime import field_initial_guess_from_state, solve_fields_for_state
+from genejax_refactor.field_solver.runtime import (
+    field_initial_guess_from_state,
+    solve_fields_for_state,
+)
 from genejax_refactor.io.state import VelocityGrid
 from genejax_refactor.kinetic.collision_operator import collision_coulomb_logarithm
 from genejax_refactor.model import StaticModel
@@ -37,9 +40,11 @@ from genejax_refactor.sharding import (
     single_process_layout,
 )
 from genejax_refactor.state import DynamicState
+from genejax_refactor.timestep.adams_bashforth import AdamsBashforth4Runner
 from genejax_refactor.timestep.axis_sharded_runner import step_axis_sharded_case
 from genejax_refactor.timestep.direct_runner import step_direct_case
 from genejax_refactor.timestep.process_local_runner import (
+    _local_kinetic_static_arrays,
     solve_process_local_maxwell_fields_for_state,
     step_process_local_case,
 )
@@ -106,7 +111,11 @@ def build_step_context(
     plan = RuntimePlan(
         static_model=_runtime_static_model_for_request(static_model, request),
         dt=request.dt,
-        cached_collision_logarithm=_cached_collision_logarithm(static_model, initial_state),
+        cached_collision_logarithm=_cached_collision_logarithm(
+            static_model,
+            initial_state,
+            process_context=runtime_context.process_context,
+        ),
         sharding_spec=axis_sharding_spec(request.sharding, parts=sharding_parts)
         if is_axis_sharded_request(request)
         else None,
@@ -116,6 +125,7 @@ def build_step_context(
             ("distributed_backend", request.distributed_backend),
             ("jax_mode", request.jax_mode),
             ("field_solver", request.field_solver),
+            ("time_scheme", request.time_scheme),
             ("sharding_parts", sharding_parts),
             (
                 "runtime_storage",
@@ -157,7 +167,11 @@ def execute_run(
     plan = RuntimePlan(
         static_model=_runtime_static_model_for_request(static_model, request),
         dt=request.dt,
-        cached_collision_logarithm=_cached_collision_logarithm(static_model, runtime_initial_state),
+        cached_collision_logarithm=_cached_collision_logarithm(
+            static_model,
+            runtime_initial_state,
+            process_context=process_context,
+        ),
         sharding_spec=axis_sharding_spec(request.sharding, parts=sharding_parts)
         if is_axis_sharded_request(request)
         else None,
@@ -167,6 +181,7 @@ def execute_run(
             ("distributed_backend", request.distributed_backend),
             ("jax_mode", request.jax_mode),
             ("field_solver", request.field_solver),
+            ("time_scheme", request.time_scheme),
             ("initial_state_source", initial_state_source(request)),
             ("sharding_parts", sharding_parts),
             ("runtime_storage", "process_local" if process_context is not None else "global_primary_materialized"),
@@ -218,6 +233,7 @@ def execute_run(
         metadata=(
             ("schema", "genejax_refactor.run_report.v1"),
             ("field_solver", request.field_solver),
+            ("time_scheme", request.time_scheme),
             ("runtime", request.sharding),
             ("distributed_backend", request.distributed_backend),
             ("jax_mode", request.jax_mode),
@@ -309,6 +325,7 @@ def solve_initial_fields_for_runtime_state(
             ("runtime", request.sharding),
             ("sharding_parts", runtime_context.sharding_parts),
             ("field_solver", request.field_solver),
+            ("time_scheme", request.time_scheme),
         ),
     )
     return solve_process_local_maxwell_fields_for_state(
@@ -322,6 +339,8 @@ def solve_initial_fields_for_runtime_state(
 
 
 def _step_function_for_request(request: RunRequest):
+    if request.time_scheme == "ab4":
+        return AdamsBashforth4Runner().step
     if _is_jax_process_local_request(request):
         return _step_process_local_runner
     if is_axis_sharded_request(request):
@@ -350,8 +369,15 @@ def _state_all_finite_across_processes(state: DynamicState, *, process_context) 
     return bool(np.asarray(reduced) == int(process_context.process_count))
 
 
-def _cached_collision_logarithm(static_model: StaticModel, state: DynamicState):
-    collision = static_model.kinetic_static_arrays.get("collision", {})
+def _cached_collision_logarithm(static_model: StaticModel, state: DynamicState, *, process_context=None):
+    kinetic_arrays = static_model.kinetic_static_arrays
+    if process_context is not None:
+        kinetic_arrays = _local_kinetic_static_arrays(
+            static_model,
+            context=process_context,
+            axis=process_context.axis,
+        )
+    collision = kinetic_arrays.get("collision", {})
     if not collision.get("production_collision_rhs"):
         return None
     return collision_coulomb_logarithm(

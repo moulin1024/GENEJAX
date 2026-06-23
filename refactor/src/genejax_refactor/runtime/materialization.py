@@ -94,7 +94,7 @@ def process_local_stage_diagnostics(
     return ProcessLocalStageDiagnostics(
         full_distribution_gather_count=0 if source_reduce else (0 if int(process_count) == 1 else 1),
         field_source_reduce_count=1 if source_reduce else 0,
-        field_broadcast_count=1,
+        field_broadcast_count=0 if source_reduce else 1,
         halo_exchange_count=0,
         velocity_halo_exchange_count=0,
         local_rhs_term_count=1 if source_reduce or int(process_count) == 1 else 0,

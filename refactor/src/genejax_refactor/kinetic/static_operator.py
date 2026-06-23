@@ -296,6 +296,37 @@ def static_operator_cache(
             use_lax_mu_map=use_lax_mu_map,
         )
 
+    def toroidal_kernel_with_vp_halo(
+        f,
+        phi,
+        apar,
+        bpar,
+        vp_halo,
+        species_params_stack,
+        arrays,
+        prefactors,
+    ):
+        return static_toroidal_kernel(
+            f,
+            phi,
+            apar,
+            bpar,
+            species_params_stack,
+            arrays,
+            prefactors,
+            vp_halo_stack=vp_halo,
+            with_bpar=with_bpar,
+            with_em_flutter=with_em_flutter,
+            with_nlin_polarization=with_nlin_polarization,
+            with_hyp_y=with_hyp_y,
+            with_hyp_xz=with_hyp_xz,
+            with_hyp_vp=with_hyp_vp,
+            with_buffer_diffusion=with_buffer_diffusion,
+            use_lax_phi_map=use_lax_phi_map,
+            use_lax_species_map=use_lax_species_map,
+            use_lax_mu_map=use_lax_mu_map,
+        )
+
     def toroidal_center_kernel(
         f,
         phi,
@@ -377,6 +408,7 @@ def static_operator_cache(
             "stack_kernel_with_vp_terms": jax.jit(stack_kernel_with_vp_terms),
             "toroidal_kernel": jax.jit(toroidal_kernel),
             "toroidal_kernel_with_vp_terms": jax.jit(toroidal_kernel_with_vp_terms),
+            "toroidal_kernel_with_vp_halo": jax.jit(toroidal_kernel_with_vp_halo),
             "toroidal_center_kernel": jax.jit(
                 toroidal_center_kernel,
                 static_argnames=("local_start", "local_size"),
@@ -562,6 +594,7 @@ def static_stack_kernel(
     *,
     dfdvp_stack=None,
     hyp_vp_stack=None,
+    vp_halo_stack=None,
     with_bpar: bool,
     with_em_flutter: bool,
     with_nlin_polarization: bool,
@@ -632,6 +665,7 @@ def static_toroidal_kernel(
     *,
     dfdvp_stack=None,
     hyp_vp_stack=None,
+    vp_halo_stack=None,
     with_bpar: bool,
     with_em_flutter: bool,
     with_nlin_polarization: bool,
@@ -645,6 +679,7 @@ def static_toroidal_kernel(
 ):
 
     use_external_vp_terms = dfdvp_stack is not None and hyp_vp_stack is not None
+    use_vp_halo_terms = vp_halo_stack is not None
     if not use_external_vp_terms:
         dfdvp_stack = f
         hyp_vp_stack = f
@@ -673,7 +708,9 @@ def static_toroidal_kernel(
                 prefactors,
                 dfdvp_all=dfdvp_stack[phi_index, species_index],
                 hyp_vp_all=hyp_vp_stack[phi_index, species_index],
+                vp_halo_all=vp_halo_stack[phi_index, species_index] if use_vp_halo_terms else None,
                 use_external_vp_terms=use_external_vp_terms,
+                use_vp_halo_terms=use_vp_halo_terms,
                 with_bpar=with_bpar,
                 with_em_flutter=with_em_flutter,
                 with_hyp_y=with_hyp_y,
@@ -708,6 +745,7 @@ def static_toroidal_center_kernel(
     local_size: int,
     dfdvp_stack=None,
     hyp_vp_stack=None,
+    vp_halo_stack=None,
     with_bpar: bool,
     with_em_flutter: bool,
     with_nlin_polarization: bool,
@@ -723,6 +761,7 @@ def static_toroidal_center_kernel(
     start = int(local_start)
     size = int(local_size)
     use_external_vp_terms = dfdvp_stack is not None and hyp_vp_stack is not None
+    use_vp_halo_terms = vp_halo_stack is not None
     if not use_external_vp_terms:
         dfdvp_stack = f
         hyp_vp_stack = f
@@ -751,7 +790,9 @@ def static_toroidal_center_kernel(
                 prefactors,
                 dfdvp_all=dfdvp_stack[phi_index, species_index],
                 hyp_vp_all=hyp_vp_stack[phi_index, species_index],
+                vp_halo_all=vp_halo_stack[phi_index, species_index] if use_vp_halo_terms else None,
                 use_external_vp_terms=use_external_vp_terms,
+                use_vp_halo_terms=use_vp_halo_terms,
                 with_bpar=with_bpar,
                 with_em_flutter=with_em_flutter,
                 with_hyp_y=with_hyp_y,
@@ -786,7 +827,9 @@ def static_species_kernel(
     *,
     dfdvp_all,
     hyp_vp_all,
+    vp_halo_all=None,
     use_external_vp_terms: bool,
+    use_vp_halo_terms: bool = False,
     with_bpar: bool,
     with_em_flutter: bool,
     with_hyp_y: bool,
@@ -848,7 +891,7 @@ def static_species_kernel(
     if use_external_vp_terms:
         dfdvp_stage_all = dfdvp_all
         hyp_vp_stage_all = hyp_vp_all
-    else:
+    elif not use_vp_halo_terms:
         dfdvp_stage_all, hyp_vp_stage_all = vp_terms_all(
             f,
             prefactors["prefac_cd_vp"],
@@ -877,8 +920,17 @@ def static_species_kernel(
             with_hyp_xz=with_hyp_xz,
             with_buffer_diffusion=with_buffer_diffusion,
         )
-        dfdvp = dfdvp_stage_all[:, :, m_index]
-        hyp_vp = hyp_vp_stage_all[:, :, m_index]
+        if use_vp_halo_terms:
+            dfdvp, hyp_vp = vp_terms_from_halo_mu(
+                vp_halo_all[:, :, m_index],
+                f_mu,
+                prefactors["prefac_cd_vp"],
+                prefactors["prefac_hyp_vp"],
+                with_hyp_vp=with_hyp_vp,
+            )
+        else:
+            dfdvp = dfdvp_stage_all[:, :, m_index]
+            hyp_vp = hyp_vp_stage_all[:, :, m_index]
 
         grad_h_y_flutter = grad_h_y[..., None] - prefac_flutter_xyz * field_terms["dady"][..., None] * vp_row
         pb = prefactors["prefac_arakawa"] * arakawa_bracket
@@ -933,6 +985,38 @@ def static_species_kernel(
     else:
         mu_planes = jax.vmap(mu_body)(jnp.arange(n_mu))
     return jnp.transpose(mu_planes, (1, 2, 0))
+
+
+def vp_terms_from_halo_all(halo, distribution, prefac_cd_vp, prefac_hyp_vp, *, with_hyp_vp: bool):
+    width = 2
+    local_v = int(distribution.shape[1])
+    center = halo[:, width : width + local_v, :]
+    right1 = halo[:, width + 1 : width + 1 + local_v, :]
+    right2 = halo[:, width + 2 : width + 2 + local_v, :]
+    left1 = halo[:, width - 1 : width - 1 + local_v, :]
+    left2 = halo[:, width - 2 : width - 2 + local_v, :]
+    dfdvp = prefac_cd_vp * (-right2 / 12.0 + 2.0 * right1 / 3.0 - 2.0 * left1 / 3.0 + left2 / 12.0)
+    if with_hyp_vp:
+        hyp_vp = -prefac_hyp_vp * (left2 - 4.0 * left1 + 6.0 * center - 4.0 * right1 + right2)
+    else:
+        hyp_vp = jnp.zeros_like(distribution)
+    return dfdvp, hyp_vp
+
+
+def vp_terms_from_halo_mu(halo_mu, distribution_mu, prefac_cd_vp, prefac_hyp_vp, *, with_hyp_vp: bool):
+    width = 2
+    local_v = int(distribution_mu.shape[1])
+    center = halo_mu[:, width : width + local_v]
+    right1 = halo_mu[:, width + 1 : width + 1 + local_v]
+    right2 = halo_mu[:, width + 2 : width + 2 + local_v]
+    left1 = halo_mu[:, width - 1 : width - 1 + local_v]
+    left2 = halo_mu[:, width - 2 : width - 2 + local_v]
+    dfdvp = prefac_cd_vp * (-right2 / 12.0 + 2.0 * right1 / 3.0 - 2.0 * left1 / 3.0 + left2 / 12.0)
+    if with_hyp_vp:
+        hyp_vp = -prefac_hyp_vp * (left2 - 4.0 * left1 + 6.0 * center - 4.0 * right1 + right2)
+    else:
+        hyp_vp = jnp.zeros_like(distribution_mu)
+    return dfdvp, hyp_vp
 
 
 def _static_lax_map_axes() -> frozenset[str]:

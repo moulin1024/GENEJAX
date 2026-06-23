@@ -40,6 +40,7 @@ class RunRequest:
     jax_coordinator_address: str | None = None
     output_distribution: str = "auto"
     restart_dir: Path | None = None
+    time_scheme: str = "rk4"
 
     @property
     def n_timesteps(self) -> int:
@@ -70,6 +71,7 @@ class RunRequest:
         jax_coordinator_address: str | None = None,
         output_distribution: str = "auto",
         restart_dir: Path | None = None,
+        time_scheme: str = "rk4",
     ) -> RunRequest:
         params = Path(params)
         run = read_run_config(params)
@@ -95,6 +97,7 @@ class RunRequest:
             jax_coordinator_address=jax_coordinator_address,
             output_distribution=output_distribution,
             restart_dir=restart,
+            time_scheme=time_scheme,
         )
         return cls(
             paths=paths,
@@ -112,6 +115,7 @@ class RunRequest:
             jax_coordinator_address=jax_coordinator_address,
             output_distribution=_normalize_output_distribution(output_distribution),
             restart_dir=restart,
+            time_scheme=_normalize_time_scheme(time_scheme),
         )
 
 
@@ -183,6 +187,7 @@ def _validate_request(
     jax_coordinator_address: str | None,
     output_distribution: str,
     restart_dir: Path | None,
+    time_scheme: str,
 ) -> None:
     if str(run.time_loop.time_stepping_scheme).lower() != "rk4":
         raise ValueError("genejax-refactor-run currently supports only rk4")
@@ -190,6 +195,9 @@ def _validate_request(
         raise ValueError("n_timesteps must be non-negative")
     if _normalize_field_solver(field_solver) not in {"direct", "gmg"}:
         raise ValueError("genejax-refactor-run currently supports only --field-solver direct|gmg")
+    normalized_time_scheme = _normalize_time_scheme(time_scheme)
+    if normalized_time_scheme not in {"rk4", "ab4"}:
+        raise ValueError("time_scheme must be 'rk4' or 'ab4'")
     if float(iterative_tol) <= 0.0:
         raise ValueError("iterative_tol must be positive")
     if iterative_atol is not None and float(iterative_atol) <= 0.0:
@@ -215,6 +223,8 @@ def _validate_request(
         raise NotImplementedError(
             "genejax_refactor run_case currently supports sharding='single'|'phi'|'vp'|'mu'|'sp'"
         )
+    if normalized_time_scheme == "ab4" and normalized_sharding != "single":
+        raise NotImplementedError(f"{normalized_time_scheme} time scheme currently supports only sharding='single'")
     if _normalize_distributed_backend(distributed_backend) not in {"local", "jax"}:
         raise ValueError("distributed_backend must be 'local' or 'jax'")
     if _normalize_jax_mode(jax_mode) not in {"single_host", "distributed"}:
@@ -266,6 +276,15 @@ def _normalize_jax_mode(jax_mode: str) -> str:
 
 def _normalize_output_distribution(output_distribution: str) -> str:
     return str(output_distribution).strip().lower().replace("-", "_")
+
+
+def _normalize_time_scheme(time_scheme: str) -> str:
+    value = str(time_scheme).strip().lower().replace("_", "-")
+    if value in {"rk4", "classical-rk4"}:
+        return "rk4"
+    if value in {"ab4", "adams-bashforth-4", "adams-bashforth4"}:
+        return "ab4"
+    return value
 
 
 def _normalize_jax_process_count(jax_process_count: str | int) -> str | int:

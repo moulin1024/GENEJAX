@@ -28,15 +28,16 @@ import numpy as np
 
 jax.config.update("jax_enable_x64", True)
 
-from genejax_refactor.runtime.step import run_one_step
-from genejax_refactor.workflows import (
+from genejax_refactor.field_solver.runtime import solve_fields_for_state  # noqa: E402
+from genejax_refactor.runtime.step import run_one_step  # noqa: E402
+from genejax_refactor.timestep.adams_bashforth import AdamsBashforth4Runner  # noqa: E402
+from genejax_refactor.workflows import (  # noqa: E402
     RunRequest,
     allocate_initial_state_from_request,
     build_static_model_from_request,
     build_step_context,
-    solve_fields_for_state,
 )
-from genejax_refactor.workflows.execution import runtime_layout_for_request
+from genejax_refactor.workflows.execution import runtime_layout_for_request  # noqa: E402
 
 
 def parse_args() -> argparse.Namespace:
@@ -45,6 +46,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--mesh", type=Path, required=True)
     parser.add_argument("--equilibrium", type=Path, required=True)
     parser.add_argument("--field-solver", choices=("direct", "gmg"), default="gmg")
+    parser.add_argument(
+        "--time-scheme",
+        choices=("rk4", "ab4"),
+        default="rk4",
+        help="Time stepping implementation to benchmark.",
+    )
     parser.add_argument(
         "--preconditioner-precision",
         choices=("fp32", "fp64"),
@@ -67,7 +74,8 @@ def main() -> int:
 
     print(
         f"[timing] platform={platform} device={device_kind} "
-        f"field_solver={args.field_solver} preconditioner={args.preconditioner_precision}",
+        f"field_solver={args.field_solver} time_scheme={args.time_scheme} "
+        f"preconditioner={args.preconditioner_precision}",
         file=sys.stderr, flush=True,
     )
 
@@ -81,6 +89,7 @@ def main() -> int:
         equilibrium=args.equilibrium,
         field_solver=args.field_solver,
         gmg_preconditioner_precision=args.preconditioner_precision,
+        time_scheme=args.time_scheme,
     )
     static_model = build_static_model_from_request(request)
     initial_state = solve_fields_for_state(
@@ -92,6 +101,7 @@ def main() -> int:
         ),
     )
     ctx = build_step_context(request, static_model=static_model, initial_state=initial_state)
+    step_function = _step_function_for_time_scheme(args, ctx.step_function)
 
     # ------------------------------------------------------------------
     # Warmup: run steps to trigger JIT compilation and device warm-up.
@@ -100,7 +110,7 @@ def main() -> int:
     state = ctx.state
     for i in range(args.warmup_steps):
         t0 = time.perf_counter()
-        result = run_one_step(ctx.plan, state, step_function=ctx.step_function)
+        result = run_one_step(ctx.plan, state, step_function=step_function)
         jax.block_until_ready(result.state.distribution)
         state = result.state
         elapsed = time.perf_counter() - t0
@@ -113,7 +123,7 @@ def main() -> int:
     step_times: list[float] = []
     for i in range(args.benchmark_steps):
         t0 = time.perf_counter()
-        result = run_one_step(ctx.plan, state, step_function=ctx.step_function)
+        result = run_one_step(ctx.plan, state, step_function=step_function)
         jax.block_until_ready(result.state.distribution)
         elapsed = time.perf_counter() - t0
         step_times.append(elapsed)
@@ -125,6 +135,7 @@ def main() -> int:
         "platform": str(platform),
         "device": str(device_kind),
         "field_solver": str(args.field_solver),
+        "time_scheme": str(args.time_scheme),
         "preconditioner_precision": str(args.preconditioner_precision),
         "warmup_steps": int(args.warmup_steps),
         "benchmark_steps": int(args.benchmark_steps),
@@ -136,6 +147,14 @@ def main() -> int:
     }
     print(json.dumps(report), flush=True)
     return 0
+
+
+def _step_function_for_time_scheme(args: argparse.Namespace, default_step_function):
+    if args.time_scheme == "rk4":
+        return default_step_function
+    if args.time_scheme == "ab4":
+        return AdamsBashforth4Runner().step
+    raise ValueError(f"unsupported time scheme: {args.time_scheme!r}")
 
 
 if __name__ == "__main__":

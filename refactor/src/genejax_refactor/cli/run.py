@@ -17,6 +17,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--equilibrium", type=Path, default=None)
     parser.add_argument("--output-dir", type=Path, default=None)
     parser.add_argument("--field-solver", choices=("direct", "gmg", "multigrid"), default="gmg")
+    parser.add_argument("--time-scheme", choices=("rk4", "ab4"), default="rk4")
     parser.add_argument("--iterative-tol", type=float, default=1.0e-10)
     parser.add_argument("--iterative-atol", type=float, default=None)
     parser.add_argument("--iterative-maxiter", type=int, default=None)
@@ -61,6 +62,7 @@ def main() -> int:
         jax_coordinator_address=args.jax_coordinator_address,
         output_distribution=args.output_distribution,
         restart_dir=args.restart_dir,
+        time_scheme=args.time_scheme,
     )
     artifacts = run_case(request)
     print(json.dumps(serialize_runtime_report(artifacts.report), indent=2), flush=True)
