@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import asdict, is_dataclass
 from pathlib import Path
 from typing import Any
 
@@ -44,6 +45,7 @@ def write_run_outputs(
             write_step_outputs(
                 request,
                 step_result.state,
+                diagnostics=step_result.diagnostics,
                 primary_writer=primary_writer,
                 process_context=process_context,
             )
@@ -101,6 +103,7 @@ def write_step_outputs(
     request: RunRequest,
     state: DynamicState,
     *,
+    diagnostics=None,
     primary_writer: bool = True,
     process_context=None,
 ) -> tuple[dict[str, Any], ...]:
@@ -120,7 +123,15 @@ def write_step_outputs(
     part.mkdir(parents=True, exist_ok=True)
     manifest: list[dict[str, Any]] = []
     if write_diagnostics:
-        manifest.extend(_append_diagnostics(part, state, include_fields=True, process_context=process_context))
+        manifest.extend(
+            _append_diagnostics(
+                part,
+                state,
+                include_fields=True,
+                runtime_diagnostics=diagnostics,
+                process_context=process_context,
+            )
+        )
     if write_checkpoint:
         checkpoint = _checkpoint_path_for_step(root, int(state.step), int(request.run.time_loop.steps_checkpoint))
         _write_checkpoint_netcdf(checkpoint, state, process_context=process_context)
@@ -254,6 +265,7 @@ def _append_diagnostics(
     state: DynamicState,
     *,
     include_fields: bool,
+    runtime_diagnostics=None,
     process_context=None,
 ) -> tuple[dict[str, Any], ...]:
     diagnostics = {
@@ -262,8 +274,13 @@ def _append_diagnostics(
         "time": float(state.time),
         "all_finite": state_all_finite(state),
     }
+    field_tol = _field_tolerance_diagnostics(runtime_diagnostics)
+    if field_tol is not None:
+        diagnostics["field_tol_estimate"] = field_tol
     diagnostics_path = part / "diagnostics.json"
     diagnostics_path.write_text(json.dumps(diagnostics, indent=2) + "\n", encoding="utf-8")
+    with (part / "diagnostics_history.jsonl").open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(diagnostics) + "\n")
     manifest = [_manifest_item("diagnostics", diagnostics_path, state, process_context=process_context)]
     _append_time_only(part / "mom_0d.nc", state)
     manifest.append(_manifest_item("mom_0d", part / "mom_0d.nc", state, process_context=process_context))
@@ -273,6 +290,63 @@ def _append_diagnostics(
         _append_em_fields(part / "em_fields.nc", state)
         manifest.append(_manifest_item("em_fields", part / "em_fields.nc", state, process_context=process_context))
     return tuple(manifest)
+
+
+def _field_tolerance_diagnostics(runtime_diagnostics) -> dict[str, Any] | None:
+    stages = _as_stage_sequence(runtime_diagnostics)
+    estimates = []
+    for stage in stages:
+        estimate = _stage_field_tolerance(stage)
+        if estimate is not None:
+            estimates.append(_jsonable(estimate))
+    if not estimates:
+        return None
+    available_tols = [
+        float(item["estimated_field_tol"])
+        for item in estimates
+        if isinstance(item, dict) and item.get("estimated_field_tol") is not None
+    ]
+    return {
+        "schema": "genejax_refactor.field_tol_estimates.v1",
+        "stage_count": len(estimates),
+        "available_stage_count": len(available_tols),
+        "min_estimated_field_tol": min(available_tols) if available_tols else None,
+        "max_estimated_field_tol": max(available_tols) if available_tols else None,
+        "stages": estimates,
+    }
+
+
+def _as_stage_sequence(runtime_diagnostics) -> tuple[Any, ...]:
+    if runtime_diagnostics is None:
+        return ()
+    if isinstance(runtime_diagnostics, tuple | list):
+        return tuple(runtime_diagnostics)
+    return (runtime_diagnostics,)
+
+
+def _stage_field_tolerance(stage) -> Any | None:
+    if isinstance(stage, dict):
+        return stage.get("field_tolerance") or stage.get("field_tol_estimate")
+    return getattr(stage, "field_tolerance", None)
+
+
+def _jsonable(value):
+    if value is None or isinstance(value, str | int | float | bool):
+        return value
+    if is_dataclass(value):
+        return _jsonable(asdict(value))
+    if isinstance(value, np.generic):
+        return value.item()
+    if isinstance(value, np.ndarray):
+        return value.tolist()
+    if hasattr(value, "shape") and hasattr(value, "dtype"):
+        array = np.asarray(value)
+        return array.tolist() if array.ndim <= 1 and array.size <= 32 else repr(value)
+    if isinstance(value, dict):
+        return {str(key): _jsonable(item) for key, item in value.items()}
+    if isinstance(value, tuple | list):
+        return [_jsonable(item) for item in value]
+    return repr(value)
 
 
 def _manifest_item(kind: str, path: Path, state: DynamicState, *, process_context=None) -> dict[str, Any]:

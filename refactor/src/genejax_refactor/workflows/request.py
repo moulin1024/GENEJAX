@@ -28,7 +28,7 @@ class RunRequest:
     paths: RunPaths
     run: RunConfig
     field_solver: str = "gmg"
-    iterative_tol: float = 1.0e-10
+    iterative_tol: float = 1.0e-8
     iterative_atol: float | None = None
     iterative_maxiter: int | None = None
     gmg_preconditioner_precision: str = "fp32"
@@ -59,7 +59,7 @@ class RunRequest:
         equilibrium: Path | None = None,
         output_dir: Path | None = None,
         field_solver: str = "gmg",
-        iterative_tol: float = 1.0e-10,
+        iterative_tol: float = 1.0e-8,
         iterative_atol: float | None = None,
         iterative_maxiter: int | None = None,
         gmg_preconditioner_precision: str = "fp32",
@@ -196,8 +196,10 @@ def _validate_request(
     if _normalize_field_solver(field_solver) not in {"direct", "gmg"}:
         raise ValueError("genejax-refactor-run currently supports only --field-solver direct|gmg")
     normalized_time_scheme = _normalize_time_scheme(time_scheme)
-    if normalized_time_scheme not in {"rk4", "ab4"}:
-        raise ValueError("time_scheme must be 'rk4' or 'ab4'")
+    if normalized_time_scheme not in {"rk4", "rk4-3/8", "ab4"}:
+        raise ValueError("time_scheme must be 'rk4', 'rk4-3/8', or 'ab4'")
+    if normalized_time_scheme == "rk4-3/8" and _normalize_field_solver(field_solver) != "direct":
+        raise NotImplementedError("rk4-3/8 currently supports only --field-solver direct")
     if float(iterative_tol) <= 0.0:
         raise ValueError("iterative_tol must be positive")
     if iterative_atol is not None and float(iterative_atol) <= 0.0:
@@ -223,7 +225,7 @@ def _validate_request(
         raise NotImplementedError(
             "genejax_refactor run_case currently supports sharding='single'|'phi'|'vp'|'mu'|'sp'"
         )
-    if normalized_time_scheme == "ab4" and normalized_sharding != "single":
+    if normalized_time_scheme in {"ab4", "rk4-3/8"} and normalized_sharding != "single":
         raise NotImplementedError(f"{normalized_time_scheme} time scheme currently supports only sharding='single'")
     if _normalize_distributed_backend(distributed_backend) not in {"local", "jax"}:
         raise ValueError("distributed_backend must be 'local' or 'jax'")
@@ -282,6 +284,8 @@ def _normalize_time_scheme(time_scheme: str) -> str:
     value = str(time_scheme).strip().lower().replace("_", "-")
     if value in {"rk4", "classical-rk4"}:
         return "rk4"
+    if value in {"rk4-3/8", "rk4-38", "rk438", "three-eighths-rk4", "3/8-rk4"}:
+        return "rk4-3/8"
     if value in {"ab4", "adams-bashforth-4", "adams-bashforth4"}:
         return "ab4"
     return value

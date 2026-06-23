@@ -42,7 +42,7 @@ from genejax_refactor.sharding import (
 from genejax_refactor.state import DynamicState
 from genejax_refactor.timestep.adams_bashforth import AdamsBashforth4Runner
 from genejax_refactor.timestep.axis_sharded_runner import step_axis_sharded_case
-from genejax_refactor.timestep.direct_runner import step_direct_case
+from genejax_refactor.timestep.direct_runner import step_direct_3_8_case, step_direct_case
 from genejax_refactor.timestep.process_local_runner import (
     _local_kinetic_static_arrays,
     solve_process_local_maxwell_fields_for_state,
@@ -209,6 +209,7 @@ def execute_run(
                 write_step_outputs(
                     request,
                     step_result.state,
+                    diagnostics=step_result.diagnostics,
                     primary_writer=jax_context.primary_writer,
                     process_context=process_context,
                 )
@@ -341,6 +342,8 @@ def solve_initial_fields_for_runtime_state(
 def _step_function_for_request(request: RunRequest):
     if request.time_scheme == "ab4":
         return AdamsBashforth4Runner().step
+    if request.time_scheme == "rk4-3/8":
+        return step_direct_3_8_case
     if _is_jax_process_local_request(request):
         return _step_process_local_runner
     if is_axis_sharded_request(request):

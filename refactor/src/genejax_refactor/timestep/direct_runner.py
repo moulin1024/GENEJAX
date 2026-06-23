@@ -14,9 +14,15 @@ from genejax_refactor.field_solver.runtime import (
     solve_fields_for_state,
 )
 from genejax_refactor.model import StageContext
-from genejax_refactor.numerics.time_integration import CLASSICAL_RK4, StepResult
+from genejax_refactor.numerics.time_integration import (
+    CLASSICAL_RK4,
+    RK4_3_8,
+    ButcherTableau,
+    StepResult,
+)
 from genejax_refactor.runtime import RuntimePlan
 from genejax_refactor.state import DynamicState
+from genejax_refactor.timestep.field_tolerance import estimate_field_tolerance_from_rhs
 from genejax_refactor.timestep.sectioned_runner import sectioned_rk4_runner_for_plan
 from genejax_refactor.timestep.stage import evaluate_kinetic_field_stage
 from genejax_refactor.timestep.stage_inputs import (
@@ -31,27 +37,41 @@ def step_direct_case(plan: RuntimePlan, state: DynamicState) -> StepResult:
     static_model = plan.static_model
     if static_model.policies["field"].get("solver") == "gmg":
         return sectioned_rk4_runner_for_plan(plan).step(plan, state)
+    return _step_direct_tableau_case(plan, state, tableau=CLASSICAL_RK4)
 
+
+def step_direct_3_8_case(plan: RuntimePlan, state: DynamicState) -> StepResult:
+    """Advance one global state with the RK4 3/8-rule tableau."""
+
+    static_model = plan.static_model
+    if static_model.policies["field"].get("solver") != "direct":
+        raise NotImplementedError("rk4-3/8 currently supports only field_solver='direct'")
+    return _step_direct_tableau_case(plan, state, tableau=RK4_3_8)
+
+
+def _step_direct_tableau_case(plan: RuntimePlan, state: DynamicState, *, tableau: ButcherTableau) -> StepResult:
+    """Advance one global direct-solver state with an explicit RK tableau."""
+
+    static_model = plan.static_model
     accumulated = state
-    previous_derivative = None
+    derivatives = []
     previous_field_guess = field_initial_guess_from_state(state)
     stage_diagnostics = []
 
     for stage_index, (node, weight) in enumerate(
-        zip(CLASSICAL_RK4.nodes, CLASSICAL_RK4.weights, strict=True),
+        zip(tableau.nodes, tableau.weights, strict=True),
         start=1,
     ):
         stage_time = float(state.time + node * plan.dt)
         if stage_index == 1:
             stage_state = state
         else:
-            if previous_derivative is None:
-                raise RuntimeError("RK previous stage derivative is missing")
-            stage_state = state_update(
+            stage_state = stage_state_from_derivatives(
                 state,
-                previous_derivative,
-                node * plan.dt,
-                stage_time,
+                derivatives,
+                coefficients=tableau.stage_coefficients[stage_index - 1],
+                dt=float(plan.dt),
+                stage_time=stage_time,
             )
             stage_state = solve_fields_for_state(
                 static_model,
@@ -68,15 +88,21 @@ def step_direct_case(plan: RuntimePlan, state: DynamicState) -> StepResult:
             field_guess=previous_field_guess,
         )
         derivative = outputs.full.total
+        field_tolerance = estimate_field_tolerance_from_rhs(
+            derivative,
+            derivatives[-1] if derivatives else None,
+            stage_index=stage_index,
+            dt=float(plan.dt),
+        )
         accumulated = state_update(
             accumulated,
             derivative,
             weight * plan.dt,
             state.time,
         )
-        previous_derivative = derivative
+        derivatives.append(derivative)
         previous_field_guess = field_initial_guess_from_outputs(outputs.fields)
-        stage_diagnostics.append(outputs.diagnostics)
+        stage_diagnostics.append(replace(outputs.diagnostics, field_tolerance=field_tolerance))
 
     next_state = replace(
         accumulated,
@@ -94,6 +120,34 @@ def step_direct_case(plan: RuntimePlan, state: DynamicState) -> StepResult:
         state=final_state,
         derivative=None,
         stage_diagnostics=tuple(stage_diagnostics),
+    )
+
+
+def stage_state_from_derivatives(
+    state: DynamicState,
+    derivatives,
+    *,
+    coefficients: tuple[float, ...],
+    dt: float,
+    stage_time: float,
+) -> DynamicState:
+    """Build one explicit RK stage state from prior stage derivatives."""
+
+    if len(coefficients) != len(derivatives):
+        raise RuntimeError(
+            f"RK stage coefficient count {len(coefficients)} does not match derivative count {len(derivatives)}"
+        )
+    distribution = jnp.asarray(state.distribution, dtype=jnp.float64)
+    for derivative, coefficient in zip(derivatives, coefficients, strict=True):
+        if coefficient != 0.0:
+            distribution = distribution + jnp.asarray(coefficient * dt, dtype=jnp.float64) * jnp.asarray(
+                derivative,
+                dtype=jnp.float64,
+            )
+    return replace(
+        state,
+        time=float(stage_time),
+        distribution=distribution,
     )
 
 

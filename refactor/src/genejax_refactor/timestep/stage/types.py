@@ -42,6 +42,7 @@ class KineticFieldStageDiagnostics:
 
     pre_dynamic: Any | None = None
     field_solve: Any | None = None
+    field_tolerance: Any | None = None
     dynamic: Any | None = None
     full: Any | None = None
     communication_plan: CommunicationPlan = CommunicationPlan()

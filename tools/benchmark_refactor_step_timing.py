@@ -31,6 +31,7 @@ jax.config.update("jax_enable_x64", True)
 from genejax_refactor.field_solver.runtime import solve_fields_for_state  # noqa: E402
 from genejax_refactor.runtime.step import run_one_step  # noqa: E402
 from genejax_refactor.timestep.adams_bashforth import AdamsBashforth4Runner  # noqa: E402
+from genejax_refactor.timestep.direct_runner import step_direct_3_8_case  # noqa: E402
 from genejax_refactor.workflows import (  # noqa: E402
     RunRequest,
     allocate_initial_state_from_request,
@@ -48,7 +49,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--field-solver", choices=("direct", "gmg"), default="gmg")
     parser.add_argument(
         "--time-scheme",
-        choices=("rk4", "ab4"),
+        choices=("rk4", "rk4-3/8", "ab4"),
         default="rk4",
         help="Time stepping implementation to benchmark.",
     )
@@ -152,6 +153,8 @@ def main() -> int:
 def _step_function_for_time_scheme(args: argparse.Namespace, default_step_function):
     if args.time_scheme == "rk4":
         return default_step_function
+    if args.time_scheme == "rk4-3/8":
+        return step_direct_3_8_case
     if args.time_scheme == "ab4":
         return AdamsBashforth4Runner().step
     raise ValueError(f"unsupported time scheme: {args.time_scheme!r}")

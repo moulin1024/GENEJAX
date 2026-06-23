@@ -62,7 +62,7 @@ def test_run_request_defaults_match_genejax_run_path() -> None:
     assert request.paths.output_dir == params.parent / "genejax_refactor_run"
     assert request.field_solver == "gmg"
     assert request.n_timesteps == 1
-    assert request.iterative_tol == 1.0e-10
+    assert request.iterative_tol == 1.0e-8
     assert request.gmg_preconditioner_precision == "fp32"
     assert request.field_solve_distribution == "owner_broadcast"
     assert request.output_distribution == "auto"
@@ -71,7 +71,7 @@ def test_run_request_defaults_match_genejax_run_path() -> None:
     assert request.jax_mode == "single_host"
     assert request.time_scheme == "rk4"
     static_model = build_static_model_from_request(request)
-    assert static_model.policies["field"]["policy"].atol == 1.0e-22
+    assert static_model.policies["field"]["policy"].atol == 1.0e-20
     assert static_model.kinetic_static_arrays["collision"].get("production_collision_rhs")
     assert static_model.plans["collision"].include_relaxation is False
 
@@ -140,6 +140,21 @@ def test_run_request_accepts_ab4_time_scheme() -> None:
     request = RunRequest.from_paths(params, time_scheme="adams-bashforth-4")
 
     assert request.time_scheme == "ab4"
+
+
+def test_run_request_accepts_three_eighths_rk4_for_direct_solver() -> None:
+    params = Path(__file__).resolve().parents[2] / "data" / "audit_ref" / "default" / "params_in.txt"
+
+    request = RunRequest.from_paths(params, field_solver="direct", time_scheme="rk4-3/8")
+
+    assert request.time_scheme == "rk4-3/8"
+
+
+def test_three_eighths_rk4_rejects_gmg_solver(tmp_path: Path) -> None:
+    params = _write_case(tmp_path)
+
+    with pytest.raises(NotImplementedError, match="rk4-3/8"):
+        RunRequest.from_paths(params, field_solver="gmg", time_scheme="rk4-3/8")
 
 
 def test_ab4_rejects_axis_sharding(tmp_path: Path) -> None:
@@ -619,6 +634,12 @@ def test_run_case_emits_events_report_and_outputs(tmp_path: Path) -> None:
     assert (tmp_path / "out" / "part_2" / "checkpoint_1.nc").exists()
     assert (tmp_path / "out" / "part_2" / "diagnostics.json").exists()
     assert (tmp_path / "out" / "part_2" / "em_fields.nc").exists()
+    diagnostics = json.loads((tmp_path / "out" / "part_2" / "diagnostics.json").read_text(encoding="utf-8"))
+    assert diagnostics["field_tol_estimate"]["stage_count"] == 4
+    assert diagnostics["field_tol_estimate"]["stages"][0]["reason"] == "first_stage_no_previous_rhs"
+    assert "min_estimated_field_tol" in diagnostics["field_tol_estimate"]
+    history = (tmp_path / "out" / "part_2" / "diagnostics_history.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(history) == 1
     assert np.all(np.isfinite(artifacts.run_result.state.distribution))
     assert dict(artifacts.report.metadata)["audit_tolerance"] == ORACLE_TOLERANCE
     _assert_genejax_style_checkpoint(

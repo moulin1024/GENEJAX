@@ -4,7 +4,11 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from genejax_refactor.numerics.time_integration import ButcherTableau, ExplicitRungeKutta
+from genejax_refactor.numerics.time_integration import (
+    RK4_3_8_STEPPER,
+    ButcherTableau,
+    ExplicitRungeKutta,
+)
 from genejax_refactor.timestep.rk import build_stage_term, step_kinetic_field_rk
 
 
@@ -113,4 +117,46 @@ def test_step_kinetic_field_rk_uses_four_classical_stages_by_default() -> None:
 
     assert stage_indices == [1, 2, 3, 4]
     np.testing.assert_allclose(result.state, 1.0)
+    assert result.stage_diagnostics == (1, 2, 3, 4)
+
+
+def test_three_eighths_rk4_uses_full_stage_coefficients() -> None:
+    stage_states = []
+
+    def stage_input_builder(t, state, args, *, stage_index):
+        stage_states.append((stage_index, float(t), float(state)))
+        return SimpleNamespace(stage_index=stage_index)
+
+    def stage_evaluator(stage_inputs):
+        return SimpleNamespace(
+            full=SimpleNamespace(total=float(stage_inputs.stage_index)),
+            diagnostics=stage_inputs.stage_index,
+        )
+
+    def state_update(state, derivative, scale, time):
+        return state + scale * derivative
+
+    result = step_kinetic_field_rk(
+        10.0,
+        t0=2.0,
+        dt=0.3,
+        state_update=state_update,
+        stage_input_builder=stage_input_builder,
+        stage_evaluator=stage_evaluator,
+        stepper=RK4_3_8_STEPPER,
+    )
+
+    assert [item[0] for item in stage_states] == [1, 2, 3, 4]
+    np.testing.assert_allclose(
+        np.asarray([(time, state) for _, time, state in stage_states]),
+        np.asarray(
+            [
+                (2.0, 10.0),
+                (2.1, 10.1),
+                (2.2, 10.5),
+                (2.3, 10.6),
+            ]
+        ),
+    )
+    np.testing.assert_allclose(result.state, 10.75)
     assert result.stage_diagnostics == (1, 2, 3, 4)

@@ -7,10 +7,11 @@ from typing import Any, NamedTuple
 
 
 class ButcherTableau(NamedTuple):
-    """Explicit Runge-Kutta nodes and final weights."""
+    """Explicit Runge-Kutta nodes, final weights, and optional stage coefficients."""
 
     nodes: tuple[float, ...]
     weights: tuple[float, ...]
+    stage_coefficients: tuple[tuple[float, ...], ...] = ()
 
 
 class StepResult(NamedTuple):
@@ -44,7 +45,7 @@ class ExplicitRungeKutta(NamedTuple):
     ) -> StepResult:
 
         accumulated = y0
-        previous_derivative = None
+        derivatives = []
         stage_diagnostics = []
         for stage_index, (node, weight) in enumerate(
             zip(self.tableau.nodes, self.tableau.weights, strict=True),
@@ -53,12 +54,26 @@ class ExplicitRungeKutta(NamedTuple):
             stage_time = t0 + node * dt
             if stage_index == 1:
                 stage_state = y0
+            elif self.tableau.stage_coefficients:
+                stage_state = y0
+                for derivative, coefficient in zip(
+                    derivatives,
+                    self.tableau.stage_coefficients[stage_index - 1],
+                    strict=True,
+                ):
+                    if coefficient != 0.0:
+                        stage_state = state_update(
+                            stage_state,
+                            derivative,
+                            coefficient * dt,
+                            stage_time,
+                        )
             else:
-                if previous_derivative is None:
+                if not derivatives:
                     raise RuntimeError("RK previous stage derivative is missing")
                 stage_state = state_update(
                     y0,
-                    previous_derivative,
+                    derivatives[-1],
                     node * dt,
                     stage_time,
                 )
@@ -75,12 +90,12 @@ class ExplicitRungeKutta(NamedTuple):
                 weight * dt,
                 t0,
             )
-            previous_derivative = derivative
+            derivatives.append(derivative)
             stage_diagnostics.append(diagnostics)
 
         return StepResult(
             state=accumulated,
-            derivative=previous_derivative,
+            derivative=derivatives[-1] if derivatives else None,
             stage_diagnostics=tuple(stage_diagnostics),
         )
 

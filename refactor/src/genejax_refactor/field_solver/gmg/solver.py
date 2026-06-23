@@ -25,7 +25,7 @@ def solve_field_operator_gmg_batched(
     *,
     level_operators=None,
     x0=None,
-    tol: float = 1.0e-10,
+    tol: float = 1.0e-8,
     atol: float = 1.0e-12,
     maxiter: int = 200,
     preconditioner_precision: str = "fp32",
