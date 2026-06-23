@@ -42,7 +42,7 @@ class _SinglePhiMesh:
     shape = {"phi": 1}
 
 
-_SOLVER = SimpleNamespace(field_solver="jax_direct", ohms_law_backend="jax_direct")
+_SOLVER = SimpleNamespace(field_solver="direct", ohms_law_backend="direct")
 
 
 def test_addressable_phi_shards_deduplicates_and_sorts_ranges():
@@ -223,8 +223,8 @@ def test_runtime_field_solve_equation_split_broadcasts_two_equations(monkeypatch
     )
     static = SimpleNamespace(config=SimpleNamespace(with_bpar=True))
     solver = SimpleNamespace(
-        field_solver="jax_direct",
-        ohms_law_backend="jax_direct",
+        field_solver="direct",
+        ohms_law_backend="direct",
         field_solve_distribution="equation_split",
     )
 

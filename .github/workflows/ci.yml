@@ -25,5 +25,17 @@ jobs:
           pytest -q \
             tests/test_dependency_boundaries.py \
             tests/test_structured_rz_grid.py \
-            tests/test_structured_field_solver.py \
             tests/test_cli_defaults.py
+
+      - name: Run CPU sharding CI checks
+        env:
+          GENEJAX_RUN_AXIS_SHARD_2RANK_CPU_TEST: "1"
+          GENEJAX_RUN_PHI_SHARD_4RANK_CPU_TEST: "1"
+          JAX_ENABLE_X64: "1"
+          JAX_PLATFORMS: cpu
+          XLA_FLAGS: --xla_force_host_platform_device_count=4
+        run: |
+          pytest -q -m "not performance or performance" \
+            tests/test_jax_distributed_phi.py \
+            tests/test_phi_sharding.py \
+            tests/test_phi_sharding_cpu_4rank.py

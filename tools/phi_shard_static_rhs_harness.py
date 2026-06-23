@@ -19,19 +19,35 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 from genejax.io.params import read_run_config  # noqa: E402
+from genejax.jax.distributed import make_runtime_mesh  # noqa: E402
+from genejax.jax.integrator import (  # noqa: E402
+    make_solver_state,
+    solve_fields_for_state_sharded_spmd,
+)
 from genejax.jax.operators import (  # noqa: E402
     static_rhs,
     static_rhs_phi_shard,
     static_rhs_phi_sharded_simulated,
 )
 from genejax.jax.phi_sharding import partition_phi  # noqa: E402
-from genejax.workflows.jax_runtime import build_jax_static_context, to_jax_state  # noqa: E402
-from genejax.workflows.run_cli import (  # noqa: E402
-    _configure_jax_backend_from_gpu_offload,
-    _initial_context_and_state,
-    _resolve_equilibrium_path,
-    _resolve_mesh_path,
-    _resolve_params_path,
+from genejax.jax.sharding import RuntimeShardingConfig, make_runtime_layout  # noqa: E402
+from genejax.workflows.context import build_static_context_from_ref  # noqa: E402
+from genejax.workflows.jax_runtime import (  # noqa: E402
+    build_jax_static_context,
+    make_sharded_initial_jax_state_from_context,
+)
+from genejax.workflows.run.options import (  # noqa: E402
+    configure_jax_backend_from_gpu_offload as _configure_jax_backend_from_gpu_offload,
+    field_solve_distribution as _field_solve_distribution,
+    gmg_preconditioner_precision as _gmg_preconditioner_precision,
+    iterative_atol as _iterative_atol,
+    rk4_substeps as _rk4_substeps,
+    spline_backend as _spline_backend,
+)
+from genejax.workflows.run.paths import (  # noqa: E402
+    resolve_equilibrium_path as _resolve_equilibrium_path,
+    resolve_mesh_path as _resolve_mesh_path,
+    resolve_params_path as _resolve_params_path,
 )
 
 
@@ -46,7 +62,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--params", type=Path, default=None, help="Legacy alias for the positional namelist.")
     parser.add_argument("--mesh", type=Path, default=None, help="Defaults to mesh.nc next to the namelist.")
     parser.add_argument("--equilibrium", type=Path, default=None)
-    parser.add_argument("--input-restart", type=Path, default=None)
     parser.add_argument(
         "--initial-perturbation",
         choices=("params", "none", "deterministic_noise"),
@@ -54,7 +69,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--spline-backend", choices=("scipy", "parallax-numpy"), default="parallax-numpy")
     parser.add_argument("--rk4-substeps", type=int, default=1)
-    parser.add_argument("--field-solver", choices=("jax_gmg",), default="jax_gmg")
+    parser.add_argument("--field-solver", choices=("multigrid",), default="multigrid")
     parser.add_argument("--iterative-tol", type=float, default=1.0e-10)
     parser.add_argument("--iterative-atol", type=float, default=1.0e-12)
     parser.add_argument("--iterative-maxiter", type=int, default=15)
@@ -91,14 +106,29 @@ def main() -> int:
     print(f"[phi-shard] device backend: {device_backend}", flush=True)
 
     setup_t0 = perf_counter()
-    context, host_state = _initial_context_and_state(
-        args,
+    context = build_static_context_from_ref(
         params_path=params_path,
         mesh_path=mesh_path,
         equilibrium_path=equilibrium_path,
+        spline_backend=_spline_backend(args),
+        rk4_substeps=_rk4_substeps(args),
     )
     static = build_jax_static_context(context, n_phi=int(context.run.mesh.n_points_phi))
-    state = to_jax_state(host_state, context)
+    sharding_config = RuntimeShardingConfig()
+    runtime_mesh = make_runtime_mesh(sharding_config)
+    runtime_layout = make_runtime_layout(sharding_config, runtime_mesh)
+    state = make_sharded_initial_jax_state_from_context(context, runtime_mesh, sharding_config)
+    solver = make_solver_state(
+        field_solver=str(args.field_solver),
+        ohms_law_backend=str(args.field_solver),
+        iterative_tol=float(args.iterative_tol),
+        iterative_atol=_iterative_atol(context.run, float(args.iterative_tol)),
+        iterative_maxiter=int(context.run.field_solve.maxiter),
+        gmg_preconditioner_precision=_gmg_preconditioner_precision(args),
+        field_solve_distribution=_field_solve_distribution(args),
+    )
+    state, field_solve_diagnostics = solve_fields_for_state_sharded_spmd(state, static, solver, runtime_layout)
+    state.f.block_until_ready()
     setup_s = perf_counter() - setup_t0
 
     import jax
@@ -144,6 +174,7 @@ def main() -> int:
         "device_backend": str(device_backend),
         "n_phi": n_phi,
         "setup_s": setup_s,
+        "initial_field_iterations": int(np.asarray(field_solve_diagnostics.iterations).max()),
         "full_rhs_s": full_s,
         "atol": float(args.atol),
         "rtol": float(args.rtol),

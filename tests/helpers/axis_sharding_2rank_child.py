@@ -5,6 +5,7 @@ import sys
 import traceback
 from pathlib import Path
 from typing import NamedTuple
+from types import SimpleNamespace
 
 import jax
 import jax.numpy as jnp
@@ -18,6 +19,11 @@ from genejax.jax.distributed import (
 )
 from genejax.jax.operators import centered_vp_terms, static_rhs, static_rhs_sharded_spmd
 from genejax.jax.sharding import RuntimeShardingConfig, make_runtime_layout
+from genejax.jax.types import JaxState
+from genejax.workflows.jax_runtime import from_jax_state
+from genejax.workflows.run.materialize import (
+    materialize_runtime_state_for_output as _materialize_runtime_state_for_output,
+)
 
 jax.config.update("jax_enable_x64", True)
 
@@ -231,6 +237,36 @@ def _run(output_dir: Path, expected_rank: int, world_size: int, axis: str) -> in
     bpar = _make_global_array(bpar_host, shardings["field"])
     rhs = static_rhs_sharded_spmd(f, phi, apar, bpar, static, layout)
     rhs.block_until_ready()
+    materialized = _materialize_runtime_state_for_output(
+        JaxState(
+            time=jnp.asarray(0.0, dtype=jnp.float64),
+            step_index=jnp.asarray(0, dtype=jnp.int32),
+            f=f,
+            phi=phi,
+            apar=apar,
+            bpar=bpar,
+        ),
+        SimpleNamespace(
+            run=SimpleNamespace(
+                mesh=SimpleNamespace(n_points_phi=shape[0]),
+                species=tuple(SimpleNamespace(name=f"species_{index}") for index in range(shape[1])),
+            ),
+            metadata={},
+        ),
+        from_jax_state=from_jax_state,
+    )
+    materialized_allclose = False
+    if process_index == 0:
+        materialized_allclose = bool(
+            materialized is not None
+            and np.allclose(materialized.fields.phi, phi_host)
+            and np.allclose(materialized.fields.apar, apar_host)
+            and np.allclose(materialized.fields.bpar, bpar_host)
+            and all(
+                np.allclose(materialized.species[index].distribution, f_host[:, index, :, :, :])
+                for index in range(shape[1])
+            )
+        )
 
     max_abs = 0.0
     max_rel = 0.0
@@ -263,6 +299,7 @@ def _run(output_dir: Path, expected_rank: int, world_size: int, axis: str) -> in
         "max_abs": max_abs,
         "max_rel": max_rel,
         "allclose": allclose,
+        "materialized_allclose": materialized_allclose,
         "shards": shards,
     }
     (output_dir / f"rank_{process_index}.json").write_text(

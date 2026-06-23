@@ -18,7 +18,6 @@ if str(ROOT) not in sys.path:
 
 from genejax.workflows.context import build_static_context_from_ref
 from genejax.workflows.jax_runtime import build_jax_static_context, to_jax_state
-from genejax.workflows.run_cli import _jax_mesh_layout
 from genejax.io.restart import read_restart_h5
 from genejax.jax.integrator import (
     compile_production_runner,
@@ -1337,7 +1336,7 @@ def _consume_gmg_profile_budget(budget: dict[str, int | None] | None) -> bool:
 
 
 def _profile_uses_matrix_free_solver(backend: str, static) -> bool:
-    if backend == "jax_gmg":
+    if backend == "multigrid":
         n_levels = int(static.field_solver_arrays.get("gmg_n_levels", 1))
         if n_levels == 1:
             return False
@@ -1399,8 +1398,8 @@ def _json_value(value: Any) -> Any:
 
 
 def _effective_solver_label(requested: str, static) -> str:
-    if requested == "jax_gmg" and int(static.field_solver_arrays.get("gmg_n_levels", 1)) == 1:
-        return "jax_direct_coarsest"
+    if requested == "multigrid" and int(static.field_solver_arrays.get("gmg_n_levels", 1)) == 1:
+        return "direct_coarsest"
     return requested
 
 
@@ -1629,13 +1628,13 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--field-solver",
-        choices=("jax_direct", "jax_gmg"),
-        default="jax_gmg",
+        choices=("direct", "multigrid"),
+        default="multigrid",
         help="Field solver backend used by the JAX runtime profile.",
     )
     parser.add_argument(
         "--ohms-law-backend",
-        choices=("jax_direct", "jax_gmg"),
+        choices=("direct", "multigrid"),
         default=None,
         help="Ohm-law solver backend. Defaults to --field-solver.",
     )
@@ -1705,7 +1704,7 @@ def main() -> int:
     state = to_jax_state(
         read_restart_h5(args.restart),
         context,
-        field_layout=_jax_mesh_layout(args.field_solver, ohms_law_backend),
+        field_layout="compressed",
     )
     solver = make_solver_state(
         field_solver=args.field_solver,

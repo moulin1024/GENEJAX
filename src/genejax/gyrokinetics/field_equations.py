@@ -47,7 +47,7 @@ class MatrixFreeFieldSystem(NamedTuple):
 class FieldSolverPolicy(NamedTuple):
     """Numerical policy for lowering and solving a field equation."""
 
-    kind: str = "jax_direct"
+    kind: str = "direct"
     tol: float = 1.0e-10
     atol: float = 1.0e-12
     maxiter: int = 15

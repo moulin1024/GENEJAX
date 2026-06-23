@@ -15,8 +15,8 @@ def step_jax_first(
     host_context: StaticContext,
     static: JaxStaticContext,
     *,
-    field_solver: str = "jax_direct",
-    ohms_law_backend: str = "jax_direct",
+    field_solver: str = "direct",
+    ohms_law_backend: str = "direct",
     cached_collog=None,
 ) -> tuple[SimulationState, dict[str, object]]:
     """Compatibility boundary: host state in/out, JAX runtime inside."""

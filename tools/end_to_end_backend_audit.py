@@ -67,17 +67,16 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--markdown-output", type=Path, default=None)
     parser.add_argument("--prefix", default="e2e")
     parser.add_argument("--rk4-substeps", type=int, default=1)
-    parser.add_argument("--mesh-layout", choices=("legacy", "compressed"), default="compressed")
     parser.add_argument("--n-levels", type=int, default=5)
     parser.add_argument(
         "--field-solver",
-        choices=("jax_direct", "jax_gmg"),
-        default="jax_gmg",
+        choices=("direct", "multigrid"),
+        default="multigrid",
     )
     parser.add_argument(
         "--ohms-law-backend",
-        choices=("jax_direct", "jax_gmg"),
-        default="jax_gmg",
+        choices=("direct", "multigrid"),
+        default="multigrid",
     )
     parser.add_argument("--iterative-tol", type=float, default=1.0e-10)
     parser.add_argument("--iterative-atol", type=float, default=1.0e-12)
@@ -130,7 +129,7 @@ def main() -> int:
         "params": str(params),
         "equilibrium": str(equilibrium),
         "rk4_substeps": int(args.rk4_substeps),
-        "mesh_layout": args.mesh_layout,
+        "mesh_layout": "legacy",
         "field_solver": args.field_solver,
         "ohms_law_backend": args.ohms_law_backend,
         "n_levels": int(args.n_levels),
@@ -218,8 +217,6 @@ def _run_lane(
             lane.audit_spline_backend,
             "--rk4-substeps",
             str(args.rk4_substeps),
-            "--mesh-layout",
-            args.mesh_layout,
             "--audit",
             "--no-zero-unmapped-fll",
         ],
@@ -235,28 +232,29 @@ def _run_lane(
     report["steps"]["restart"] = _run(
         [
             sys.executable,
-            "-m",
-            "genejax.workflows.build_restart",
-            "--implementation",
-            lane.restart_implementation,
-            "--mesh",
-            str(mesh),
-            "--params",
+            "-c",
+            (
+                "import sys; from pathlib import Path; "
+                "from time import perf_counter; "
+                "from genejax.workflows.context import build_static_context_from_ref; "
+                "from genejax.workflows.build_restart.initial_state import generate_initial_restart; "
+                "t0=perf_counter(); "
+                "ctx=build_static_context_from_ref(params_path=Path(sys.argv[1]), mesh_path=Path(sys.argv[2]), "
+                "equilibrium_path=Path(sys.argv[3]), spline_backend='parallax-numpy'); "
+                "generate_initial_restart(ctx, Path(sys.argv[4]), solve_initial_fields=True, "
+                "distribution_backend=sys.argv[5], initial_field_solver=sys.argv[6], n_levels=int(sys.argv[7]), "
+                "iterative_tol=float(sys.argv[8]), iterative_atol=float(sys.argv[9]), iterative_maxiter=int(sys.argv[10])); "
+                "print(f'initial restart generation done in {perf_counter() - t0:.3f}s', flush=True)"
+            ),
             str(params),
-            "--equilibrium",
+            str(mesh),
             str(equilibrium),
-            "--output-restart",
             str(restart),
-            "--solve-initial-fields",
-            "--initial-field-solver",
+            lane.restart_implementation,
             args.field_solver,
-            "--n-levels",
             str(args.n_levels),
-            "--iterative-tol",
             str(args.iterative_tol),
-            "--iterative-atol",
             str(args.iterative_atol),
-            "--iterative-maxiter",
             str(args.iterative_maxiter),
         ],
         cwd=ROOT,
@@ -654,7 +652,7 @@ def _markdown_summary(report: dict[str, Any]) -> str:
         "",
         f"- Params: `{report['params']}`",
         f"- Equilibrium: `{report['equilibrium']}`",
-        f"- Mesh layout: `{report.get('mesh_layout')}`",
+        f"- Mesh layout: `{report.get('mesh_layout', 'legacy')}`",
         f"- RK4 substeps: `{report['rk4_substeps']}`",
         f"- Field solver: `{report.get('field_solver')}`",
         f"- Ohm's law backend: `{report.get('ohms_law_backend')}`",

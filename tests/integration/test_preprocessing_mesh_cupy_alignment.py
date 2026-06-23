@@ -35,7 +35,7 @@ def _require_cupy() -> None:
         pytest.skip("CuPy did not detect a CUDA device")
 
 
-def test_preprocessing_mesh_cupy_matches_numpy_compressed(tmp_path: Path) -> None:
+def test_preprocessing_mesh_cupy_matches_numpy_legacy(tmp_path: Path) -> None:
     _require_cupy()
     params_source = _existing_path(PARAMS_CANDIDATES)
     equilibrium = _existing_path(EQUILIBRIUM_CANDIDATES)
@@ -46,7 +46,6 @@ def test_preprocessing_mesh_cupy_matches_numpy_compressed(tmp_path: Path) -> Non
     common = dict(
         equilibrium_path=equilibrium,
         params_path=params,
-        mesh_layout="compressed",
         audit_maps=True,
         zero_unmapped_fll=False,
     )
@@ -87,7 +86,7 @@ def _small_params(source: Path, path: Path) -> Path:
     replacements = {
         "spacing_RZ": "0.02",
         "n_points_phi": "4",
-        "n_points_vp": "4",
+        "n_points_vp": "8",
         "n_points_mu": "3",
         "n_levels": "2",
     }

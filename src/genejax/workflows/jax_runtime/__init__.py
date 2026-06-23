@@ -13,12 +13,12 @@ from .field_cache import build_host_static_gmg_caches, build_jax_field_solver_ar
 from .initialization import build_jax_initialization_arrays, initialize_jax_state
 from .runner import step_jax_first
 from .sharded_restart import (
-    PhiShardedInitialShard,
-    make_phi_sharded_initial_jax_state,
+    RuntimeShardedInitialShard,
+    make_runtime_sharded_initial_jax_state,
     make_sharded_initial_jax_state_from_context,
-    phi_sharded_initial_report,
-    phi_sharded_initial_shard_to_jax_state,
-    read_phi_sharded_initial_shard,
+    read_runtime_sharded_initial_shard,
+    runtime_sharded_initial_report,
+    runtime_sharded_initial_shard_to_jax_state,
 )
 from .state import from_jax_state, replace_jax_fields, to_jax_state
 
@@ -30,12 +30,12 @@ __all__ = [
     "configure_jax",
     "from_jax_state",
     "initialize_jax_state",
-    "make_phi_sharded_initial_jax_state",
+    "make_runtime_sharded_initial_jax_state",
     "make_sharded_initial_jax_state_from_context",
-    "PhiShardedInitialShard",
-    "phi_sharded_initial_report",
-    "phi_sharded_initial_shard_to_jax_state",
-    "read_phi_sharded_initial_shard",
+    "RuntimeShardedInitialShard",
+    "read_runtime_sharded_initial_shard",
+    "runtime_sharded_initial_report",
+    "runtime_sharded_initial_shard_to_jax_state",
     "replace_jax_fields",
     "scan_diagnostics_to_dict_list",
     "solve_diagnostics_to_dict",

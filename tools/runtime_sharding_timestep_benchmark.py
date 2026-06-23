@@ -46,10 +46,10 @@ from genejax.workflows.jax_runtime import (  # noqa: E402
     solve_diagnostics_to_dict,
     step_diagnostics_to_dict,
 )
-from genejax.workflows.run_cli import (  # noqa: E402
-    _resolve_equilibrium_path,
-    _resolve_mesh_path,
-    _resolve_params_path,
+from genejax.workflows.run.paths import (  # noqa: E402
+    resolve_equilibrium_path as _resolve_equilibrium_path,
+    resolve_mesh_path as _resolve_mesh_path,
+    resolve_params_path as _resolve_params_path,
 )
 
 
@@ -66,8 +66,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--equilibrium", type=Path, default=None)
     parser.add_argument("--spline-backend", choices=("scipy", "parallax-numpy"), default="parallax-numpy")
     parser.add_argument("--rk4-substeps", type=int, default=1)
-    parser.add_argument("--field-solver", choices=("jax_direct", "jax_gmg"), default="jax_direct")
-    parser.add_argument("--ohms-law-backend", choices=("jax_direct", "jax_gmg"), default=None)
+    parser.add_argument("--field-solver", choices=("direct", "multigrid"), default="direct")
+    parser.add_argument("--ohms-law-backend", choices=("direct", "multigrid"), default=None)
     parser.add_argument("--n-levels", type=int, default=None, help="Override params_mesh.n_levels for GMG solves.")
     parser.add_argument("--iterative-tol", type=float, default=1.0e-10)
     parser.add_argument("--iterative-atol", type=float, default=1.0e-12)

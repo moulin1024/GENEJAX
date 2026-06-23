@@ -101,9 +101,9 @@ test-genejax-audit-cuda:
     GENEJAX_CI_PYTHON_VENV: "audit/build/genejax-audit-python-venv-cuda"
     GENEJAX_CI_PIP_PACKAGES: "jax[cuda12] cupy-cuda12x"
     GENEJAX_CI_USE_GPU_OFFLOAD: "1"
-    GENEJAX_AUDIT_FIELD_SOLVER: "jax_gmg"
-    GENEJAX_AUDIT_OHMS_LAW_BACKEND: "jax_gmg"
-    GENEJAX_AUDIT_INITIAL_FIELD_SOLVER: "jax_gmg"
+    GENEJAX_AUDIT_FIELD_SOLVER: "multigrid"
+    GENEJAX_AUDIT_OHMS_LAW_BACKEND: "multigrid"
+    GENEJAX_AUDIT_INITIAL_FIELD_SOLVER: "multigrid"
     JAX_PLATFORMS: "cuda"
     GENEJAX_CI_REQUIRE_JAX_PLATFORM: "cuda,gpu"
   cache:

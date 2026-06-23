@@ -14,13 +14,13 @@ from genejax.io.state import FieldState, SimulationState, SpeciesState, StateDer
 def initialize_simulation(
     *,
     solve_initial_fields: bool = True,
-    field_solver: str = "jax_direct",
+    field_solver: str = "direct",
     initial_perturbation_override: str | None = None,
     **kwargs,
 ) -> tuple[StaticContext, SimulationState]:
     """Build static context and initial plasma state."""
 
-    _require_jax_direct(field_solver, name="field_solver")
+    _require_direct(field_solver, name="field_solver")
     context = build_static_context_from_ref(**kwargs)
     if initial_perturbation_override is not None:
         initial_condition = replace(
@@ -79,13 +79,13 @@ def step(
     state: SimulationState,
     context: StaticContext,
     *,
-    field_solver: str = "jax_direct",
-    ohms_law_backend: str = "jax_direct",
+    field_solver: str = "direct",
+    ohms_law_backend: str = "direct",
 ) -> tuple[SimulationState, dict]:
     """Advance one timestep using the math-first JAX physics layer."""
 
-    _require_jax_direct(field_solver, name="field_solver")
-    _require_jax_direct(ohms_law_backend, name="ohms_law_backend")
+    _require_direct(field_solver, name="field_solver")
+    _require_direct(ohms_law_backend, name="ohms_law_backend")
     scheme = context.run.time_loop.time_stepping_scheme.lower()
     if scheme != "rk4":
         raise ValueError(f"unsupported runtime time_stepping_scheme: {scheme!r}")
@@ -96,8 +96,8 @@ def rk4_step(
     state: SimulationState,
     context: StaticContext,
     *,
-    field_solver: str = "jax_direct",
-    ohms_law_backend: str = "jax_direct",
+    field_solver: str = "direct",
+    ohms_law_backend: str = "direct",
 ) -> tuple[SimulationState, dict]:
     """Advance one GENEX-style RK4 step through mathematical equation facades."""
 
@@ -108,8 +108,8 @@ def rk4_step(
     )
     from genejax.gyrokinetics import rk4_step as physics_rk4_step
 
-    _require_jax_direct(field_solver, name="field_solver")
-    _require_jax_direct(ohms_law_backend, name="ohms_law_backend")
+    _require_direct(field_solver, name="field_solver")
+    _require_direct(ohms_law_backend, name="ohms_law_backend")
     static = _jax_static_context_for_state(state, context)
     system = system_from_static(static)
     plasma = plasma_from_jax_state(to_jax_state(state, context))
@@ -155,6 +155,6 @@ def _state_derivative_from_jax_df(state: SimulationState, df, *, metadata: dict)
     )
 
 
-def _require_jax_direct(value: str, *, name: str) -> None:
-    if value != "jax_direct":
-        raise ValueError(f"{name}={value!r} is no longer supported; use 'jax_direct'.")
+def _require_direct(value: str, *, name: str) -> None:
+    if value != "direct":
+        raise ValueError(f"{name}={value!r} is no longer supported; use 'direct'.")

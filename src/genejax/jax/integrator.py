@@ -52,10 +52,17 @@ from .types import (
 _FIELD_SOLVE_DISTRIBUTIONS = frozenset(("owner_broadcast", "equation_split"))
 
 
+def _manual_axis_varying(value, axis_name: str):
+    if hasattr(jax.lax, "pcast"):
+        del axis_name
+        return value
+    return jax.lax.pvary(value, axis_name)
+
+
 def make_solver_state(
     *,
-    field_solver: str = "jax_direct",
-    ohms_law_backend: str = "jax_direct",
+    field_solver: str = "direct",
+    ohms_law_backend: str = "direct",
     iterative_tol: float = 1.0e-10,
     iterative_atol: float = 1.0e-12,
     iterative_maxiter: int = 15,
@@ -386,7 +393,6 @@ def run_steps_sectioned_sharded(
     solver_state: JaxSolverState | None = None,
     n_steps: int,
     block_between_sections: bool = True,
-    collect_diagnostics: bool = False,
 ) -> tuple[JaxState, JaxStepDiagnostics]:
     """Run sharded timesteps through smaller JIT sections."""
 
@@ -395,7 +401,6 @@ def run_steps_sectioned_sharded(
         layout,
         solver_state=solver_state,
         block_between_sections=block_between_sections,
-        collect_diagnostics=collect_diagnostics,
     )
     return runner(state, n_steps=int(n_steps))
 
@@ -525,7 +530,6 @@ def make_sectioned_sharded_runner(
     *,
     solver_state: JaxSolverState | None = None,
     block_between_sections: bool = True,
-    collect_diagnostics: bool = False,
     section_progress=None,
     section_mu_chunk_size: int | None = None,
 ):
@@ -533,8 +537,6 @@ def make_sectioned_sharded_runner(
 
     mesh = _runtime_mesh_from_layout(layout)
     _require_supported_runtime_layout(layout, context="make_sectioned_sharded_runner")
-    if bool(collect_diagnostics):
-        raise ValueError("sharded sectioned runner currently supports collect_diagnostics=False only")
     if section_mu_chunk_size is not None:
         section_mu_chunk_size = int(section_mu_chunk_size)
         if section_mu_chunk_size <= 0:
@@ -2630,7 +2632,7 @@ def _solve_fields_phi_sharded_spmd(
 
             def skip_phi(_):
                 return (
-                    jnp.zeros_like(px0),
+                    _manual_axis_varying(jnp.zeros_like(px0), "phi"),
                     jnp.asarray(0.0, dtype=jnp.float64),
                     jnp.asarray(0.0, dtype=jnp.float64),
                     jnp.asarray(0, dtype=jnp.int32),
@@ -2661,7 +2663,7 @@ def _solve_fields_phi_sharded_spmd(
 
             def skip_apar(_):
                 return (
-                    jnp.zeros_like(ax0),
+                    _manual_axis_varying(jnp.zeros_like(ax0), "phi"),
                     jnp.asarray(0.0, dtype=jnp.float64),
                     jnp.asarray(0.0, dtype=jnp.float64),
                     jnp.asarray(0, dtype=jnp.int32),
@@ -2682,7 +2684,7 @@ def _solve_fields_phi_sharded_spmd(
             bpar_lane = lax.cond(
                 lane == 0,
                 lambda _: _field_bpar_planes(local_inputs, static),
-                lambda _: jnp.zeros_like(bx0),
+                lambda _: _manual_axis_varying(jnp.zeros_like(bx0), "phi"),
                 operand=None,
             )
             return (
@@ -3067,7 +3069,7 @@ def _flatten_level_operator_batch(level_operators, batch_shape):
 
 
 def _uses_matrix_free_solver(backend: str, static: JaxStaticContext) -> bool:
-    if backend == "jax_gmg":
+    if backend == "multigrid":
         n_levels = int(static.field_solver_arrays.get("gmg_n_levels", 1))
         if n_levels == 1:
             return False
@@ -3248,9 +3250,9 @@ def _require_supported_runtime_layout(layout, *, context: str) -> None:
 
 
 def _require_supported_solver(value: str, *, name: str) -> None:
-    if value not in {"jax_direct", "jax_gmg"}:
+    if value not in {"direct", "multigrid"}:
         raise ValueError(
-            f"{name}={value!r} is not supported; use 'jax_direct' or 'jax_gmg'."
+            f"{name}={value!r} is not supported; use 'direct' or 'multigrid'."
         )
 
 

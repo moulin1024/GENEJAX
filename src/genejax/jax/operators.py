@@ -25,7 +25,6 @@ from .array_ops import (
     centered_derivative_4th,
     hyperdiffusion_4th,
     shifted_derivative_reduction,
-    shifted_hyperdiffusion_reduction,
     vp_shift_slices,
 )
 from .phi_sharding import PHI_STATIC_RHS_HALO_WIDTH, PhiShardRange, partition_phi

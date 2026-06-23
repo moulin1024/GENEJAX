@@ -34,8 +34,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--initial-perturbation", default="deterministic_noise")
     parser.add_argument("--spline-backend", choices=("scipy", "parallax-numpy"), default="parallax-numpy")
     parser.add_argument("--rk4-substeps", type=int, default=1)
-    parser.add_argument("--genejax-init-implementation", choices=("numpy", "cupy"), default="numpy")
-    parser.add_argument("--genejax-field-solver", choices=("jax_direct", "jax_gmg", "jax_gmg_structured"), default="jax_gmg_structured")
+    parser.add_argument("--genejax-field-solver", choices=("direct", "multigrid"), default="multigrid")
     parser.add_argument("--plot-phi-index", type=int, default=0)
     parser.add_argument("--plot-species", nargs="+", default=("ions", "electrons"))
     parser.add_argument("--overwrite", action="store_true")
@@ -137,7 +136,6 @@ def main() -> int:
 def _run_genejax_pipeline(args: argparse.Namespace, case_dir: Path, summary: dict[str, Any]) -> None:
     params = case_dir / "params_in.txt"
     mesh = case_dir / "mesh.nc"
-    restart = case_dir / "restart_initial.h5"
     run_dir = case_dir / "genejax_run"
     _run(
         [
@@ -158,38 +156,12 @@ def _run_genejax_pipeline(args: argparse.Namespace, case_dir: Path, summary: dic
         [
             sys.executable,
             "-m",
-            "genejax.init",
-            str(params),
-            "--implementation",
-            str(args.genejax_init_implementation),
-            "--mesh",
-            str(mesh),
-            "--output-restart",
-            str(restart),
-            "--output-genex-dir",
-            str(run_dir),
-            "--initial-field-solver",
-            str(args.genejax_field_solver),
-        ],
-        summary=summary,
-    )
-    _run(
-        [
-            sys.executable,
-            "-m",
             "genejax.run",
             str(params),
-            "--mesh",
-            str(mesh),
-            "--input-restart",
-            str(restart),
             "--output-dir",
             str(run_dir),
-            "--n-timesteps",
-            str(args.n_timesteps),
             "--field-solver",
             str(args.genejax_field_solver),
-            "--overwrite",
         ],
         summary=summary,
     )

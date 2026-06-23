@@ -30,7 +30,7 @@ def parse_args() -> argparse.Namespace:
         default=Path("genejax_run"),
         help="GeneJAX run output directory containing part_*/ diagnostics.",
     )
-    parser.add_argument("--mesh", type=Path, default=None, help="Defaults to mesh path in genejax_run_summary.json.")
+    parser.add_argument("--mesh", type=Path, default=None, help="Defaults to mesh.nc next to the run directory.")
     parser.add_argument("--output-dir", type=Path, default=None, help="Defaults to <run_dir>/plots.")
     parser.add_argument("--phi-index", type=int, default=0)
     parser.add_argument(
@@ -193,16 +193,10 @@ def _resolve_mesh_path(mesh_arg: Path | None, run_dir: Path) -> Path:
         if not path.exists():
             raise SystemExit(f"mesh file not found: {path}")
         return path
-    summary_path = run_dir / "genejax_run_summary.json"
-    if summary_path.exists():
-        summary = json.loads(summary_path.read_text(encoding="utf-8"))
-        path = Path(str(summary.get("mesh", "")))
-        if path.exists():
-            return path
     default = run_dir.parent / "mesh.nc"
     if default.exists():
         return default
-    raise SystemExit(f"mesh file not found. Pass --mesh or keep genejax_run_summary.json in {run_dir}.")
+    raise SystemExit(f"mesh file not found. Pass --mesh or keep mesh.nc next to {run_dir}.")
 
 
 def _load_mesh_coordinates(mesh_path: Path, *, phi_index: int) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]:

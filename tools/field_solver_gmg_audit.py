@@ -49,12 +49,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--equation", choices=("quasineutrality", "ampere", "ohm"), default="quasineutrality")
     parser.add_argument(
         "--solver",
-        choices=("jax_gmg",),
-        default="jax_gmg",
+        choices=("multigrid",),
+        default="multigrid",
     )
     parser.add_argument(
         "--compare-solver",
-        choices=("jax_gmg",),
+        choices=("multigrid",),
         default=None,
         help="Optional second solver timed on the same assembled equation for direct performance comparison.",
     )
@@ -132,7 +132,7 @@ def main() -> int:
     if int(args.n_levels) == 1:
         gmg_solution = direct_solution
         gmg_diag = direct_diag
-        effective_solver = "jax_direct_coarsest"
+        effective_solver = "direct_coarsest"
     else:
         gmg_solution, gmg_diag, primary_timing = _time_solver(
             args.solver,
@@ -313,7 +313,7 @@ def _solve_backend_one(
     maxiter: int,
     preconditioner_precision: str,
 ):
-    if solver == "jax_gmg":
+    if solver == "multigrid":
         return solve_field_operator_gmg(
             coeffs,
             rhs,

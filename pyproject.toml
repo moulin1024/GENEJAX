@@ -31,13 +31,11 @@ profile = [
 [project.scripts]
 genejax = "genejax.workflows.runtime_cli:main"
 "genejax.mesh" = "genejax.workflows.build_mesh.__main__:main"
-"genejax.init" = "genejax.workflows.build_restart.__main__:main"
 "genejax.run" = "genejax.workflows.run_cli:main"
 "genejax.plot" = "genejax.workflows.plot_cli:main"
 "genejax.profile" = "genejax.workflows.profile_cli:main"
 "genejax.memory" = "genejax.workflows.memory_profile_cli:main"
 genejax-mesh = "genejax.workflows.build_mesh.__main__:main"
-genejax-init = "genejax.workflows.build_restart.__main__:main"
 genejax-run = "genejax.workflows.run_cli:main"
 genejax-plot = "genejax.workflows.plot_cli:main"
 genejax-profile = "genejax.workflows.profile_cli:main"

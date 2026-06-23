@@ -1,4 +1,4 @@
-"""Read phi-sharded initial restart files for distributed runtime preflight."""
+"""Read runtime-sharded initial restart files for distributed runtime preflight."""
 
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ from genejax.workflows.build_restart.sharded import (
 
 
 @dataclass(frozen=True)
-class PhiShardedInitialShard:
+class RuntimeShardedInitialShard:
     rank: int
     coords: tuple[int, int, int, int]
     slices: dict[str, tuple[int | None, int | None]]
@@ -41,18 +41,18 @@ class PhiShardedInitialShard:
         return _slice_from_pair(self.slices["phi"])
 
 
-def read_phi_sharded_initial_shard(
+def read_runtime_sharded_initial_shard(
     directory: Path,
     context: StaticContext,
     *,
     rank: int,
-) -> PhiShardedInitialShard:
-    """Read one phi-only sharded initial restart rank file."""
+) -> RuntimeShardedInitialShard:
+    """Read one runtime-sharded initial restart rank file."""
 
     directory = Path(directory)
     metadata = _read_metadata(directory / "metadata.json")
     parallel = _parallelization_from_metadata(metadata.get("parallelization") or {})
-    _validate_phi_sp_parallelization(parallel)
+    _validate_runtime_restart_parallelization(parallel)
     global_shape = tuple(int(value) for value in metadata["global_shape"])
     expected_global = _global_shape_from_context(context)
     if global_shape != expected_global:
@@ -79,7 +79,7 @@ def read_phi_sharded_initial_shard(
         species_names = tuple(str(name) for name in json.loads(h5.attrs["species_names_json"]))
         expected_species = tuple(item.name for item in context.run.species)
         if species_names != expected_species:
-            raise ValueError(f"phi-only shard must contain all species {expected_species}; got {species_names}")
+            raise ValueError(f"runtime-sharded restart species {species_names} do not match context {expected_species}")
         f = np.stack(
             [
                 np.asarray(h5["species"][name]["distribution"], dtype=np.float64)
@@ -90,7 +90,7 @@ def read_phi_sharded_initial_shard(
         expected_shape = _local_shape_from_slices(global_shape, slices)
         if f.shape != expected_shape:
             raise ValueError(f"rank file distribution shape {f.shape} does not match expected {expected_shape}")
-        return PhiShardedInitialShard(
+        return RuntimeShardedInitialShard(
             rank=int(rank),
             coords=coords,
             slices=slices,
@@ -104,8 +104,8 @@ def read_phi_sharded_initial_shard(
         )
 
 
-def phi_sharded_initial_shard_to_jax_state(shard: PhiShardedInitialShard, context: StaticContext) -> JaxState:
-    """Convert one local phi shard into a local JAX state with zero fields."""
+def runtime_sharded_initial_shard_to_jax_state(shard: RuntimeShardedInitialShard, context: StaticContext) -> JaxState:
+    """Convert one local runtime shard into a local JAX state with zero fields."""
 
     n_mesh = int(context.equilibrium.mesh_plane.r.size)
     n_phi_local = int(shard.f.shape[0])
@@ -120,15 +120,15 @@ def phi_sharded_initial_shard_to_jax_state(shard: PhiShardedInitialShard, contex
     )
 
 
-def make_phi_sharded_initial_jax_state(directory: Path, context: StaticContext, mesh) -> JaxState:
-    """Construct a global phi-sharded JAX state from sharded initial restart files."""
+def make_runtime_sharded_initial_jax_state(directory: Path, context: StaticContext, mesh) -> JaxState:
+    """Construct a global runtime-sharded JAX state from sharded initial restart files."""
 
     import jax
 
     directory = Path(directory)
     metadata = _read_metadata(directory / "metadata.json")
     parallel = _parallelization_from_metadata(metadata.get("parallelization") or {})
-    _validate_phi_sp_parallelization(parallel)
+    _validate_runtime_restart_parallelization(parallel)
     global_shape = tuple(int(value) for value in metadata["global_shape"])
     expected_global = _global_shape_from_context(context)
     if global_shape != expected_global:
@@ -179,7 +179,7 @@ def make_sharded_initial_jax_state_from_context(
 ) -> JaxState:
     """Construct a sharded initial JAX state directly from the namelist context.
 
-    This is the in-memory equivalent of ``genejax.init --sharded`` for runs that
+    This is the in-memory sharded initialization path for runs that
     start from analytic/maxwellian initial conditions instead of a checkpoint.
     Each JAX array callback materializes only the requested addressable shard.
     """
@@ -217,7 +217,7 @@ def make_sharded_initial_jax_state_from_context(
     )
 
 
-def phi_sharded_initial_report(shard: PhiShardedInitialShard) -> dict[str, Any]:
+def runtime_sharded_initial_report(shard: RuntimeShardedInitialShard) -> dict[str, Any]:
     """Return compact serializable metadata for pre-timestep checks."""
 
     return {
@@ -259,7 +259,7 @@ def _parallelization_from_metadata(value: dict[str, Any]) -> ParallelizationConf
     )
 
 
-def _validate_phi_sp_parallelization(parallel: ParallelizationConfig) -> None:
+def _validate_runtime_restart_parallelization(parallel: ParallelizationConfig) -> None:
     return None
 
 

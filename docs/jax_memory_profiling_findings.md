@@ -14,29 +14,26 @@ Representative commands:
 
 ```bash
 genejax.profile params_in.txt \
-  --field-solver jax_gmg \
-  --gmg-presweeps 4 \
-  --gmg-postsweeps 4 \
-  --gmg-coarsest-sweeps 8
+  --field-solver multigrid
 ```
 
 ```bash
 genejax.memory params_in.txt \
-  --field-solver jax_gmg \
-  --gmg-presweeps 4 \
-  --gmg-postsweeps 4 \
-  --gmg-coarsest-sweeps 8 \
+  --field-solver multigrid \
   --steps 2 \
   --warmup-steps 1 \
   --output memory_lowmem.json \
   --no-keep-samples
 ```
 
-`genejax.run` and `genejax.profile` now default to:
+`genejax.profile` now defaults to:
 
 ```text
 --jit-mode stage-fused-lowmem
 ```
+
+`genejax.run` uses the runtime-sharded path, with single-device runs treated as
+the `1x1x1x1` degenerate sharding case.
 
 `genejax.memory` now defaults to:
 
@@ -44,9 +41,9 @@ genejax.memory params_in.txt \
 --mode stage-fused-lowmem-production
 ```
 
-The older `fused`, `stage-fused`, `sectioned`, `production`,
-`stage-fused-production`, and `sectioned-production` modes are retained as
-diagnostic/archive paths.
+`stage-fused-production` and `sectioned-production` are retained as
+diagnostic modes; the older unsharded `production` and isolated `sections`
+memory paths have been removed.
 
 ## Observed Failure Mode
 
