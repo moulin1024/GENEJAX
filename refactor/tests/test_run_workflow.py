@@ -64,6 +64,10 @@ def test_run_request_defaults_match_genejax_run_path() -> None:
     assert request.n_timesteps == 1
     assert request.iterative_tol == 1.0e-8
     assert request.gmg_preconditioner_precision == "fp32"
+    assert request.field_recycle_rank is None
+    assert request.quasineutrality_recycle_rank == 0
+    assert request.ampere_recycle_rank == 0
+    assert request.ohm_recycle_rank == 0
     assert request.field_solve_distribution == "owner_broadcast"
     assert request.output_distribution == "auto"
     assert request.sharding == "single"
@@ -72,6 +76,9 @@ def test_run_request_defaults_match_genejax_run_path() -> None:
     assert request.time_scheme == "rk4"
     static_model = build_static_model_from_request(request)
     assert static_model.policies["field"]["policy"].atol == 1.0e-20
+    assert static_model.policies["field"]["recycle_predictor"].quasineutrality_rank == 0
+    assert static_model.policies["field"]["recycle_predictor"].ampere_rank == 0
+    assert static_model.policies["field"]["recycle_predictor"].ohm_rank == 0
     assert static_model.kinetic_static_arrays["collision"].get("production_collision_rhs")
     assert static_model.plans["collision"].include_relaxation is False
 
@@ -112,6 +119,9 @@ def test_run_request_solver_knobs_map_to_gmg_policy() -> None:
         iterative_atol=3.0e-13,
         iterative_maxiter=17,
         gmg_preconditioner_precision="fp64",
+        quasineutrality_recycle_rank=0,
+        ampere_recycle_rank=8,
+        ohm_recycle_rank=3,
         field_solve_distribution="equation_split",
     )
     static_model = build_static_model_from_request(request)
@@ -123,7 +133,35 @@ def test_run_request_solver_knobs_map_to_gmg_policy() -> None:
     assert policy.maxiter == 17
     assert policy.preconditioner_precision == "fp64"
     assert static_model.policies["field"]["gmg_preconditioner_precision"] == "fp64"
+    assert static_model.policies["field"]["recycle_predictor"].quasineutrality_rank == 0
+    assert static_model.policies["field"]["recycle_predictor"].ampere_rank == 8
+    assert static_model.policies["field"]["recycle_predictor"].ohm_rank == 3
     assert static_model.policies["field"]["field_solve_distribution"] == "equation_split"
+
+
+def test_field_recycle_rank_alias_sets_qn_and_ampere(tmp_path: Path) -> None:
+    params = _write_case(tmp_path)
+
+    request = RunRequest.from_paths(params, field_recycle_rank=2)
+    static_model = build_static_model_from_request(request)
+
+    assert request.quasineutrality_recycle_rank == 2
+    assert request.ampere_recycle_rank == 2
+    assert static_model.policies["field"]["recycle_predictor"].quasineutrality_rank == 2
+    assert static_model.policies["field"]["recycle_predictor"].ampere_rank == 2
+
+
+def test_run_request_rejects_negative_recycle_rank(tmp_path: Path) -> None:
+    params = _write_case(tmp_path)
+
+    with pytest.raises(ValueError, match="field_recycle_rank"):
+        RunRequest.from_paths(params, field_recycle_rank=-1)
+    with pytest.raises(ValueError, match="quasineutrality_recycle_rank"):
+        RunRequest.from_paths(params, quasineutrality_recycle_rank=-1)
+    with pytest.raises(ValueError, match="ampere_recycle_rank"):
+        RunRequest.from_paths(params, ampere_recycle_rank=-1)
+    with pytest.raises(ValueError, match="ohm_recycle_rank"):
+        RunRequest.from_paths(params, ohm_recycle_rank=-1)
 
 
 def test_run_request_accepts_source_reduce_field_distribution() -> None:

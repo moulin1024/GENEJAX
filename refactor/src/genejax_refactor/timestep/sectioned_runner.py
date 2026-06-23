@@ -10,6 +10,7 @@ import jax.numpy as jnp
 from genejax_refactor.field_solver.inputs import MaxwellFieldInputs
 from genejax_refactor.field_solver.inputs.builders import maxwell_field_inputs_kernel
 from genejax_refactor.field_solver.ohm import build_jitted_ohm_input_runner
+from genejax_refactor.field_solver.predictor import FieldRecyclePredictor
 from genejax_refactor.field_solver.runtime import (
     field_initial_guess_from_outputs,
     field_initial_guess_from_state,
@@ -33,6 +34,7 @@ from genejax_refactor.runtime import RuntimePlan
 from genejax_refactor.state import DynamicState, FieldState
 from genejax_refactor.timestep.stage import KineticFieldStageDiagnostics
 
+
 class SectionedRk4Runner:
     """Model-bound RK4 runner with GeneJAX-style section JIT kernels."""
 
@@ -44,6 +46,7 @@ class SectionedRk4Runner:
         self.field_solver = field_solver_for_model(static_model)
         self.ohm_solver = static_model.policies["field"].get("ohm_solver")
         self.ohm_input_runner = static_model.policies["field"].get("ohm_input_runner")
+        self.field_predictor = self._field_predictor()
         if self.ohm_solver is None:
             raise ValueError("sectioned GMG RK runner requires an Ohm solve runner")
         if self.ohm_input_runner is None:
@@ -146,12 +149,15 @@ class SectionedRk4Runner:
                 stage_fields = FieldState(epar=previous_field_guess.epar)
 
             field_inputs = self._field_inputs(stage_distribution)
+            raw_field_guess = previous_field_guess
+            solver_field_guess = self._project_maxwell_guess(field_inputs, raw_field_guess)
             maxwell_outputs = self.field_solver(
                 field_inputs,
                 self.static_model.field_static,
                 self.static_model.field_caches,
-                initial_guess=previous_field_guess,
+                initial_guess=solver_field_guess,
             )
+            self._update_maxwell_predictor(maxwell_outputs, raw_field_guess)
             if stage_index != 1:
                 stage_fields = FieldState(
                     phi=maxwell_outputs.phi,
@@ -166,10 +172,13 @@ class SectionedRk4Runner:
                 stage_fields.bpar,
             )
             ohm_inputs = self.ohm_input_runner(stage_distribution, pre_dynamic_rhs)
+            raw_epar_guess = previous_field_guess.epar
+            solver_epar_guess = self._project_ohm_guess(ohm_inputs, raw_epar_guess)
             epar, ohm_diagnostics = self.ohm_solver(
                 ohm_inputs,
-                initial_guess=previous_field_guess.epar,
+                initial_guess=solver_epar_guess,
             )
+            self._update_ohm_predictor(epar, raw_epar_guess)
             ohm_inputs = None
             fields = FieldSolveOutputs(
                 phi=maxwell_outputs.phi,
@@ -216,6 +225,34 @@ class SectionedRk4Runner:
             derivative=None,
             stage_diagnostics=tuple(stage_diagnostics),
         )
+
+    def _field_predictor(self):
+        config = self.static_model.policies["field"].get("recycle_predictor")
+        if config is None or not config.enabled:
+            return None
+        return FieldRecyclePredictor(
+            self.static_model.field_static,
+            self.static_model.field_caches,
+            config,
+        )
+
+    def _project_maxwell_guess(self, field_inputs: MaxwellFieldInputs, initial_guess):
+        if self.field_predictor is None:
+            return initial_guess
+        return self.field_predictor.project_maxwell(field_inputs, initial_guess)
+
+    def _update_maxwell_predictor(self, maxwell_outputs: FieldSolveOutputs, raw_guess) -> None:
+        if self.field_predictor is not None:
+            self.field_predictor.update_maxwell(maxwell_outputs, raw_guess)
+
+    def _project_ohm_guess(self, ohm_inputs, initial_guess):
+        if self.field_predictor is None:
+            return initial_guess
+        return self.field_predictor.project_ohm(ohm_inputs, initial_guess)
+
+    def _update_ohm_predictor(self, epar, raw_guess) -> None:
+        if self.field_predictor is not None:
+            self.field_predictor.update_ohm(epar, raw_guess)
 
     def _field_inputs(self, distribution) -> MaxwellFieldInputs:
         co_qn, b_qn, b_amps_law, b_bpar = self.field_inputs_kernel(distribution)
