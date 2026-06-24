@@ -3,20 +3,27 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import os
 
 import jax
 import jax.numpy as jnp
 
+from genejax_refactor.field_solver.equations import assemble_ampere_request, assemble_quasineutrality_request
 from genejax_refactor.field_solver.inputs import MaxwellFieldInputs
 from genejax_refactor.field_solver.inputs.builders import maxwell_field_inputs_kernel
+from genejax_refactor.field_solver.operators import field_matvec_batched
 from genejax_refactor.field_solver.ohm import build_jitted_ohm_input_runner
+from genejax_refactor.field_solver.stage.solve import (
+    _solve_batched_field_system,
+    _stack_requests,
+)
 from genejax_refactor.field_solver.runtime import (
     field_initial_guess_from_outputs,
     field_initial_guess_from_state,
     field_solver_for_model,
     solve_fields_for_state,
 )
-from genejax_refactor.field_solver.stage import FieldSolveDiagnostics, FieldSolveOutputs
+from genejax_refactor.field_solver.stage import EquationSolveDiagnostics, FieldSolveDiagnostics, FieldSolveOutputs
 from genejax_refactor.kinetic import build_dynamic_kinetic_rhs, build_pre_dynamic_kinetic_rhs
 from genejax_refactor.kinetic.terms.collision.contract import CollisionDiagnostics
 from genejax_refactor.kinetic.terms.induction.contract import InductionDiagnostics
@@ -28,7 +35,7 @@ from genejax_refactor.kinetic.types import (
     KineticTermInputs,
 )
 from genejax_refactor.model import StaticModel
-from genejax_refactor.numerics.time_integration import CLASSICAL_RK4, StepResult
+from genejax_refactor.numerics.time_integration import CLASSICAL_RK4, ButcherTableau, StepResult
 from genejax_refactor.runtime import RuntimePlan
 from genejax_refactor.state import DynamicState, FieldState
 from genejax_refactor.timestep.stage import KineticFieldStageDiagnostics
@@ -36,8 +43,15 @@ from genejax_refactor.timestep.stage import KineticFieldStageDiagnostics
 class SectionedRk4Runner:
     """Model-bound RK4 runner with GeneJAX-style section JIT kernels."""
 
-    def __init__(self, static_model: StaticModel, *, cached_collog=None):
+    def __init__(
+        self,
+        static_model: StaticModel,
+        *,
+        tableau: ButcherTableau = CLASSICAL_RK4,
+        cached_collog=None,
+    ):
         self.static_model = static_model
+        self.tableau = tableau
         self.static_plan = static_model.plans["static_vlasov"]
         self.collision_plan = static_model.plans["collision"]
         self.induction_plan = static_model.plans["induction"]
@@ -49,10 +63,29 @@ class SectionedRk4Runner:
         if self.ohm_input_runner is None:
             self.ohm_input_runner = build_jitted_ohm_input_runner(static_model.ohm_arrays)
         self.cached_collog = cached_collog
+        self.experimental_ampere_cheb = _env_flag("GENEJAX_EXPERIMENTAL_AMPERE_CHEB")
+        self.ampere_cheb_mode = os.environ.get("GENEJAX_AMPERE_CHEB_MODE", "replace").strip().lower()
+        self.ampere_cheb_rank = _env_int("GENEJAX_AMPERE_CHEB_RANK", 4)
+        self.ampere_cheb_steps = _env_int("GENEJAX_AMPERE_CHEB_STEPS", 4)
+        self.ampere_cheb_accept_tol = _env_float("GENEJAX_AMPERE_CHEB_ACCEPT_TOL", 1.0e-3)
+        self.ampere_cheb_refresh_interval = _env_int("GENEJAX_AMPERE_CHEB_REFRESH_INTERVAL", 0)
+        self.ampere_cheb_damping = _env_float("GENEJAX_AMPERE_CHEB_DAMPING", 0.8)
+        self.ampere_cheb_lambda_min_fraction = _env_float("GENEJAX_AMPERE_CHEB_LAMBDA_MIN_FRACTION", 0.01)
+        self.ampere_cheb_lambda_max = _env_float("GENEJAX_AMPERE_CHEB_LAMBDA_MAX", 2.0)
+        self._ampere_correction_history = []
+        self.ampere_cheb_stats = {
+            "exact": 0,
+            "approx_accepted": 0,
+            "gmg_initial_guess": 0,
+            "fallback": 0,
+        }
         self._make_kernels()
 
     def _make_kernels(self) -> None:
         static_model = self.static_model
+        field_static = static_model.field_static
+        field_caches = static_model.field_caches
+        field_policy = static_model.policies["field"]["policy"]
         static_arrays = static_model.kinetic_static_arrays["static"]
         collision_arrays = static_model.kinetic_static_arrays["collision"]
         induction_arrays = static_model.kinetic_static_arrays["induction"]
@@ -100,6 +133,111 @@ class SectionedRk4Runner:
 
         total_rhs_kernel = jax.jit(_total_rhs, donate_argnums=(0,))
 
+        def _quasineutrality_batch(co_qn, b_qn):
+            n_phi = int(co_qn.shape[0])
+            requests = tuple(
+                assemble_quasineutrality_request(
+                    co_qn[phi_index],
+                    b_qn[phi_index],
+                    field_static,
+                    field_caches,
+                )
+                for phi_index in range(n_phi)
+            )
+            return _stack_requests(requests)
+
+        def _ampere_batch(b_amps_law):
+            n_phi = int(b_amps_law.shape[0])
+            requests = tuple(
+                assemble_ampere_request(b_amps_law[phi_index], field_static, field_caches)
+                for phi_index in range(n_phi)
+            )
+            return _stack_requests(requests)
+
+        def _solve_gmg_batch(batch, x0, n_phi: int):
+            solution, info = _solve_batched_field_system(
+                batch["coeffs"],
+                batch["rhs"],
+                batch["diag"],
+                field_static,
+                policy=field_policy,
+                level_operators=batch["level_operators"],
+                x0=x0,
+                batch_shape=(int(n_phi),),
+            )
+            return (
+                solution,
+                info["max_residual_norm"],
+                info["max_relative_residual"],
+                info["iterations"],
+            )
+
+        @jax.jit
+        def quasineutrality_solver_kernel(co_qn, b_qn, guess_phi):
+            batch = _quasineutrality_batch(co_qn, b_qn)
+            return _solve_gmg_batch(batch, guess_phi, int(co_qn.shape[0]))
+
+        @jax.jit
+        def ampere_gmg_solver_kernel(b_amps_law, guess_apar):
+            batch = _ampere_batch(b_amps_law)
+            return _solve_gmg_batch(batch, guess_apar, int(b_amps_law.shape[0]))
+
+        def _residual_info(coeffs, rhs, x):
+            residual = rhs - field_matvec_batched(coeffs, x, field_static)
+            inner0 = field_static.field_solver_arrays["inner0"]
+            residual_inner = residual[:, inner0]
+            rhs_inner = rhs[:, inner0]
+            residual_norm = jnp.linalg.norm(residual_inner.reshape((residual_inner.shape[0], -1)), axis=1)
+            rhs_norm = jnp.linalg.norm(rhs_inner.reshape((rhs_inner.shape[0], -1)), axis=1)
+            relative = residual_norm / jnp.maximum(rhs_norm, jnp.asarray(1.0e-300, dtype=jnp.float64))
+            return jnp.max(residual_norm), jnp.max(relative)
+
+        def _residual_deflation(coeffs, rhs, x0, basis):
+            rank = int(basis.shape[-1])
+            actions = tuple(
+                field_matvec_batched(coeffs, basis[..., column], field_static)
+                for column in range(rank)
+            )
+            w = jnp.stack(actions, axis=-1)
+            residual = rhs - field_matvec_batched(coeffs, x0, field_static)
+            inner0 = field_static.field_solver_arrays["inner0"]
+            w_inner = w[:, inner0, :]
+            residual_inner = residual[:, inner0]
+            gram = jnp.einsum("bir,bis->brs", w_inner, w_inner)
+            rhs_small = jnp.einsum("bir,bi->br", w_inner, residual_inner)
+            eye = jnp.eye(rank, dtype=jnp.float64)[None, :, :]
+            scale = jnp.maximum(
+                jnp.mean(jnp.diagonal(gram, axis1=1, axis2=2), axis=1),
+                jnp.asarray(1.0, dtype=jnp.float64),
+            )
+            coeff = jnp.linalg.solve(
+                gram + (1.0e-14 * scale)[:, None, None] * eye,
+                rhs_small[..., None],
+            )[..., 0]
+            correction = jnp.einsum("bnr,br->bn", basis, coeff)
+            return x0 + correction
+
+        @jax.jit
+        def ampere_cheb_kernel(b_amps_law, guess_apar, basis):
+            batch = _ampere_batch(b_amps_law)
+            x = _residual_deflation(batch["coeffs"], batch["rhs"], guess_apar, basis)
+            safe_diag = _safe_diag(batch["diag"])
+            high = float(self.ampere_cheb_lambda_max)
+            low = max(float(self.ampere_cheb_lambda_min_fraction) * high, 1.0e-12)
+            center = 0.5 * (high + low)
+            radius = 0.5 * (high - low)
+            for k in range(int(self.ampere_cheb_steps)):
+                theta = center + radius * jnp.cos(
+                    jnp.pi * (float(k) + 0.5) / float(max(int(self.ampere_cheb_steps), 1))
+                )
+                residual = batch["rhs"] - field_matvec_batched(batch["coeffs"], x, field_static)
+                x = x + jnp.asarray(float(self.ampere_cheb_damping), dtype=jnp.float64) * residual / (
+                    jnp.asarray(theta, dtype=jnp.float64) * safe_diag
+                )
+            candidate_residual, candidate_relative = _residual_info(batch["coeffs"], batch["rhs"], x)
+            _, initial_relative = _residual_info(batch["coeffs"], batch["rhs"], guess_apar)
+            return x, candidate_residual, candidate_relative, initial_relative
+
         def _state_update(distribution, derivative, scale):
             return (
                 jnp.asarray(distribution, dtype=jnp.float64)
@@ -107,9 +245,6 @@ class SectionedRk4Runner:
             )
 
         state_update_kernel = jax.jit(_state_update)
-        # The previous RK derivative is only needed to form the next stage
-        # distribution; donate it so large timestep buffers can be reused.
-        stage_update_kernel = jax.jit(_state_update, donate_argnums=(1,))
         # After the first RK accumulation, the accumulated buffer is no longer
         # needed as an input once the updated accumulated state is produced.
         accumulated_update_kernel = jax.jit(_state_update, donate_argnums=(0,))
@@ -117,41 +252,45 @@ class SectionedRk4Runner:
         self.field_inputs_kernel = field_inputs_kernel
         self.pre_dynamic_kernel = pre_dynamic_kernel
         self.total_rhs_kernel = total_rhs_kernel
+        self.quasineutrality_solver_kernel = quasineutrality_solver_kernel
+        self.ampere_gmg_solver_kernel = ampere_gmg_solver_kernel
+        self.ampere_cheb_kernel = ampere_cheb_kernel
         self.state_update_kernel = state_update_kernel
-        self.stage_update_kernel = stage_update_kernel
         self.accumulated_update_kernel = accumulated_update_kernel
 
     def step(self, plan: RuntimePlan, state: DynamicState) -> StepResult:
         accumulated_distribution = jnp.asarray(state.distribution, dtype=jnp.float64)
-        previous_derivative = None
+        derivatives = []
         previous_field_guess = field_initial_guess_from_state(state)
         stage_diagnostics = []
+        tableau = getattr(self, "tableau", CLASSICAL_RK4)
 
         for stage_index, (node, weight) in enumerate(
-            zip(CLASSICAL_RK4.nodes, CLASSICAL_RK4.weights, strict=True),
+            zip(tableau.nodes, tableau.weights, strict=True),
             start=1,
         ):
             if stage_index == 1:
                 stage_distribution = jnp.asarray(state.distribution, dtype=jnp.float64)
                 stage_fields = state.fields
             else:
-                if previous_derivative is None:
-                    raise RuntimeError("RK previous stage derivative is missing")
-                stage_distribution = self.stage_update_kernel(
+                stage_distribution = self._stage_distribution(
                     state.distribution,
-                    previous_derivative,
-                    jnp.asarray(node * plan.dt, dtype=jnp.float64),
+                    derivatives,
+                    coefficients=tableau.stage_coefficients[stage_index - 1],
+                    dt=float(plan.dt),
                 )
-                previous_derivative = None
                 stage_fields = FieldState(epar=previous_field_guess.epar)
 
             field_inputs = self._field_inputs(stage_distribution)
-            maxwell_outputs = self.field_solver(
-                field_inputs,
-                self.static_model.field_static,
-                self.static_model.field_caches,
-                initial_guess=previous_field_guess,
-            )
+            if getattr(self, "experimental_ampere_cheb", False):
+                maxwell_outputs = self._solve_maxwell_with_ampere_cheb(field_inputs, previous_field_guess)
+            else:
+                maxwell_outputs = self.field_solver(
+                    field_inputs,
+                    self.static_model.field_static,
+                    self.static_model.field_caches,
+                    initial_guess=previous_field_guess,
+                )
             if stage_index != 1:
                 stage_fields = FieldState(
                     phi=maxwell_outputs.phi,
@@ -195,7 +334,7 @@ class SectionedRk4Runner:
                 derivative,
                 jnp.asarray(weight * plan.dt, dtype=jnp.float64),
             )
-            previous_derivative = derivative
+            derivatives.append(derivative)
             previous_field_guess = field_initial_guess_from_outputs(fields)
 
         next_state = replace(
@@ -211,11 +350,135 @@ class SectionedRk4Runner:
             initial_guess=previous_field_guess,
             materialize=False,
         )
+        if getattr(self, "experimental_ampere_cheb", False):
+            self._remember_ampere_correction(final_state.fields.apar, previous_field_guess.apar)
         return StepResult(
             state=final_state,
             derivative=None,
             stage_diagnostics=tuple(stage_diagnostics),
         )
+
+    def _stage_distribution(
+        self,
+        distribution,
+        derivatives,
+        *,
+        coefficients: tuple[float, ...],
+        dt: float,
+    ):
+        if len(coefficients) != len(derivatives):
+            raise RuntimeError(
+                f"RK stage coefficient count {len(coefficients)} does not match derivative count {len(derivatives)}"
+            )
+        stage_distribution = jnp.asarray(distribution, dtype=jnp.float64)
+        for derivative, coefficient in zip(derivatives, coefficients, strict=True):
+            if coefficient != 0.0:
+                stage_distribution = self.state_update_kernel(
+                    stage_distribution,
+                    derivative,
+                    jnp.asarray(coefficient * dt, dtype=jnp.float64),
+                )
+        return stage_distribution
+
+    def _solve_maxwell_with_ampere_cheb(self, field_inputs: MaxwellFieldInputs, initial_guess):
+        phi, qn_diagnostics = self._solve_quasineutrality_gmg(field_inputs, initial_guess)
+        apar, ampere_diagnostics = self._solve_ampere_cheb_or_gmg(field_inputs, initial_guess)
+        bpar_mode = self.static_model.policies["field"]["policy"].bpar_mode
+        if bpar_mode == "source":
+            bpar = field_inputs.b_bpar
+        elif bpar_mode == "zero":
+            bpar = jnp.zeros_like(field_inputs.b_bpar)
+        else:
+            raise ValueError(f"unsupported bpar_mode: {bpar_mode!r}")
+        return FieldSolveOutputs(
+            phi=phi,
+            apar=apar,
+            bpar=bpar,
+            epar=None,
+            diagnostics=FieldSolveDiagnostics(
+                quasineutrality=qn_diagnostics,
+                ampere=ampere_diagnostics,
+            ),
+        )
+
+    def _solve_quasineutrality_gmg(self, field_inputs: MaxwellFieldInputs, initial_guess):
+        guess_phi = (
+            jnp.zeros_like(field_inputs.b_qn)
+            if initial_guess.phi is None
+            else jnp.asarray(initial_guess.phi, dtype=jnp.float64)
+        )
+        solution, residual, relative, iterations = self.quasineutrality_solver_kernel(
+            field_inputs.co_qn,
+            field_inputs.b_qn,
+            guess_phi,
+        )
+        return solution, EquationSolveDiagnostics(residual, relative, iterations)
+
+    def _solve_ampere_cheb_or_gmg(self, field_inputs: MaxwellFieldInputs, initial_guess):
+        x0 = (
+            jnp.zeros_like(field_inputs.b_amps_law)
+            if initial_guess.apar is None
+            else jnp.asarray(initial_guess.apar, dtype=jnp.float64)
+        )
+        force_refresh = (
+            len(self._ampere_correction_history) < int(self.ampere_cheb_rank)
+            or (
+                int(self.ampere_cheb_refresh_interval) > 0
+                and (self.ampere_cheb_stats["exact"] + self.ampere_cheb_stats["approx_accepted"]) % int(self.ampere_cheb_refresh_interval) == 0
+            )
+        )
+        if force_refresh:
+            solution, diagnostics = self._solve_ampere_gmg(field_inputs.b_amps_law, x0)
+            self._remember_ampere_correction(solution, x0)
+            self.ampere_cheb_stats["exact"] += 1
+            return solution, diagnostics
+
+        basis = jnp.stack(self._ampere_correction_history[-int(self.ampere_cheb_rank) :], axis=-1)
+        candidate, residual, relative, initial_relative = self.ampere_cheb_kernel(field_inputs.b_amps_law, x0, basis)
+        if self.ampere_cheb_mode in {"initial_guess", "gmg_initial_guess", "guess"}:
+            solution, diagnostics = self._solve_ampere_gmg(field_inputs.b_amps_law, candidate)
+            self._remember_ampere_correction(solution, x0)
+            self.ampere_cheb_stats["gmg_initial_guess"] += 1
+            return solution, diagnostics
+        if float(self.ampere_cheb_accept_tol) <= 0.0:
+            self._remember_ampere_correction(candidate, x0)
+            self.ampere_cheb_stats["approx_accepted"] += 1
+            return candidate, EquationSolveDiagnostics(
+                max_residual_norm=residual,
+                max_relative_residual=relative,
+                iterations=jnp.asarray(self.ampere_cheb_steps, dtype=jnp.int32),
+            )
+        accepted = _as_bool(
+            jnp.isfinite(relative)
+            & (relative <= jnp.asarray(self.ampere_cheb_accept_tol, dtype=jnp.float64))
+            & (relative <= initial_relative)
+        )
+        if accepted:
+            self._remember_ampere_correction(candidate, x0)
+            self.ampere_cheb_stats["approx_accepted"] += 1
+            return candidate, EquationSolveDiagnostics(
+                residual,
+                relative,
+                jnp.asarray(self.ampere_cheb_steps, dtype=jnp.int32),
+            )
+
+        solution, diagnostics = self._solve_ampere_gmg(field_inputs.b_amps_law, x0)
+        self._remember_ampere_correction(solution, x0)
+        self.ampere_cheb_stats["fallback"] += 1
+        return solution, diagnostics
+
+    def _solve_ampere_gmg(self, b_amps_law, x0):
+        solution, residual, relative, iterations = self.ampere_gmg_solver_kernel(b_amps_law, x0)
+        return solution, EquationSolveDiagnostics(residual, relative, iterations)
+
+    def _remember_ampere_correction(self, solution, x0):
+        if solution is None or x0 is None:
+            return
+        correction = jnp.asarray(solution, dtype=jnp.float64) - jnp.asarray(x0, dtype=jnp.float64)
+        self._ampere_correction_history.append(correction)
+        history_limit = max(int(self.ampere_cheb_rank), 1)
+        if len(self._ampere_correction_history) > history_limit:
+            del self._ampere_correction_history[: len(self._ampere_correction_history) - history_limit]
 
     def _field_inputs(self, distribution) -> MaxwellFieldInputs:
         co_qn, b_qn, b_amps_law, b_bpar = self.field_inputs_kernel(distribution)
@@ -257,12 +520,50 @@ class SectionedRk4Runner:
         )
 
 
-def sectioned_rk4_runner_for_plan(plan: RuntimePlan) -> SectionedRk4Runner:
+def sectioned_rk4_runner_for_plan(
+    plan: RuntimePlan,
+    *,
+    tableau: ButcherTableau = CLASSICAL_RK4,
+) -> SectionedRk4Runner:
     """Return the cached model-bound sectioned RK4 runner for ``plan``."""
 
     field_policy = plan.static_model.policies["field"]
-    runner = field_policy.get("sectioned_rk4_runner")
+    runner_key = "sectioned_rk4_runner"
+    if tableau != CLASSICAL_RK4:
+        runner_key = "sectioned_rk4_runner_custom"
+    runner = field_policy.get(runner_key)
     if runner is None:
-        runner = SectionedRk4Runner(plan.static_model, cached_collog=plan.cached_collision_logarithm)
-        field_policy["sectioned_rk4_runner"] = runner
+        runner = SectionedRk4Runner(
+            plan.static_model,
+            tableau=tableau,
+            cached_collog=plan.cached_collision_logarithm,
+        )
+        field_policy[runner_key] = runner
     return runner
+
+
+def _safe_diag(diag):
+    diag = jnp.asarray(diag, dtype=jnp.float64)
+    return jnp.where(jnp.abs(diag) > 1.0e-300, diag, 1.0)
+
+
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _env_int(name: str, default: int) -> int:
+    value = os.environ.get(name)
+    if value is None or value.strip() == "":
+        return int(default)
+    return int(value)
+
+
+def _env_float(name: str, default: float) -> float:
+    value = os.environ.get(name)
+    if value is None or value.strip() == "":
+        return float(default)
+    return float(value)
+
+
+def _as_bool(value) -> bool:
+    return bool(jax.device_get(value))

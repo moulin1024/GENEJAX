@@ -44,8 +44,8 @@ def step_direct_3_8_case(plan: RuntimePlan, state: DynamicState) -> StepResult:
     """Advance one global state with the RK4 3/8-rule tableau."""
 
     static_model = plan.static_model
-    if static_model.policies["field"].get("solver") != "direct":
-        raise NotImplementedError("rk4-3/8 currently supports only field_solver='direct'")
+    if static_model.policies["field"].get("solver") == "gmg":
+        return sectioned_rk4_runner_for_plan(plan, tableau=RK4_3_8).step(plan, state)
     return _step_direct_tableau_case(plan, state, tableau=RK4_3_8)
 
 

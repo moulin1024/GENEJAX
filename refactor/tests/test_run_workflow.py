@@ -150,11 +150,13 @@ def test_run_request_accepts_three_eighths_rk4_for_direct_solver() -> None:
     assert request.time_scheme == "rk4-3/8"
 
 
-def test_three_eighths_rk4_rejects_gmg_solver(tmp_path: Path) -> None:
+def test_run_request_accepts_three_eighths_rk4_for_gmg_solver(tmp_path: Path) -> None:
     params = _write_case(tmp_path)
 
-    with pytest.raises(NotImplementedError, match="rk4-3/8"):
-        RunRequest.from_paths(params, field_solver="gmg", time_scheme="rk4-3/8")
+    request = RunRequest.from_paths(params, field_solver="gmg", time_scheme="rk4-3/8")
+
+    assert request.field_solver == "gmg"
+    assert request.time_scheme == "rk4-3/8"
 
 
 def test_ab4_rejects_axis_sharding(tmp_path: Path) -> None:

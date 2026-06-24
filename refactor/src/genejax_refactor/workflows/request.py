@@ -198,8 +198,6 @@ def _validate_request(
     normalized_time_scheme = _normalize_time_scheme(time_scheme)
     if normalized_time_scheme not in {"rk4", "rk4-3/8", "ab4"}:
         raise ValueError("time_scheme must be 'rk4', 'rk4-3/8', or 'ab4'")
-    if normalized_time_scheme == "rk4-3/8" and _normalize_field_solver(field_solver) != "direct":
-        raise NotImplementedError("rk4-3/8 currently supports only --field-solver direct")
     if float(iterative_tol) <= 0.0:
         raise ValueError("iterative_tol must be positive")
     if iterative_atol is not None and float(iterative_atol) <= 0.0:

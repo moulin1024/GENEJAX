@@ -25,6 +25,9 @@ from genejax_refactor.field_solver.runtime import (  # noqa: E402
     field_initial_guess_from_state,
     solve_fields_for_state,
 )
+from genejax_refactor.field_solver.inputs import build_maxwell_field_inputs  # noqa: E402
+from genejax_refactor.field_solver.equations import assemble_ampere_request  # noqa: E402
+from genejax_refactor.field_solver.operators import field_matvec_batched  # noqa: E402
 from genejax_refactor.field_solver.stage import FieldInitialGuess  # noqa: E402
 from genejax_refactor.numerics.time_integration import RK4_3_8  # noqa: E402
 from genejax_refactor.state import FieldState  # noqa: E402
@@ -78,6 +81,17 @@ def parse_args() -> argparse.Namespace:
         default=True,
         help="Disable linear extrapolation from already solved stages within the current step.",
     )
+    parser.add_argument(
+        "--probe-ampere-polynomial",
+        action="store_true",
+        help="Run shadow-mode Ampere polynomial smoother diagnostics against exact RK4 3/8 stage solves.",
+    )
+    parser.add_argument("--polynomial-method", choices=("jacobi", "chebyshev"), default="chebyshev")
+    parser.add_argument("--polynomial-steps", type=int, nargs="+", default=(4, 8, 16))
+    parser.add_argument("--polynomial-damping", type=float, default=0.8)
+    parser.add_argument("--polynomial-lambda-min-fraction", type=float, default=0.01)
+    parser.add_argument("--polynomial-lambda-max", type=float, default=2.0)
+    parser.add_argument("--polynomial-deflate-rank", type=int, default=0)
     return parser.parse_args()
 
 
@@ -119,13 +133,14 @@ def main() -> int:
             initial_state=initial_state,
         ).plan
     step_count = request.n_timesteps if args.steps is None else int(args.steps)
-    records, iteration_records = run_probe(
+    records, iteration_records, ampere_polynomial_records = run_probe(
         ctx.plan,
         ctx.state,
         step_count=step_count,
         degrees=tuple(args.degrees),
         rolling_linear=bool(args.rolling_linear),
         gmg_plan=gmg_plan,
+        ampere_polynomial_config=ampere_polynomial_config_from_args(args),
     )
     first_step_records = [record for record in records if int(record["step"]) == int(ctx.state.step + 1)]
     first_step_iteration_records = [
@@ -148,11 +163,15 @@ def main() -> int:
         "gmg_iteration_probe": bool(args.probe_gmg_iterations),
         "gmg_iteration_summary_first_step": summarize_iteration_records(first_step_iteration_records),
         "gmg_iteration_summary": summarize_iteration_records(iteration_records),
+        "ampere_polynomial_probe": bool(args.probe_ampere_polynomial),
+        "ampere_polynomial_summary": summarize_ampere_polynomial_records(ampere_polynomial_records),
     }
     if not args.summary_only or args.output is not None:
         report["records"] = records
         if args.probe_gmg_iterations:
             report["gmg_iteration_records"] = iteration_records
+        if args.probe_ampere_polynomial:
+            report["ampere_polynomial_records"] = ampere_polynomial_records
     text = json.dumps(report, indent=2) + "\n"
     if args.output is not None:
         args.output.parent.mkdir(parents=True, exist_ok=True)
@@ -168,6 +187,7 @@ def main() -> int:
                 "summary_mature": report["summary_mature"],
                 "gmg_iteration_summary_first_step": report["gmg_iteration_summary_first_step"],
                 "gmg_iteration_summary": report["gmg_iteration_summary"],
+                "ampere_polynomial_summary": report["ampere_polynomial_summary"],
             },
             indent=2,
         ) + "\n"
@@ -183,23 +203,29 @@ def run_probe(
     degrees: tuple[int, ...],
     rolling_linear: bool,
     gmg_plan=None,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    ampere_polynomial_config: dict[str, Any] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
     history = [EndpointSample(time=float(state.time), fields=state.fields)]
     records: list[dict[str, Any]] = []
     iteration_records: list[dict[str, Any]] = []
+    ampere_polynomial_records: list[dict[str, Any]] = []
+    ampere_correction_history: list[np.ndarray] = []
     for _ in range(int(step_count)):
-        state, step_records, step_iteration_records = run_one_exact_rk438_step_with_extrapolation_probe(
+        state, step_records, step_iteration_records, step_ampere_records = run_one_exact_rk438_step_with_extrapolation_probe(
             plan,
             state,
             history=tuple(history),
             degrees=degrees,
             rolling_linear=rolling_linear,
             gmg_plan=gmg_plan,
+            ampere_polynomial_config=ampere_polynomial_config,
+            ampere_correction_history=ampere_correction_history,
         )
         records.extend(step_records)
         iteration_records.extend(step_iteration_records)
+        ampere_polynomial_records.extend(step_ampere_records)
         history.append(EndpointSample(time=float(state.time), fields=state.fields))
-    return records, iteration_records
+    return records, iteration_records, ampere_polynomial_records
 
 
 def run_one_exact_rk438_step_with_extrapolation_probe(
@@ -210,6 +236,8 @@ def run_one_exact_rk438_step_with_extrapolation_probe(
     degrees: tuple[int, ...],
     rolling_linear: bool,
     gmg_plan=None,
+    ampere_polynomial_config: dict[str, Any] | None = None,
+    ampere_correction_history: list[np.ndarray] | None = None,
 ):
     accumulated = state
     derivatives = []
@@ -217,6 +245,7 @@ def run_one_exact_rk438_step_with_extrapolation_probe(
     rolling_samples: list[EndpointSample] = []
     records = []
     iteration_records = []
+    ampere_polynomial_records = []
 
     for stage_index, (node, weight) in enumerate(zip(RK4_3_8.nodes, RK4_3_8.weights, strict=True), start=1):
         stage_time = float(state.time + node * plan.dt)
@@ -253,6 +282,25 @@ def run_one_exact_rk438_step_with_extrapolation_probe(
             bpar=outputs.fields.bpar,
             epar=outputs.fields.epar,
         )
+        if ampere_polynomial_config is not None:
+            ampere_polynomial_records.extend(
+                probe_ampere_polynomial_stage(
+                    plan,
+                    stage_state,
+                    exact_apar=exact_fields.apar,
+                    initial_apar=previous_field_guess.apar,
+                    correction_history=ampere_correction_history,
+                    config=ampere_polynomial_config,
+                    step=int(state.step + 1),
+                    stage_index=int(stage_index),
+                    stage_node=float(node),
+                )
+            )
+            if ampere_correction_history is not None:
+                ampere_correction_history.append(
+                    np.asarray(exact_fields.apar, dtype=np.float64)
+                    - np.asarray(previous_field_guess.apar, dtype=np.float64)
+                )
         for degree in degrees:
             predicted = extrapolate_fields(history, stage_time, requested_degree=int(degree))
             records.append(
@@ -360,11 +408,242 @@ def run_one_exact_rk438_step_with_extrapolation_probe(
         initial_guess=previous_field_guess,
         materialize=False,
     )
-    return final_state, records, iteration_records
+    return final_state, records, iteration_records, ampere_polynomial_records
 
 
 def field_initial_guess_from_field_state(fields: FieldState) -> FieldInitialGuess:
     return FieldInitialGuess(phi=fields.phi, apar=fields.apar, epar=fields.epar)
+
+
+def ampere_polynomial_config_from_args(args: argparse.Namespace) -> dict[str, Any] | None:
+    if not bool(args.probe_ampere_polynomial):
+        return None
+    return {
+        "method": str(args.polynomial_method),
+        "steps": tuple(int(item) for item in args.polynomial_steps),
+        "damping": float(args.polynomial_damping),
+        "lambda_min_fraction": float(args.polynomial_lambda_min_fraction),
+        "lambda_max": float(args.polynomial_lambda_max),
+        "deflate_rank": max(0, int(args.polynomial_deflate_rank)),
+    }
+
+
+def probe_ampere_polynomial_stage(
+    plan,
+    stage_state,
+    *,
+    exact_apar,
+    initial_apar,
+    correction_history: list[np.ndarray] | None,
+    config: dict[str, Any],
+    step: int,
+    stage_index: int,
+    stage_node: float,
+) -> list[dict[str, Any]]:
+    field_inputs = build_maxwell_field_inputs(stage_state.distribution, plan.static_model.field_inputs_static)
+    requests = [
+        assemble_ampere_request(field_inputs.b_amps_law[phi_index], plan.static_model.field_static, plan.static_model.field_caches)
+        for phi_index in range(int(np.asarray(field_inputs.b_amps_law).shape[0]))
+    ]
+    coeffs = requests[0].coeffs
+    rhs = jnp.stack([request.rhs for request in requests], axis=0)
+    diag = jnp.stack([request.diag for request in requests], axis=0)
+    x0 = jnp.asarray(initial_apar, dtype=jnp.float64)
+    exact = jnp.asarray(exact_apar, dtype=jnp.float64)
+
+    records = []
+    records.extend(
+        _ampere_polynomial_variants(
+            plan,
+            coeffs=coeffs,
+            rhs=rhs,
+            diag=diag,
+            x_start=x0,
+            exact=exact,
+            config=config,
+            label_prefix="no_deflation",
+            rank_used=0,
+            step=step,
+            stage_index=stage_index,
+            stage_node=stage_node,
+        )
+    )
+
+    requested_rank = int(config["deflate_rank"])
+    if requested_rank > 0 and correction_history:
+        rank_used = min(requested_rank, len(correction_history))
+        basis = np.stack(correction_history[-rank_used:], axis=-1)
+        x_deflated = _apply_ampere_residual_deflation(
+            plan,
+            coeffs=coeffs,
+            rhs=rhs,
+            x0=x0,
+            basis=basis,
+        )
+        records.extend(
+            _ampere_polynomial_variants(
+                plan,
+                coeffs=coeffs,
+                rhs=rhs,
+                diag=diag,
+                x_start=x_deflated,
+                exact=exact,
+                config=config,
+                label_prefix="deflated",
+                rank_used=rank_used,
+                step=step,
+                stage_index=stage_index,
+                stage_node=stage_node,
+            )
+        )
+    return records
+
+
+def _ampere_polynomial_variants(
+    plan,
+    *,
+    coeffs,
+    rhs,
+    diag,
+    x_start,
+    exact,
+    config: dict[str, Any],
+    label_prefix: str,
+    rank_used: int,
+    step: int,
+    stage_index: int,
+    stage_node: float,
+) -> list[dict[str, Any]]:
+    records = []
+    for steps in config["steps"]:
+        if config["method"] == "jacobi":
+            approx = _jacobi_smooth_ampere(
+                plan,
+                coeffs=coeffs,
+                rhs=rhs,
+                diag=diag,
+                x0=x_start,
+                steps=int(steps),
+                damping=float(config["damping"]),
+            )
+        else:
+            approx = _chebyshev_smooth_ampere(
+                plan,
+                coeffs=coeffs,
+                rhs=rhs,
+                diag=diag,
+                x0=x_start,
+                steps=int(steps),
+                damping=float(config["damping"]),
+                lambda_min_fraction=float(config["lambda_min_fraction"]),
+                lambda_max=float(config["lambda_max"]),
+            )
+        records.append(
+            {
+                "method": str(config["method"]),
+                "variant": f"{label_prefix}_{config['method']}_{int(steps)}",
+                "step": int(step),
+                "stage_index": int(stage_index),
+                "stage_node": float(stage_node),
+                "polynomial_steps": int(steps),
+                "deflate_rank_requested": int(config["deflate_rank"]),
+                "deflate_rank_used": int(rank_used),
+                **_ampere_approximation_stats(plan, coeffs=coeffs, rhs=rhs, approx=approx, exact=exact),
+            }
+        )
+    return records
+
+
+def _apply_ampere_residual_deflation(plan, *, coeffs, rhs, x0, basis: np.ndarray):
+    arrays = plan.static_model.field_static.field_solver_arrays
+    inner0 = np.asarray(arrays["inner0"])
+    x0_host = np.asarray(x0, dtype=np.float64)
+    rhs_host = np.asarray(rhs, dtype=np.float64)
+    basis_host = np.asarray(basis, dtype=np.float64)
+    batch, _, rank = basis_host.shape
+    w_columns = []
+    for column in range(rank):
+        action = field_matvec_batched(
+            coeffs,
+            jnp.asarray(basis_host[:, :, column], dtype=jnp.float64),
+            plan.static_model.field_static,
+        )
+        w_columns.append(np.asarray(action, dtype=np.float64))
+    w = np.stack(w_columns, axis=-1)
+    ax0 = np.asarray(
+        field_matvec_batched(coeffs, jnp.asarray(x0_host, dtype=jnp.float64), plan.static_model.field_static),
+        dtype=np.float64,
+    )
+    residual = rhs_host - ax0
+    corrected = x0_host.copy()
+    for phi_index in range(batch):
+        w_inner = w[phi_index, inner0, :]
+        residual_inner = residual[phi_index, inner0]
+        coeff, *_ = np.linalg.lstsq(w_inner, residual_inner, rcond=None)
+        corrected[phi_index] = corrected[phi_index] + basis_host[phi_index] @ coeff
+    return jnp.asarray(corrected, dtype=jnp.float64)
+
+
+def _jacobi_smooth_ampere(plan, *, coeffs, rhs, diag, x0, steps: int, damping: float):
+    x = jnp.asarray(x0, dtype=jnp.float64)
+    safe_diag = _safe_diag(diag)
+    for _ in range(int(steps)):
+        residual = rhs - field_matvec_batched(coeffs, x, plan.static_model.field_static)
+        x = x + jnp.asarray(damping, dtype=jnp.float64) * residual / safe_diag
+    return x
+
+
+def _chebyshev_smooth_ampere(
+    plan,
+    *,
+    coeffs,
+    rhs,
+    diag,
+    x0,
+    steps: int,
+    damping: float,
+    lambda_min_fraction: float,
+    lambda_max: float,
+):
+    x = jnp.asarray(x0, dtype=jnp.float64)
+    safe_diag = _safe_diag(diag)
+    high = float(lambda_max)
+    low = max(float(lambda_min_fraction) * high, 1.0e-12)
+    center = 0.5 * (high + low)
+    radius = 0.5 * (high - low)
+    for k in range(int(steps)):
+        theta = center + radius * np.cos(np.pi * (float(k) + 0.5) / float(max(int(steps), 1)))
+        residual = rhs - field_matvec_batched(coeffs, x, plan.static_model.field_static)
+        x = x + jnp.asarray(float(damping) / theta, dtype=jnp.float64) * residual / safe_diag
+    return x
+
+
+def _safe_diag(diag):
+    diag = jnp.asarray(diag, dtype=jnp.float64)
+    return jnp.where(jnp.abs(diag) > 1.0e-300, diag, 1.0)
+
+
+def _ampere_approximation_stats(plan, *, coeffs, rhs, approx, exact) -> dict[str, float]:
+    arrays = plan.static_model.field_static.field_solver_arrays
+    inner0 = arrays["inner0"]
+    residual = rhs - field_matvec_batched(coeffs, approx, plan.static_model.field_static)
+    residual_inner = np.asarray(residual[:, inner0], dtype=np.float64)
+    rhs_inner = np.asarray(rhs[:, inner0], dtype=np.float64)
+    residual_norm = np.linalg.norm(residual_inner.reshape((residual_inner.shape[0], -1)), axis=1)
+    rhs_norm = np.linalg.norm(rhs_inner.reshape((rhs_inner.shape[0], -1)), axis=1)
+    relative_residual = residual_norm / np.maximum(rhs_norm, 1.0e-300)
+    approx_host = np.asarray(approx, dtype=np.float64)
+    exact_host = np.asarray(exact, dtype=np.float64)
+    field_diff = approx_host - exact_host
+    field_norm = np.linalg.norm(field_diff.reshape((field_diff.shape[0], -1)), axis=1)
+    exact_norm = np.linalg.norm(exact_host.reshape((exact_host.shape[0], -1)), axis=1)
+    field_rel_l2 = field_norm / np.maximum(exact_norm, 1.0e-300)
+    return {
+        "max_relative_residual": float(np.max(relative_residual)) if relative_residual.size else 0.0,
+        "mean_relative_residual": float(np.mean(relative_residual)) if relative_residual.size else 0.0,
+        "field_rel_l2": float(np.max(field_rel_l2)) if field_rel_l2.size else 0.0,
+        "field_rel_l2_mean_plane": float(np.mean(field_rel_l2)) if field_rel_l2.size else 0.0,
+    }
 
 
 def gmg_iteration_record(diagnostics, *, predictor: str, step: int, stage_index: int, stage_node: float, actual_degree: int):
@@ -503,6 +782,40 @@ def summarize_iteration_records(records: list[dict[str, Any]]) -> dict[str, Any]
                 "mean": float(equation_summary["sum"] / count) if count else 0.0,
                 "median": float(np.median(values)) if values.size else 0.0,
             }
+    return finalized
+
+
+def summarize_ampere_polynomial_records(records: list[dict[str, Any]]) -> dict[str, Any]:
+    summary: dict[str, Any] = {}
+    for record in records:
+        key = record["variant"]
+        item = summary.setdefault(
+            key,
+            {
+                "count": 0,
+                "deflate_rank_requested": int(record["deflate_rank_requested"]),
+                "deflate_rank_used_min": int(record["deflate_rank_used"]),
+                "deflate_rank_used_max": int(record["deflate_rank_used"]),
+                "max_relative_residual_values": [],
+                "field_rel_l2_values": [],
+            },
+        )
+        item["count"] += 1
+        item["deflate_rank_used_min"] = min(int(item["deflate_rank_used_min"]), int(record["deflate_rank_used"]))
+        item["deflate_rank_used_max"] = max(int(item["deflate_rank_used_max"]), int(record["deflate_rank_used"]))
+        item["max_relative_residual_values"].append(float(record["max_relative_residual"]))
+        item["field_rel_l2_values"].append(float(record["field_rel_l2"]))
+    finalized: dict[str, Any] = {}
+    for key, item in summary.items():
+        residual_values = np.asarray(item.pop("max_relative_residual_values"), dtype=np.float64)
+        field_values = np.asarray(item.pop("field_rel_l2_values"), dtype=np.float64)
+        finalized[key] = {
+            **item,
+            "max_relative_residual_mean": float(np.mean(residual_values)) if residual_values.size else 0.0,
+            "max_relative_residual_max": float(np.max(residual_values)) if residual_values.size else 0.0,
+            "field_rel_l2_mean": float(np.mean(field_values)) if field_values.size else 0.0,
+            "field_rel_l2_max": float(np.max(field_values)) if field_values.size else 0.0,
+        }
     return finalized
 
 
