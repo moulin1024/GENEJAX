@@ -5,8 +5,6 @@ from __future__ import annotations
 import argparse
 import math
 
-import numpy as np
-
 from ...history import lagrange_predict
 from ...integrators import smooth_endpoint_weight
 from ...mms.integrators import ab4_predict, am4_correct

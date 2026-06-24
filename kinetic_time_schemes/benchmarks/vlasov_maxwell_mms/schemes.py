@@ -5,12 +5,19 @@ from __future__ import annotations
 
 import argparse
 
-import numpy as np
-
+from ...array_backend import seterr
 from ...integrators import smooth_endpoint_weight
 from ...mms.integrators import ab4_predict, am4_correct
 from ...mms.vlasov_maxwell.problem import *  # noqa: F401,F403
 from .responses import *  # noqa: F401,F403
+from .types import (
+    ProjectedRhsMemory,
+    RecoveryMemory,
+    ResponseBasis,
+    RunConfig,
+    RunDiagnostics,
+    StageFallbackSignal,
+)
 
 def state_from_predicted_fields(grid: Grid,
                                 params: ModelParams,
@@ -1001,13 +1008,13 @@ def default_params(args: argparse.Namespace) -> ModelParams:
 
 
 def run_case(args: argparse.Namespace) -> list[RunDiagnostics]:
-    np.seterr(over="raise", invalid="raise")
-    synth.configure_synthetic_distribution(args.kmax,
-                                           args.amplitude,
-                                           args.tfinal,
-                                           args.seed,
-                                           args.burst_width_window,
-                                           burst_amp_scale=args.burst_amp_scale)
+    seterr(over="raise", invalid="raise")
+    configure_synthetic_distribution(args.kmax,
+                                     args.amplitude,
+                                     args.tfinal,
+                                     args.seed,
+                                     args.burst_width_window,
+                                     burst_amp_scale=args.burst_amp_scale)
     grid = make_grid(args.nx, args.nv, args.vmax)
     params = default_params(args)
     config = RunConfig(dt=args.dt,

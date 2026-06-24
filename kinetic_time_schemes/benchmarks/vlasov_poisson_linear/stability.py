@@ -271,6 +271,11 @@ def plot_scan(records: list[ScanRecord], config: ScanConfig, path: str) -> None:
             ax.axhline(1.0, color="black", lw=0.9, ls="--")
             ax.set_xlabel(r"$k$")
             ax.set_ylabel(r"$\rho(G)$")
+        elif config.num_k == 1:
+            ax.plot(dt_values, rho[:, 0], lw=2.0)
+            ax.axhline(1.0, color="black", lw=0.9, ls="--")
+            ax.set_xlabel(r"$\Delta t$")
+            ax.set_ylabel(r"$\rho(G)$")
         else:
             image = ax.imshow(
                 np.log10(np.maximum(rho - 1.0, 1.0e-14)),

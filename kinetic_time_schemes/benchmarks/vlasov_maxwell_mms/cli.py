@@ -11,6 +11,7 @@ from dataclasses import asdict
 
 import numpy as np
 
+from ...array_backend import set_backend
 from .types import PREDICTOR_ORDER, RunDiagnostics
 from .schemes import run_case
 
@@ -203,6 +204,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--recovery-limiter", type=float, default=1.0)
     parser.add_argument("--recovery-floor", type=float, default=1.0e-8)
     parser.add_argument("--stable-rel-max", type=float, default=0.5)
+    parser.add_argument("--array-backend",
+                        choices=("numpy", "cupy"),
+                        default=None,
+                        help=("Array backend for numerical kernels. Defaults "
+                              "to KINETIC_TIME_SCHEMES_ARRAY_BACKEND or numpy."))
     parser.add_argument("--output", type=str, default="")
     parser.add_argument("--plot", type=str, default="")
     return parser
@@ -210,6 +216,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main() -> None:
     args = build_parser().parse_args()
+    if args.array_backend is not None:
+        set_backend(args.array_backend)
     results = run_case(args)
     print_results(results)
     if args.output:

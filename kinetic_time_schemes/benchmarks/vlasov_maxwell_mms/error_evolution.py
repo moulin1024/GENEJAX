@@ -11,6 +11,7 @@ import sys
 import tempfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
@@ -24,15 +25,17 @@ if __package__ in (None, ""):
         am4_correct,
     )
     import kinetic_time_schemes.benchmarks.vlasov_maxwell_mms.model as model
+    from kinetic_time_schemes.array_backend import np as array_np
+    from kinetic_time_schemes.array_backend import set_backend, seterr
 else:
+    from ...array_backend import np as array_np
+    from ...array_backend import set_backend, seterr
     from ...integrators import smooth_endpoint_weight
     from ...mms.integrators import ab4_predict, am4_correct
     from . import model
 
-import scan_synthetic_turbulence_mms_local_feedback as synth
 
-
-Array = np.ndarray
+Array = Any
 
 
 @dataclass
@@ -812,7 +815,7 @@ def run_feedback_history(grid: model.Grid,
                                  field: model.ThreeFieldState,
                                  base_rhs: Array) -> Array:
         if config.recovery_mode != "projected-rhs":
-            return np.zeros_like(base_rhs)
+            return array_np.zeros_like(base_rhs)
 
         local_order = order
         if config.startup == "bootstrap":
@@ -1288,13 +1291,20 @@ def build_parser() -> argparse.ArgumentParser:
                         default=os.path.join(
                             tempfile.gettempdir(),
                             "genex_three_field_mms_error_evolution.png"))
+    parser.add_argument("--array-backend",
+                        choices=("numpy", "cupy"),
+                        default=None,
+                        help=("Array backend for numerical kernels. Defaults "
+                              "to KINETIC_TIME_SCHEMES_ARRAY_BACKEND or numpy."))
     return parser
 
 
 def run_case(args: argparse.Namespace) -> list[ErrorHistory]:
-    np.seterr(over="raise", invalid="raise")
+    if args.array_backend is not None:
+        set_backend(args.array_backend)
+    seterr(over="raise", invalid="raise")
     mms_window = args.tfinal if args.mms_window is None else args.mms_window
-    synth.configure_synthetic_distribution(args.kmax,
+    model.configure_synthetic_distribution(args.kmax,
                                            args.amplitude,
                                            mms_window,
                                            args.seed,

@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Callable, Sequence
+from typing import Any, Callable, Sequence
 
-import numpy as np
+from .array_backend import np, to_scalar
 
 
-Array = np.ndarray
+Array = Any
 
 
 @dataclass
@@ -20,15 +20,15 @@ class GalerkinMemory:
 
 
 def weighted_dot(left: Array, right: Array, weight: float = 1.0) -> float:
-    return float(weight * np.dot(np.ravel(left), np.ravel(right)))
+    return to_scalar(weight * np.dot(np.ravel(left), np.ravel(right)))
 
 
 def weighted_norm(value: Array, weight: float = 1.0) -> float:
-    return float(np.sqrt(max(weighted_dot(value, value, weight), 0.0)))
+    return to_scalar(np.sqrt(max(weighted_dot(value, value, weight), 0.0)))
 
 
 def centered(value: Array) -> Array:
-    return np.asarray(value, dtype=float) - float(np.mean(value))
+    return np.asarray(value, dtype=float) - to_scalar(np.mean(value))
 
 
 def reconstruct(basis: Sequence[Array], coeffs: Array, shape_like: Array) -> Array:
@@ -39,7 +39,7 @@ def reconstruct(basis: Sequence[Array], coeffs: Array, shape_like: Array) -> Arr
 
 
 def regularized_solve(matrix: Array, rhs: Array, ridge: float) -> Array:
-    scale = max(float(np.max(np.abs(np.diag(matrix)))), 1.0)
+    scale = max(to_scalar(np.max(np.abs(np.diag(matrix)))), 1.0)
     system = matrix + ridge * scale * np.eye(matrix.shape[0])
     return np.linalg.solve(system, rhs)
 
@@ -106,7 +106,7 @@ def residual_minimizing_correction(
     lhs = np.sqrt(weight) * np.column_stack(applied)
     weighted_rhs = np.sqrt(weight) * residual
     if ridge > 0.0:
-        scale = max(float(np.linalg.norm(lhs, ord=2)), 1.0)
+        scale = max(to_scalar(np.linalg.norm(lhs, ord=2)), 1.0)
         regularization = np.sqrt(ridge) * scale * np.eye(rank)
         lhs = np.vstack([lhs, regularization])
         weighted_rhs = np.concatenate([weighted_rhs, np.zeros(rank)])

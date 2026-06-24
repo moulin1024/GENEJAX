@@ -4,21 +4,18 @@
 from __future__ import annotations
 
 import math
-import sys
 from dataclasses import dataclass
-from pathlib import Path
+from typing import Any
 
-import numpy as np
+from ...array_backend import np, to_scalar
 
-TOOLS_DIR = Path(__file__).resolve().parents[3]
-if str(TOOLS_DIR) not in sys.path:
-    sys.path.insert(0, str(TOOLS_DIR))
+from .._grid import Grid, integrate_v as _integrate_v
+from .._grid import l2_norm as _l2_norm
+from .._grid import make_grid as _make_grid
+from .._grid import relative_l2 as _relative_l2
 
-import prototype_ohm_mms_1d1v as base
 
-
-Array = np.ndarray
-Grid = base.Grid
+Array = Any
 
 
 @dataclass(frozen=True)
@@ -39,7 +36,7 @@ class FieldState:
 
 
 def make_grid(nx: int, nv: int, vmax: float) -> Grid:
-    return base.make_grid(nx, nv, vmax)
+    return _make_grid(nx, nv, vmax)
 
 
 def derivative_x(grid: Grid, value: Array) -> Array:
@@ -51,7 +48,7 @@ def derivative_v(grid: Grid, value: Array) -> Array:
 
 
 def integrate_v(grid: Grid, f: Array, weight: Array | float = 1.0) -> Array:
-    return base.integrate_v(grid, f, weight)
+    return _integrate_v(grid, f, weight)
 
 
 def density(grid: Grid, f: Array) -> Array:
@@ -111,7 +108,7 @@ def _profiles(grid: Grid, params: ModelParams, time: float) -> tuple[Array, Arra
             + 0.25 * np.sin(3.0 * x - 0.20 * time)
         )
     )
-    if float(np.min(n)) <= 0.0 or float(np.min(temp)) <= 0.0:
+    if to_scalar(np.min(n)) <= 0.0 or to_scalar(np.min(temp)) <= 0.0:
         raise ValueError("manufactured density or temperature lost positivity")
     return n, u, temp
 
@@ -180,16 +177,16 @@ def rhs_with_field(grid: Grid,
 
 
 def l2_norm(array: Array, spacing: float | tuple[float, float]) -> float:
-    return base.l2_norm(array, spacing)
+    return _l2_norm(array, spacing)
 
 
 def relative_l2(error: Array, reference: Array,
                 spacing: float | tuple[float, float]) -> float:
-    return base.relative_l2(error, reference, spacing)
+    return _relative_l2(error, reference, spacing)
 
 
 def weighted_dot(grid: Grid, left: Array, right: Array) -> float:
-    return float(grid.dx * np.dot(left, right))
+    return to_scalar(grid.dx * np.dot(left, right))
 
 
 def weighted_norm(grid: Grid, value: Array) -> float:
