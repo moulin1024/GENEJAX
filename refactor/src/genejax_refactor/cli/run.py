@@ -23,6 +23,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--iterative-maxiter", type=int, default=None)
     parser.add_argument("--gmg-preconditioner-precision", choices=("fp32", "fp64"), default="fp32")
     parser.add_argument(
+        "--field-recycle-rank",
+        type=int,
+        default=None,
+        help="Set the same recycle rank for quasineutrality and Ampere; experimental.",
+    )
+    parser.add_argument("--quasineutrality-recycle-rank", type=int, default=0)
+    parser.add_argument("--ampere-recycle-rank", type=int, default=0)
+    parser.add_argument("--ohm-recycle-rank", type=int, default=0)
+    parser.add_argument(
         "--field-solve-distribution",
         choices=("owner_broadcast", "equation_split", "source_reduce", "distributed_solver"),
         default="owner_broadcast",
@@ -54,6 +63,10 @@ def main() -> int:
         iterative_atol=args.iterative_atol,
         iterative_maxiter=args.iterative_maxiter,
         gmg_preconditioner_precision=args.gmg_preconditioner_precision,
+        field_recycle_rank=args.field_recycle_rank,
+        quasineutrality_recycle_rank=args.quasineutrality_recycle_rank,
+        ampere_recycle_rank=args.ampere_recycle_rank,
+        ohm_recycle_rank=args.ohm_recycle_rank,
         field_solve_distribution=args.field_solve_distribution,
         sharding=args.jax_axis if args.jax_axis is not None else args.sharding,
         distributed_backend=args.distributed_backend,

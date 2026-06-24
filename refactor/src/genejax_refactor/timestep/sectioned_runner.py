@@ -40,6 +40,7 @@ from genejax_refactor.runtime import RuntimePlan
 from genejax_refactor.state import DynamicState, FieldState
 from genejax_refactor.timestep.stage import KineticFieldStageDiagnostics
 
+
 class SectionedRk4Runner:
     """Model-bound RK4 runner with GeneJAX-style section JIT kernels."""
 
@@ -58,6 +59,7 @@ class SectionedRk4Runner:
         self.field_solver = field_solver_for_model(static_model)
         self.ohm_solver = static_model.policies["field"].get("ohm_solver")
         self.ohm_input_runner = static_model.policies["field"].get("ohm_input_runner")
+        self.field_predictor = self._field_predictor()
         if self.ohm_solver is None:
             raise ValueError("sectioned GMG RK runner requires an Ohm solve runner")
         if self.ohm_input_runner is None:
@@ -305,10 +307,13 @@ class SectionedRk4Runner:
                 stage_fields.bpar,
             )
             ohm_inputs = self.ohm_input_runner(stage_distribution, pre_dynamic_rhs)
+            raw_epar_guess = previous_field_guess.epar
+            solver_epar_guess = self._project_ohm_guess(ohm_inputs, raw_epar_guess)
             epar, ohm_diagnostics = self.ohm_solver(
                 ohm_inputs,
-                initial_guess=previous_field_guess.epar,
+                initial_guess=solver_epar_guess,
             )
+            self._update_ohm_predictor(epar, raw_epar_guess)
             ohm_inputs = None
             fields = FieldSolveOutputs(
                 phi=maxwell_outputs.phi,

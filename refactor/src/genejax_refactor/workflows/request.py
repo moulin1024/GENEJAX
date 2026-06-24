@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from genejax_refactor.field_solver.predictor import FieldRecyclePredictorConfig
 from genejax_refactor.field_solver.stage import GMGPolicy
 from genejax_refactor.io.params import read_run_config
 from genejax_refactor.io.state import RunConfig
@@ -32,6 +33,10 @@ class RunRequest:
     iterative_atol: float | None = None
     iterative_maxiter: int | None = None
     gmg_preconditioner_precision: str = "fp32"
+    field_recycle_rank: int | None = None
+    quasineutrality_recycle_rank: int = 0
+    ampere_recycle_rank: int = 0
+    ohm_recycle_rank: int = 0
     field_solve_distribution: str = "owner_broadcast"
     sharding: str = "single"
     distributed_backend: str = "local"
@@ -63,6 +68,10 @@ class RunRequest:
         iterative_atol: float | None = None,
         iterative_maxiter: int | None = None,
         gmg_preconditioner_precision: str = "fp32",
+        field_recycle_rank: int | None = None,
+        quasineutrality_recycle_rank: int = 0,
+        ampere_recycle_rank: int = 0,
+        ohm_recycle_rank: int = 0,
         field_solve_distribution: str = "owner_broadcast",
         sharding: str = "single",
         distributed_backend: str = "local",
@@ -82,6 +91,8 @@ class RunRequest:
             output_dir=Path(output_dir) if output_dir is not None else params.parent / "genejax_refactor_run",
         )
         restart = Path(restart_dir) if restart_dir is not None else None
+        qn_rank = int(field_recycle_rank) if field_recycle_rank is not None else int(quasineutrality_recycle_rank)
+        ampere_rank = int(field_recycle_rank) if field_recycle_rank is not None else int(ampere_recycle_rank)
         _validate_request(
             run,
             field_solver,
@@ -89,6 +100,10 @@ class RunRequest:
             iterative_atol=iterative_atol,
             iterative_maxiter=iterative_maxiter,
             gmg_preconditioner_precision=gmg_preconditioner_precision,
+            field_recycle_rank=field_recycle_rank,
+            quasineutrality_recycle_rank=qn_rank,
+            ampere_recycle_rank=ampere_rank,
+            ohm_recycle_rank=ohm_recycle_rank,
             field_solve_distribution=field_solve_distribution,
             sharding=sharding,
             distributed_backend=distributed_backend,
@@ -107,6 +122,10 @@ class RunRequest:
             iterative_atol=None if iterative_atol is None else float(iterative_atol),
             iterative_maxiter=None if iterative_maxiter is None else int(iterative_maxiter),
             gmg_preconditioner_precision=str(gmg_preconditioner_precision),
+            field_recycle_rank=None if field_recycle_rank is None else int(field_recycle_rank),
+            quasineutrality_recycle_rank=int(qn_rank),
+            ampere_recycle_rank=int(ampere_rank),
+            ohm_recycle_rank=int(ohm_recycle_rank),
             field_solve_distribution=str(field_solve_distribution),
             sharding=_normalize_sharding(sharding),
             distributed_backend=_normalize_distributed_backend(distributed_backend),
@@ -148,6 +167,11 @@ def field_policy_for_request(request: RunRequest) -> dict[str, Any]:
         "policy": policy,
         "levels": int(request.run.mesh.n_levels),
         "gmg_preconditioner_precision": request.gmg_preconditioner_precision,
+        "recycle_predictor": FieldRecyclePredictorConfig(
+            quasineutrality_rank=int(request.quasineutrality_recycle_rank),
+            ampere_rank=int(request.ampere_recycle_rank),
+            ohm_rank=int(request.ohm_recycle_rank),
+        ),
         "field_solve_distribution": request.field_solve_distribution,
     }
 
@@ -179,6 +203,10 @@ def _validate_request(
     iterative_atol: float | None,
     iterative_maxiter: int | None,
     gmg_preconditioner_precision: str,
+    field_recycle_rank: int | None,
+    quasineutrality_recycle_rank: int,
+    ampere_recycle_rank: int,
+    ohm_recycle_rank: int,
     field_solve_distribution: str,
     sharding: str,
     distributed_backend: str,
@@ -206,6 +234,14 @@ def _validate_request(
         raise ValueError("iterative_maxiter must be positive")
     if str(gmg_preconditioner_precision) not in {"fp32", "fp64"}:
         raise ValueError("gmg_preconditioner_precision must be 'fp32' or 'fp64'")
+    if field_recycle_rank is not None and int(field_recycle_rank) < 0:
+        raise ValueError("field_recycle_rank must be non-negative")
+    if int(quasineutrality_recycle_rank) < 0:
+        raise ValueError("quasineutrality_recycle_rank must be non-negative")
+    if int(ampere_recycle_rank) < 0:
+        raise ValueError("ampere_recycle_rank must be non-negative")
+    if int(ohm_recycle_rank) < 0:
+        raise ValueError("ohm_recycle_rank must be non-negative")
     if str(field_solve_distribution) not in {
         "owner_broadcast",
         "equation_split",
