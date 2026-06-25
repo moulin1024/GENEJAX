@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import os
 
 import jax.numpy as jnp
 
@@ -35,7 +36,7 @@ def step_direct_case(plan: RuntimePlan, state: DynamicState) -> StepResult:
     """Advance one global state with the selected single-layout timestep runner."""
 
     static_model = plan.static_model
-    if static_model.policies["field"].get("solver") == "gmg":
+    if static_model.policies["field"].get("solver") == "gmg" or _sectioned_field_experiment_enabled():
         return sectioned_rk4_runner_for_plan(plan).step(plan, state)
     return _step_direct_tableau_case(plan, state, tableau=CLASSICAL_RK4)
 
@@ -44,9 +45,20 @@ def step_direct_3_8_case(plan: RuntimePlan, state: DynamicState) -> StepResult:
     """Advance one global state with the RK4 3/8-rule tableau."""
 
     static_model = plan.static_model
-    if static_model.policies["field"].get("solver") == "gmg":
+    if static_model.policies["field"].get("solver") == "gmg" or _sectioned_field_experiment_enabled():
         return sectioned_rk4_runner_for_plan(plan, tableau=RK4_3_8).step(plan, state)
     return _step_direct_tableau_case(plan, state, tableau=RK4_3_8)
+
+
+def _sectioned_field_experiment_enabled() -> bool:
+    return any(
+        os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
+        for name in (
+            "GENEJAX_EXPERIMENTAL_AMPERE_CHEB",
+            "GENEJAX_EXPERIMENTAL_QN_GALERKIN",
+            "GENEJAX_EXPERIMENTAL_OHM_GALERKIN",
+        )
+    )
 
 
 def _step_direct_tableau_case(plan: RuntimePlan, state: DynamicState, *, tableau: ButcherTableau) -> StepResult:

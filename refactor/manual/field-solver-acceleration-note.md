@@ -598,3 +598,368 @@ Conclusion:
   this local RTX 3070 case.
 - Cheb-16 is slightly better than Cheb-8 in timing here, but neither beats the
   exact GMG baseline.
+
+## 1D1V Galerkin Storage Check
+
+Question: does the stable Vlasov-Poisson Galerkin prototype need to keep full
+distribution copies?
+
+Experiment: rerun the 1D1V Vlasov-Poisson Galerkin corrector with endpoint
+histories trimmed to the cubic predictor window. The modified loop keeps:
+
+- the active distribution `f` only;
+- `order + 1 = 4` endpoint copies of `phi`;
+- `order + 1 = 4` endpoint copies of charge/source;
+- rank-4 field defects;
+- rank-4 source defects.
+
+It does not keep any distribution history. The current code path already only
+uses `stage_f` to compute the current stage charge, so old distribution states
+are not needed by the Galerkin corrector.
+
+Local check, `nx=24`, `nv=36`, `dt=0.024`, cubic predictor, rank 4:
+
+| final time | original Galerkin `rel_f` | trimmed-history `rel_f` | `rel_E` delta | peak retained storage |
+|---:|---:|---:|---:|---|
+| `0.384` | `8.195082e-09` | `8.195082e-09` | `0.0` | `16` field-sized arrays, `0` distribution-history arrays |
+| `2.4` | `9.807096e-09` | `9.807096e-09` | `0.0` | `16` field-sized arrays, `0` distribution-history arrays |
+
+For the `24 x 36` test, this means the retained history/basis storage is
+`16 * nx = 384` scalar field values, while a single active distribution is
+`nx * nv = 864` values. The method still creates temporary RK stage
+distributions, but it does not need persistent full distribution copies.
+
+Implication for GeneJAX:
+
+- A residual-minimizing Galerkin field corrector should be implementable with a
+  fixed small ring buffer of field/source arrays.
+- We should not store old distribution states for this path.
+- The stage source should be recomputed from the current stage distribution,
+  exactly as the 1D1V prototype recomputes stage charge from `stage_f`.
+
+## GeneJAX Direct Galerkin Replacement
+
+The Ampere experiment was corrected to follow the 1D1V structure more closely:
+
+- keep a cubic endpoint history of `apar`;
+- keep a cubic endpoint history of the Ampere source `b_amps_law`;
+- predict `apar` from endpoint field history at each RK stage;
+- compute the current stage source from the current stage distribution;
+- build the low-rank basis from endpoint defects
+  `apar_exact_endpoint - apar_pred_endpoint`;
+- use the corrected field directly at the RK stage in `replace` mode, with GMG
+  only for startup/refresh/fallback.
+
+This keeps old distribution states out of the method. The only persistent
+history is field/source sized.
+
+Corrected direct replacement timings on local RTX 3070, GMG RK4 3/8, 5 warmup
+steps plus 5 timed steps:
+
+| mode | mean step time | notes |
+|---|---:|---|
+| exact GMG baseline | `0.276s` | full Ampere GMG at stages |
+| direct Galerkin replacement, Cheb disabled | `0.337s` | closest to 1D1V residual correction only |
+| direct Galerkin replacement, Cheb-4 residual gate `1e-2` | `0.281s` | uses Galerkin correction directly, then Cheb smoothing |
+
+Short 7-step A/B against exact GMG:
+
+| mode | distribution rel L2 drift | max abs drift | Ampere stats |
+|---|---:|---:|---|
+| direct Galerkin, Cheb disabled | `2.54e-10` | `1.07e-10` | `exact=16`, `accepted=12`, `fallback=0` |
+| direct Galerkin + Cheb-4, residual gate `1e-2` | `1.70e-10` | `7.13e-11` | `exact=16`, `accepted=12`, `fallback=0` |
+
+Interpretation:
+
+- Direct use is mechanically viable: accepted stages receive the reconstructed
+  Ampere field directly, not as a GMG initial guess.
+- Pure residual Galerkin is not fast enough in this GeneJAX case.
+- Cheb-4 after the Galerkin correction is still useful for this larger field
+  system; it makes direct replacement close to exact GMG timing but not yet a
+  clear speedup.
+
+### Pure Chebyshev Direct Replacement
+
+We also tested Chebyshev without the rank-4 Galerkin defect basis. This is
+configured as:
+
+```bash
+GENEJAX_EXPERIMENTAL_AMPERE_CHEB=1
+GENEJAX_AMPERE_CHEB_MODE=replace
+GENEJAX_AMPERE_CHEB_RANK=0
+GENEJAX_AMPERE_CHEB_STEPS=4
+GENEJAX_AMPERE_GALERKIN_ORDER=3
+```
+
+Rank 0 means: predict `apar` from endpoint history, then run Cheb-4 directly
+from that prediction with no low-rank Galerkin residual-defect correction.
+
+Timings on local RTX 3070, GMG RK4 3/8:
+
+| mode | mean step time |
+|---|---:|
+| exact GMG baseline | `0.276s` |
+| pure Cheb-4, residual gate `1e-2` | `0.307s` |
+| pure Cheb-4, no residual gate | `0.309s` |
+| Galerkin + Cheb-4, residual gate `1e-2` | `0.281s` |
+
+Short 7-step A/B against exact GMG:
+
+| mode | distribution rel L2 drift | max abs drift | Ampere stats |
+|---|---:|---:|---|
+| pure Cheb-4, residual gate `1e-2` | `4.98e-9` | `1.06e-9` | `exact=0`, `accepted=23`, `fallback=5` |
+| pure Cheb-4, no residual gate | `6.74e-8` | `3.38e-8` | `exact=0`, `accepted=28`, `fallback=0` |
+
+Conclusion:
+
+- Pure Cheb-4 is worse than Galerkin + Cheb-4 here.
+- With the residual gate, it needs fallbacks.
+- Without the residual gate, it accepts all stages but the drift is about two
+  orders of magnitude larger than Galerkin + Cheb-4.
+- The rank-4 Galerkin basis is doing useful low-mode correction; Cheb-4 alone
+  is not enough for this Ampere stage replacement.
+
+### 100-Step Direct Replacement Check
+
+We ran a longer A/B check for the best direct variant so far:
+
+```bash
+GENEJAX_EXPERIMENTAL_AMPERE_CHEB=1
+GENEJAX_AMPERE_CHEB_MODE=replace
+GENEJAX_AMPERE_CHEB_ACCEPT_TOL=1e-2
+GENEJAX_AMPERE_CHEB_RANK=4
+GENEJAX_AMPERE_CHEB_STEPS=4
+GENEJAX_AMPERE_GALERKIN_ORDER=3
+```
+
+The reference trajectory used exact GMG RK4 3/8. The approximate trajectory
+used direct Galerkin + Cheb-4 at accepted Ampere stages.
+
+100-step GPU A/B result:
+
+```text
+all_finite:       true
+exact ||f||_2:    17.17924448642638
+approx ||f||_2:   17.179244486579936
+relative L2 drift: 9.84e-10
+max abs drift:     3.67e-10
+Ampere stats: exact=16, accepted=384, fallback=0
+```
+
+Interpretation:
+
+- The direct Galerkin + Cheb-4 path can run 100 steps stably on this case.
+- The residual gate accepted all post-startup Ampere stage replacements in this
+  100-step window.
+- The trajectory remains very close to exact GMG over 100 steps, but this is
+  still a local A/B check, not a long-time nonlinear stability proof.
+
+Pure Galerkin direct replacement, with Cheb disabled but the same rank-4 basis
+and `1e-2` residual gate, also ran 100 steps:
+
+```text
+all_finite:       true
+exact ||f||_2:    17.17924448642638
+approx ||f||_2:   17.179244486648663
+relative L2 drift: 1.44e-9
+max abs drift:     5.53e-10
+Ampere stats: exact=16, accepted=384, fallback=0
+```
+
+Compared with Galerkin + Cheb-4, pure Galerkin has slightly larger drift
+(`1.44e-9` versus `9.84e-10`) but remains close to exact GMG in this 100-step
+window.
+
+### Classic RK4 Direct Galerkin Check
+
+The same pure Galerkin direct Ampere replacement was also applied to classic
+RK4, not only RK4 3/8:
+
+```bash
+GENEJAX_EXPERIMENTAL_AMPERE_CHEB=1
+GENEJAX_AMPERE_CHEB_MODE=replace
+GENEJAX_AMPERE_CHEB_ACCEPT_TOL=1e-2
+GENEJAX_AMPERE_CHEB_RANK=4
+GENEJAX_AMPERE_CHEB_STEPS=0
+GENEJAX_AMPERE_GALERKIN_ORDER=3
+--time-scheme rk4
+```
+
+Timing on local RTX 3070, 5 warmup steps plus 5 timed steps:
+
+| mode | mean step time |
+|---|---:|
+| exact GMG classic RK4 | `0.291s` |
+| pure Galerkin direct replacement, classic RK4 | `0.306s` |
+
+100-step A/B against exact GMG classic RK4:
+
+```text
+all_finite:       true
+exact ||f||_2:    17.179244481989702
+approx ||f||_2:   17.179244482207455
+relative L2 drift: 1.42e-9
+max abs drift:     5.59e-10
+Ampere stats: exact=16, accepted=384, fallback=0
+```
+
+Interpretation:
+
+- The direct Galerkin Ampere replacement also works mechanically for classic
+  RK4.
+- It is stable over this 100-step A/B window and accepts all post-startup
+  Ampere replacements.
+- It is slower than exact GMG on this local timing sample, so it is not yet a
+  performance win for classic RK4.
+
+## Quasineutrality And Ohm Galerkin Trial
+
+The direct residual-Galerkin replacement was extended experimentally beyond
+Ampere:
+
+- qn: endpoint history of `phi` and `b_qn`, rank-4 field defects, current-stage
+  qn operator/source;
+- Ohm: stage history of `epar` and `b_ohm`, rank-4 field defects,
+  current-stage Ohm operator/source.
+
+The qn path is structurally similar to Ampere because the timestep already does
+an exact endpoint Maxwell solve. The Ohm path is weaker: the existing
+`solve_fields_for_state` endpoint refresh does not solve Ohm, so the Ohm basis
+is only refreshed on exact startup/fallback stage solves.
+
+Configuration for pure Galerkin direct replacement:
+
+```bash
+GENEJAX_EXPERIMENTAL_AMPERE_CHEB=1
+GENEJAX_AMPERE_CHEB_MODE=replace
+GENEJAX_AMPERE_CHEB_ACCEPT_TOL=1e-2
+GENEJAX_AMPERE_CHEB_RANK=4
+GENEJAX_AMPERE_CHEB_STEPS=0
+GENEJAX_EXPERIMENTAL_QN_GALERKIN=1
+GENEJAX_QN_GALERKIN_RANK=4
+GENEJAX_QN_GALERKIN_ACCEPT_TOL=1e-2
+GENEJAX_EXPERIMENTAL_OHM_GALERKIN=1
+GENEJAX_OHM_GALERKIN_RANK=4
+GENEJAX_OHM_GALERKIN_ACCEPT_TOL=1e-2
+```
+
+Short GPU A/B checks against exact GMG RK4 3/8:
+
+| enabled direct replacements | steps | relative L2 drift | max abs drift | stats |
+|---|---:|---:|---:|---|
+| qn + Ampere | `20` | `1.88e-9` | `8.05e-10` | qn `exact=16 accepted=64 fallback=0`; Ampere `exact=16 accepted=64 fallback=0` |
+| Ampere + Ohm | `20` | `5.06e-4` | `3.83e-4` | Ampere `exact=16 accepted=38 fallback=26`; Ohm `exact=6 accepted=72 fallback=2` |
+| qn + Ampere + Ohm | `20` | `1.81e-4` | `1.05e-4` | qn `exact=16 accepted=64 fallback=0`; Ampere `exact=16 accepted=18 fallback=46`; Ohm `exact=6 accepted=56 fallback=18` |
+
+Longer checks:
+
+| enabled direct replacements | steps | all finite | relative L2 drift | max abs drift | stats |
+|---|---:|---|---:|---:|---|
+| qn + Ampere | `100` | true | `1.43e-8` | `1.39e-8` | qn `exact=16 accepted=384 fallback=0`; Ampere `exact=16 accepted=384 fallback=0` |
+| qn + Ampere + Ohm | `100` | true | `2.12e-3` | `1.26e-3` | qn `exact=16 accepted=384 fallback=0`; Ampere `exact=16 accepted=136 fallback=248`; Ohm `exact=6 accepted=226 fallback=168` |
+
+Timing on local RTX 3070:
+
+| mode | mean step time |
+|---|---:|
+| exact GMG RK4 3/8 baseline | `0.276s` |
+| Ampere-only pure Galerkin | `0.337s` |
+| qn + Ampere pure Galerkin | `0.302s` |
+| qn + Ampere + Ohm pure Galerkin, short smoke | `0.331s` |
+
+Interpretation:
+
+- qn direct Galerkin is mechanically viable together with Ampere over 100
+  steps, but it is not a speedup in this implementation.
+- Ohm direct Galerkin is not acceptable as implemented. It remains finite over
+  100 steps, but the trajectory drift is much larger and it triggers many
+  Ampere/Ohm fallbacks.
+- The likely issue is that Ohm lacks the same exact endpoint anchoring that qn
+  and Ampere get from the final Maxwell solve. Treating Ohm with this approach
+  probably needs either an explicit endpoint Ohm refresh or a different response
+  basis tied to the stage Ohm operator/source.
+
+### Endpoint Ohm Refresh
+
+We then added an exact endpoint Ohm refresh when Ohm Galerkin is enabled:
+
+1. After the final endpoint Maxwell GMG solve, recompute the endpoint
+   pre-dynamic RHS using the endpoint `phi`, `apar`, and `bpar`.
+2. Build endpoint `OhmInputs(lambda_ohm, b_ohm)` from the endpoint
+   distribution and endpoint pre-dynamic RHS.
+3. Solve exact endpoint Ohm with GMG.
+4. Replace `final_state.fields.epar` with this exact endpoint `epar`.
+5. Update the Ohm endpoint history and defect basis from that exact endpoint
+   solve.
+
+This gives Ohm the same endpoint anchoring pattern as qn/Ampere.
+
+All-fields direct Galerkin A/B after endpoint Ohm refresh:
+
+| enabled direct replacements | steps | all finite | relative L2 drift | max abs drift | stats |
+|---|---:|---|---:|---:|---|
+| qn + Ampere + Ohm | `20` | true | `7.35e-7` | `7.51e-7` | qn `exact=16 accepted=64 fallback=0`; Ampere `exact=16 accepted=64 fallback=0`; Ohm `exact=6 accepted=74 fallback=0` |
+| qn + Ampere + Ohm | `100` | true | `4.08e-6` | `1.94e-6` | qn `exact=16 accepted=384 fallback=0`; Ampere `exact=16 accepted=384 fallback=0`; Ohm `exact=6 accepted=394 fallback=0` |
+
+Timing with endpoint Ohm refresh:
+
+| mode | mean step time |
+|---|---:|
+| exact GMG RK4 3/8 baseline | `0.276s` |
+| qn + Ampere + Ohm Galerkin with endpoint Ohm refresh | `0.361s` |
+
+Interpretation:
+
+- Endpoint Ohm refresh fixes the major instability/drift problem. The 100-step
+  all-fields drift drops from `2.12e-3` to `4.08e-6`, and fallbacks disappear.
+- It is still much less accurate than qn+Ampere-only (`1.43e-8` drift over
+  100 steps).
+- It is also slower because it adds one exact Ohm GMG solve at every endpoint.
+- The next Ohm-specific improvement should target a better Ohm response basis
+  or a stricter direct-accept gate before trying to make it a performance path.
+
+## GENE-X Rolling-Anchor Galerkin Trial
+
+We also tried the stricter rolling-anchor version in the local GENE-X
+`rk4_galerkin` implementation:
+
+1. RK evaluation points still use the same Galerkin reconstruction and residual
+   gate.
+2. Rejected stages still fall back to the full field solve.
+3. Durable endpoint history is updated only from the explicit full endpoint
+   solves.
+4. Stage-side Ohm fallbacks no longer update the Ohm endpoint history.
+
+The implementation change is intentionally small: remove the stage-fallback
+`remember_ohm_endpoint` call in `solve_ohms_law_galerkin`. The existing
+`galerkin_endpoint_refresh` path already performs full endpoint Maxwells and
+full endpoint Ohm solves and records those endpoint fields.
+
+GPU/AMGX smoke runs with the local `audit/genex` checkout completed. This
+checkout does not support the `deterministic_noise` input extension, so the
+temporary run input used `initial_perturbation = "noise"` and removed the
+`noise_level`/`noise_seed` lines. The source case file was not changed.
+
+| run | result | qn stats | Ampere stats | Ohm stats |
+|---|---|---|---|---|
+| 10 steps | finished | `exact=16 accepted=24 fallback=0`, max candidate `3.25e-4` | `exact=16 accepted=24 fallback=0`, max candidate `3.06e-3` | `exact=20 accepted=20 fallback=0`, max candidate `1.18e-4` |
+| 100 steps | finished | `exact=16 accepted=384 fallback=0`, max candidate `3.25e-4` | `exact=16 accepted=384 fallback=0`, max candidate `3.06e-3` | `exact=20 accepted=380 fallback=0`, max candidate `1.18e-4` |
+
+Profiler counts from the 100-step run:
+
+| full solve | calls inside timestep region |
+|---|---:|
+| `op_solve_qn_eq` | `115` |
+| `op_solve_amps_law` | `115` |
+| `op_solve_ohms_law` | `119` |
+
+Interpretation:
+
+- Rolling-anchor is stable over this 100-step GPU/AMGX smoke test.
+- It does not introduce any Galerkin rejections.
+- Ohm needs more exact startup/anchor solves than the more aggressive
+  stage-history version (`exact=20` here), which is expected because stage
+  fallbacks no longer seed durable history.
+- The next useful comparison is a side-by-side trajectory drift check against
+  exact RK4 using the same accepted input format, so we can separate algorithmic
+  drift from the temporary noise-parameter workaround.
