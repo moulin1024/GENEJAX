@@ -4,24 +4,22 @@
 from __future__ import annotations
 
 import math
-import sys
 from dataclasses import dataclass
-from pathlib import Path
+from typing import Any
 
-import numpy as np
+from ...array_backend import np, to_scalar
 
 from ... import galerkin
-
-TOOLS_DIR = Path(__file__).resolve().parents[3]
-if str(TOOLS_DIR) not in sys.path:
-    sys.path.insert(0, str(TOOLS_DIR))
-
-import prototype_ohm_mms_1d1v as base
-import scan_synthetic_turbulence_mms_local_feedback as synth
+from .._grid import Grid, integrate_v as _integrate_v
+from .._grid import l2_norm as _l2_norm
+from .._grid import make_grid as _make_grid
+from .._grid import moments as _moments
+from .._grid import relative_l2 as _relative_l2
 
 
-Array = np.ndarray
-Grid = base.Grid
+Array = Any
+
+_SYNTHETIC_AMPLITUDE = 1.0
 
 
 @dataclass(frozen=True)
@@ -67,11 +65,78 @@ class ThreeFieldState:
     force: Array
 
 def make_grid(nx: int, nv: int, vmax: float) -> Grid:
-    return base.make_grid(nx, nv, vmax)
+    return _make_grid(nx, nv, vmax)
+
+
+def configure_synthetic_distribution(
+    _kmax: int,
+    amplitude: float,
+    _time_window: float,
+    _seed: int,
+    _burst_width_window: float | None = None,
+    *_args,
+    **_kwargs,
+) -> None:
+    global _SYNTHETIC_AMPLITUDE
+    _SYNTHETIC_AMPLITUDE = float(amplitude)
 
 
 def exact_distribution_and_dt(grid: Grid, time: float) -> tuple[Array, Array]:
-    return synth.synthetic_distribution_and_dt(grid, time)
+    step = 1.0e-5
+    f_m2 = exact_distribution(grid, time - 2.0 * step)
+    f_m1 = exact_distribution(grid, time - step)
+    f_p1 = exact_distribution(grid, time + step)
+    f_p2 = exact_distribution(grid, time + 2.0 * step)
+    f = exact_distribution(grid, time)
+    f_t = (f_m2 - 8.0 * f_m1 + 8.0 * f_p1 - f_p2) / (12.0 * step)
+    return f, f_t
+
+
+def exact_distribution(grid: Grid, time: float) -> Array:
+    amplitude = _SYNTHETIC_AMPLITUDE
+    x = grid.x
+    n = (
+        1.0
+        + amplitude
+        * (
+            0.24 * np.sin(x - 0.65 * time)
+            + 0.12 * np.cos(2.0 * x + 0.35 * time)
+            + 0.08 * np.sin(3.0 * x - 1.10 * time)
+        )
+    )
+    u = amplitude * (
+        0.30 * np.sin(2.0 * x + 0.40 * time)
+        + 0.14 * np.cos(x - 1.20 * time)
+    )
+    temp = (
+        1.0
+        + amplitude
+        * (
+            0.18 * np.cos(x + 0.50 * time)
+            + 0.07 * np.sin(3.0 * x - 0.20 * time)
+        )
+    )
+    if to_scalar(np.min(n)) <= 0.0 or to_scalar(np.min(temp)) <= 0.0:
+        raise ValueError("manufactured density or temperature lost positivity")
+    v = grid.v[None, :]
+    x2d = grid.x[:, None]
+    thermal = np.sqrt(temp)[:, None]
+    centered_v = (v - u[:, None]) / thermal
+    maxwellian = (
+        n[:, None]
+        / np.sqrt(2.0 * math.pi * temp[:, None])
+        * np.exp(-0.5 * centered_v * centered_v)
+    )
+    ripple = (
+        1.0
+        + 0.12 * amplitude
+        * (
+            0.55 * np.sin(2.0 * x2d - 0.80 * time) * np.sin(1.20 * v)
+            + 0.35 * np.cos(3.0 * x2d + 0.60 * time) * np.cos(2.10 * v)
+            + 0.25 * np.sin(x2d + 0.70 * v - 1.40 * time)
+        )
+    )
+    return maxwellian * ripple
 
 
 def derivative_x(grid: Grid, value: Array) -> Array:
@@ -83,11 +148,11 @@ def derivative_v(grid: Grid, value: Array) -> Array:
 
 
 def integrate_v(grid: Grid, f: Array, weight: Array | float = 1.0) -> Array:
-    return base.integrate_v(grid, f, weight)
+    return _integrate_v(grid, f, weight)
 
 
 def moments(grid: Grid, f: Array) -> tuple[Array, Array, Array]:
-    return base.moments(grid, f)
+    return _moments(grid, f)
 
 
 def geometry_profile(grid: Grid, phase: float) -> Array:
@@ -98,7 +163,7 @@ def geometry_profile(grid: Grid, phase: float) -> Array:
         + 0.20 * np.cos(3.0 * x + 0.7 * phase)
     )
     value = value - np.mean(value)
-    scale = max(float(np.max(np.abs(value))), 1.0e-14)
+    scale = max(to_scalar(np.max(np.abs(value))), 1.0e-14)
     return value / scale
 
 
@@ -152,7 +217,7 @@ def elliptic_solve_fd(grid: Grid,
                       reaction: Array,
                       rhs: Array) -> Array:
     matrix = variable_diffusion_matrix(grid, diffusion) + np.diag(reaction)
-    if float(np.max(np.abs(reaction))) > 0.0:
+    if to_scalar(np.max(np.abs(reaction))) > 0.0:
         return np.linalg.solve(matrix, rhs)
 
     rhs_zero_mean = rhs - np.mean(rhs)
@@ -183,7 +248,7 @@ def reaction_from_moments(density: Array,
         + params.lambda_n * density
         + params.lambda_e * energy2
     )
-    minimum = float(np.min(reaction))
+    minimum = to_scalar(np.min(reaction))
     if minimum <= 0.0:
         raise ValueError(f"Ohm reaction lost positivity: {minimum}")
     return reaction
@@ -313,12 +378,12 @@ def rhs_with_field(grid: Grid,
 
 
 def l2_norm(array: Array, spacing: float | tuple[float, float]) -> float:
-    return base.l2_norm(array, spacing)
+    return _l2_norm(array, spacing)
 
 
 def relative_l2(error: Array, reference: Array,
                 spacing: float | tuple[float, float]) -> float:
-    return base.relative_l2(error, reference, spacing)
+    return _relative_l2(error, reference, spacing)
 
 
 def weighted_dot(grid: Grid, left: Array, right: Array) -> float:

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from ... import galerkin
+from ...array_backend import to_scalar
 from ...history import lagrange_predict
 from .types import *  # noqa: F401,F403
 from ...mms.vlasov_maxwell.problem import *  # noqa: F401,F403
@@ -15,7 +16,7 @@ def elliptic_diagonal_response(grid: Grid,
     right = 0.5 * (diffusion + np.roll(diffusion, -1))
     left = 0.5 * (diffusion + np.roll(diffusion, 1))
     diagonal = (right + left) / (grid.dx * grid.dx) + reaction
-    rhs_local = rhs if float(np.max(np.abs(reaction))) > 0.0 else rhs - np.mean(rhs)
+    rhs_local = rhs if to_scalar(np.max(np.abs(reaction))) > 0.0 else rhs - np.mean(rhs)
     return rhs_local / np.maximum(diagonal, 1.0e-14)
 
 
@@ -30,8 +31,8 @@ def spatial_response_basis(grid: Grid, rank: int) -> Array:
         for candidate in (np.cos(angle), np.sin(angle)):
             vector = np.array(candidate, dtype=float)
             for previous in vectors:
-                vector = vector - grid.dx * float(np.dot(vector, previous)) * previous
-            norm = math.sqrt(max(grid.dx * float(np.dot(vector, vector)), 0.0))
+                vector = vector - grid.dx * to_scalar(np.dot(vector, previous)) * previous
+            norm = math.sqrt(max(grid.dx * to_scalar(np.dot(vector, vector)), 0.0))
             if norm > 1.0e-14:
                 vectors.append(vector / norm)
             if len(vectors) >= rank:
@@ -46,7 +47,7 @@ def elliptic_galerkin_response(grid: Grid,
                                basis: Array,
                                ridge: float) -> Array:
     operator = variable_diffusion_matrix(grid, diffusion) + np.diag(reaction)
-    rhs_local = rhs if float(np.max(np.abs(reaction))) > 0.0 else rhs - np.mean(rhs)
+    rhs_local = rhs if to_scalar(np.max(np.abs(reaction))) > 0.0 else rhs - np.mean(rhs)
     return galerkin.projected_operator_response(
         basis,
         rhs_local,
@@ -80,11 +81,11 @@ def gram_pod_field_basis(grid: Grid,
         if weights.shape != (size,):
             raise ValueError("POD weights must match the memory size")
     weights = np.maximum(weights, 0.0)
-    if float(np.sum(weights)) <= 0.0:
+    if to_scalar(np.sum(weights)) <= 0.0:
         return None
 
     scaled_fields = [
-        math.sqrt(float(weights[index]))
+        math.sqrt(to_scalar(weights[index]))
         * (np.asarray(fields[index], dtype=float) - np.mean(fields[index]))
         for index in range(size)
     ]
@@ -102,7 +103,7 @@ def gram_pod_field_basis(grid: Grid,
     order = np.argsort(eigenvalues)[::-1]
     vectors: list[Array] = []
     for index in order:
-        eigenvalue = float(eigenvalues[index])
+        eigenvalue = to_scalar(eigenvalues[index])
         if len(vectors) >= rank:
             break
         if eigenvalue <= tolerance * tolerance:
@@ -193,7 +194,7 @@ def attention_selected_field_basis(grid: Grid,
         selected = np.asarray(selected_list, dtype=int)
     elif config.attention_select == "operator-greedy":
         residual_target = residual
-        if float(np.max(np.abs(reaction))) <= 0.0:
+        if to_scalar(np.max(np.abs(reaction))) <= 0.0:
             residual_target = residual_target - np.mean(residual_target)
         selected_list = []
         basis_vectors: list[Array] = []
@@ -232,7 +233,7 @@ def attention_selected_field_basis(grid: Grid,
         recent_count = max(count - 1, 1)
         selected_list = list(range(max(0, size - recent_count), size))
         residual_target = residual
-        if float(np.max(np.abs(reaction))) <= 0.0:
+        if to_scalar(np.max(np.abs(reaction))) <= 0.0:
             residual_target = residual_target - np.mean(residual_target)
 
         best_index = None
@@ -272,9 +273,9 @@ def attention_selected_field_basis(grid: Grid,
                 break
         selected = np.asarray(selected_list[-count:], dtype=int)
     elif config.attention_select == "multihead-pod":
-        score_shift = scores - float(np.max(scores))
+        score_shift = scores - to_scalar(np.max(scores))
         weights = np.exp(score_shift)
-        weight_sum = max(float(np.sum(weights)), 1.0e-300)
+        weight_sum = max(to_scalar(np.sum(weights)), 1.0e-300)
         weights = weights / weight_sum
         # Keep a small recency floor so soft attention cannot collapse to a
         # single historical slot.
@@ -353,16 +354,16 @@ def attention_prior_galerkin_response(grid: Grid,
         if norm <= config.subspace_tolerance:
             continue
         vectors.append(vector / norm)
-        selected_scores.append(float(scores[int(index)]))
+        selected_scores.append(to_scalar(scores[int(index)]))
     if not vectors:
         return np.zeros_like(residual)
 
     basis = np.column_stack(vectors)
     operator = variable_diffusion_matrix(grid, diffusion) + np.diag(reaction)
-    rhs_local = residual if float(np.max(np.abs(reaction))) > 0.0 else residual - np.mean(residual)
+    rhs_local = residual if to_scalar(np.max(np.abs(reaction))) > 0.0 else residual - np.mean(residual)
     projected_operator = grid.dx * basis.T @ (operator @ basis)
     projected_rhs = grid.dx * basis.T @ rhs_local
-    scale = max(float(np.max(np.abs(np.diag(projected_operator)))), 1.0)
+    scale = max(to_scalar(np.max(np.abs(np.diag(projected_operator)))), 1.0)
     projected_operator = (
         projected_operator
         + config.subspace_ridge * scale * np.eye(projected_operator.shape[0])
@@ -371,11 +372,11 @@ def attention_prior_galerkin_response(grid: Grid,
     prior_lambda = max(config.attention_prior_lambda, 0.0)
     if prior_lambda > 0.0:
         local_scores = np.asarray(selected_scores, dtype=float)
-        local_scores = local_scores - float(np.max(local_scores))
+        local_scores = local_scores - to_scalar(np.max(local_scores))
         weights = np.exp(local_scores)
-        weights = weights / max(float(np.sum(weights)), 1.0e-300)
+        weights = weights / max(to_scalar(np.sum(weights)), 1.0e-300)
         penalty = 1.0 / (weights + 1.0e-3)
-        penalty = penalty / max(float(np.mean(penalty)), 1.0e-300)
+        penalty = penalty / max(to_scalar(np.mean(penalty)), 1.0e-300)
         projected_operator = (
             projected_operator
             + prior_lambda * scale * np.diag(penalty)
@@ -610,9 +611,9 @@ def attention_response_apply(grid: Grid,
         age = size - 1 - index
         scores[index] = similarity / temperature - config.attention_recency * age
 
-    scores = scores - float(np.max(scores))
+    scores = scores - to_scalar(np.max(scores))
     weights = np.exp(scores)
-    weights = weights / max(float(np.sum(weights)), 1.0e-300)
+    weights = weights / max(to_scalar(np.sum(weights)), 1.0e-300)
 
     correction = np.zeros_like(delta_source)
     for weight, projection, field_vector in zip(weights,
@@ -623,7 +624,7 @@ def attention_response_apply(grid: Grid,
     if size == 1:
         confidence = 1.0
     else:
-        entropy = -float(np.sum(weights * np.log(np.maximum(weights, 1.0e-300))))
+        entropy = -to_scalar(np.sum(weights * np.log(np.maximum(weights, 1.0e-300))))
         confidence = 1.0 - entropy / math.log(size)
     theta = feedback_theta(grid,
                            basis,
@@ -741,13 +742,13 @@ def velocity_projection_basis(grid: Grid, rank: int) -> Array:
     if rank <= 0:
         raise ValueError("rhs projection rank must be positive")
 
-    coordinate = grid.v / max(float(np.max(np.abs(grid.v))), 1.0)
+    coordinate = grid.v / max(to_scalar(np.max(np.abs(grid.v))), 1.0)
     basis_vectors: list[Array] = []
     for degree in range(rank):
         candidate = np.array(coordinate ** degree, dtype=float)
         for previous in basis_vectors:
-            candidate = candidate - grid.dv * float(np.dot(candidate, previous)) * previous
-        norm = math.sqrt(max(grid.dv * float(np.dot(candidate, candidate)), 0.0))
+            candidate = candidate - grid.dv * to_scalar(np.dot(candidate, previous)) * previous
+        norm = math.sqrt(max(grid.dv * to_scalar(np.dot(candidate, candidate)), 0.0))
         if norm <= 1.0e-14:
             raise ValueError("velocity projection basis became singular")
         basis_vectors.append(candidate / norm)
@@ -765,7 +766,7 @@ def reconstruct_projected_rhs(coeffs: Array, basis: Array) -> Array:
 
 
 def projected_rhs_dot(grid: Grid, left: Array, right: Array) -> float:
-    return grid.dx * float(np.sum(left * right))
+    return grid.dx * to_scalar(np.sum(left * right))
 
 
 def projected_rhs_norm(grid: Grid, value: Array) -> float:
@@ -842,9 +843,9 @@ def projected_rhs_recovery_apply(grid: Grid,
         age = size - 1 - index
         scores[index] = similarity / temperature - config.recovery_recency * age
 
-    scores = scores - float(np.max(scores))
+    scores = scores - to_scalar(np.max(scores))
     weights = np.exp(scores)
-    weights = weights / max(float(np.sum(weights)), 1.0e-300)
+    weights = weights / max(to_scalar(np.sum(weights)), 1.0e-300)
 
     recovery_coeffs = np.zeros_like(memory.coeffs[0])
     for weight, projection, coeffs in zip(weights,
@@ -855,7 +856,7 @@ def projected_rhs_recovery_apply(grid: Grid,
     if size == 1:
         confidence = 1.0
     else:
-        entropy = -float(np.sum(weights * np.log(np.maximum(weights, 1.0e-300))))
+        entropy = -to_scalar(np.sum(weights * np.log(np.maximum(weights, 1.0e-300))))
         confidence = 1.0 - entropy / math.log(size)
     recovery_coeffs = recovery_strength(grid,
                                         delta_source,
@@ -919,9 +920,9 @@ def attention_recovery_apply(grid: Grid,
         age = size - 1 - index
         scores[index] = similarity / temperature - config.recovery_recency * age
 
-    scores = scores - float(np.max(scores))
+    scores = scores - to_scalar(np.max(scores))
     weights = np.exp(scores)
-    weights = weights / max(float(np.sum(weights)), 1.0e-300)
+    weights = weights / max(to_scalar(np.sum(weights)), 1.0e-300)
 
     recovery = np.zeros_like(delta_source)
     for weight, projection, field_vector in zip(weights,
@@ -932,7 +933,7 @@ def attention_recovery_apply(grid: Grid,
     if size == 1:
         confidence = 1.0
     else:
-        entropy = -float(np.sum(weights * np.log(np.maximum(weights, 1.0e-300))))
+        entropy = -to_scalar(np.sum(weights * np.log(np.maximum(weights, 1.0e-300))))
         confidence = 1.0 - entropy / math.log(size)
     recovery = recovery_strength(grid,
                                  delta_source,

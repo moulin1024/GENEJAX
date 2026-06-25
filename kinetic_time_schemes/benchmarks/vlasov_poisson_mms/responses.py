@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import numpy as np
+from ...array_backend import np
 
 from ... import galerkin
 from ...mms.vlasov_poisson.problem import (

@@ -21,9 +21,11 @@ import math
 import os
 import tempfile
 from dataclasses import asdict, dataclass
+from typing import Any
 
-import numpy as np
+import numpy as onp
 
+from ...array_backend import asnumpy, np, set_backend, to_scalar
 from ...galerkin import (
     GalerkinMemory,
     append_memory_pair,
@@ -34,7 +36,7 @@ from ...history import lagrange_predict
 from ...mms.integrators import ab4_predict, am4_correct
 
 
-Array = np.ndarray
+Array = Any
 
 
 PREDICTOR_ORDER = {
@@ -252,7 +254,7 @@ def append_endpoint_to_memory(grid: Grid,
 
 
 def l2_norm_x(grid: Grid, value: Array) -> float:
-    return math.sqrt(max(grid.dx * float(np.sum(value * value)), 0.0))
+    return math.sqrt(max(grid.dx * to_scalar(np.sum(value * value)), 0.0))
 
 
 def residual_minimizing_field_correction(grid: Grid,
@@ -339,7 +341,7 @@ def dense_jacobian(step, base_state: Array, epsilon: float) -> Array:
     matrix = np.empty((dimension, dimension), dtype=float)
     for column in range(dimension):
         perturb = np.zeros_like(flat_base)
-        scale = epsilon * max(abs(flat_base[column]), 1.0)
+        scale = epsilon * max(abs(to_scalar(flat_base[column])), 1.0)
         perturb[column] = scale
         perturbed_state = (flat_base + perturb).reshape(base_state.shape)
         matrix[:, column] = (step(perturbed_state).reshape(-1) - base_next) / scale
@@ -352,21 +354,25 @@ def spectrum_result(method: str,
                     matrix: Array) -> SpectrumResult:
     eigenvalues = np.linalg.eigvals(matrix)
     radii = np.abs(eigenvalues)
+    eigenvalues_cpu = onp.asarray(asnumpy(eigenvalues))
+    radii_cpu = onp.asarray(asnumpy(radii))
     return SpectrumResult(
         method=method,
         snapshot_time=float(snapshot_time),
         dt=float(dt),
         dimension=int(matrix.shape[0]),
-        spectral_radius=float(np.max(radii)),
-        unstable_count=int(np.count_nonzero(radii > 1.0 + 1.0e-10)),
-        max_real_part=float(np.max(eigenvalues.real)),
-        max_imag_abs=float(np.max(np.abs(eigenvalues.imag))),
+        spectral_radius=float(onp.max(radii_cpu)),
+        unstable_count=int(onp.count_nonzero(radii_cpu > 1.0 + 1.0e-10)),
+        max_real_part=float(onp.max(eigenvalues_cpu.real)),
+        max_imag_abs=float(onp.max(onp.abs(eigenvalues_cpu.imag))),
         eigenvalues=[(float(value.real), float(value.imag))
-                     for value in eigenvalues],
+                     for value in eigenvalues_cpu],
     )
 
 
 def run_spectra(args: argparse.Namespace) -> tuple[dict, str, str]:
+    if args.array_backend is not None:
+        set_backend(args.array_backend)
     grid = make_grid(args.nx, args.nv, args.k_wave, args.vmax)
     snapshot = generate_snapshot(grid,
                                  args.alpha,
@@ -433,11 +439,11 @@ def plot_spectra(results: list[SpectrumResult], path: str) -> None:
     rows = int(math.ceil(len(results) / cols))
     fig, axes = plt.subplots(rows, cols, figsize=(3.8 * cols, 3.6 * rows),
                              squeeze=False, constrained_layout=True)
-    theta = np.linspace(0.0, 2.0 * math.pi, 512)
-    unit_x = np.cos(theta)
-    unit_y = np.sin(theta)
+    theta = onp.linspace(0.0, 2.0 * math.pi, 512)
+    unit_x = onp.cos(theta)
+    unit_y = onp.sin(theta)
     for axis, result in zip(axes.ravel(), results):
-        eig = np.asarray(result.eigenvalues)
+        eig = onp.asarray(result.eigenvalues)
         axis.plot(unit_x, unit_y, color="black", lw=0.9, ls="--")
         axis.scatter(eig[:, 0], eig[:, 1], s=11, alpha=0.72)
         axis.set_aspect("equal", adjustable="box")
@@ -471,6 +477,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--response-theta", type=float, default=1.0)
     parser.add_argument("--response-ridge", type=float, default=1.0e-10)
     parser.add_argument("--epsilon", type=float, default=1.0e-7)
+    parser.add_argument("--array-backend",
+                        choices=("numpy", "cupy"),
+                        default=None,
+                        help=("Array backend for numerical kernels. Defaults "
+                              "to KINETIC_TIME_SCHEMES_ARRAY_BACKEND or numpy."))
     parser.add_argument("--output", default=None)
     parser.add_argument("--plot", default=None)
     return parser.parse_args()

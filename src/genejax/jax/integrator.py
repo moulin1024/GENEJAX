@@ -1536,22 +1536,25 @@ class _SectionedStepKernels:
         ohm_initial_guess,
         stage_index: int,
     ):
-        with jax.profiler.TraceAnnotation("genejax.physics.field_inputs", stage=int(stage_index)):
-            inputs = self.field_inputs_fn(stage_state)
-            self._block(inputs)
-        with jax.profiler.TraceAnnotation("genejax.physics.field_solve_qn_ampere", stage=int(stage_index)):
-            phi, apar, bpar, field_info = self.field_solve_fn(
-                stage_state,
-                inputs,
-                field_initial_guess[0],
-                field_initial_guess[1],
-                field_initial_guess[2],
-            )
-            self._block((phi, apar, bpar, field_info))
         if solve_fields_before_rhs:
+            with jax.profiler.TraceAnnotation("genejax.physics.field_inputs", stage=int(stage_index)):
+                inputs = self.field_inputs_fn(stage_state)
+                self._block(inputs)
+            with jax.profiler.TraceAnnotation("genejax.physics.field_solve_qn_ampere", stage=int(stage_index)):
+                phi, apar, bpar, field_info = self.field_solve_fn(
+                    stage_state,
+                    inputs,
+                    field_initial_guess[0],
+                    field_initial_guess[1],
+                    field_initial_guess[2],
+                )
+                self._block((phi, apar, bpar, field_info))
             with jax.profiler.TraceAnnotation("genejax.physics.replace_stage_fields", stage=int(stage_index)):
                 stage_state = self.replace_fields_fn(stage_state, phi, apar, bpar)
                 self._block(stage_state)
+        else:
+            phi, apar, bpar = stage_state.phi, stage_state.apar, stage_state.bpar
+            field_info = _skipped_solve_diagnostics()
 
         with jax.profiler.TraceAnnotation("genejax.physics.static_collision_rhs", stage=int(stage_index)):
             pre_dynamic_df = self.pre_dynamic_fn(stage_state, collog)
@@ -2046,27 +2049,30 @@ class _ShardedSectionedStepKernels:
         ohm_initial_guess,
         stage_index: int,
     ):
-        with jax.profiler.TraceAnnotation("genejax.physics.field_inputs", stage=int(stage_index)):
-            section_t0 = self._section_start("field_inputs", stage_index)
-            inputs = self.field_inputs_fn(stage_state)
-            self._block(inputs)
-            self._section_done("field_inputs", stage_index, section_t0)
-        with jax.profiler.TraceAnnotation("genejax.physics.field_solve_qn_ampere", stage=int(stage_index)):
-            section_t0 = self._section_start("field_solve", stage_index)
-            phi, apar, bpar, field_info = self.field_solve_fn(
-                stage_state,
-                inputs,
-                field_initial_guess[0],
-                field_initial_guess[1],
-                field_initial_guess[2],
-            )
-            self._block((phi, apar, bpar, field_info))
-            self._section_done("field_solve", stage_index, section_t0)
         if solve_fields_before_rhs:
+            with jax.profiler.TraceAnnotation("genejax.physics.field_inputs", stage=int(stage_index)):
+                section_t0 = self._section_start("field_inputs", stage_index)
+                inputs = self.field_inputs_fn(stage_state)
+                self._block(inputs)
+                self._section_done("field_inputs", stage_index, section_t0)
+            with jax.profiler.TraceAnnotation("genejax.physics.field_solve_qn_ampere", stage=int(stage_index)):
+                section_t0 = self._section_start("field_solve", stage_index)
+                phi, apar, bpar, field_info = self.field_solve_fn(
+                    stage_state,
+                    inputs,
+                    field_initial_guess[0],
+                    field_initial_guess[1],
+                    field_initial_guess[2],
+                )
+                self._block((phi, apar, bpar, field_info))
+                self._section_done("field_solve", stage_index, section_t0)
             section_t0 = self._section_start("replace_fields", stage_index)
             stage_state = self.replace_fields_fn(stage_state, phi, apar, bpar)
             self._block(stage_state)
             self._section_done("replace_fields", stage_index, section_t0)
+        else:
+            phi, apar, bpar = stage_state.phi, stage_state.apar, stage_state.bpar
+            field_info = _skipped_solve_diagnostics()
 
         if collision_moments is None and int(self.static.config.coll_type_id) == 1:
             section_t0 = self._section_start("collision_moments", stage_index)
@@ -2211,19 +2217,22 @@ def _evolve_stage(
     field_initial_guess=None,
     ohm_initial_guess=None,
     ):
-    with jax.named_scope("field_inputs"):
-        inputs = field_inputs(stage_state.f, static)
-    with jax.named_scope("field_solve"):
-        phi, apar, bpar, field_info = _solve_fields(
-            stage_state,
-            static,
-            inputs,
-            solver_state,
-            initial_guess=field_initial_guess,
-        )
     if solve_fields_before_rhs:
+        with jax.named_scope("field_inputs"):
+            inputs = field_inputs(stage_state.f, static)
+        with jax.named_scope("field_solve"):
+            phi, apar, bpar, field_info = _solve_fields(
+                stage_state,
+                static,
+                inputs,
+                solver_state,
+                initial_guess=field_initial_guess,
+            )
         with jax.named_scope("replace_stage_fields"):
             stage_state = replace_jax_fields(stage_state, phi=phi, apar=apar, bpar=bpar)
+    else:
+        phi, apar, bpar = stage_state.phi, stage_state.apar, stage_state.bpar
+        field_info = _skipped_solve_diagnostics()
 
     with jax.named_scope("pre_dynamic_rhs"):
         pre_dynamic_df, _pre_dynamic_metrics = compute_pre_dynamic_rhs(
@@ -2281,21 +2290,24 @@ def _evolve_stage_phi_sharded_spmd(
     collision_moments=None,
     collect_diagnostics: bool = True,
 ):
-    with jax.named_scope("field_inputs"):
-        inputs = field_inputs_sharded_spmd(stage_state.f, static, mesh)
-    with jax.named_scope("field_solve_phi_sharded"):
-        phi, apar, bpar, field_info = _solve_fields_phi_sharded_spmd(
-            stage_state,
-            static,
-            inputs,
-            solver_state,
-            mesh,
-            initial_guess=field_initial_guess,
-            collect_diagnostics=collect_diagnostics,
-        )
     if solve_fields_before_rhs:
+        with jax.named_scope("field_inputs"):
+            inputs = field_inputs_sharded_spmd(stage_state.f, static, mesh)
+        with jax.named_scope("field_solve_phi_sharded"):
+            phi, apar, bpar, field_info = _solve_fields_phi_sharded_spmd(
+                stage_state,
+                static,
+                inputs,
+                solver_state,
+                mesh,
+                initial_guess=field_initial_guess,
+                collect_diagnostics=collect_diagnostics,
+            )
         with jax.named_scope("replace_stage_fields"):
             stage_state = replace_jax_fields(stage_state, phi=phi, apar=apar, bpar=bpar)
+    else:
+        phi, apar, bpar = stage_state.phi, stage_state.apar, stage_state.bpar
+        field_info = _skipped_solve_diagnostics()
 
     with jax.named_scope("pre_dynamic_rhs"):
         pre_dynamic_df, _pre_dynamic_metrics = compute_pre_dynamic_rhs_sharded_spmd(
@@ -2350,6 +2362,15 @@ def replace_jax_fields(state: JaxState, *, phi, apar, bpar) -> JaxState:
     """Return ``state`` with field arrays replaced."""
 
     return state._replace(phi=phi, apar=apar, bpar=bpar)
+
+
+def _skipped_solve_diagnostics() -> JaxSolveDiagnostics:
+    zero = jnp.asarray(0.0, dtype=jnp.float64)
+    return JaxSolveDiagnostics(
+        max_residual_norm=zero,
+        max_relative_residual=zero,
+        iterations=jnp.asarray(0, dtype=jnp.int32),
+    )
 
 
 def _solve_fields(
