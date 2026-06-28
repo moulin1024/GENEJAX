@@ -54,20 +54,25 @@ def rk4_step_with_field_function(grid: Grid,
                                  f: Array,
                                  dt: float,
                                  field_at) -> Array:
+    """Advance one step with the four-stage RK4 3/8-rule tableau."""
     field1 = field_at(time, f)
     k1 = rhs_with_field(grid, params, time, f, field1)
-    t2 = time + 0.5 * dt
-    f2 = f + 0.5 * dt * k1
+
+    t2 = time + (dt / 3.0)
+    f2 = f + (dt / 3.0) * k1
     field2 = field_at(t2, f2)
     k2 = rhs_with_field(grid, params, t2, f2, field2)
-    f3 = f + 0.5 * dt * k2
-    field3 = field_at(t2, f3)
-    k3 = rhs_with_field(grid, params, t2, f3, field3)
+
+    t3 = time + (2.0 * dt / 3.0)
+    f3 = f + dt * ((-1.0 / 3.0) * k1 + k2)
+    field3 = field_at(t3, f3)
+    k3 = rhs_with_field(grid, params, t3, f3, field3)
+
     t4 = time + dt
-    f4 = f + dt * k3
+    f4 = f + dt * (k1 - k2 + k3)
     field4 = field_at(t4, f4)
     k4 = rhs_with_field(grid, params, t4, f4, field4)
-    return f + (dt / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
+    return f + (dt / 8.0) * (k1 + 3.0 * k2 + 3.0 * k3 + k4)
 
 
 def summarize_run(grid: Grid,

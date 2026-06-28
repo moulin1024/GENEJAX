@@ -1,0 +1,4 @@
+frame,step,time,npz,png
+0,0,0.0000000000000000e+00,kinetic_time_schemes/mms/vlasov_poisson/checkpoint_smoke/frame_0000_step_000000_t_0.000000.npz,kinetic_time_schemes/mms/vlasov_poisson/checkpoint_smoke/frame_0000_step_000000_t_0.000000.png
+1,1,2.0000000000000000e-02,kinetic_time_schemes/mms/vlasov_poisson/checkpoint_smoke/frame_0001_step_000001_t_0.020000.npz,kinetic_time_schemes/mms/vlasov_poisson/checkpoint_smoke/frame_0001_step_000001_t_0.020000.png
+2,2,4.0000000000000001e-02,kinetic_time_schemes/mms/vlasov_poisson/checkpoint_smoke/frame_0002_step_000002_t_0.040000.npz,kinetic_time_schemes/mms/vlasov_poisson/checkpoint_smoke/frame_0002_step_000002_t_0.040000.png

@@ -19,14 +19,24 @@ import argparse
 import os
 import tempfile
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
+
+from .array_backend import asnumpy, get_array_module, set_backend
+
+
+def to_numpy_array(value) -> np.ndarray:
+    """Move a backend array to NumPy for plotting and masks."""
+    return np.asarray(asnumpy(value))
 
 
 def rk4_radius(z: np.ndarray) -> np.ndarray:
     """Amplification radius for classical RK4 on y' = lambda y."""
+    xp = get_array_module()
+    z = xp.asarray(z)
     r = 1.0 + z + 0.5 * z * z + (z ** 3) / 6.0 + (z ** 4) / 24.0
-    return np.abs(r)
+    return xp.abs(r)
 
 
 def ab4_matrix(z: complex) -> np.ndarray:
@@ -72,6 +82,36 @@ def matrix_radius(matrix_factory: Callable[[complex], np.ndarray],
     radius = np.empty(flat.shape, dtype=float)
     for i, value in enumerate(flat):
         radius[i] = np.max(np.abs(np.linalg.eigvals(matrix_factory(value))))
+    return radius.reshape(z.shape)
+
+
+def am4_pece_radius(z: np.ndarray, chunk_size: int = 4096) -> np.ndarray:
+    """Batched AM4 PECE companion spectral radius over a complex grid."""
+    xp = get_array_module()
+    flat = xp.asarray(z, dtype=complex).ravel()
+    radius = xp.empty(flat.shape, dtype=float)
+    chunk_size = max(int(chunk_size), 1)
+    for start in range(0, flat.size, chunk_size):
+        values = flat[start:start + chunk_size]
+        matrices = xp.zeros((values.size, 4, 4), dtype=complex)
+        predicted = xp.stack([
+            1.0 + 55.0 * values / 24.0,
+            -59.0 * values / 24.0,
+            37.0 * values / 24.0,
+            -9.0 * values / 24.0,
+        ], axis=1)
+        first_row = xp.stack([
+            1.0 + 19.0 * values / 24.0,
+            -5.0 * values / 24.0,
+            values / 24.0,
+            xp.zeros_like(values),
+        ], axis=1)
+        matrices[:, 0, :] = first_row + (9.0 * values[:, None] / 24.0) * predicted
+        matrices[:, 1, 0] = 1.0
+        matrices[:, 2, 1] = 1.0
+        matrices[:, 3, 2] = 1.0
+        eigenvalues = xp.linalg.eigvals(matrices)
+        radius[start:start + values.size] = xp.max(xp.abs(eigenvalues), axis=1)
     return radius.reshape(z.shape)
 
 
@@ -178,10 +218,19 @@ def scalar_full_rk4_radius(z: np.ndarray,
     return rk4_radius(z + field_feedback)
 
 
-def response_spectrum(dim: int, decay: float) -> np.ndarray:
-    """Diagonal elliptic-like smoothing response used by vector toy modes."""
+def response_spectrum(dim: int,
+                      decay: float,
+                      model: str = "elliptic") -> np.ndarray:
+    """Diagonal source-to-field response used by vector toy modes."""
     modes = np.arange(dim, dtype=float)
-    return 1.0 / (1.0 + decay * modes * modes)
+    if model == "elliptic":
+        return 1.0 / (1.0 + decay * modes * modes)
+    wave_numbers = modes + 1.0
+    if model == "poisson-e":
+        return 1.0 / wave_numbers
+    if model == "poisson-phi":
+        return 1.0 / (wave_numbers * wave_numbers)
+    raise ValueError(f"unknown response model: {model}")
 
 
 def vector_lagrange_map(dim: int, target: float) -> np.ndarray:
@@ -223,7 +272,8 @@ def vector_history_matrix(z: complex,
                           theta: float,
                           dim: int,
                           rank: int,
-                          response_decay: float) -> np.ndarray:
+                          response_decay: float,
+                          response_model: str = "elliptic") -> np.ndarray:
     """Amplification matrix for vector-valued field-reconstruction toys.
 
     State vector:
@@ -237,7 +287,7 @@ def vector_history_matrix(z: complex,
     - ``feedback``: scalar theta fraction of the exact modal response;
     - ``galerkin``: frozen recycled low-rank Galerkin response.
     """
-    response_diag = response_spectrum(dim, response_decay)
+    response_diag = response_spectrum(dim, response_decay, response_model)
     exact_response = -coupling_strength * np.diag(response_diag)
     if method == "cubic":
         correction_response = np.zeros((dim, dim), dtype=complex)
@@ -280,25 +330,116 @@ def vector_history_matrix(z: complex,
 def vector_full_radius(z: np.ndarray,
                        coupling_strength: float,
                        dim: int,
-                       response_decay: float) -> np.ndarray:
+                       response_decay: float,
+                       response_model: str) -> np.ndarray:
     """Full RK4 spectral radius for the vector toy with exact field response."""
-    response_diag = response_spectrum(dim, response_decay)
-    radii = [rk4_radius(z - coupling_strength * response)
-             for response in response_diag]
-    return np.maximum.reduce(radii)
+    xp = get_array_module()
+    response_diag = xp.asarray(response_spectrum(dim, response_decay,
+                                                 response_model))
+    effective_z = xp.asarray(z)[..., None] - coupling_strength * response_diag
+    return xp.max(rk4_radius(effective_z), axis=-1)
 
 
 def vector_am4_pece_radius(z: np.ndarray,
                            coupling_strength: float,
                            dim: int,
-                           response_decay: float) -> np.ndarray:
+                           response_decay: float,
+                           response_model: str,
+                           chunk_size: int = 4096) -> np.ndarray:
     """AM4 PECE spectral radius for the exactly coupled vector toy."""
-    response_diag = response_spectrum(dim, response_decay)
-    radii = [
-        matrix_radius(am4_pece_matrix, z - coupling_strength * response)
-        for response in response_diag
-    ]
-    return np.maximum.reduce(radii)
+    response_diag = response_spectrum(dim, response_decay, response_model)
+    effective_z = z[..., None] - coupling_strength * response_diag
+    radii = am4_pece_radius(effective_z, chunk_size=chunk_size)
+    return np.max(radii, axis=-1)
+
+
+def scalar_reconstruction_radius(z: np.ndarray,
+                                 exact_feedback: np.ndarray,
+                                 correction_feedback: np.ndarray,
+                                 chunk_size: int = 4096) -> np.ndarray:
+    """Batched radius for decoupled RK4 history-reconstruction modes.
+
+    Each mode follows
+
+        y' = z y + E,
+        E_stage = exact_feedback * y_pred
+                  + correction_feedback * (y_stage - y_pred).
+
+    The vector toy uses diagonal modal field responses, so its amplification
+    spectrum is the union of these 4x4 scalar history spectra.
+    """
+    xp = get_array_module()
+    flat = xp.asarray(z, dtype=complex).ravel()
+    exact = xp.asarray(exact_feedback, dtype=complex)
+    correction = xp.asarray(correction_feedback, dtype=complex)
+    if exact.shape != correction.shape:
+        raise ValueError("exact and correction feedback arrays must match")
+    if exact.ndim != 1:
+        raise ValueError("feedback arrays must be one-dimensional")
+
+    dim = exact.size
+    radius = xp.empty(flat.shape, dtype=float)
+    chunk_size = max(int(chunk_size), 1)
+    y0 = xp.asarray([1.0, 0.0, 0.0, 0.0], dtype=complex)
+    pred0 = xp.asarray(lagrange_weights(0.0), dtype=complex)
+    predhalf = xp.asarray(lagrange_weights(0.5), dtype=complex)
+    pred1 = xp.asarray(lagrange_weights(1.0), dtype=complex)
+
+    for start in range(0, flat.size, chunk_size):
+        values = flat[start:start + chunk_size]
+        z_mode = values[:, None]
+        a = z_mode + correction[None, :]
+        b = (exact - correction)[None, :]
+
+        def rhs(y: np.ndarray, ypred: np.ndarray) -> np.ndarray:
+            return a[..., None] * y + b[..., None] * ypred
+
+        k1 = rhs(y0, pred0)
+        y2 = y0 + 0.5 * k1
+        k2 = rhs(y2, predhalf)
+        y3 = y0 + 0.5 * k2
+        k3 = rhs(y3, predhalf)
+        y4 = y0 + k3
+        k4 = rhs(y4, pred1)
+        ynext = y0 + (k1 + 2.0 * k2 + 2.0 * k3 + k4) / 6.0
+
+        matrices = xp.zeros((values.size, dim, 4, 4), dtype=complex)
+        matrices[:, :, 0, :] = ynext
+        matrices[:, :, 1, 0] = 1.0
+        matrices[:, :, 2, 1] = 1.0
+        matrices[:, :, 3, 2] = 1.0
+        eigenvalues = xp.linalg.eigvals(matrices.reshape(-1, 4, 4))
+        mode_radius = xp.max(xp.abs(eigenvalues), axis=1).reshape(values.size, dim)
+        radius[start:start + values.size] = xp.max(mode_radius, axis=1)
+    return radius.reshape(z.shape)
+
+
+def vector_history_radius(method: str,
+                          z: np.ndarray,
+                          coupling_strength: float,
+                          theta: float,
+                          dim: int,
+                          rank: int,
+                          response_decay: float,
+                          response_model: str,
+                          chunk_size: int = 4096) -> np.ndarray:
+    """Fast spectral radius for vector-valued field-reconstruction toys."""
+    response_diag = response_spectrum(dim, response_decay, response_model)
+    exact_feedback = -coupling_strength * response_diag
+    if method == "cubic":
+        correction_feedback = np.zeros(dim, dtype=complex)
+    elif method == "feedback":
+        correction_feedback = theta * exact_feedback
+    elif method == "galerkin":
+        rank = max(0, min(rank, dim))
+        correction_feedback = np.zeros(dim, dtype=complex)
+        correction_feedback[:rank] = exact_feedback[:rank]
+    else:
+        raise ValueError(f"unknown vector toy method: {method}")
+    return scalar_reconstruction_radius(z,
+                                        exact_feedback,
+                                        correction_feedback,
+                                        chunk_size=chunk_size)
 
 
 def toy_radius(method: str,
@@ -307,13 +448,15 @@ def toy_radius(method: str,
                theta: float,
                toy_dim: int = 1,
                galerkin_rank: int = 1,
-               response_decay: float = 0.6) -> np.ndarray:
+               response_decay: float = 0.6,
+               response_model: str = "elliptic",
+               chunk_size: int = 4096) -> np.ndarray:
     """Spectral radius for one toy-system method over a complex grid."""
     if toy_dim <= 1:
         if method == "full":
             return scalar_full_rk4_radius(z, field_feedback)
         if method == "am4":
-            return matrix_radius(am4_pece_matrix, z + field_feedback)
+            return am4_pece_radius(z + field_feedback, chunk_size=chunk_size)
         if method == "cubic":
             return matrix_radius(
                 lambda value: scalar_cubic_field_history_matrix(
@@ -332,20 +475,21 @@ def toy_radius(method: str,
     coupling_strength = -float(np.real(field_feedback))
     if method == "full":
         return vector_full_radius(z, coupling_strength, toy_dim,
-                                  response_decay)
+                                  response_decay, response_model)
     if method == "am4":
         return vector_am4_pece_radius(z, coupling_strength, toy_dim,
-                                      response_decay)
+                                      response_decay, response_model,
+                                      chunk_size)
     if method in {"cubic", "feedback", "galerkin"}:
-        return matrix_radius(
-            lambda value: vector_history_matrix(value,
-                                                coupling_strength,
-                                                method,
-                                                theta,
-                                                toy_dim,
-                                                galerkin_rank,
-                                                response_decay),
-            z)
+        return vector_history_radius(method,
+                                     z,
+                                     coupling_strength,
+                                     theta,
+                                     toy_dim,
+                                     galerkin_rank,
+                                     response_decay,
+                                     response_model,
+                                     chunk_size)
     raise ValueError(f"unknown toy method: {method}")
 
 
@@ -387,13 +531,14 @@ def plot_stability(path: str,
     methods: list[tuple[str, np.ndarray]] = [
         ("RK4", rk4_radius(z)),
         ("AB4", matrix_radius(ab4_matrix, z)),
-        ("AM4 PECE", matrix_radius(am4_pece_matrix, z)),
+        ("AM4 PECE", am4_pece_radius(z)),
     ]
 
     fig, axes = plt.subplots(1, len(methods), figsize=(12.0, 4.0),
                              constrained_layout=True)
     levels = [0.0, 1.0, 8.0]
     for axis, (name, radius) in zip(axes, methods):
+        radius = to_numpy_array(radius)
         stable = radius <= 1.0 + 1.0e-12
         axis.contourf(x, y, stable.astype(float),
                       levels=[-0.5, 0.5, 1.5],
@@ -431,7 +576,9 @@ def plot_toy_stability(path: str,
                        theta: float,
                        toy_dim: int,
                        galerkin_rank: int,
-                       response_decay: float) -> None:
+                       response_decay: float,
+                       response_model: str,
+                       chunk_size: int) -> None:
     """Plot augmented-history spectral-radius regions for the toy system."""
     configure_matplotlib()
     import matplotlib.pyplot as plt
@@ -440,22 +587,24 @@ def plot_toy_stability(path: str,
     methods: list[tuple[str, np.ndarray]] = [
         ("full RK4",
          toy_radius("full", z, field_feedback, theta, toy_dim, galerkin_rank,
-                    response_decay)),
+                    response_decay, response_model, chunk_size)),
         ("AM4 PECE",
          toy_radius("am4", z, field_feedback, theta, toy_dim, galerkin_rank,
-                    response_decay)),
+                    response_decay, response_model, chunk_size)),
         ("predictor only",
          toy_radius("cubic", z, field_feedback, theta, toy_dim, galerkin_rank,
-                    response_decay)),
+                    response_decay, response_model, chunk_size)),
         (rf"Galerkin rank {galerkin_rank}/{toy_dim}",
          toy_radius("galerkin", z, field_feedback, theta, toy_dim,
-                    galerkin_rank, response_decay)),
+                    galerkin_rank, response_decay, response_model,
+                    chunk_size)),
     ]
 
     fig, axes = plt.subplots(2, 2, figsize=(9.4, 7.7),
                              constrained_layout=True)
     axes_flat = list(axes.ravel())
     for axis, (name, radius) in zip(axes_flat, methods):
+        radius = to_numpy_array(radius)
         stable = radius <= 1.0 + 1.0e-12
         axis.contourf(x, y, stable.astype(float),
                       levels=[-0.5, 0.5, 1.5],
@@ -509,7 +658,10 @@ def plot_toy_stability_3d(path: str,
                           theta: float,
                           toy_dim: int,
                           galerkin_rank: int,
-                          response_decay: float) -> None:
+                          response_decay: float,
+                          response_model: str,
+                          chunk_size: int,
+                          workers: int) -> None:
     """Plot stable-volume boundaries over (Re z, Im z, coupling strength)."""
     configure_matplotlib()
     import matplotlib.pyplot as plt
@@ -529,15 +681,25 @@ def plot_toy_stability_3d(path: str,
     fig = plt.figure(figsize=(10.2, 8.2), constrained_layout=True)
     for index, (title, method) in enumerate(method_data, start=1):
         stable = np.empty((num_coupling, n, n), dtype=bool)
-        for k, strength in enumerate(coupling):
+        def stable_for_strength(strength: float) -> np.ndarray:
             radius = toy_radius(method,
                                 z,
                                 -strength,
                                 theta,
                                 toy_dim,
                                 galerkin_rank,
-                                response_decay)
-            stable[k, :, :] = radius <= 1.0 + 1.0e-12
+                                response_decay,
+                                response_model,
+                                chunk_size)
+            return to_numpy_array(radius <= 1.0 + 1.0e-12)
+
+        if workers > 1:
+            with ThreadPoolExecutor(max_workers=workers) as executor:
+                for k, mask in enumerate(executor.map(stable_for_strength, coupling)):
+                    stable[k, :, :] = mask
+        else:
+            for k, strength in enumerate(coupling):
+                stable[k, :, :] = stable_for_strength(strength)
 
         boundary = boundary_mask(stable)
         kk, jj, ii = np.nonzero(boundary)
@@ -576,19 +738,35 @@ def max_stable_coupling_surface(method: str,
                                 theta: float,
                                 toy_dim: int,
                                 galerkin_rank: int,
-                                response_decay: float) -> np.ndarray:
+                                response_decay: float,
+                                response_model: str,
+                                chunk_size: int = 4096,
+                                workers: int = 1) -> np.ndarray:
     """Return max stable coupling g for each complex-plane grid point."""
     gmax = np.full(z.shape, np.nan, dtype=float)
-    for strength in coupling:
+
+    def stable_for_strength(strength: float) -> np.ndarray:
         radius = toy_radius(method,
                             z,
                             -strength,
                             theta,
                             toy_dim,
                             galerkin_rank,
-                            response_decay)
-        stable = radius <= 1.0 + 1.0e-12
-        gmax = np.where(stable, strength, gmax)
+                            response_decay,
+                            response_model,
+                            chunk_size)
+        return to_numpy_array(radius <= 1.0 + 1.0e-12)
+
+    if workers > 1:
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            for strength, stable in zip(coupling,
+                                        executor.map(stable_for_strength, coupling),
+                                        strict=True):
+                gmax = np.where(stable, strength, gmax)
+    else:
+        for strength in coupling:
+            stable = stable_for_strength(strength)
+            gmax = np.where(stable, strength, gmax)
     return gmax
 
 
@@ -604,7 +782,10 @@ def plot_toy_stability_3d_surface(path: str,
                                   theta: float,
                                   toy_dim: int,
                                   galerkin_rank: int,
-                                  response_decay: float) -> None:
+                                  response_decay: float,
+                                  response_model: str,
+                                  chunk_size: int,
+                                  workers: int) -> None:
     """Plot max-stable-coupling surfaces over the complex plane."""
     configure_matplotlib()
     import matplotlib.pyplot as plt
@@ -630,7 +811,10 @@ def plot_toy_stability_3d_surface(path: str,
                                            theta,
                                            toy_dim,
                                            galerkin_rank,
-                                           response_decay)
+                                           response_decay,
+                                           response_model,
+                                           chunk_size,
+                                           workers)
         axis = fig.add_subplot(2, 2, index, projection="3d")
         masked = np.ma.masked_invalid(gmax)
         if np.any(np.isfinite(gmax)):
@@ -682,7 +866,10 @@ def plot_toy_coupling_capacity(path: str,
                                theta: float,
                                toy_dim: int,
                                galerkin_rank: int,
-                               response_decay: float) -> None:
+                               response_decay: float,
+                               response_model: str,
+                               chunk_size: int,
+                               workers: int) -> None:
     """Plot 2D heatmaps of max stable coupling over the complex plane."""
     configure_matplotlib()
     import matplotlib.pyplot as plt
@@ -711,7 +898,10 @@ def plot_toy_coupling_capacity(path: str,
                                            theta,
                                            toy_dim,
                                            galerkin_rank,
-                                           response_decay)
+                                           response_decay,
+                                           response_model,
+                                           chunk_size,
+                                           workers)
         masked = np.ma.masked_invalid(gmax)
         image = axis.contourf(x,
                               y,
@@ -772,13 +962,31 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--galerkin-rank", type=int, default=4,
                         help="Frozen recycled Galerkin subspace rank.")
     parser.add_argument("--response-decay", type=float, default=0.6,
-                        help="Elliptic response decay across toy modes.")
+                        help=("Elliptic response decay across toy modes. "
+                              "Used only with --response-model elliptic."))
+    parser.add_argument("--response-model",
+                        choices=("elliptic", "poisson-e", "poisson-phi"),
+                        default="elliptic",
+                        help=("Toy source-to-field response. poisson-e uses "
+                              "|E_k/rho_k|~1/k for Vlasov-Poisson Landau "
+                              "damping; poisson-phi uses |phi_k/rho_k|~1/k^2."))
     parser.add_argument("--coupling-min", type=float, default=0.0,
                         help="Toy3d minimum dissipative strength g=-mu*dt.")
     parser.add_argument("--coupling-max", type=float, default=1.0,
                         help="Toy3d maximum dissipative strength g=-mu*dt.")
     parser.add_argument("--num-coupling", type=int, default=42,
                         help="Toy3d coupling grid count.")
+    parser.add_argument("--chunk-size", type=int, default=4096,
+                        help=("Batched eigensolve chunk size for toy vector "
+                              "modes. Larger is faster but uses more memory."))
+    parser.add_argument("--workers", type=int, default=1,
+                        help=("CPU worker threads for coupling sweeps. Use "
+                              "1 to avoid BLAS oversubscription."))
+    parser.add_argument("--array-backend",
+                        choices=("numpy", "cupy"),
+                        default=None,
+                        help=("Array backend for batched toy eigensolves. "
+                              "Plotting still happens on CPU."))
     parser.add_argument("--output", type=str,
                         default="/tmp/kinetic_time_scheme_stability_regions.png")
     return parser
@@ -786,6 +994,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main() -> None:
     args = build_parser().parse_args()
+    if args.array_backend is not None:
+        set_backend(args.array_backend)
     if args.mode == "standard":
         plot_stability(args.output,
                        xmin=args.xmin,
@@ -804,7 +1014,9 @@ def main() -> None:
                            theta=args.theta,
                            toy_dim=args.toy_dim,
                            galerkin_rank=args.galerkin_rank,
-                           response_decay=args.response_decay)
+                           response_decay=args.response_decay,
+                           response_model=args.response_model,
+                           chunk_size=args.chunk_size)
     elif args.mode == "toy3d":
         plot_toy_stability_3d(args.output,
                               xmin=args.xmin,
@@ -818,7 +1030,10 @@ def main() -> None:
                               theta=args.theta,
                               toy_dim=args.toy_dim,
                               galerkin_rank=args.galerkin_rank,
-                              response_decay=args.response_decay)
+                              response_decay=args.response_decay,
+                              response_model=args.response_model,
+                              chunk_size=args.chunk_size,
+                              workers=args.workers)
     elif args.mode == "toy3d-surface":
         plot_toy_stability_3d_surface(args.output,
                                       xmin=args.xmin,
@@ -832,7 +1047,10 @@ def main() -> None:
                                       theta=args.theta,
                                       toy_dim=args.toy_dim,
                                       galerkin_rank=args.galerkin_rank,
-                                      response_decay=args.response_decay)
+                                      response_decay=args.response_decay,
+                                      response_model=args.response_model,
+                                      chunk_size=args.chunk_size,
+                                      workers=args.workers)
     else:
         plot_toy_coupling_capacity(args.output,
                                    xmin=args.xmin,
@@ -846,7 +1064,10 @@ def main() -> None:
                                    theta=args.theta,
                                    toy_dim=args.toy_dim,
                                    galerkin_rank=args.galerkin_rank,
-                                   response_decay=args.response_decay)
+                                   response_decay=args.response_decay,
+                                   response_model=args.response_model,
+                                   chunk_size=args.chunk_size,
+                                   workers=args.workers)
     print(args.output)
 
 

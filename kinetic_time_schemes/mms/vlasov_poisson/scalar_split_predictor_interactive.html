@@ -1,0 +1,786 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Split Predictor Stability Explorer</title>
+  <style>
+    :root {
+      --bg: #f6f7f9;
+      --panel: #ffffff;
+      --text: #17202a;
+      --muted: #5d6b7a;
+      --line: #d9dee7;
+      --accent: #136f63;
+      --stable: #c8f0bf;
+      --unstable: #ffffff;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+    }
+
+    main {
+      display: grid;
+      grid-template-columns: minmax(280px, 340px) minmax(0, 1fr);
+      gap: 18px;
+      padding: 18px;
+      min-height: 100vh;
+    }
+
+    aside,
+    section {
+      background: var(--panel);
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      box-shadow: 0 1px 2px rgba(20, 32, 44, 0.04);
+    }
+
+    aside {
+      padding: 16px;
+      overflow: auto;
+    }
+
+    h1 {
+      font-size: 18px;
+      margin: 0 0 6px;
+      letter-spacing: 0;
+    }
+
+    .subtitle {
+      color: var(--muted);
+      font-size: 13px;
+      line-height: 1.4;
+      margin-bottom: 16px;
+    }
+
+    .control {
+      border-top: 1px solid var(--line);
+      padding-top: 13px;
+      margin-top: 13px;
+    }
+
+    label {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 13px;
+      font-weight: 650;
+      margin-bottom: 7px;
+    }
+
+    .value {
+      color: var(--accent);
+      font-variant-numeric: tabular-nums;
+      font-weight: 700;
+    }
+
+    input[type="range"] {
+      width: 100%;
+      accent-color: var(--accent);
+    }
+
+    input[type="number"],
+    input[type="text"] {
+      width: 100%;
+      min-height: 34px;
+      border: 1px solid var(--line);
+      border-radius: 6px;
+      padding: 7px 9px;
+      font-size: 13px;
+      color: var(--text);
+      background: #fff;
+    }
+
+    .grid2 {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+    }
+
+    .checks {
+      display: grid;
+      gap: 8px;
+      margin-top: 8px;
+    }
+
+    .checks label {
+      justify-content: flex-start;
+      font-weight: 550;
+      margin: 0;
+    }
+
+    button {
+      width: 100%;
+      min-height: 38px;
+      border: 1px solid #0f5c52;
+      border-radius: 6px;
+      background: var(--accent);
+      color: white;
+      font-weight: 700;
+      cursor: pointer;
+    }
+
+    button:disabled {
+      cursor: wait;
+      opacity: 0.72;
+    }
+
+    .stats {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+      margin-top: 12px;
+    }
+
+    .stat {
+      border: 1px solid var(--line);
+      border-radius: 6px;
+      padding: 8px;
+      min-height: 54px;
+    }
+
+    .stat span {
+      display: block;
+      color: var(--muted);
+      font-size: 11px;
+      margin-bottom: 3px;
+    }
+
+    .stat strong {
+      font-size: 14px;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .equation {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      background: #f0f3f7;
+      border: 1px solid var(--line);
+      border-radius: 6px;
+      padding: 9px;
+      font-size: 12px;
+      line-height: 1.5;
+      color: #24303d;
+      overflow-x: auto;
+    }
+
+    .plot-panel {
+      padding: 14px;
+      display: grid;
+      grid-template-rows: auto minmax(0, 1fr) auto;
+      gap: 10px;
+    }
+
+    .toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      min-height: 28px;
+    }
+
+    .toolbar-title {
+      font-size: 14px;
+      font-weight: 750;
+    }
+
+    .status {
+      color: var(--muted);
+      font-size: 12px;
+      font-variant-numeric: tabular-nums;
+      text-align: right;
+    }
+
+    .canvas-wrap {
+      position: relative;
+      width: 100%;
+      min-height: 520px;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      overflow: hidden;
+      background: #fff;
+    }
+
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+    }
+
+    .hover {
+      min-height: 22px;
+      color: var(--muted);
+      font-size: 12px;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .legend {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px 12px;
+      font-size: 12px;
+      color: var(--muted);
+      align-items: center;
+    }
+
+    .swatch {
+      display: inline-block;
+      width: 18px;
+      height: 3px;
+      border-radius: 999px;
+      margin-right: 5px;
+      vertical-align: middle;
+    }
+
+    @media (max-width: 880px) {
+      main {
+        grid-template-columns: 1fr;
+      }
+
+      .canvas-wrap {
+        min-height: 420px;
+      }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <aside>
+      <h1>Split Predictor Stability</h1>
+      <div class="subtitle">
+        Normalized scalar model for pure field prediction with 3/8 RK4 stages.
+      </div>
+
+      <div class="equation">
+        y' = lambda_tot y<br>
+        z = lambda_tot dt<br>
+        K_s = (1-chi) z y_s + chi z q_s
+      </div>
+
+      <div class="control">
+        <label for="chi">Current chi <span id="chiValue" class="value">0.100</span></label>
+        <input id="chi" type="range" min="0" max="1" value="0.1" step="0.005">
+      </div>
+
+      <div class="control">
+        <label for="resolution">Resolution <span id="resolutionValue" class="value">180</span></label>
+        <input id="resolution" type="range" min="80" max="320" value="180" step="10">
+      </div>
+
+      <div class="control">
+        <label>Complex plane</label>
+        <div class="grid2">
+          <input id="realMin" type="number" value="-4" step="0.25" aria-label="real minimum">
+          <input id="realMax" type="number" value="2" step="0.25" aria-label="real maximum">
+          <input id="imagMin" type="number" value="-3" step="0.25" aria-label="imaginary minimum">
+          <input id="imagMax" type="number" value="3" step="0.25" aria-label="imaginary maximum">
+        </div>
+      </div>
+
+      <div class="control">
+        <label for="overlayChis">Overlay chi values</label>
+        <input id="overlayChis" type="text" value="0,0.03,0.05,0.1,0.2,0.5,1">
+      </div>
+
+      <div class="control checks">
+        <label><input id="showFill" type="checkbox" checked> Fill current stable region</label>
+        <label><input id="showCurrentContour" type="checkbox" checked> Draw current contour</label>
+        <label><input id="showOverlay" type="checkbox" checked> Draw overlay contours</label>
+      </div>
+
+      <div class="control">
+        <button id="render">Render</button>
+      </div>
+
+      <div class="stats">
+        <div class="stat"><span>Stable area</span><strong id="areaStat">-</strong></div>
+        <div class="stat"><span>Negative real</span><strong id="negStat">-</strong></div>
+        <div class="stat"><span>Imaginary half-width</span><strong id="imagStat">-</strong></div>
+        <div class="stat"><span>Max rho</span><strong id="rhoStat">-</strong></div>
+      </div>
+    </aside>
+
+    <section class="plot-panel">
+      <div class="toolbar">
+        <div class="toolbar-title">rho(G_chi(z)) = 1 Boundaries</div>
+        <div id="status" class="status">Ready</div>
+      </div>
+      <div class="canvas-wrap">
+        <canvas id="plot" width="980" height="760"></canvas>
+      </div>
+      <div>
+        <div id="hover" class="hover">Move over the plot to inspect z and rho.</div>
+        <div id="legend" class="legend"></div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    const $ = (id) => document.getElementById(id);
+    const canvas = $("plot");
+    const ctx = canvas.getContext("2d");
+
+    const state = {
+      currentGrid: null,
+      currentChi: 0.1,
+      bounds: [-4, 2, -3, 3],
+      resolution: 180,
+    };
+
+    const stageWeights = [
+      lagrangeWeights(0),
+      lagrangeWeights(1 / 3),
+      lagrangeWeights(2 / 3),
+      lagrangeWeights(1),
+    ];
+
+    function lagrangeWeights(stage) {
+      const nodes = [0, -1, -2, -3];
+      const weights = [1, 1, 1, 1];
+      for (let i = 0; i < 4; i++) {
+        for (let j = 0; j < 4; j++) {
+          if (i !== j) {
+            weights[i] *= (stage - nodes[j]) / (nodes[i] - nodes[j]);
+          }
+        }
+      }
+      return weights;
+    }
+
+    function cmul(ar, ai, br, bi) {
+      return [ar * br - ai * bi, ar * bi + ai * br];
+    }
+
+    function cdiv(ar, ai, br, bi) {
+      const den = br * br + bi * bi;
+      return [(ar * br + ai * bi) / den, (ai * br - ar * bi) / den];
+    }
+
+    function cabs(ar, ai) {
+      return Math.hypot(ar, ai);
+    }
+
+    function addScaled(row, scaleRe, scaleIm, source, out) {
+      for (let i = 0; i < 4; i++) {
+        const sr = source[2 * i];
+        const si = source[2 * i + 1];
+        out[2 * i] += scaleRe * sr - scaleIm * si;
+        out[2 * i + 1] += scaleRe * si + scaleIm * sr;
+      }
+    }
+
+    function realRow(weights) {
+      return [weights[0], 0, weights[1], 0, weights[2], 0, weights[3], 0];
+    }
+
+    function firstRow(zr, zi, chi) {
+      const f0 = [1, 0, 0, 0, 0, 0, 0, 0];
+      const qs = stageWeights.map(realRow);
+      const ar = (1 - chi) * zr;
+      const ai = (1 - chi) * zi;
+      const br = chi * zr;
+      const bi = chi * zi;
+
+      function rhs(stage, pred) {
+        const out = [0, 0, 0, 0, 0, 0, 0, 0];
+        addScaled(out, ar, ai, stage, out);
+        addScaled(out, br, bi, pred, out);
+        return out;
+      }
+
+      function lincomb(base, terms) {
+        const out = base.slice();
+        for (const [coef, row] of terms) {
+          for (let i = 0; i < 8; i++) out[i] += coef * row[i];
+        }
+        return out;
+      }
+
+      const k1 = rhs(f0, qs[0]);
+      const f2 = lincomb(f0, [[1 / 3, k1]]);
+      const k2 = rhs(f2, qs[1]);
+      const f3 = lincomb(f0, [[-1 / 3, k1], [1, k2]]);
+      const k3 = rhs(f3, qs[2]);
+      const f4 = lincomb(f0, [[1, k1], [-1, k2], [1, k3]]);
+      const k4 = rhs(f4, qs[3]);
+      return lincomb(f0, [[1 / 8, k1], [3 / 8, k2], [3 / 8, k3], [1 / 8, k4]]);
+    }
+
+    function spectralRadius(zr, zi, chi) {
+      if (Math.abs(chi) < 1e-13) {
+        let rr = 1;
+        let ri = 0;
+        let zrPow = 1;
+        let ziPow = 0;
+        const coeffs = [1, 0.5, 1 / 6, 1 / 24];
+        for (const coeff of coeffs) {
+          const next = cmul(zrPow, ziPow, zr, zi);
+          zrPow = next[0];
+          ziPow = next[1];
+          rr += coeff * zrPow;
+          ri += coeff * ziPow;
+        }
+        return cabs(rr, ri);
+      }
+      const g = firstRow(zr, zi, chi);
+      const coeff = [
+        [-g[0], -g[1]],
+        [-g[2], -g[3]],
+        [-g[4], -g[5]],
+        [-g[6], -g[7]],
+      ];
+      let maxCoeff = 0;
+      for (const [cr, ci] of coeff) maxCoeff = Math.max(maxCoeff, cabs(cr, ci));
+      const radius = 1 + maxCoeff;
+      const roots = [
+        [radius, 0],
+        [0, radius],
+        [-radius, 0],
+        [0, -radius],
+      ];
+
+      for (let iter = 0; iter < 32; iter++) {
+        let maxDelta = 0;
+        for (let i = 0; i < 4; i++) {
+          const [xr, xi] = roots[i];
+          let pr = 1;
+          let pi = 0;
+          for (let k = 0; k < 4; k++) {
+            const [mr, mi] = cmul(pr, pi, xr, xi);
+            pr = mr + coeff[k][0];
+            pi = mi + coeff[k][1];
+          }
+
+          let dr = 1;
+          let di = 0;
+          for (let j = 0; j < 4; j++) {
+            if (j === i) continue;
+            const rr = xr - roots[j][0];
+            const ri = xi - roots[j][1];
+            const [nr, ni] = cmul(dr, di, rr, ri);
+            dr = nr;
+            di = ni;
+          }
+          if (dr * dr + di * di < 1e-28) continue;
+          const [qr, qi] = cdiv(pr, pi, dr, di);
+          roots[i][0] -= qr;
+          roots[i][1] -= qi;
+          maxDelta = Math.max(maxDelta, cabs(qr, qi));
+        }
+        if (maxDelta < 1e-10) break;
+      }
+
+      let rho = 0;
+      for (const [rr, ri] of roots) rho = Math.max(rho, cabs(rr, ri));
+      return rho;
+    }
+
+    function computeGrid(chi, res, bounds) {
+      const [xmin, xmax, ymin, ymax] = bounds;
+      const values = new Float32Array(res * res);
+      let maxRho = 0;
+      let stableCount = 0;
+      for (let j = 0; j < res; j++) {
+        const y = ymax - (j / (res - 1)) * (ymax - ymin);
+        for (let i = 0; i < res; i++) {
+          const x = xmin + (i / (res - 1)) * (xmax - xmin);
+          const rho = spectralRadius(x, y, chi);
+          values[j * res + i] = rho;
+          if (rho <= 1) stableCount++;
+          if (rho > maxRho && Number.isFinite(rho)) maxRho = rho;
+        }
+      }
+      return { chi, res, bounds, values, maxRho, stableCount };
+    }
+
+    function axisInterval(chi, axis, limit = 6, n = 1400) {
+      let last = 0;
+      for (let i = 0; i < n; i++) {
+        const v = (i / (n - 1)) * limit;
+        const rho = axis === "neg" ? spectralRadius(-v, 0, chi) : spectralRadius(0, v, chi);
+        if (rho <= 1 + 1e-8) {
+          last = v;
+        } else if (i > 0) {
+          break;
+        }
+      }
+      return last;
+    }
+
+    function drawGrid(grid) {
+      const { res, values } = grid;
+      const image = ctx.createImageData(res, res);
+      for (let idx = 0; idx < values.length; idx++) {
+        const stable = values[idx] <= 1;
+        const p = 4 * idx;
+        if (stable) {
+          image.data[p] = 200;
+          image.data[p + 1] = 240;
+          image.data[p + 2] = 191;
+          image.data[p + 3] = 255;
+        } else {
+          const shade = Math.max(245 - Math.min(25, Math.log(values[idx] + 1) * 8), 220);
+          image.data[p] = shade;
+          image.data[p + 1] = shade + 2;
+          image.data[p + 2] = shade + 5;
+          image.data[p + 3] = 255;
+        }
+      }
+      const tmp = document.createElement("canvas");
+      tmp.width = res;
+      tmp.height = res;
+      tmp.getContext("2d").putImageData(image, 0, 0);
+      ctx.imageSmoothingEnabled = false;
+      ctx.drawImage(tmp, plot.left, plot.top, plot.width, plot.height);
+      ctx.imageSmoothingEnabled = true;
+    }
+
+    const plot = { left: 64, right: 24, top: 28, bottom: 56, width: 1, height: 1 };
+
+    function updatePlotSize() {
+      const rect = canvas.parentElement.getBoundingClientRect();
+      const dpr = window.devicePixelRatio || 1;
+      canvas.width = Math.max(720, Math.floor(rect.width * dpr));
+      canvas.height = Math.max(520, Math.floor(rect.height * dpr));
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      plot.left = 64;
+      plot.right = 24;
+      plot.top = 28;
+      plot.bottom = 56;
+      plot.width = rect.width - plot.left - plot.right;
+      plot.height = rect.height - plot.top - plot.bottom;
+    }
+
+    function xToCanvas(x, bounds) {
+      const [xmin, xmax] = bounds;
+      return plot.left + ((x - xmin) / (xmax - xmin)) * plot.width;
+    }
+
+    function yToCanvas(y, bounds) {
+      const [, , ymin, ymax] = bounds;
+      return plot.top + ((ymax - y) / (ymax - ymin)) * plot.height;
+    }
+
+    function canvasToZ(px, py, bounds) {
+      const [xmin, xmax, ymin, ymax] = bounds;
+      const x = xmin + ((px - plot.left) / plot.width) * (xmax - xmin);
+      const y = ymax - ((py - plot.top) / plot.height) * (ymax - ymin);
+      return [x, y];
+    }
+
+    function drawAxes(bounds) {
+      ctx.strokeStyle = "#8a94a3";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      if (bounds[0] <= 0 && 0 <= bounds[1]) {
+        const x0 = xToCanvas(0, bounds);
+        ctx.moveTo(x0, plot.top);
+        ctx.lineTo(x0, plot.top + plot.height);
+      }
+      if (bounds[2] <= 0 && 0 <= bounds[3]) {
+        const y0 = yToCanvas(0, bounds);
+        ctx.moveTo(plot.left, y0);
+        ctx.lineTo(plot.left + plot.width, y0);
+      }
+      ctx.stroke();
+
+      ctx.strokeStyle = "#252d36";
+      ctx.lineWidth = 1;
+      ctx.strokeRect(plot.left, plot.top, plot.width, plot.height);
+      ctx.fillStyle = "#334155";
+      ctx.font = "12px ui-sans-serif, system-ui";
+      ctx.fillText("Re z", plot.left + plot.width / 2 - 12, plot.top + plot.height + 38);
+      ctx.save();
+      ctx.translate(20, plot.top + plot.height / 2 + 18);
+      ctx.rotate(-Math.PI / 2);
+      ctx.fillText("Im z", 0, 0);
+      ctx.restore();
+
+      const [xmin, xmax, ymin, ymax] = bounds;
+      ctx.fillStyle = "#64748b";
+      ctx.font = "11px ui-sans-serif, system-ui";
+      for (let t = Math.ceil(xmin); t <= Math.floor(xmax); t++) {
+        const cx = xToCanvas(t, bounds);
+        ctx.fillText(String(t), cx - 4, plot.top + plot.height + 18);
+        ctx.strokeStyle = "rgba(100,116,139,0.16)";
+        ctx.beginPath();
+        ctx.moveTo(cx, plot.top);
+        ctx.lineTo(cx, plot.top + plot.height);
+        ctx.stroke();
+      }
+      for (let t = Math.ceil(ymin); t <= Math.floor(ymax); t++) {
+        const cy = yToCanvas(t, bounds);
+        ctx.fillText(String(t), plot.left - 28, cy + 4);
+        ctx.strokeStyle = "rgba(100,116,139,0.16)";
+        ctx.beginPath();
+        ctx.moveTo(plot.left, cy);
+        ctx.lineTo(plot.left + plot.width, cy);
+        ctx.stroke();
+      }
+    }
+
+    function interpolatePoint(i, j, edge, v0, v1, grid) {
+      const t = (1 - v0) / (v1 - v0);
+      const [xmin, xmax, ymin, ymax] = grid.bounds;
+      const dx = (xmax - xmin) / (grid.res - 1);
+      const dy = (ymax - ymin) / (grid.res - 1);
+      const x0 = xmin + i * dx;
+      const y0 = ymax - j * dy;
+      let x = x0;
+      let y = y0;
+      if (edge === 0) x = x0 + t * dx;
+      if (edge === 1) { x = x0 + dx; y = y0 - t * dy; }
+      if (edge === 2) { x = x0 + t * dx; y = y0 - dy; }
+      if (edge === 3) y = y0 - t * dy;
+      return [xToCanvas(x, grid.bounds), yToCanvas(y, grid.bounds)];
+    }
+
+    function drawContour(grid, color, width = 1.5) {
+      const { res, values } = grid;
+      ctx.strokeStyle = color;
+      ctx.lineWidth = width;
+      ctx.beginPath();
+      for (let j = 0; j < res - 1; j++) {
+        for (let i = 0; i < res - 1; i++) {
+          const v00 = values[j * res + i];
+          const v10 = values[j * res + i + 1];
+          const v01 = values[(j + 1) * res + i];
+          const v11 = values[(j + 1) * res + i + 1];
+          const crossings = [];
+          if ((v00 <= 1) !== (v10 <= 1)) crossings.push(interpolatePoint(i, j, 0, v00, v10, grid));
+          if ((v10 <= 1) !== (v11 <= 1)) crossings.push(interpolatePoint(i, j, 1, v10, v11, grid));
+          if ((v01 <= 1) !== (v11 <= 1)) crossings.push(interpolatePoint(i, j, 2, v01, v11, grid));
+          if ((v00 <= 1) !== (v01 <= 1)) crossings.push(interpolatePoint(i, j, 3, v00, v01, grid));
+          if (crossings.length === 2) {
+            ctx.moveTo(crossings[0][0], crossings[0][1]);
+            ctx.lineTo(crossings[1][0], crossings[1][1]);
+          } else if (crossings.length === 4) {
+            ctx.moveTo(crossings[0][0], crossings[0][1]);
+            ctx.lineTo(crossings[1][0], crossings[1][1]);
+            ctx.moveTo(crossings[2][0], crossings[2][1]);
+            ctx.lineTo(crossings[3][0], crossings[3][1]);
+          }
+        }
+      }
+      ctx.stroke();
+    }
+
+    function parseOverlayChis() {
+      return $("overlayChis").value
+        .split(",")
+        .map((v) => Number(v.trim()))
+        .filter((v) => Number.isFinite(v) && v >= 0 && v <= 1);
+    }
+
+    function colorFor(index, total) {
+      const hue = 260 - (220 * index) / Math.max(1, total - 1);
+      return `hsl(${hue}, 72%, 42%)`;
+    }
+
+    function drawLegend(chis) {
+      const legend = $("legend");
+      legend.innerHTML = "";
+      chis.forEach((chi, index) => {
+        const item = document.createElement("span");
+        const swatch = document.createElement("span");
+        swatch.className = "swatch";
+        swatch.style.background = colorFor(index, chis.length);
+        item.appendChild(swatch);
+        item.append(`chi=${chi.toFixed(3).replace(/0+$/, "").replace(/\.$/, "")}`);
+        legend.appendChild(item);
+      });
+    }
+
+    function renderScene(baseGrid, overlayGrids) {
+      updatePlotSize();
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      if ($("showFill").checked) drawGrid(baseGrid);
+      drawAxes(baseGrid.bounds);
+      if ($("showOverlay").checked) {
+        overlayGrids.forEach((grid, index) => drawContour(grid, colorFor(index, overlayGrids.length), 1.8));
+      }
+      if ($("showCurrentContour").checked) drawContour(baseGrid, "#111827", 2.2);
+    }
+
+    async function render() {
+      const button = $("render");
+      button.disabled = true;
+      $("status").textContent = "Computing...";
+      await new Promise((resolve) => setTimeout(resolve, 20));
+
+      const chi = Number($("chi").value);
+      const res = Number($("resolution").value);
+      const bounds = [
+        Number($("realMin").value),
+        Number($("realMax").value),
+        Number($("imagMin").value),
+        Number($("imagMax").value),
+      ];
+      state.currentChi = chi;
+      state.bounds = bounds;
+      state.resolution = res;
+
+      const t0 = performance.now();
+      const baseGrid = computeGrid(chi, res, bounds);
+      const overlayChis = parseOverlayChis();
+      const overlayGrids = [];
+      if ($("showOverlay").checked) {
+        for (const overlayChi of overlayChis) overlayGrids.push(computeGrid(overlayChi, Math.max(80, Math.min(res, 220)), bounds));
+      }
+      state.currentGrid = baseGrid;
+      renderScene(baseGrid, overlayGrids);
+      drawLegend(overlayChis);
+
+      const area = baseGrid.stableCount * (bounds[1] - bounds[0]) * (bounds[3] - bounds[2]) / ((res - 1) * (res - 1));
+      $("areaStat").textContent = area.toFixed(4);
+      $("negStat").textContent = axisInterval(chi, "neg").toFixed(4);
+      $("imagStat").textContent = axisInterval(chi, "imag").toFixed(4);
+      $("rhoStat").textContent = baseGrid.maxRho.toFixed(3);
+      $("status").textContent = `Rendered in ${((performance.now() - t0) / 1000).toFixed(2)}s`;
+      button.disabled = false;
+    }
+
+    function syncLabels() {
+      $("chiValue").textContent = Number($("chi").value).toFixed(3);
+      $("resolutionValue").textContent = $("resolution").value;
+    }
+
+    $("chi").addEventListener("input", syncLabels);
+    $("resolution").addEventListener("input", syncLabels);
+    $("render").addEventListener("click", render);
+    for (const id of ["showFill", "showCurrentContour", "showOverlay"]) {
+      $(id).addEventListener("change", () => render());
+    }
+    window.addEventListener("resize", () => {
+      if (state.currentGrid) render();
+    });
+
+    canvas.addEventListener("mousemove", (event) => {
+      if (!state.currentGrid) return;
+      const rect = canvas.getBoundingClientRect();
+      const px = event.clientX - rect.left;
+      const py = event.clientY - rect.top;
+      if (px < plot.left || px > plot.left + plot.width || py < plot.top || py > plot.top + plot.height) {
+        $("hover").textContent = "Move over the plot to inspect z and rho.";
+        return;
+      }
+      const [x, y] = canvasToZ(px, py, state.bounds);
+      const rho = spectralRadius(x, y, state.currentChi);
+      $("hover").textContent = `z = ${x.toFixed(4)} ${y >= 0 ? "+" : "-"} ${Math.abs(y).toFixed(4)}i, rho = ${rho.toFixed(6)}`;
+    });
+
+    syncLabels();
+    render();
+  </script>
+</body>
+</html>

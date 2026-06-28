@@ -20,7 +20,7 @@ import json
 import math
 import os
 import tempfile
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from typing import Any
 
 import numpy as onp
@@ -53,12 +53,15 @@ class Grid:
     nv: int
     k_wave: float
     vmax: float
+    velocity_space: str
     x: Array
     v: Array
     dx: float
     dv: float
     kx: Array
     kv: Array
+    dealias_x: Array
+    dealias_v: Array
 
 
 @dataclass
@@ -86,50 +89,343 @@ class SpectrumResult:
     eigenvalues: list[tuple[float, float]]
 
 
-def make_grid(nx: int, nv: int, k_wave: float, vmax: float) -> Grid:
+@dataclass
+class StreamingFactor:
+    eigenvalues: Array
+    eigenvectors: Array
+    eigenvectors_t: Array
+    phase_cache: dict[float, Array] = field(default_factory=dict)
+    operator_cache: dict[float, Array] = field(default_factory=dict)
+    operator_cache_bytes: int = 0
+    operator_cache_max_bytes: int = 0
+
+
+def make_grid(nx: int,
+              nv: int,
+              k_wave: float,
+              vmax: float,
+              velocity_space: str = "fourier") -> Grid:
     x_length = 2.0 * math.pi / k_wave
     dx = x_length / nx
-    dv = 2.0 * vmax / nv
     x = dx * np.arange(nx)
-    v = -vmax + dv * np.arange(nv)
+    if velocity_space == "fourier":
+        dv = 2.0 * vmax / nv
+        v = -vmax + dv * np.arange(nv)
+    elif velocity_space == "hermite":
+        dv = 1.0
+        v = np.arange(nv, dtype=float)
+    else:
+        raise ValueError(f"unknown velocity space: {velocity_space!r}")
     kx = 2.0 * math.pi * np.fft.fftfreq(nx, d=dx)
     kv = 2.0 * math.pi * np.fft.fftfreq(nv, d=dv)
-    return Grid(nx=nx, nv=nv, k_wave=k_wave, vmax=vmax, x=x, v=v,
-                dx=dx, dv=dv, kx=kx, kv=kv)
+    dealias_x = np.abs(kx) <= (2.0 / 3.0) * np.max(np.abs(kx))
+    if velocity_space == "fourier":
+        dealias_v = np.abs(kv) <= (2.0 / 3.0) * np.max(np.abs(kv))
+    else:
+        dealias_v = np.ones(nv, dtype=bool)
+    return Grid(nx=nx, nv=nv, k_wave=k_wave, vmax=vmax,
+                velocity_space=velocity_space, x=x, v=v,
+                dx=dx, dv=dv, kx=kx, kv=kv, dealias_x=dealias_x,
+                dealias_v=dealias_v)
+
+
+def _real_if_real_input(value: Array, reference: Array) -> Array:
+    return value if np.iscomplexobj(reference) else value.real
+
+
+def project_dealiased_x(grid: Grid, value: Array) -> Array:
+    value_hat = np.fft.fft(value, axis=0)
+    filtered = np.fft.ifft(grid.dealias_x * value_hat, axis=0)
+    return _real_if_real_input(filtered, value)
+
+
+def project_dealiased_2d(grid: Grid, value: Array) -> Array:
+    if grid.velocity_space == "hermite":
+        value_hat = np.fft.fft(value, axis=0)
+        filtered = np.fft.ifft(grid.dealias_x[:, None] * value_hat, axis=0)
+        return _real_if_real_input(filtered, value)
+    value_hat = np.fft.fft(np.fft.fft(value, axis=0), axis=1)
+    mask = grid.dealias_x[:, None] * grid.dealias_v[None, :]
+    filtered = np.fft.ifft(np.fft.ifft(mask * value_hat, axis=1), axis=0)
+    return _real_if_real_input(filtered, value)
+
+
+def dealiased_value_and_derivatives_2d(grid: Grid,
+                                       value: Array) -> tuple[Array, Array, Array]:
+    """Return dealiased value, x-derivative and v-derivative from one 2D FFT."""
+    if grid.velocity_space == "hermite":
+        filtered = project_dealiased_2d(grid, value)
+        filtered_hat = np.fft.fft(filtered, axis=0)
+        derivative_x = np.fft.ifft(1j * grid.kx[:, None] * filtered_hat, axis=0)
+        derivative_v = hermite_velocity_derivative(grid, filtered)
+        return (
+            _real_if_real_input(filtered, value),
+            _real_if_real_input(derivative_x, value),
+            _real_if_real_input(derivative_v, value),
+        )
+    value_hat = np.fft.fft(np.fft.fft(value, axis=0), axis=1)
+    mask = grid.dealias_x[:, None] * grid.dealias_v[None, :]
+    filtered_hat = mask * value_hat
+    filtered = np.fft.ifft(np.fft.ifft(filtered_hat, axis=1), axis=0)
+    derivative_x = np.fft.ifft(
+        np.fft.ifft(1j * grid.kx[:, None] * filtered_hat, axis=1),
+        axis=0,
+    )
+    derivative_v = np.fft.ifft(
+        np.fft.ifft(1j * grid.kv[None, :] * filtered_hat, axis=1),
+        axis=0,
+    )
+    return (
+        _real_if_real_input(filtered, value),
+        _real_if_real_input(derivative_x, value),
+        _real_if_real_input(derivative_v, value),
+    )
+
+
+def hermite_multiply_v(grid: Grid, coeffs: Array) -> Array:
+    """Apply multiplication by velocity in normalized Hermite coefficient space."""
+    if grid.velocity_space != "hermite":
+        raise ValueError("hermite_multiply_v requires velocity_space='hermite'")
+    result = np.zeros_like(coeffs)
+    modes = np.arange(grid.nv, dtype=float)
+    if grid.nv > 1:
+        result[:, :-1] += np.sqrt(modes[1:])[None, :] * coeffs[:, 1:]
+        result[:, 1:] += np.sqrt(modes[1:])[None, :] * coeffs[:, :-1]
+    return result
+
+
+def hermite_velocity_matrix(grid: Grid) -> Array:
+    if grid.velocity_space != "hermite":
+        raise ValueError("hermite_velocity_matrix requires velocity_space='hermite'")
+    matrix = np.zeros((grid.nv, grid.nv), dtype=float)
+    modes = np.arange(grid.nv, dtype=float)
+    if grid.nv > 1:
+        indices = np.arange(grid.nv - 1)
+        coupling = np.sqrt(modes[1:])
+        matrix[indices, indices + 1] = coupling
+        matrix[indices + 1, indices] = coupling
+    return matrix
+
+
+def make_streaming_factor(grid: Grid,
+                          operator_cache_max_bytes: int = 0
+                          ) -> StreamingFactor:
+    """Precompute the Hermite velocity eigensystem for exact streaming."""
+    if grid.velocity_space != "hermite":
+        raise ValueError("integrating-factor streaming currently requires Hermite velocity space")
+    eigenvalues, eigenvectors = np.linalg.eigh(hermite_velocity_matrix(grid))
+    return StreamingFactor(
+        eigenvalues=eigenvalues,
+        eigenvectors=eigenvectors,
+        eigenvectors_t=np.ascontiguousarray(eigenvectors.T),
+        operator_cache_max_bytes=operator_cache_max_bytes,
+    )
+
+
+def streaming_phase(grid: Grid,
+                    streaming: StreamingFactor,
+                    tau: float) -> Array:
+    key = float(tau)
+    phase = streaming.phase_cache.get(key)
+    if phase is None:
+        phase = np.exp(
+            -1j * key * grid.kx[:, None] * streaming.eigenvalues[None, :]
+        )
+        streaming.phase_cache[key] = phase
+    return phase
+
+
+def streaming_operator(grid: Grid,
+                       streaming: StreamingFactor,
+                       tau: float) -> Array | None:
+    key = abs(float(tau))
+    operator = streaming.operator_cache.get(key)
+    if operator is not None:
+        return operator
+    estimated_bytes = grid.nx * grid.nv * grid.nv * 16
+    if streaming.operator_cache_bytes + estimated_bytes > streaming.operator_cache_max_bytes:
+        return None
+    phase = streaming_phase(grid, streaming, key)
+    operator = (
+        streaming.eigenvectors[None, :, :] * phase[:, None, :]
+    ) @ streaming.eigenvectors_t
+    streaming.operator_cache[key] = operator
+    streaming.operator_cache_bytes += estimated_bytes
+    return operator
+
+
+def apply_streaming_factor(grid: Grid,
+                           streaming: StreamingFactor,
+                           f: Array,
+                           tau: float) -> Array:
+    """Apply exp(-tau v d_x) to a Hermite-modal state."""
+    if abs(tau) == 0.0:
+        return project_dealiased_2d(grid, f)
+    f_hat = np.fft.fft(f, axis=0)
+    f_hat = grid.dealias_x[:, None] * f_hat
+    operator = streaming_operator(grid, streaming, tau)
+    if operator is None:
+        modal = f_hat @ streaming.eigenvectors
+        advanced_hat = (modal * streaming_phase(grid, streaming, tau)) @ streaming.eigenvectors_t
+    else:
+        if tau < 0.0:
+            operator = np.conj(operator)
+        advanced_hat = (f_hat[:, None, :] @ operator)[:, 0, :]
+    advanced = np.fft.ifft(grid.dealias_x[:, None] * advanced_hat, axis=0)
+    return _real_if_real_input(advanced, f)
+
+
+def hermite_multiply_v2_moment(grid: Grid, coeffs: Array) -> Array:
+    """Return the mode-zero moment of v^2 f in Hermite coefficient space."""
+    v_coeffs = hermite_multiply_v(grid, coeffs)
+    v2_coeffs = hermite_multiply_v(grid, v_coeffs)
+    return v2_coeffs[:, 0]
+
+
+def hermite_velocity_derivative(grid: Grid, coeffs: Array) -> Array:
+    """Apply d/dv in the production-style normalized Hermite coefficient space."""
+    if grid.velocity_space != "hermite":
+        raise ValueError("hermite_velocity_derivative requires velocity_space='hermite'")
+    result = np.zeros_like(coeffs)
+    modes = np.arange(grid.nv, dtype=float)
+    if grid.nv > 1:
+        result[:, 1:] = -np.sqrt(modes[1:])[None, :] * coeffs[:, :-1]
+    return result
+
+
+def hermite_basis_values(modes: int, velocity: Array) -> Array:
+    """Evaluate normalized probabilists Hermite basis times a Maxwellian."""
+    basis = np.zeros((modes, velocity.shape[0]), dtype=float)
+    weight = np.exp(-0.5 * velocity * velocity) / math.sqrt(2.0 * math.pi)
+    if modes == 0:
+        return basis
+    basis[0, :] = weight
+    if modes == 1:
+        return basis
+    basis[1, :] = velocity * basis[0, :]
+    for mode in range(1, modes - 1):
+        basis[mode + 1, :] = (
+            velocity * basis[mode, :] / math.sqrt(mode + 1)
+            - math.sqrt(mode / (mode + 1)) * basis[mode - 1, :]
+        )
+    return basis
+
+
+def reconstruct_hermite_distribution(grid: Grid,
+                                      coeffs: Array,
+                                      velocity: Array | None = None
+                                      ) -> tuple[Array, Array]:
+    """Reconstruct modal Hermite coefficients on a physical velocity grid."""
+    if grid.velocity_space != "hermite":
+        return grid.v, coeffs
+    if velocity is None:
+        velocity = np.linspace(-grid.vmax, grid.vmax, max(4 * grid.nv, 256))
+    basis = hermite_basis_values(grid.nv, velocity)
+    return velocity, coeffs @ basis
+
+
+def hermite_sponge_filter_weights(grid: Grid,
+                                  cutoff_fraction: float,
+                                  order: int,
+                                  alpha: float) -> Array:
+    """Return a high-order Hermite tail sponge with untouched low modes."""
+    return hermite_tail_sponge_weights(grid, cutoff_fraction, order, alpha)
+
+
+def hermite_hypercollision_weights(grid: Grid,
+                                   cutoff_fraction: float,
+                                   order: int,
+                                   nu: float,
+                                   dt: float) -> Array:
+    """Return dt-scaled high-Hermite damping weights."""
+    return hermite_tail_sponge_weights(grid,
+                                       cutoff_fraction,
+                                       order,
+                                       max(nu, 0.0) * max(dt, 0.0))
+
+
+def hermite_tail_sponge_weights(grid: Grid,
+                                cutoff_fraction: float,
+                                order: int,
+                                strength: float) -> Array:
+    """Return high-order Hermite tail weights with untouched low modes."""
+    if grid.velocity_space != "hermite":
+        return np.ones(grid.nv)
+    if strength <= 0.0:
+        return np.ones(grid.nv)
+    cutoff_fraction = min(max(cutoff_fraction, 0.0), 1.0)
+    modes = np.arange(grid.nv, dtype=float)
+    max_mode = max(grid.nv - 1, 1)
+    cutoff = cutoff_fraction * max_mode
+    width = max(max_mode - cutoff, 1.0)
+    scaled_tail = np.maximum((modes - cutoff) / width, 0.0)
+    return np.exp(-strength * scaled_tail ** max(order, 1))
+
+
+def apply_hermite_filter(grid: Grid, f: Array, weights: Array | None) -> Array:
+    if weights is None or grid.velocity_space != "hermite":
+        return f
+    return project_dealiased_2d(grid, f * weights[None, :])
 
 
 def initial_distribution(grid: Grid, alpha: float) -> Array:
+    if grid.velocity_space == "hermite":
+        state = np.zeros((grid.nx, grid.nv), dtype=float)
+        state[:, 0] = 1.0 + alpha * np.cos(grid.k_wave * grid.x)
+        return project_dealiased_2d(grid, state)
     maxwellian = np.exp(-0.5 * grid.v * grid.v) / math.sqrt(2.0 * math.pi)
     maxwellian = maxwellian / (grid.dv * np.sum(maxwellian))
-    return (1.0 + alpha * np.cos(grid.k_wave * grid.x))[:, None] * maxwellian[None, :]
+    state = (
+        (1.0 + alpha * np.cos(grid.k_wave * grid.x))[:, None]
+        * maxwellian[None, :]
+    )
+    return project_dealiased_2d(grid, state)
 
 
 def derivative_x(grid: Grid, value: Array) -> Array:
+    value = project_dealiased_2d(grid, value)
     value_hat = np.fft.fft(value, axis=0)
-    return np.fft.ifft(1j * grid.kx[:, None] * value_hat, axis=0).real
+    derivative = np.fft.ifft(1j * grid.kx[:, None] * value_hat, axis=0)
+    return _real_if_real_input(derivative, value)
 
 
 def derivative_v(grid: Grid, value: Array) -> Array:
+    if grid.velocity_space == "hermite":
+        value = project_dealiased_2d(grid, value)
+        return hermite_velocity_derivative(grid, value)
+    value = project_dealiased_2d(grid, value)
     value_hat = np.fft.fft(value, axis=1)
-    return np.fft.ifft(1j * grid.kv[None, :] * value_hat, axis=1).real
+    derivative = np.fft.ifft(1j * grid.kv[None, :] * value_hat, axis=1)
+    return _real_if_real_input(derivative, value)
 
 
 def derivative_x_vector(grid: Grid, value: Array) -> Array:
+    value = project_dealiased_x(grid, value)
     value_hat = np.fft.fft(value)
-    return np.fft.ifft(1j * grid.kx * value_hat).real
+    derivative = np.fft.ifft(1j * grid.kx * value_hat)
+    return _real_if_real_input(derivative, value)
 
 
-def density(grid: Grid, f: Array) -> Array:
+def density(grid: Grid, f: Array, *, assume_dealiased: bool = False) -> Array:
+    if not assume_dealiased:
+        f = project_dealiased_2d(grid, f)
+    if grid.velocity_space == "hermite":
+        return f[:, 0]
     return grid.dv * np.sum(f, axis=1)
 
 
-def charge_source(grid: Grid, f: Array) -> Array:
-    charge = 1.0 - density(grid, f)
-    return charge - np.mean(charge)
+def charge_source(grid: Grid, f: Array, *, assume_dealiased: bool = False) -> Array:
+    charge = 1.0 - density(grid, f, assume_dealiased=assume_dealiased)
+    return project_dealiased_x(grid, charge - np.mean(charge))
 
 
-def poisson_response(grid: Grid, charge: Array) -> Array:
+def poisson_response(grid: Grid,
+                     charge: Array,
+                     *,
+                     assume_dealiased: bool = False) -> Array:
     charge = charge - np.mean(charge)
+    if not assume_dealiased:
+        charge = project_dealiased_x(grid, charge)
     charge_hat = np.fft.rfft(charge)
     wave_numbers = 2.0 * math.pi * np.fft.rfftfreq(grid.nx, d=grid.dx)
     e_hat = np.zeros_like(charge_hat, dtype=complex)
@@ -137,16 +433,32 @@ def poisson_response(grid: Grid, charge: Array) -> Array:
     return np.fft.irfft(e_hat, n=grid.nx)
 
 
-def poisson_field(grid: Grid, f: Array) -> tuple[Array, Array]:
-    charge = charge_source(grid, f)
-    return poisson_response(grid, charge), charge
+def poisson_field(grid: Grid, f: Array, *, assume_dealiased: bool = False) -> tuple[Array, Array]:
+    charge = charge_source(grid, f, assume_dealiased=assume_dealiased)
+    return poisson_response(grid, charge, assume_dealiased=True), charge
 
 
 def rhs_with_field(grid: Grid, f: Array, efield: Array) -> Array:
-    return (
-        -grid.v[None, :] * derivative_x(grid, f)
-        + efield[:, None] * derivative_v(grid, f)
+    if grid.velocity_space == "hermite":
+        f = project_dealiased_2d(grid, f)
+        efield = project_dealiased_x(grid, efield)
+        vf = hermite_multiply_v(grid, f)
+        rhs = -derivative_x(grid, vf) + efield[:, None] * hermite_velocity_derivative(grid, f)
+        return project_dealiased_2d(grid, rhs)
+    _f, f_x, f_v = dealiased_value_and_derivatives_2d(grid, f)
+    efield = project_dealiased_x(grid, efield)
+    rhs = (
+        -grid.v[None, :] * f_x
+        + efield[:, None] * f_v
     )
+    return project_dealiased_2d(grid, rhs)
+
+
+def rhs_field_coupling(grid: Grid, f: Array, efield: Array) -> Array:
+    f = project_dealiased_2d(grid, f)
+    efield = project_dealiased_x(grid, efield)
+    rhs = efield[:, None] * derivative_v(grid, f)
+    return project_dealiased_2d(grid, rhs)
 
 
 def rhs_full(grid: Grid, f: Array) -> Array:
@@ -155,38 +467,113 @@ def rhs_full(grid: Grid, f: Array) -> Array:
 
 
 def rk4_step(grid: Grid, time: float, f: Array, dt: float, field_at) -> Array:
+    f = project_dealiased_2d(grid, f)
     e1 = field_at(time, f)
     k1 = rhs_with_field(grid, f, e1)
     t2 = time + 0.5 * dt
-    f2 = f + 0.5 * dt * k1
+    f2 = project_dealiased_2d(grid, f + 0.5 * dt * k1)
     e2 = field_at(t2, f2)
     k2 = rhs_with_field(grid, f2, e2)
-    f3 = f + 0.5 * dt * k2
+    f3 = project_dealiased_2d(grid, f + 0.5 * dt * k2)
     e3 = field_at(t2, f3)
     k3 = rhs_with_field(grid, f3, e3)
     t4 = time + dt
-    f4 = f + dt * k3
+    f4 = project_dealiased_2d(grid, f + dt * k3)
     e4 = field_at(t4, f4)
     k4 = rhs_with_field(grid, f4, e4)
-    return f + (dt / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
+    return project_dealiased_2d(
+        grid,
+        f + (dt / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4),
+    )
 
 
-def full_rk4_step(grid: Grid, time: float, f: Array, dt: float) -> Array:
+def lawson_rk4_step(grid: Grid,
+                    time: float,
+                    f: Array,
+                    dt: float,
+                    field_at,
+                    streaming: StreamingFactor | None = None) -> Array:
+    if grid.velocity_space != "hermite":
+        raise ValueError("lawson_rk4_step currently requires Hermite velocity space")
+    streaming = streaming or make_streaming_factor(grid)
+    g0 = project_dealiased_2d(grid, f)
+
+    def interaction_rhs(stage_s: float, stage_g: Array) -> Array:
+        stage_f = apply_streaming_factor(grid, streaming, stage_g, stage_s)
+        efield = field_at(time + stage_s, stage_f)
+        rhs = rhs_field_coupling(grid, stage_f, efield)
+        return apply_streaming_factor(grid, streaming, rhs, -stage_s)
+
+    half_dt = 0.5 * dt
+    k1 = interaction_rhs(0.0, g0)
+    k2 = interaction_rhs(half_dt, g0 + half_dt * k1)
+    k3 = interaction_rhs(half_dt, g0 + half_dt * k2)
+    k4 = interaction_rhs(dt, g0 + dt * k3)
+    g_new = g0 + (dt / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
+    return apply_streaming_factor(grid, streaming, g_new, dt)
+
+
+def time_step_rk4(grid: Grid,
+                  time: float,
+                  f: Array,
+                  dt: float,
+                  field_at,
+                  *,
+                  time_integrator: str = "explicit",
+                  streaming: StreamingFactor | None = None) -> Array:
+    if time_integrator == "explicit":
+        return rk4_step(grid, time, f, dt, field_at)
+    if time_integrator == "integrating-factor":
+        return lawson_rk4_step(grid, time, f, dt, field_at, streaming)
+    raise ValueError(f"unknown time integrator: {time_integrator!r}")
+
+
+def full_rk4_step(grid: Grid,
+                  time: float,
+                  f: Array,
+                  dt: float,
+                  *,
+                  time_integrator: str = "explicit",
+                  streaming: StreamingFactor | None = None) -> Array:
     def full_field(_stage_time: float, stage_f: Array) -> Array:
-        efield, _charge = poisson_field(grid, stage_f)
+        efield, _charge = poisson_field(grid, stage_f, assume_dealiased=True)
         return efield
 
-    return rk4_step(grid, time, f, dt, full_field)
+    return time_step_rk4(
+        grid,
+        time,
+        f,
+        dt,
+        full_field,
+        time_integrator=time_integrator,
+        streaming=streaming,
+    )
 
 
-def one_step_full(grid: Grid, snapshot: SnapshotData, dt: float, state: Array) -> Array:
-    return full_rk4_step(grid, snapshot.time, state, dt)
+def one_step_full(grid: Grid,
+                  snapshot: SnapshotData,
+                  dt: float,
+                  state: Array,
+                  *,
+                  time_integrator: str = "explicit",
+                  streaming: StreamingFactor | None = None) -> Array:
+    return full_rk4_step(
+        grid,
+        snapshot.time,
+        state,
+        dt,
+        time_integrator=time_integrator,
+        streaming=streaming,
+    )
 
 
 def one_step_cubic(grid: Grid, snapshot: SnapshotData, dt: float, state: Array,
-                   predictor: str) -> Array:
+                   predictor: str,
+                   *,
+                   time_integrator: str = "explicit",
+                   streaming: StreamingFactor | None = None) -> Array:
     order = PREDICTOR_ORDER[predictor]
-    e_current, charge_current = poisson_field(grid, state)
+    e_current, charge_current = poisson_field(grid, state, assume_dealiased=True)
     field_history = [*snapshot.field_history[:-1], (snapshot.time, e_current)]
     charge_history = [*snapshot.charge_history[:-1], (snapshot.time, charge_current)]
     _ = charge_history
@@ -194,7 +581,15 @@ def one_step_cubic(grid: Grid, snapshot: SnapshotData, dt: float, state: Array,
     def predicted_field(stage_time: float, _stage_f: Array) -> Array:
         return lagrange_predict(field_history, stage_time, order)
 
-    return rk4_step(grid, snapshot.time, state, dt, predicted_field)
+    return time_step_rk4(
+        grid,
+        snapshot.time,
+        state,
+        dt,
+        predicted_field,
+        time_integrator=time_integrator,
+        streaming=streaming,
+    )
 
 
 def one_step_galerkin(grid: Grid,
@@ -203,15 +598,18 @@ def one_step_galerkin(grid: Grid,
                       state: Array,
                       predictor: str,
                       response_theta: float,
-                      response_ridge: float) -> Array:
+                      response_ridge: float,
+                      *,
+                      time_integrator: str = "explicit",
+                      streaming: StreamingFactor | None = None) -> Array:
     order = PREDICTOR_ORDER[predictor]
-    e_current, charge_current = poisson_field(grid, state)
+    e_current, charge_current = poisson_field(grid, state, assume_dealiased=True)
     field_history = [*snapshot.field_history[:-1], (snapshot.time, e_current)]
     charge_history = [*snapshot.charge_history[:-1], (snapshot.time, charge_current)]
 
     def corrected_field(stage_time: float, stage_f: Array) -> Array:
         e_pred = lagrange_predict(field_history, stage_time, order)
-        charge_stage = charge_source(grid, stage_f)
+        charge_stage = charge_source(grid, stage_f, assume_dealiased=True)
         correction = residual_minimizing_field_correction(
             grid,
             snapshot.memory.fields,
@@ -221,14 +619,26 @@ def one_step_galerkin(grid: Grid,
         )
         return e_pred + response_theta * correction
 
-    return rk4_step(grid, snapshot.time, state, dt, corrected_field)
+    return time_step_rk4(
+        grid,
+        snapshot.time,
+        state,
+        dt,
+        corrected_field,
+        time_integrator=time_integrator,
+        streaming=streaming,
+    )
 
 
 def one_step_am4(grid: Grid, snapshot: SnapshotData, dt: float, state: Array) -> Array:
+    state = project_dealiased_2d(grid, state)
     rhs_history = [*snapshot.rhs_history[:-1], rhs_full(grid, state)]
-    predicted = ab4_predict(state, dt, rhs_history)
+    predicted = project_dealiased_2d(grid, ab4_predict(state, dt, rhs_history))
     rhs_predicted = rhs_full(grid, predicted)
-    return am4_correct(state, dt, rhs_predicted, rhs_history)
+    return project_dealiased_2d(
+        grid,
+        am4_correct(state, dt, rhs_predicted, rhs_history),
+    )
 
 
 def append_endpoint_to_memory(grid: Grid,
@@ -373,7 +783,8 @@ def spectrum_result(method: str,
 def run_spectra(args: argparse.Namespace) -> tuple[dict, str, str]:
     if args.array_backend is not None:
         set_backend(args.array_backend)
-    grid = make_grid(args.nx, args.nv, args.k_wave, args.vmax)
+    grid = make_grid(args.nx, args.nv, args.k_wave, args.vmax,
+                     args.velocity_space)
     snapshot = generate_snapshot(grid,
                                  args.alpha,
                                  args.dt,
@@ -409,9 +820,11 @@ def run_spectra(args: argparse.Namespace) -> tuple[dict, str, str]:
             "nv": args.nv,
             "k_wave": args.k_wave,
             "vmax": args.vmax,
+            "velocity_space": args.velocity_space,
             "alpha": args.alpha,
             "dt": args.dt,
             "snapshot_time": snapshot.time,
+            "dealiasing": "two_thirds",
             "predictor": args.predictor,
             "subspace_rank": args.subspace_rank,
             "actual_memory_rank": len(snapshot.memory.fields),
@@ -467,6 +880,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--nv", type=int, default=12)
     parser.add_argument("--k-wave", type=float, default=0.5)
     parser.add_argument("--vmax", type=float, default=6.0)
+    parser.add_argument("--velocity-space",
+                        choices=("hermite", "fourier"),
+                        default="hermite")
     parser.add_argument("--alpha", type=float, default=0.3)
     parser.add_argument("--dt", type=float, default=0.05)
     parser.add_argument("--snapshot-time", type=float, default=1.0)
