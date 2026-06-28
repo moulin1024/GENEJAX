@@ -6,7 +6,6 @@ import argparse
 import json
 import math
 import os
-import tempfile
 import time as wall_time
 from dataclasses import asdict, dataclass
 
@@ -30,7 +29,6 @@ from .frozen_spectrum import (
     one_step_cubic,
     one_step_galerkin,
     poisson_field,
-    reconstruct_hermite_distribution,
     rhs_with_field,
 )
 
@@ -54,14 +52,17 @@ class ComparisonRecord:
     abs_energy_difference: float
 
 
-def configure_matplotlib() -> None:
-    if "MPLCONFIGDIR" not in os.environ:
-        cache_dir = os.path.join(tempfile.gettempdir(), "genex_matplotlib")
-        os.makedirs(cache_dir, exist_ok=True)
-        os.environ["MPLCONFIGDIR"] = cache_dir
-    import matplotlib
-
-    matplotlib.use("Agg")
+@dataclass
+class EffectiveKappaRecord:
+    time: float
+    valid: bool
+    denominator: float
+    kappa_projection: float | None
+    kappa_clipped: float | None
+    recovery_fraction: float | None
+    cosine: float | None
+    prediction_norm: float
+    galerkin_error_norm: float
 
 
 def l2_norm(grid, value) -> float:
@@ -97,50 +98,29 @@ def checkpoint_steps(total_steps: int, count: int) -> set[int]:
     }
 
 
-def write_checkpoint_frame(directory: str,
+def write_checkpoint_state(directory: str,
                            frame_index: int,
                            step: int,
                            time: float,
                            grid,
-                           f,
-                           *,
-                           cmap: str = "cividis") -> tuple[str, str]:
-    configure_matplotlib()
-    import matplotlib.pyplot as plt
-
+                           f) -> str:
     os.makedirs(directory, exist_ok=True)
     frame_base = f"frame_{frame_index:04d}_step_{step:06d}_t_{time:.6f}"
     npz_path = os.path.join(directory, frame_base + ".npz")
-    png_path = os.path.join(directory, frame_base + ".png")
     x = onp.asarray(asnumpy(grid.x))
-    v, f_plot = reconstruct_hermite_distribution(grid, f)
-    v = onp.asarray(asnumpy(v))
-    f_host = onp.asarray(asnumpy(f_plot))
+    v = onp.asarray(asnumpy(grid.v))
+    f_host = onp.asarray(asnumpy(f))
 
-    onp.savez_compressed(npz_path, x=x, v=v, f=f_host, time=float(time),
-                         step=int(step))
-
-    fig, ax = plt.subplots(figsize=(3.25, 2.35), constrained_layout=True)
-    image = ax.pcolormesh(x, v, f_host.T, shading="auto", cmap=cmap,
-                          rasterized=True)
-    ax.set_xlabel("x")
-    ax.set_ylabel("v")
-    ax.set_title(r"Phase-space $f(x,v)$", pad=3.0)
-    ax.text(
-        0.98,
-        0.98,
-        rf"$t={time:.2f}$",
-        transform=ax.transAxes,
-        va="top",
-        ha="right",
-        fontsize=8.0,
-        bbox={"facecolor": "white", "edgecolor": "none", "alpha": 0.75,
-              "pad": 1.5},
+    onp.savez_compressed(
+        npz_path,
+        x=x,
+        v=v,
+        f=f_host,
+        time=float(time),
+        step=int(step),
+        velocity_space=grid.velocity_space,
     )
-    fig.colorbar(image, ax=ax, fraction=0.048, pad=0.018, label="f")
-    fig.savefig(png_path, dpi=180)
-    plt.close(fig)
-    return npz_path, png_path
+    return npz_path
 
 
 def write_final_state(path: str, payload: dict) -> None:
@@ -148,14 +128,12 @@ def write_final_state(path: str, payload: dict) -> None:
     directory = os.path.dirname(path)
     if directory:
         os.makedirs(directory, exist_ok=True)
-    onp.savez_compressed(
-        path,
-        x=onp.asarray(final_state["x"]),
-        v=onp.asarray(final_state["v"]),
-        full_rk4=onp.asarray(final_state["full_rk4"]),
-        pure_prediction=onp.asarray(final_state["pure_prediction"]),
-        rk4_galerkin=onp.asarray(final_state["rk4_galerkin"]),
-    )
+    arrays = {
+        key: onp.asarray(value)
+        for key, value in final_state.items()
+        if value is not None
+    }
+    onp.savez_compressed(path, **arrays)
 
 
 def write_field_snapshots(path: str, payload: dict) -> None:
@@ -187,7 +165,7 @@ def serializable_payload(payload: dict,
         serial_payload["final_state_format"] = "npz"
     elif "final_state" in serial_payload:
         serial_payload["final_state"] = {
-            key: onp.asarray(value).tolist()
+            key: None if value is None else onp.asarray(value).tolist()
             for key, value in serial_payload["final_state"].items()
         }
     if field_snapshot_output is not None:
@@ -222,8 +200,9 @@ def total_energy(grid, f, efield) -> float:
     return kinetic + electric
 
 
-def method_record(grid, time: float, f) -> MethodRecord:
-    efield, _charge = poisson_field(grid, f)
+def method_record(grid, time: float, f, efield=None) -> MethodRecord:
+    if efield is None:
+        efield, _charge = poisson_field(grid, f)
     return MethodRecord(
         time=float(time),
         electric_l2=l2_norm_x(grid, efield),
@@ -234,9 +213,16 @@ def method_record(grid, time: float, f) -> MethodRecord:
     )
 
 
-def comparison_record(grid, time: float, full_f, galerkin_f) -> ComparisonRecord:
-    full_e, _ = poisson_field(grid, full_f)
-    galerkin_e, _ = poisson_field(grid, galerkin_f)
+def comparison_record(grid,
+                      time: float,
+                      full_f,
+                      galerkin_f,
+                      full_e=None,
+                      galerkin_e=None) -> ComparisonRecord:
+    if full_e is None:
+        full_e, _ = poisson_field(grid, full_f)
+    if galerkin_e is None:
+        galerkin_e, _ = poisson_field(grid, galerkin_f)
     return ComparisonRecord(
         time=float(time),
         rel_f=relative_l2(grid, galerkin_f - full_f, full_f),
@@ -247,6 +233,105 @@ def comparison_record(grid, time: float, full_f, galerkin_f) -> ComparisonRecord
             - total_energy(grid, full_f, full_e)
         ),
     )
+
+
+def effective_kappa_record(time: float,
+                           full_e,
+                           prediction_e,
+                           galerkin_e) -> EffectiveKappaRecord:
+    full_minus_prediction = full_e - prediction_e
+    galerkin_correction = galerkin_e - prediction_e
+    galerkin_error = full_e - galerkin_e
+
+    denominator = to_scalar(
+        np.sum(full_minus_prediction * full_minus_prediction))
+    numerator = to_scalar(
+        np.sum(galerkin_correction * full_minus_prediction))
+    prediction_norm = math.sqrt(max(denominator, 0.0))
+    galerkin_error_norm = math.sqrt(
+        max(to_scalar(np.sum(galerkin_error * galerkin_error)), 0.0))
+    correction_norm = math.sqrt(
+        max(to_scalar(np.sum(galerkin_correction * galerkin_correction)), 0.0))
+
+    valid = denominator > 0.0
+    if not valid:
+        return EffectiveKappaRecord(
+            time=float(time),
+            valid=False,
+            denominator=float(denominator),
+            kappa_projection=None,
+            kappa_clipped=None,
+            recovery_fraction=None,
+            cosine=None,
+            prediction_norm=float(prediction_norm),
+            galerkin_error_norm=float(galerkin_error_norm),
+        )
+
+    kappa_projection = numerator / denominator
+    correction_denom = correction_norm * prediction_norm
+    cosine = None
+    if correction_denom > 0.0:
+        cosine = numerator / correction_denom
+    recovery_fraction = None
+    if prediction_norm > 0.0:
+        recovery_fraction = 1.0 - galerkin_error_norm / prediction_norm
+    return EffectiveKappaRecord(
+        time=float(time),
+        valid=True,
+        denominator=float(denominator),
+        kappa_projection=float(kappa_projection),
+        kappa_clipped=float(min(max(kappa_projection, 0.0), 1.0)),
+        recovery_fraction=(
+            None if recovery_fraction is None else float(recovery_fraction)
+        ),
+        cosine=None if cosine is None else float(cosine),
+        prediction_norm=float(prediction_norm),
+        galerkin_error_norm=float(galerkin_error_norm),
+    )
+
+
+def scalar_timeseries(full_records: list[MethodRecord],
+                      galerkin_records: list[MethodRecord],
+                      galerkin_comparison_records: list[ComparisonRecord]
+                      ) -> list[dict]:
+    if not galerkin_records:
+        return []
+    full_by_time = {item.time: item for item in full_records}
+    comparison_by_time = {
+        item.time: item
+        for item in galerkin_comparison_records
+    }
+    full_initial_energy = full_records[0].total_energy if full_records else None
+    galerkin_initial_energy = galerkin_records[0].total_energy
+    series = []
+    for item in galerkin_records:
+        full_item = full_by_time.get(item.time)
+        comparison = comparison_by_time.get(item.time)
+        series.append({
+            "time": item.time,
+            "full_electric_l2": (
+                None if full_item is None else full_item.electric_l2
+            ),
+            "galerkin_electric_l2": item.electric_l2,
+            "rel_f_vs_full": (
+                None if comparison is None else comparison.rel_f
+            ),
+            "rel_efield_vs_full": (
+                None if comparison is None else comparison.rel_efield
+            ),
+            "full_energy_drift": (
+                None if full_item is None or full_initial_energy is None
+                else full_item.total_energy - full_initial_energy
+            ),
+            "galerkin_energy_drift": (
+                item.total_energy - galerkin_initial_energy
+            ),
+            "energy_difference_vs_full": (
+                None if comparison is None
+                else comparison.abs_energy_difference
+            ),
+        })
+    return series
 
 
 def append_history(history: list[tuple[float, object]], item: tuple[float, object],
@@ -296,6 +381,10 @@ def run_comparison(args: argparse.Namespace) -> dict:
     full_f = initial_distribution(grid, args.alpha)
     cubic_f = np.array(full_f, copy=True)
     galerkin_f = np.array(full_f, copy=True)
+    phase_space_only = bool(getattr(args, "phase_space_only", False))
+    skip_prediction = bool(getattr(args, "skip_prediction", False)
+                           or phase_space_only)
+    advance_full_reference = not phase_space_only
     memory = GalerkinMemory()
     cubic_field_history: list[tuple[float, object]] = []
     cubic_charge_history: list[tuple[float, object]] = []
@@ -305,9 +394,10 @@ def run_comparison(args: argparse.Namespace) -> dict:
     galerkin_rhs_history: list[object] = []
 
     efield, charge = poisson_field(grid, galerkin_f)
-    cubic_field_history.append((0.0, efield))
-    cubic_charge_history.append((0.0, charge))
-    cubic_rhs_history.append(rhs_with_field(grid, cubic_f, efield))
+    if not skip_prediction:
+        cubic_field_history.append((0.0, efield))
+        cubic_charge_history.append((0.0, charge))
+        cubic_rhs_history.append(rhs_with_field(grid, cubic_f, efield))
     galerkin_field_history.append((0.0, efield))
     galerkin_charge_history.append((0.0, charge))
     galerkin_rhs_history.append(rhs_with_field(grid, galerkin_f, efield))
@@ -317,10 +407,10 @@ def run_comparison(args: argparse.Namespace) -> dict:
     galerkin_records: list[MethodRecord] = []
     cubic_comparison_records: list[ComparisonRecord] = []
     galerkin_comparison_records: list[ComparisonRecord] = []
+    effective_kappa_records: list[EffectiveKappaRecord] = []
     full_field_solves = 0
-    cubic_field_solves = 1
+    cubic_field_solves = 0 if skip_prediction else 1
     galerkin_field_solves = 1
-    phase_frames = []
     field_snapshot_times = []
     field_snapshots = {
         "full_rk4": [],
@@ -331,7 +421,6 @@ def run_comparison(args: argparse.Namespace) -> dict:
         "galerkin_correction": [],
     }
     store_field_snapshots = bool(getattr(args, "field_snapshot_output", None))
-    store_phase_frames = bool(getattr(args, "gif", None))
     progress_handle = None
     start_wall_time = wall_time.perf_counter()
     progress_every = max(int(getattr(args, "progress_every", 0) or 0), 0)
@@ -350,7 +439,7 @@ def run_comparison(args: argparse.Namespace) -> dict:
         os.makedirs(args.checkpoint_dir, exist_ok=True)
         checkpoint_manifest = os.path.join(args.checkpoint_dir, "frames.csv")
         checkpoint_handle = open(checkpoint_manifest, "w", encoding="utf-8")
-        checkpoint_handle.write("frame,step,time,npz,png\n")
+        checkpoint_handle.write("frame,step,time,npz\n")
         checkpoint_handle.flush()
 
     time = 0.0
@@ -370,81 +459,96 @@ def run_comparison(args: argparse.Namespace) -> dict:
                 flush=True,
             )
         if step % args.record_every == 0 or step == steps:
-            full_records.append(method_record(grid, time, full_f))
-            cubic_records.append(method_record(grid, time, cubic_f))
-            galerkin_records.append(method_record(grid, time, galerkin_f))
-            cubic_comparison_records.append(
-                comparison_record(grid, time, full_f, cubic_f))
-            galerkin_comparison_records.append(
-                comparison_record(grid, time, full_f, galerkin_f))
-            if store_field_snapshots:
-                full_e, _ = poisson_field(grid, full_f)
-                cubic_e, _ = poisson_field(grid, cubic_f)
+            full_e = cubic_e = galerkin_e = None
+            if phase_space_only:
                 galerkin_e, _ = poisson_field(grid, galerkin_f)
+                galerkin_records.append(
+                    method_record(grid, time, galerkin_f, galerkin_e))
+            else:
+                full_e, _ = poisson_field(grid, full_f)
+                if not skip_prediction:
+                    cubic_e, _ = poisson_field(grid, cubic_f)
+                galerkin_e, _ = poisson_field(grid, galerkin_f)
+                full_records.append(method_record(grid, time, full_f, full_e))
+                if not skip_prediction:
+                    cubic_records.append(
+                        method_record(grid, time, cubic_f, cubic_e))
+                galerkin_records.append(
+                    method_record(grid, time, galerkin_f, galerkin_e))
+                if not skip_prediction:
+                    cubic_comparison_records.append(
+                        comparison_record(grid, time, full_f, cubic_f, full_e, cubic_e))
+                    effective_kappa_records.append(
+                        effective_kappa_record(
+                            time,
+                            full_e,
+                            cubic_e,
+                            galerkin_e,
+                        ))
+                galerkin_comparison_records.append(
+                    comparison_record(grid, time, full_f, galerkin_f, full_e, galerkin_e))
+            if store_field_snapshots and not phase_space_only:
                 full_e_host = onp.asarray(asnumpy(full_e)).copy()
-                cubic_e_host = onp.asarray(asnumpy(cubic_e)).copy()
                 galerkin_e_host = onp.asarray(asnumpy(galerkin_e)).copy()
                 field_snapshot_times.append(float(time))
                 field_snapshots["full_rk4"].append(full_e_host)
-                field_snapshots["pure_prediction"].append(cubic_e_host)
                 field_snapshots["rk4_galerkin"].append(galerkin_e_host)
-                field_snapshots["pure_prediction_error"].append(
-                    cubic_e_host - full_e_host)
                 field_snapshots["rk4_galerkin_error"].append(
                     galerkin_e_host - full_e_host)
-                field_snapshots["galerkin_correction"].append(
-                    galerkin_e_host - cubic_e_host)
-            if store_phase_frames:
-                phase_frames.append({
-                    "time": float(time),
-                    "rk4_galerkin": onp.asarray(galerkin_f).copy(),
-                })
+                if not skip_prediction:
+                    cubic_e_host = onp.asarray(asnumpy(cubic_e)).copy()
+                    field_snapshots["pure_prediction"].append(cubic_e_host)
+                    field_snapshots["pure_prediction_error"].append(
+                        cubic_e_host - full_e_host)
+                    field_snapshots["galerkin_correction"].append(
+                        galerkin_e_host - cubic_e_host)
         if step in checkpoint_step_set and getattr(args, "checkpoint_dir", None):
-            npz_path, png_path = write_checkpoint_frame(
+            npz_path = write_checkpoint_state(
                 args.checkpoint_dir,
                 checkpoint_frame_index,
                 step,
                 time,
                 grid,
                 galerkin_f,
-                cmap=getattr(args, "checkpoint_cmap", "cividis"),
             )
             if checkpoint_handle is not None:
                 checkpoint_handle.write(
-                    f"{checkpoint_frame_index},{step},{time:.16e},{npz_path},{png_path}\n"
+                    f"{checkpoint_frame_index},{step},{time:.16e},{npz_path}\n"
                 )
                 checkpoint_handle.flush()
             print(
                 f"checkpoint frame={checkpoint_frame_index} step={step} "
-                f"time={time:.6g} png={png_path}",
+                f"time={time:.6g} npz={npz_path}",
                 flush=True,
             )
             checkpoint_frame_index += 1
         if step == steps:
             break
 
-        full_f = full_rk4_step(
-            grid,
-            time,
-            full_f,
-            args.dt,
-            time_integrator=args.time_integrator,
-            streaming=streaming,
-        )
-        full_f = apply_hermite_filter(grid, full_f, hermite_filter)
-        full_field_solves += 4
-
-        if step < order:
-            cubic_f = full_rk4_step(
+        if advance_full_reference:
+            full_f = full_rk4_step(
                 grid,
                 time,
-                cubic_f,
+                full_f,
                 args.dt,
                 time_integrator=args.time_integrator,
                 streaming=streaming,
             )
-            cubic_f = apply_hermite_filter(grid, cubic_f, hermite_filter)
-            cubic_field_solves += 4
+            full_f = apply_hermite_filter(grid, full_f, hermite_filter)
+            full_field_solves += 4
+
+        if step < order:
+            if not skip_prediction:
+                cubic_f = full_rk4_step(
+                    grid,
+                    time,
+                    cubic_f,
+                    args.dt,
+                    time_integrator=args.time_integrator,
+                    streaming=streaming,
+                )
+                cubic_f = apply_hermite_filter(grid, cubic_f, hermite_filter)
+                cubic_field_solves += 4
             galerkin_f = full_rk4_step(
                 grid,
                 time,
@@ -456,26 +560,27 @@ def run_comparison(args: argparse.Namespace) -> dict:
             galerkin_f = apply_hermite_filter(grid, galerkin_f, hermite_filter)
             galerkin_field_solves += 4
         else:
-            cubic_snapshot = SnapshotData(
-                time=time,
-                state=cubic_f,
-                efield=cubic_field_history[-1][1],
-                charge=cubic_charge_history[-1][1],
-                field_history=cubic_field_history,
-                charge_history=cubic_charge_history,
-                rhs_history=cubic_rhs_history[-4:],
-                memory=GalerkinMemory(),
-            )
-            cubic_f = one_step_cubic(
-                grid,
-                cubic_snapshot,
-                args.dt,
-                cubic_f,
-                args.predictor,
-                time_integrator=args.time_integrator,
-                streaming=streaming,
-            )
-            cubic_f = apply_hermite_filter(grid, cubic_f, hermite_filter)
+            if not skip_prediction:
+                cubic_snapshot = SnapshotData(
+                    time=time,
+                    state=cubic_f,
+                    efield=cubic_field_history[-1][1],
+                    charge=cubic_charge_history[-1][1],
+                    field_history=cubic_field_history,
+                    charge_history=cubic_charge_history,
+                    rhs_history=cubic_rhs_history[-4:],
+                    memory=GalerkinMemory(),
+                )
+                cubic_f = one_step_cubic(
+                    grid,
+                    cubic_snapshot,
+                    args.dt,
+                    cubic_f,
+                    args.predictor,
+                    time_integrator=args.time_integrator,
+                    streaming=streaming,
+                )
+                cubic_f = apply_hermite_filter(grid, cubic_f, hermite_filter)
 
             galerkin_snapshot = SnapshotData(
                 time=time,
@@ -501,12 +606,13 @@ def run_comparison(args: argparse.Namespace) -> dict:
             galerkin_f = apply_hermite_filter(grid, galerkin_f, hermite_filter)
 
         next_time = time + args.dt
-        cubic_efield, cubic_charge = poisson_field(grid, cubic_f)
-        cubic_field_solves += 1
-        append_history(cubic_field_history, (next_time, cubic_efield), order)
-        append_history(cubic_charge_history, (next_time, cubic_charge), order)
-        cubic_rhs_history.append(rhs_with_field(grid, cubic_f, cubic_efield))
-        cubic_rhs_history = cubic_rhs_history[-4:]
+        if not skip_prediction:
+            cubic_efield, cubic_charge = poisson_field(grid, cubic_f)
+            cubic_field_solves += 1
+            append_history(cubic_field_history, (next_time, cubic_efield), order)
+            append_history(cubic_charge_history, (next_time, cubic_charge), order)
+            cubic_rhs_history.append(rhs_with_field(grid, cubic_f, cubic_efield))
+            cubic_rhs_history = cubic_rhs_history[-4:]
 
         efield, charge = poisson_field(grid, galerkin_f)
         galerkin_field_solves += 1
@@ -552,6 +658,8 @@ def run_comparison(args: argparse.Namespace) -> dict:
             "alpha": args.alpha,
             "dt": args.dt,
             "tfinal": args.tfinal,
+            "phase_space_only": phase_space_only,
+            "skip_prediction": skip_prediction,
             "dealiasing": "two_thirds",
             "predictor": args.predictor,
             "subspace_rank": args.subspace_rank,
@@ -571,20 +679,24 @@ def run_comparison(args: argparse.Namespace) -> dict:
         "rk4_galerkin_comparison": [
             asdict(item) for item in galerkin_comparison_records
         ],
+        "effective_kappa": [
+            asdict(item) for item in effective_kappa_records
+        ],
+        "scalar_timeseries": scalar_timeseries(
+            full_records,
+            galerkin_records,
+            galerkin_comparison_records,
+        ),
         "final_state": {
             "x": onp.asarray(asnumpy(grid.x)),
             "v": onp.asarray(asnumpy(grid.v)),
-            "full_rk4": onp.asarray(asnumpy(full_f)),
-            "pure_prediction": onp.asarray(asnumpy(cubic_f)),
+            "full_rk4": None if phase_space_only else onp.asarray(asnumpy(full_f)),
+            "pure_prediction": (
+                None if skip_prediction else onp.asarray(asnumpy(cubic_f))
+            ),
             "rk4_galerkin": onp.asarray(asnumpy(galerkin_f)),
         },
     }
-    if store_phase_frames:
-        payload["phase_frames"] = {
-            "x": onp.asarray(grid.x),
-            "v": onp.asarray(grid.v),
-            "frames": phase_frames,
-        }
     if store_field_snapshots:
         payload["field_snapshots"] = {
             "x": onp.asarray(asnumpy(grid.x)),
@@ -597,295 +709,72 @@ def run_comparison(args: argparse.Namespace) -> dict:
     return payload
 
 
-def write_plot(path: str, payload: dict) -> None:
-    configure_matplotlib()
-    import matplotlib.pyplot as plt
 
-    full = payload["full_rk4"]
-    cubic = payload["pure_prediction"]
-    galerkin = payload["rk4_galerkin"]
-    cubic_comparison = payload["pure_prediction_comparison"]
-    galerkin_comparison = payload["rk4_galerkin_comparison"]
-    times = onp.asarray([item["time"] for item in full])
-    full_e = onp.asarray([item["electric_l2"] for item in full])
-    cubic_e = onp.asarray([item["electric_l2"] for item in cubic])
-    galerkin_e = onp.asarray([item["electric_l2"] for item in galerkin])
-    cubic_rel_f = onp.asarray([item["rel_f"] for item in cubic_comparison])
-    cubic_rel_e = onp.asarray([item["rel_efield"] for item in cubic_comparison])
-    galerkin_rel_f = onp.asarray(
-        [item["rel_f"] for item in galerkin_comparison])
-    galerkin_rel_e = onp.asarray(
-        [item["rel_efield"] for item in galerkin_comparison])
-    energy0_full = full[0]["total_energy"]
-    energy0_cubic = cubic[0]["total_energy"]
-    energy0_gal = galerkin[0]["total_energy"]
-    full_energy = onp.asarray([
-        abs(item["total_energy"] - energy0_full) for item in full
-    ])
-    cubic_energy = onp.asarray([
-        abs(item["total_energy"] - energy0_cubic) for item in cubic
-    ])
-    gal_energy = onp.asarray([
-        abs(item["total_energy"] - energy0_gal) for item in galerkin
-    ])
-
-    fig, axes = plt.subplots(2, 2, figsize=(10.8, 7.8), constrained_layout=True)
-    axes[0, 0].semilogy(times, onp.maximum(full_e, 1.0e-300),
-                        label="full RK4")
-    axes[0, 0].semilogy(times, onp.maximum(cubic_e, 1.0e-300),
-                        ":",
-                        label="pure prediction")
-    axes[0, 0].semilogy(times, onp.maximum(galerkin_e, 1.0e-300),
-                        "--",
-                        label="RK4-Galerkin")
-    axes[0, 0].set_title("Electric field L2")
-    axes[0, 0].set_xlabel("time")
-    axes[0, 0].legend()
-    axes[0, 0].grid(alpha=0.25)
-
-    axes[0, 1].semilogy(times,
-                        onp.maximum(cubic_rel_f, 1.0e-300),
-                        ":",
-                        label=r"prediction $f$")
-    axes[0, 1].semilogy(times,
-                        onp.maximum(cubic_rel_e, 1.0e-300),
-                        ":",
-                        label=r"prediction $E$")
-    axes[0, 1].semilogy(times,
-                        onp.maximum(galerkin_rel_f, 1.0e-300),
-                        "--",
-                        label=r"Galerkin $f$")
-    axes[0, 1].semilogy(times,
-                        onp.maximum(galerkin_rel_e, 1.0e-300),
-                        "--",
-                        label=r"Galerkin $E$")
-    axes[0, 1].set_title("Error vs full RK4")
-    axes[0, 1].set_xlabel("time")
-    axes[0, 1].legend()
-    axes[0, 1].grid(alpha=0.25)
-    axes[0, 1].set_ylim(1.0e-12, 1.0e-3)
-
-    final_state = payload["final_state"]
-    x = onp.asarray(final_state["x"])
-    final_f = onp.asarray(final_state["rk4_galerkin"])
-    if payload["config"].get("velocity_space") == "hermite":
-        grid = make_grid(
-            payload["config"]["nx"],
-            payload["config"]["nv"],
-            payload["config"]["k_wave"],
-            payload["config"]["vmax"],
-            "hermite",
-        )
-        v, final_f = reconstruct_hermite_distribution(grid, final_f)
-        v = onp.asarray(asnumpy(v))
-        final_f = onp.asarray(asnumpy(final_f))
-    else:
-        v = onp.asarray(final_state["v"])
-    image = axes[1, 0].pcolormesh(x,
-                                  v,
-                                  final_f.T,
-                                  shading="auto",
-                                  cmap="viridis")
-    axes[1, 0].set_title(r"Final phase-space $f(x,v)$, RK4-Galerkin")
-    axes[1, 0].set_xlabel("x")
-    axes[1, 0].set_ylabel("v")
-    fig.colorbar(image, ax=axes[1, 0], label="f")
-
-    axes[1, 1].semilogy(times, onp.maximum(full_energy, 1.0e-300),
-                        label="full energy")
-    axes[1, 1].semilogy(times, onp.maximum(cubic_energy, 1.0e-300),
-                        ":",
-                        label="prediction energy")
-    axes[1, 1].semilogy(times, onp.maximum(gal_energy, 1.0e-300),
-                        "--",
-                        label="Galerkin energy")
-    axes[1, 1].set_title("Energy drift")
-    axes[1, 1].set_xlabel("time")
-    axes[1, 1].legend()
-    axes[1, 1].grid(alpha=0.25)
-    axes[1, 1].set_ylim(1.0e-12, 1.0e-3)
-
-    config = payload["config"]
-    fig.suptitle(
-        "Strong nonlinear Landau damping: prediction vs Galerkin\n"
-        + rf"$\alpha={config['alpha']}$, $k={config['k_wave']}$, "
-        + rf"$N_x={config['nx']}$, $N_v={config['nv']}$, "
-        + rf"$\Delta t={config['dt']}$",
-        fontsize=13,
-    )
-    fig.savefig(path, dpi=180)
-    plt.close(fig)
+CONFIG_SECTION_PREFIXES = {
+    "grid": "",
+    "time": "",
+    "runtime": "",
+    "method": "",
+    "diagnostics": "",
+    "io": "",
+    "paths": "",
+    "outputs": "",
+    "checkpoint": "",
+    "animation": "",
+    "hermite_filter": "hermite_filter_",
+    "hermite_hypercollision": "hermite_hypercollision_",
+}
 
 
-def write_animation(path: str, payload: dict, fps: int) -> None:
-    configure_matplotlib()
-    import matplotlib.pyplot as plt
-    from matplotlib.animation import FuncAnimation, PillowWriter
+def flatten_config_mapping(mapping: dict, prefix: str = "") -> dict:
+    flattened = {}
+    for key, value in mapping.items():
+        normalized_key = str(key).replace("-", "_")
+        if isinstance(value, dict):
+            section_prefix = CONFIG_SECTION_PREFIXES.get(normalized_key)
+            if section_prefix is None:
+                section_prefix = f"{prefix}{normalized_key}_"
+            else:
+                section_prefix = f"{prefix}{section_prefix}"
+            flattened.update(flatten_config_mapping(value, section_prefix))
+        else:
+            flattened[f"{prefix}{normalized_key}"] = value
+    return flattened
 
-    full = payload["full_rk4"]
-    cubic = payload["pure_prediction"]
-    galerkin = payload["rk4_galerkin"]
-    cubic_comparison = payload["pure_prediction_comparison"]
-    galerkin_comparison = payload["rk4_galerkin_comparison"]
-    phase_frames = payload.get("phase_frames")
-    if not phase_frames:
-        raise ValueError("phase-space frames were not recorded")
 
-    times = onp.asarray([item["time"] for item in full])
-    full_e = onp.asarray([item["electric_l2"] for item in full])
-    cubic_e = onp.asarray([item["electric_l2"] for item in cubic])
-    galerkin_e = onp.asarray([item["electric_l2"] for item in galerkin])
-    cubic_rel_f = onp.asarray([item["rel_f"] for item in cubic_comparison])
-    cubic_rel_e = onp.asarray([item["rel_efield"] for item in cubic_comparison])
-    galerkin_rel_f = onp.asarray(
-        [item["rel_f"] for item in galerkin_comparison])
-    galerkin_rel_e = onp.asarray(
-        [item["rel_efield"] for item in galerkin_comparison])
-    energy0_full = full[0]["total_energy"]
-    energy0_cubic = cubic[0]["total_energy"]
-    energy0_gal = galerkin[0]["total_energy"]
-    full_energy = onp.asarray([
-        abs(item["total_energy"] - energy0_full) for item in full
-    ])
-    cubic_energy = onp.asarray([
-        abs(item["total_energy"] - energy0_cubic) for item in cubic
-    ])
-    gal_energy = onp.asarray([
-        abs(item["total_energy"] - energy0_gal) for item in galerkin
-    ])
+def parser_destinations(parser: argparse.ArgumentParser) -> set[str]:
+    return {
+        action.dest
+        for action in parser._actions
+        if action.dest is not argparse.SUPPRESS
+    }
 
-    x = onp.asarray(phase_frames["x"])
-    v = onp.asarray(phase_frames["v"])
-    frames = phase_frames["frames"]
-    if payload["config"].get("velocity_space") == "hermite":
-        grid = make_grid(
-            payload["config"]["nx"],
-            payload["config"]["nv"],
-            payload["config"]["k_wave"],
-            payload["config"]["vmax"],
-            "hermite",
-        )
-        frame_values = []
-        for item in frames:
-            v_plot, f_plot = reconstruct_hermite_distribution(
-                grid, onp.asarray(item["rk4_galerkin"]))
-            frame_values.append(onp.asarray(asnumpy(f_plot)))
-        v = onp.asarray(asnumpy(v_plot))
-    else:
-        frame_values = [onp.asarray(item["rk4_galerkin"]) for item in frames]
-    vmin = min(float(onp.min(value)) for value in frame_values)
-    vmax = max(float(onp.max(value)) for value in frame_values)
 
-    fig, axes = plt.subplots(2, 2, figsize=(10.8, 7.8), constrained_layout=True)
-    axes[0, 0].semilogy(times, onp.maximum(full_e, 1.0e-300),
-                        label="full RK4")
-    axes[0, 0].semilogy(times, onp.maximum(cubic_e, 1.0e-300),
-                        ":",
-                        label="pure prediction")
-    axes[0, 0].semilogy(times, onp.maximum(galerkin_e, 1.0e-300),
-                        "--",
-                        label="RK4-Galerkin")
-    axes[0, 0].set_title("Electric field L2")
-    axes[0, 0].set_xlabel("time")
-    axes[0, 0].legend()
-    axes[0, 0].grid(alpha=0.25)
-
-    axes[0, 1].semilogy(times,
-                        onp.maximum(cubic_rel_f, 1.0e-300),
-                        ":",
-                        label=r"prediction $f$")
-    axes[0, 1].semilogy(times,
-                        onp.maximum(cubic_rel_e, 1.0e-300),
-                        ":",
-                        label=r"prediction $E$")
-    axes[0, 1].semilogy(times,
-                        onp.maximum(galerkin_rel_f, 1.0e-300),
-                        "--",
-                        label=r"Galerkin $f$")
-    axes[0, 1].semilogy(times,
-                        onp.maximum(galerkin_rel_e, 1.0e-300),
-                        "--",
-                        label=r"Galerkin $E$")
-    axes[0, 1].set_title("Error vs full RK4")
-    axes[0, 1].set_xlabel("time")
-    axes[0, 1].legend()
-    axes[0, 1].grid(alpha=0.25)
-    axes[0, 1].set_ylim(1.0e-12, 1.0e-3)
-
-    image = axes[1, 0].imshow(frame_values[0].T,
-                              origin="lower",
-                              aspect="auto",
-                              extent=(x[0], x[-1], v[0], v[-1]),
-                              cmap="viridis",
-                              vmin=vmin,
-                              vmax=vmax,
-                              animated=True)
-    axes[1, 0].set_title(r"Phase-space $f(x,v)$, RK4-Galerkin")
-    axes[1, 0].set_xlabel("x")
-    axes[1, 0].set_ylabel("v")
-    fig.colorbar(image, ax=axes[1, 0], label="f")
-
-    axes[1, 1].semilogy(times, onp.maximum(full_energy, 1.0e-300),
-                        label="full energy")
-    axes[1, 1].semilogy(times, onp.maximum(cubic_energy, 1.0e-300),
-                        ":",
-                        label="prediction energy")
-    axes[1, 1].semilogy(times, onp.maximum(gal_energy, 1.0e-300),
-                        "--",
-                        label="Galerkin energy")
-    axes[1, 1].set_title("Energy drift")
-    axes[1, 1].set_xlabel("time")
-    axes[1, 1].legend()
-    axes[1, 1].grid(alpha=0.25)
-    axes[1, 1].set_ylim(1.0e-12, 1.0e-3)
-
-    time_lines = [
-        axes[0, 0].axvline(times[0], color="red", linestyle="--", linewidth=1.2),
-        axes[0, 1].axvline(times[0], color="red", linestyle="--", linewidth=1.2),
-        axes[1, 1].axvline(times[0], color="red", linestyle="--", linewidth=1.2),
-    ]
-    time_text = axes[1, 0].text(0.02,
-                                0.96,
-                                "",
-                                transform=axes[1, 0].transAxes,
-                                color="white",
-                                ha="left",
-                                va="top",
-                                bbox={
-                                    "facecolor": "black",
-                                    "alpha": 0.45,
-                                    "edgecolor": "none",
-                                    "pad": 2.5,
-                                })
-
-    config = payload["config"]
-    fig.suptitle(
-        "Strong nonlinear Landau damping: prediction vs Galerkin\n"
-        + rf"$\alpha={config['alpha']}$, $k={config['k_wave']}$, "
-        + rf"$N_x={config['nx']}$, $N_v={config['nv']}$, "
-        + rf"$\Delta t={config['dt']}$",
-        fontsize=13,
-    )
-
-    def update(frame_index: int):
-        frame_time = frames[frame_index]["time"]
-        image.set_data(frame_values[frame_index].T)
-        for line in time_lines:
-            line.set_xdata([frame_time, frame_time])
-        time_text.set_text(f"t = {frame_time:.3f}")
-        return [image, time_text, *time_lines]
-
-    animation = FuncAnimation(fig,
-                              update,
-                              frames=len(frames),
-                              interval=1000 / max(fps, 1),
-                              blit=False)
-    animation.save(path, writer=PillowWriter(fps=max(fps, 1)), dpi=140)
-    plt.close(fig)
+def load_config_defaults(path: str, parser: argparse.ArgumentParser) -> dict:
+    with open(path, "r", encoding="utf-8") as handle:
+        config = json.load(handle)
+    if not isinstance(config, dict):
+        raise ValueError(f"JSON config must be an object: {path}")
+    defaults = flatten_config_mapping(config)
+    valid_keys = parser_destinations(parser)
+    unknown_keys = sorted(set(defaults) - valid_keys)
+    if unknown_keys:
+        joined = ", ".join(unknown_keys)
+        raise ValueError(f"Unknown config key(s) in {path}: {joined}")
+    return defaults
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--config",
+        default=None,
+        help=(
+            "Optional JSON config. Keys use argparse destination names "
+            "such as dt, phase_space_only, and streaming_operator_cache_mb; "
+            "CLI options override JSON values."
+        ),
+    )
     parser.add_argument("--nx", type=int, default=128)
     parser.add_argument("--nv", type=int, default=256)
     parser.add_argument("--k-wave", type=float, default=0.5)
@@ -927,20 +816,46 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--plot",
-        default="kinetic_time_schemes/mms/vlasov_poisson/"
-        "strong_landau_prediction_galerkin_compare.png",
+        default=None,
+        help=(
+            "Deprecated no-op. Use "
+            "kinetic_time_schemes.benchmarks.nonlinear_landau.plot_rk4_galerkin "
+            "for post-processing."
+        ),
+    )
+    parser.add_argument(
+        "--no-plot",
+        action="store_true",
+        help="Deprecated no-op. Plotting is handled by post-processing scripts.",
+    )
+    parser.add_argument(
+        "--phase-space-only",
+        action="store_true",
+        help=(
+            "Only advance the RK4-Galerkin trajectory. This is intended for "
+            "final phase-space panels and disables full/prediction comparisons."
+        ),
+    )
+    parser.add_argument(
+        "--skip-prediction",
+        action="store_true",
+        help=(
+            "Skip the pure-prediction trajectory while still keeping the full "
+            "RK4 reference unless --phase-space-only is set."
+        ),
     )
     parser.add_argument(
         "--gif",
         default=None,
-        help="Optional animated GIF path. Records phase-space snapshots.",
+        help="Deprecated no-op. Animation is handled by post-processing scripts.",
     )
-    parser.add_argument("--gif-fps", type=int, default=12)
+    parser.add_argument("--gif-fps", type=int, default=12, help=argparse.SUPPRESS)
     parser.add_argument("--progress-every", type=int, default=0)
     parser.add_argument("--progress-output", default=None)
     parser.add_argument("--checkpoint-dir", default=None)
     parser.add_argument("--checkpoint-count", type=int, default=0)
-    parser.add_argument("--checkpoint-cmap", default="cividis")
+    parser.add_argument("--checkpoint-cmap", default="cividis",
+                        help=argparse.SUPPRESS)
     parser.add_argument(
         "--state-output",
         default=None,
@@ -960,7 +875,17 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> None:
-    args = build_parser().parse_args()
+    parser = build_parser()
+    config_parser = argparse.ArgumentParser(add_help=False)
+    config_parser.add_argument("--config", default=None)
+    config_args, _unknown = config_parser.parse_known_args()
+    if config_args.config is not None:
+        try:
+            parser.set_defaults(
+                **load_config_defaults(config_args.config, parser))
+        except (OSError, json.JSONDecodeError, ValueError) as exc:
+            parser.error(str(exc))
+    args = parser.parse_args()
     payload = run_comparison(args)
     state_output = args.state_output
     if state_output is None:
@@ -979,31 +904,29 @@ def main() -> None:
     )
     with open(args.output, "w", encoding="utf-8") as handle:
         json.dump(serial_payload, handle, indent=2)
-    write_plot(args.plot, payload)
-    if args.gif:
-        write_animation(args.gif, payload, args.gif_fps)
     print(args.output)
     print(state_output)
     if field_snapshot_output is not None:
         print(field_snapshot_output)
-    print(args.plot)
-    if args.gif:
-        print(args.gif)
     config = payload["config"]
-    prediction_last = payload["pure_prediction_comparison"][-1]
-    galerkin_last = payload["rk4_galerkin_comparison"][-1]
     print(f"actual_memory_rank={config['actual_memory_rank']}")
     print(f"field_solves full={config['full_field_solves']} "
           f"prediction={config['cubic_field_solves']} "
           f"galerkin={config['galerkin_field_solves']}")
-    print(f"prediction final rel_f={prediction_last['rel_f']:.6e} "
-          f"rel_E={prediction_last['rel_efield']:.6e}")
-    print(f"galerkin   final rel_f={galerkin_last['rel_f']:.6e} "
-          f"rel_E={galerkin_last['rel_efield']:.6e}")
-    print(f"prediction final |dmass|={prediction_last['abs_mass_difference']:.6e} "
-          f"|denergy|={prediction_last['abs_energy_difference']:.6e}")
-    print(f"galerkin   final |dmass|={galerkin_last['abs_mass_difference']:.6e} "
-          f"|denergy|={galerkin_last['abs_energy_difference']:.6e}")
+    if payload["pure_prediction_comparison"]:
+        prediction_last = payload["pure_prediction_comparison"][-1]
+        print(f"prediction final rel_f={prediction_last['rel_f']:.6e} "
+              f"rel_E={prediction_last['rel_efield']:.6e}")
+        print(f"prediction final |dmass|={prediction_last['abs_mass_difference']:.6e} "
+              f"|denergy|={prediction_last['abs_energy_difference']:.6e}")
+    if payload["rk4_galerkin_comparison"]:
+        galerkin_last = payload["rk4_galerkin_comparison"][-1]
+        print(f"galerkin   final rel_f={galerkin_last['rel_f']:.6e} "
+              f"rel_E={galerkin_last['rel_efield']:.6e}")
+        print(f"galerkin   final |dmass|={galerkin_last['abs_mass_difference']:.6e} "
+              f"|denergy|={galerkin_last['abs_energy_difference']:.6e}")
+    if not payload["pure_prediction_comparison"] and not payload["rk4_galerkin_comparison"]:
+        print("comparisons skipped (--phase-space-only)")
 
 
 if __name__ == "__main__":

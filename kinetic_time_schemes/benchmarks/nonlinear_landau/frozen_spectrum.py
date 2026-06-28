@@ -25,7 +25,7 @@ from typing import Any
 
 import numpy as onp
 
-from ...array_backend import asnumpy, np, set_backend, to_scalar
+from ...array_backend import asnumpy, get_backend_name, np, set_backend, to_scalar
 from ...galerkin import (
     GalerkinMemory,
     append_memory_pair,
@@ -213,7 +213,18 @@ def make_streaming_factor(grid: Grid,
     """Precompute the Hermite velocity eigensystem for exact streaming."""
     if grid.velocity_space != "hermite":
         raise ValueError("integrating-factor streaming currently requires Hermite velocity space")
-    eigenvalues, eigenvectors = np.linalg.eigh(hermite_velocity_matrix(grid))
+    if get_backend_name() == "cupy":
+        matrix = onp.zeros((grid.nv, grid.nv), dtype=float)
+        if grid.nv > 1:
+            indices = onp.arange(grid.nv - 1)
+            coupling = onp.sqrt(onp.arange(1, grid.nv, dtype=float))
+            matrix[indices, indices + 1] = coupling
+            matrix[indices + 1, indices] = coupling
+        eigenvalues_cpu, eigenvectors_cpu = onp.linalg.eigh(matrix)
+        eigenvalues = np.asarray(eigenvalues_cpu)
+        eigenvectors = np.asarray(eigenvectors_cpu)
+    else:
+        eigenvalues, eigenvectors = np.linalg.eigh(hermite_velocity_matrix(grid))
     return StreamingFactor(
         eigenvalues=eigenvalues,
         eigenvectors=eigenvectors,
