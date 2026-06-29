@@ -17,6 +17,7 @@ from genejax_refactor.field_solver.stage import (
 )
 from genejax_refactor.model import StaticModel
 from genejax_refactor.state import DynamicState, FieldState
+from genejax_refactor.timestep.source_injection import add_external_maxwell_source
 
 
 def field_solver_for_model(static_model: StaticModel):
@@ -39,11 +40,13 @@ def solve_fields_for_state(
     state: DynamicState,
     *,
     initial_guess: FieldInitialGuess | None = None,
+    maxwell_source=None,
     materialize: bool = True,
 ) -> DynamicState:
     """Return ``state`` with solved Maxwell fields for its distribution."""
 
     field_inputs = build_maxwell_field_inputs(state.distribution, static_model.field_inputs_static)
+    field_inputs = add_external_maxwell_source(field_inputs, maxwell_source)
     fields = field_solver_for_model(static_model)(
         field_inputs,
         static_model.field_static,

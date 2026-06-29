@@ -25,6 +25,12 @@ from genejax_refactor.runtime import RuntimePlan
 from genejax_refactor.state import DynamicState
 from genejax_refactor.timestep.field_tolerance import estimate_field_tolerance_from_rhs
 from genejax_refactor.timestep.sectioned_runner import sectioned_rk4_runner_for_plan
+from genejax_refactor.timestep.source_injection import (
+    add_external_kinetic_source_to_outputs,
+    add_external_maxwell_source,
+    add_external_ohm_source,
+    stage_sources_for_plan,
+)
 from genejax_refactor.timestep.stage import evaluate_kinetic_field_stage
 from genejax_refactor.timestep.stage_inputs import (
     StageInputOverlays,
@@ -85,19 +91,32 @@ def _step_direct_tableau_case(plan: RuntimePlan, state: DynamicState, *, tableau
                 dt=float(plan.dt),
                 stage_time=stage_time,
             )
-            stage_state = solve_fields_for_state(
+        stage_sources = stage_sources_for_plan(
+            plan,
+            base_state=state,
+            stage_state=stage_state,
+            stage_time=stage_time,
+            stage_index=stage_index,
+        )
+        if stage_index != 1 or stage_sources.maxwell is not None:
+            stage_state = _solve_fields_for_state_with_optional_source(
                 static_model,
                 stage_state,
                 initial_guess=previous_field_guess,
+                maxwell_source=stage_sources.maxwell,
                 materialize=False,
             )
 
+        evaluate_kwargs = {}
+        if plan.stage_source_provider is not None:
+            evaluate_kwargs["stage_sources"] = stage_sources
         outputs = evaluate_direct_stage(
             plan,
             stage_state,
             stage_time=stage_time,
             stage_index=stage_index,
             field_guess=previous_field_guess,
+            **evaluate_kwargs,
         )
         derivative = outputs.full.total
         field_tolerance = estimate_field_tolerance_from_rhs(
@@ -114,7 +133,11 @@ def _step_direct_tableau_case(plan: RuntimePlan, state: DynamicState, *, tableau
         )
         derivatives.append(derivative)
         previous_field_guess = field_initial_guess_from_outputs(outputs.fields)
-        stage_diagnostics.append(replace(outputs.diagnostics, field_tolerance=field_tolerance))
+        stage_diagnostics.append(
+            None
+            if outputs.diagnostics is None
+            else replace(outputs.diagnostics, field_tolerance=field_tolerance)
+        )
 
     next_state = replace(
         accumulated,
@@ -122,10 +145,19 @@ def _step_direct_tableau_case(plan: RuntimePlan, state: DynamicState, *, tableau
         step=int(state.step + 1),
         fields=replace(accumulated.fields, epar=previous_field_guess.epar),
     )
-    final_state = solve_fields_for_state(
+    endpoint_sources = stage_sources_for_plan(
+        plan,
+        base_state=state,
+        stage_state=next_state,
+        stage_time=float(state.time + plan.dt),
+        stage_index=0,
+        is_endpoint=True,
+    )
+    final_state = _solve_fields_for_state_with_optional_source(
         static_model,
         next_state,
         initial_guess=previous_field_guess,
+        maxwell_source=endpoint_sources.maxwell,
         materialize=False,
     )
     return StepResult(
@@ -170,6 +202,7 @@ def evaluate_direct_stage(
     stage_time: float,
     stage_index: int,
     field_guess,
+    stage_sources=None,
 ):
     """Evaluate one global direct-solver RK stage."""
 
@@ -189,7 +222,21 @@ def evaluate_direct_stage(
         overlays=StageInputOverlays(static_arrays={"collision": collision}),
     )
     field_inputs = build_maxwell_field_inputs(inputs.distribution, static_model.field_inputs_static)
-    return evaluate_kinetic_field_stage(
+    field_inputs = add_external_maxwell_source(
+        field_inputs,
+        None if stage_sources is None else stage_sources.maxwell,
+    )
+    field_solver = field_solver_for_model(static_model)
+    if stage_sources is not None and stage_sources.ohm is not None:
+        base_solver = field_solver
+
+        def field_solver(field_inputs, field_static, field_caches, **kwargs):
+            ohm_inputs = kwargs.get("ohm_inputs")
+            if ohm_inputs is not None:
+                kwargs = {**kwargs, "ohm_inputs": add_external_ohm_source(ohm_inputs, stage_sources.ohm)}
+            return base_solver(field_inputs, field_static, field_caches, **kwargs)
+
+    outputs = evaluate_kinetic_field_stage(
         replace(
             inputs,
             field_inputs=field_inputs,
@@ -198,7 +245,35 @@ def evaluate_direct_stage(
         static_plan=static_model.plans["static_vlasov"],
         collision_plan=static_model.plans["collision"],
         induction_plan=static_model.plans["induction"],
-        field_solver=field_solver_for_model(static_model),
+        field_solver=field_solver,
+    )
+    return add_external_kinetic_source_to_outputs(
+        outputs,
+        None if stage_sources is None else stage_sources.kinetic,
+    )
+
+
+def _solve_fields_for_state_with_optional_source(
+    static_model,
+    state,
+    *,
+    initial_guess,
+    maxwell_source,
+    materialize: bool,
+):
+    if maxwell_source is None:
+        return solve_fields_for_state(
+            static_model,
+            state,
+            initial_guess=initial_guess,
+            materialize=materialize,
+        )
+    return solve_fields_for_state(
+        static_model,
+        state,
+        initial_guess=initial_guess,
+        maxwell_source=maxwell_source,
+        materialize=materialize,
     )
 
 

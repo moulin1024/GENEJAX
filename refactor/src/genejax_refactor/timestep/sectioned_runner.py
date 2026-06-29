@@ -18,6 +18,11 @@ from genejax_refactor.field_solver.inputs import MaxwellFieldInputs
 from genejax_refactor.field_solver.inputs.builders import maxwell_field_inputs_kernel
 from genejax_refactor.field_solver.operators import field_matvec_batched
 from genejax_refactor.field_solver.equations.batching import stack_requests
+from genejax_refactor.field_solver.galerkin import (
+    field_residual_info,
+    galerkin_residual_candidate,
+    residual_deflation_candidate,
+)
 from genejax_refactor.field_solver.ohm import build_jitted_ohm_input_runner
 from genejax_refactor.field_solver.predictor import FieldRecyclePredictor
 from genejax_refactor.field_solver.stage.solve import (
@@ -45,7 +50,16 @@ from genejax_refactor.model import StaticModel
 from genejax_refactor.numerics.time_integration import CLASSICAL_RK4, ButcherTableau, StepResult
 from genejax_refactor.runtime import RuntimePlan
 from genejax_refactor.state import DynamicState, FieldState
+from genejax_refactor.timestep.source_injection import (
+    add_external_kinetic_source,
+    add_external_maxwell_source,
+    add_external_ohm_source,
+    stage_sources_for_plan,
+)
 from genejax_refactor.timestep.stage import KineticFieldStageDiagnostics
+
+
+_GALERKIN_ROUNDOFF_RELATIVE_TOL = 1.0e-12
 
 
 class SectionedRk4Runner:
@@ -96,7 +110,7 @@ class SectionedRk4Runner:
         self._qn_field_defect_history = []
         self._qn_source_defect_history = []
         self.qn_galerkin_stats = {"exact": 0, "approx_accepted": 0, "fallback": 0}
-        self.experimental_ohm_galerkin = _env_flag("GENEJAX_EXPERIMENTAL_OHM_GALERKIN")
+        self.experimental_ohm_galerkin = False
         self.ohm_galerkin_rank = _env_int("GENEJAX_OHM_GALERKIN_RANK", 4)
         self.ohm_galerkin_order = _env_int("GENEJAX_OHM_GALERKIN_ORDER", 3)
         self.ohm_galerkin_accept_tol = _env_float("GENEJAX_OHM_GALERKIN_ACCEPT_TOL", 1.0e-2)
@@ -111,6 +125,7 @@ class SectionedRk4Runner:
             "gmg_initial_guess": 0,
             "fallback": 0,
         }
+        self.galerkin_events = []
         self.stage_trace_file = os.environ.get("GENEJAX_STAGE_TRACE_FILE", "").strip()
         self._trace_stage_index = None
         self._trace_stage_time = None
@@ -235,50 +250,10 @@ class SectionedRk4Runner:
             batch = _ohm_batch(lambda_ohm, b_ohm)
             return _solve_gmg_batch(batch, guess_epar, int(b_ohm.shape[0]))
 
-        def _residual_info(coeffs, rhs, x):
-            ax = field_matvec_batched(coeffs, x, field_static)
-            residual = rhs - ax
-            inner0 = field_static.field_solver_arrays["inner0"]
-            residual_inner = residual[:, inner0]
-            rhs_inner = rhs[:, inner0]
-            ax_inner = ax[:, inner0]
-            residual_norm = jnp.linalg.norm(residual_inner.reshape((residual_inner.shape[0], -1)), axis=1)
-            rhs_norm = jnp.linalg.norm(rhs_inner.reshape((rhs_inner.shape[0], -1)), axis=1)
-            ax_norm = jnp.linalg.norm(ax_inner.reshape((ax_inner.shape[0], -1)), axis=1)
-            relative = residual_norm / jnp.maximum(rhs_norm, jnp.asarray(1.0e-300, dtype=jnp.float64))
-            return jnp.max(residual_norm), jnp.max(relative), jnp.max(ax_norm)
-
-        def _residual_deflation(coeffs, rhs, x0, basis):
-            rank = int(basis.shape[-1])
-            if rank == 0:
-                return x0
-            actions = tuple(
-                field_matvec_batched(coeffs, basis[..., column], field_static)
-                for column in range(rank)
-            )
-            w = jnp.stack(actions, axis=-1)
-            residual = rhs - field_matvec_batched(coeffs, x0, field_static)
-            inner0 = field_static.field_solver_arrays["inner0"]
-            w_inner = w[:, inner0, :]
-            residual_inner = residual[:, inner0]
-            gram = jnp.einsum("bir,bis->brs", w_inner, w_inner)
-            rhs_small = jnp.einsum("bir,bi->br", w_inner, residual_inner)
-            eye = jnp.eye(rank, dtype=jnp.float64)[None, :, :]
-            scale = jnp.maximum(
-                jnp.mean(jnp.diagonal(gram, axis1=1, axis2=2), axis=1),
-                jnp.asarray(1.0, dtype=jnp.float64),
-            )
-            coeff = jnp.linalg.solve(
-                gram + (1.0e-14 * scale)[:, None, None] * eye,
-                rhs_small[..., None],
-            )[..., 0]
-            correction = jnp.einsum("bnr,br->bn", basis, coeff)
-            return x0 + correction
-
         @jax.jit
         def ampere_cheb_kernel(b_amps_law, guess_apar, basis):
             batch = _ampere_batch(b_amps_law)
-            x = _residual_deflation(batch["coeffs"], batch["rhs"], guess_apar, basis)
+            x = residual_deflation_candidate(batch["coeffs"], batch["rhs"], guess_apar, basis, field_static)
             safe_diag = _safe_diag(batch["diag"])
             high = float(self.ampere_cheb_lambda_max)
             low = max(float(self.ampere_cheb_lambda_min_fraction) * high, 1.0e-12)
@@ -292,11 +267,11 @@ class SectionedRk4Runner:
                 x = x + jnp.asarray(float(self.ampere_cheb_damping), dtype=jnp.float64) * residual / (
                     jnp.asarray(theta, dtype=jnp.float64) * safe_diag
                 )
-            candidate_residual, candidate_relative, candidate_ax_norm = _residual_info(
-                batch["coeffs"], batch["rhs"], x
+            candidate_residual, candidate_relative, candidate_ax_norm = field_residual_info(
+                batch["coeffs"], batch["rhs"], x, field_static
             )
-            initial_residual, initial_relative, initial_ax_norm = _residual_info(
-                batch["coeffs"], batch["rhs"], guess_apar
+            initial_residual, initial_relative, initial_ax_norm = field_residual_info(
+                batch["coeffs"], batch["rhs"], guess_apar, field_static
             )
             return (
                 x,
@@ -311,17 +286,25 @@ class SectionedRk4Runner:
         @jax.jit
         def qn_galerkin_kernel(co_qn, b_qn, guess_phi, basis):
             batch = _quasineutrality_batch(co_qn, b_qn)
-            x = _residual_deflation(batch["coeffs"], batch["rhs"], guess_phi, basis)
-            candidate_residual, candidate_relative, _ = _residual_info(batch["coeffs"], batch["rhs"], x)
-            _, initial_relative, _ = _residual_info(batch["coeffs"], batch["rhs"], guess_phi)
+            x, candidate_residual, candidate_relative, initial_relative, *_ = galerkin_residual_candidate(
+                batch["coeffs"],
+                batch["rhs"],
+                guess_phi,
+                basis,
+                field_static,
+            )
             return x, candidate_residual, candidate_relative, initial_relative
 
         @jax.jit
         def ohm_galerkin_kernel(lambda_ohm, b_ohm, guess_epar, basis):
             batch = _ohm_batch(lambda_ohm, b_ohm)
-            x = _residual_deflation(batch["coeffs"], batch["rhs"], guess_epar, basis)
-            candidate_residual, candidate_relative, _ = _residual_info(batch["coeffs"], batch["rhs"], x)
-            _, initial_relative, _ = _residual_info(batch["coeffs"], batch["rhs"], guess_epar)
+            x, candidate_residual, candidate_relative, initial_relative, *_ = galerkin_residual_candidate(
+                batch["coeffs"],
+                batch["rhs"],
+                guess_epar,
+                basis,
+                field_static,
+            )
             return x, candidate_residual, candidate_relative, initial_relative
 
         def _state_update(distribution, derivative, scale):
@@ -372,6 +355,19 @@ class SectionedRk4Runner:
 
             field_inputs = self._field_inputs(stage_distribution)
             stage_time = float(state.time + float(node) * plan.dt)
+            source_stage = replace(
+                state,
+                time=stage_time,
+                distribution=stage_distribution,
+            )
+            stage_sources = stage_sources_for_plan(
+                plan,
+                base_state=state,
+                stage_state=source_stage,
+                stage_time=stage_time,
+                stage_index=stage_index,
+            )
+            field_inputs = add_external_maxwell_source(field_inputs, stage_sources.maxwell)
             self._trace_stage_index = stage_index
             self._trace_stage_time = stage_time
             if getattr(self, "experimental_ampere_cheb", False) and stage_index == 1:
@@ -391,7 +387,7 @@ class SectionedRk4Runner:
                     self.static_model.field_caches,
                     initial_guess=previous_field_guess,
                 )
-            if stage_index != 1:
+            if stage_index != 1 or stage_sources.maxwell is not None:
                 stage_fields = FieldState(
                     phi=maxwell_outputs.phi,
                     apar=maxwell_outputs.apar,
@@ -405,6 +401,7 @@ class SectionedRk4Runner:
                 stage_fields.bpar,
             )
             ohm_inputs = self.ohm_input_runner(stage_distribution, pre_dynamic_rhs)
+            ohm_inputs = add_external_ohm_source(ohm_inputs, stage_sources.ohm)
             if getattr(self, "experimental_ohm_galerkin", False) and stage_index == 1:
                 self._ensure_ohm_endpoint_history(state.time, state.fields.epar, ohm_inputs.b_ohm)
             raw_epar_guess = previous_field_guess.epar
@@ -416,7 +413,7 @@ class SectionedRk4Runner:
                     stage_time=stage_time,
                 )
             else:
-                if self.field_solver_kind == "direct":
+                if getattr(self, "field_solver_kind", "gmg") == "direct":
                     epar, ohm_diagnostics = self._solve_ohm_gmg(
                         ohm_inputs,
                         solver_epar_guess,
@@ -442,6 +439,7 @@ class SectionedRk4Runner:
             )
             stage_diagnostics.append(self._stage_diagnostics(fields.diagnostics))
             derivative = self.total_rhs_kernel(pre_dynamic_rhs, stage_distribution, fields.epar)
+            derivative = add_external_kinetic_source(derivative, stage_sources.kinetic)
             accumulated_update = (
                 self.state_update_kernel
                 if stage_index == 1
@@ -462,10 +460,19 @@ class SectionedRk4Runner:
             step=int(state.step + 1),
             fields=replace(state.fields, epar=previous_field_guess.epar),
         )
-        final_state = solve_fields_for_state(
+        endpoint_sources = stage_sources_for_plan(
+            plan,
+            base_state=state,
+            stage_state=next_state,
+            stage_time=float(state.time + plan.dt),
+            stage_index=0,
+            is_endpoint=True,
+        )
+        final_state = _solve_fields_for_state_with_optional_source(
             self.static_model,
             next_state,
             initial_guess=previous_field_guess,
+            maxwell_source=endpoint_sources.maxwell,
             materialize=False,
         )
         if getattr(self, "experimental_ohm_galerkin", False):
@@ -607,6 +614,12 @@ class SectionedRk4Runner:
         if force_refresh:
             solution, diagnostics = self._solve_quasineutrality_gmg(field_inputs, replace(initial_guess, phi=predicted))
             self.qn_galerkin_stats["exact"] += 1
+            self._record_galerkin_event(
+                equation="quasineutrality",
+                decision="exact",
+                relative=diagnostics.max_relative_residual,
+                initial_relative=None,
+            )
             return solution, diagnostics
 
         basis = jnp.stack(self._qn_field_defect_history[-rank:], axis=-1)
@@ -617,12 +630,20 @@ class SectionedRk4Runner:
             basis,
         )
         accepted = _as_bool(
-            jnp.isfinite(relative)
-            & (relative <= jnp.asarray(self.qn_galerkin_accept_tol, dtype=jnp.float64))
-            & (relative <= initial_relative)
+            _galerkin_candidate_accepted(
+                relative,
+                initial_relative,
+                self.qn_galerkin_accept_tol,
+            )
         )
         if accepted:
             self.qn_galerkin_stats["approx_accepted"] += 1
+            self._record_galerkin_event(
+                equation="quasineutrality",
+                decision="accepted",
+                relative=relative,
+                initial_relative=initial_relative,
+            )
             return candidate, EquationSolveDiagnostics(
                 residual,
                 relative,
@@ -631,6 +652,12 @@ class SectionedRk4Runner:
 
         solution, diagnostics = self._solve_quasineutrality_gmg(field_inputs, replace(initial_guess, phi=predicted))
         self.qn_galerkin_stats["fallback"] += 1
+        self._record_galerkin_event(
+            equation="quasineutrality",
+            decision="fallback",
+            relative=relative,
+            initial_relative=initial_relative,
+        )
         return solution, diagnostics
 
     def _solve_ampere_cheb_or_gmg(self, field_inputs: MaxwellFieldInputs, initial_guess, *, stage_time: float):
@@ -662,6 +689,12 @@ class SectionedRk4Runner:
                 relative=diagnostics.max_relative_residual,
             )
             self.ampere_cheb_stats["exact"] += 1
+            self._record_galerkin_event(
+                equation="ampere",
+                decision="exact",
+                relative=diagnostics.max_relative_residual,
+                initial_relative=None,
+            )
             return solution, diagnostics
 
         basis = (
@@ -683,9 +716,11 @@ class SectionedRk4Runner:
             basis,
         )
         accepted_for_trace = _as_bool(
-            jnp.isfinite(relative)
-            & (relative <= jnp.asarray(self.ampere_cheb_accept_tol, dtype=jnp.float64))
-            & (relative <= initial_relative)
+            _galerkin_candidate_accepted(
+                relative,
+                initial_relative,
+                self.ampere_cheb_accept_tol,
+            )
         )
         self._trace_ampere_gate(
             rhs=field_inputs.b_amps_law,
@@ -702,9 +737,21 @@ class SectionedRk4Runner:
         if self.ampere_cheb_mode in {"initial_guess", "gmg_initial_guess", "guess"}:
             solution, diagnostics = self._solve_ampere_gmg(field_inputs.b_amps_law, candidate)
             self.ampere_cheb_stats["gmg_initial_guess"] += 1
+            self._record_galerkin_event(
+                equation="ampere",
+                decision="gmg_initial_guess",
+                relative=relative,
+                initial_relative=initial_relative,
+            )
             return solution, diagnostics
         if float(self.ampere_cheb_accept_tol) <= 0.0:
             self.ampere_cheb_stats["approx_accepted"] += 1
+            self._record_galerkin_event(
+                equation="ampere",
+                decision="accepted",
+                relative=relative,
+                initial_relative=initial_relative,
+            )
             return candidate, EquationSolveDiagnostics(
                 max_residual_norm=residual,
                 max_relative_residual=relative,
@@ -713,6 +760,12 @@ class SectionedRk4Runner:
         accepted = accepted_for_trace
         if accepted:
             self.ampere_cheb_stats["approx_accepted"] += 1
+            self._record_galerkin_event(
+                equation="ampere",
+                decision="accepted",
+                relative=relative,
+                initial_relative=initial_relative,
+            )
             return candidate, EquationSolveDiagnostics(
                 residual,
                 relative,
@@ -728,7 +781,32 @@ class SectionedRk4Runner:
             relative=diagnostics.max_relative_residual,
         )
         self.ampere_cheb_stats["fallback"] += 1
+        self._record_galerkin_event(
+            equation="ampere",
+            decision="fallback",
+            relative=relative,
+            initial_relative=initial_relative,
+        )
         return solution, diagnostics
+
+    def _record_galerkin_event(
+        self,
+        *,
+        equation: str,
+        decision: str,
+        relative,
+        initial_relative,
+    ) -> None:
+        self.galerkin_events.append(
+            {
+                "time": float(self._trace_stage_time or 0.0),
+                "stage": int(self._trace_stage_index or -1),
+                "equation": str(equation),
+                "decision": str(decision),
+                "relative": _max_scalar(relative),
+                "initial_relative": None if initial_relative is None else _max_scalar(initial_relative),
+            }
+        )
 
     def _trace_ampere_gate(
         self,
@@ -775,7 +853,7 @@ class SectionedRk4Runner:
                 f"t={float(self._trace_stage_time or 0.0):.16e} "
                 f"stage={int(self._trace_stage_index or -1)} "
                 f"source={source} "
-                f"rel={float(jax.device_get(relative)):.16e} "
+                f"rel={float(np.max(np.asarray(jax.device_get(relative), dtype=np.float64))):.16e} "
                 f"rhs_norm={self._max_ampere_norm(rhs):.16e} "
                 f"guess_norm={self._max_ampere_norm(guess):.16e} "
                 f"solution_norm={self._max_ampere_norm(solution):.16e}\n"
@@ -885,9 +963,11 @@ class SectionedRk4Runner:
             basis,
         )
         accepted = _as_bool(
-            jnp.isfinite(relative)
-            & (relative <= jnp.asarray(self.ohm_galerkin_accept_tol, dtype=jnp.float64))
-            & (relative <= initial_relative)
+            _galerkin_candidate_accepted(
+                relative,
+                initial_relative,
+                self.ohm_galerkin_accept_tol,
+            )
         )
         if accepted:
             self.ohm_galerkin_stats["approx_accepted"] += 1
@@ -1249,6 +1329,30 @@ def sectioned_rk4_runner_for_plan(
     return runner
 
 
+def _solve_fields_for_state_with_optional_source(
+    static_model,
+    state,
+    *,
+    initial_guess,
+    maxwell_source,
+    materialize: bool,
+):
+    if maxwell_source is None:
+        return solve_fields_for_state(
+            static_model,
+            state,
+            initial_guess=initial_guess,
+            materialize=materialize,
+        )
+    return solve_fields_for_state(
+        static_model,
+        state,
+        initial_guess=initial_guess,
+        maxwell_source=maxwell_source,
+        materialize=materialize,
+    )
+
+
 def _safe_diag(diag):
     diag = jnp.asarray(diag, dtype=jnp.float64)
     return jnp.where(jnp.abs(diag) > 1.0e-300, diag, 1.0)
@@ -1274,3 +1378,23 @@ def _env_float(name: str, default: float) -> float:
 
 def _as_bool(value) -> bool:
     return bool(jax.device_get(value))
+
+
+def _galerkin_candidate_accepted(relative, initial_relative, accept_tol: float):
+    relative = jnp.asarray(relative, dtype=jnp.float64)
+    initial_relative = jnp.asarray(initial_relative, dtype=jnp.float64)
+    return (
+        jnp.isfinite(relative)
+        & (relative <= jnp.asarray(float(accept_tol), dtype=jnp.float64))
+        & (
+            (relative <= initial_relative)
+            | (relative <= jnp.asarray(_GALERKIN_ROUNDOFF_RELATIVE_TOL, dtype=jnp.float64))
+        )
+    )
+
+
+def _max_scalar(value) -> float:
+    arr = np.asarray(jax.device_get(value), dtype=np.float64)
+    if arr.size == 0:
+        return 0.0
+    return float(np.max(arr))

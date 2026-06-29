@@ -23,6 +23,7 @@ class RuntimePlan:
     sharding_layout: ShardingLayout | None = None
     shard_context: RuntimeShardContext | None = None
     stepper: Any | None = None
+    stage_source_provider: Any | None = None
     metadata: tuple[tuple[str, Any], ...] = ()
 
 
