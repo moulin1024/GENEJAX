@@ -3,3 +3,4 @@ docs/_build/
 __pycache__/
 *.py[cod]
 refactor_mesh_audit/
+refactor/src/genejax_refactor.egg-info

@@ -14,6 +14,7 @@ from genejax_refactor.field_solver.equations import (
 )
 from genejax_refactor.field_solver.equations.batching import stack_requests
 from genejax_refactor.field_solver.inputs import MaxwellFieldInputs, OhmInputs
+from genejax_refactor.field_solver.galerkin import conditioned_least_squares_coefficients
 from genejax_refactor.field_solver.operators import field_matvec_batched
 from genejax_refactor.field_solver.stage.types import FieldInitialGuess, FieldSolveOutputs
 
@@ -185,7 +186,11 @@ def _project_field_guess(
         [_inner_matvec(coeffs, jnp.asarray(item, dtype=jnp.float64), static) for item in basis],
         axis=2,
     )
-    coeff = _least_squares_coefficients(basis_action, residual, regularization=float(regularization))
+    coeff = conditioned_least_squares_coefficients(
+        basis_action,
+        residual,
+        regularization=float(regularization),
+    )
     correction = jnp.einsum("bnk,bk->bn", basis_inner, coeff)
     projected_inner = guess_inner + correction
     return _full_field_from_inner(
@@ -203,17 +208,6 @@ def _append_correction(history: list[object], static, solved, raw_guess, *, max_
     history.append(correction)
     if len(history) > int(max_history):
         del history[: len(history) - int(max_history)]
-
-
-def _least_squares_coefficients(action, residual, *, regularization: float):
-    gram = jnp.einsum("bnk,bnl->bkl", action, action)
-    rhs = jnp.einsum("bnk,bn->bk", action, residual)
-    rank = int(action.shape[2])
-    trace = jnp.trace(gram, axis1=1, axis2=2)
-    scale = jnp.asarray(regularization, dtype=gram.dtype) * jnp.maximum(trace / max(rank, 1), 1.0e-300)
-    eye = jnp.eye(rank, dtype=gram.dtype)
-    return jnp.linalg.solve(gram + scale[:, None, None] * eye[None, :, :], rhs[..., None]).squeeze(-1)
-
 
 def _rhs_inner(coeffs, rhs, static):
     arrays = static.field_solver_arrays

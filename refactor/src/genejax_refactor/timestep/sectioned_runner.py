@@ -101,6 +101,7 @@ class SectionedRk4Runner:
         self._ampere_endpoint_history = []
         self._ampere_field_defect_history = []
         self._ampere_source_defect_history = []
+        self._ampere_endpoint_count = 0
         self.experimental_qn_galerkin = _env_flag("GENEJAX_EXPERIMENTAL_QN_GALERKIN")
         self.qn_galerkin_rank = _env_int("GENEJAX_QN_GALERKIN_RANK", 4)
         self.qn_galerkin_order = _env_int("GENEJAX_QN_GALERKIN_ORDER", 3)
@@ -109,6 +110,7 @@ class SectionedRk4Runner:
         self._qn_endpoint_history = []
         self._qn_field_defect_history = []
         self._qn_source_defect_history = []
+        self._qn_endpoint_count = 0
         self.qn_galerkin_stats = {"exact": 0, "approx_accepted": 0, "fallback": 0}
         self.experimental_ohm_galerkin = False
         self.ohm_galerkin_rank = _env_int("GENEJAX_OHM_GALERKIN_RANK", 4)
@@ -118,6 +120,7 @@ class SectionedRk4Runner:
         self._ohm_endpoint_history = []
         self._ohm_field_defect_history = []
         self._ohm_source_defect_history = []
+        self._ohm_endpoint_count = 0
         self.ohm_galerkin_stats = {"exact": 0, "approx_accepted": 0, "fallback": 0}
         self.ampere_cheb_stats = {
             "exact": 0,
@@ -603,7 +606,11 @@ class SectionedRk4Runner:
         rank = int(self.qn_galerkin_rank)
         force_refresh = (
             rank <= 0
-            or len(self._qn_field_defect_history) < rank
+            or not _galerkin_history_ready(
+                endpoint_count=self._qn_endpoint_count,
+                defect_count=len(self._qn_field_defect_history),
+                rank=rank,
+            )
             or (
                 int(self.qn_galerkin_refresh_interval) > 0
                 and (self.qn_galerkin_stats["exact"] + self.qn_galerkin_stats["approx_accepted"])
@@ -672,7 +679,11 @@ class SectionedRk4Runner:
         force_refresh = (
             (
                 rank > 0
-                and len(self._ampere_field_defect_history) < rank
+                and not _galerkin_history_ready(
+                    endpoint_count=self._ampere_endpoint_count,
+                    defect_count=len(self._ampere_field_defect_history),
+                    rank=rank,
+                )
             )
             or (
                 int(self.ampere_cheb_refresh_interval) > 0
@@ -941,7 +952,11 @@ class SectionedRk4Runner:
         rank = int(self.ohm_galerkin_rank)
         force_refresh = (
             rank <= 0
-            or len(self._ohm_field_defect_history) < rank
+            or not _galerkin_history_ready(
+                endpoint_count=self._ohm_endpoint_count,
+                defect_count=len(self._ohm_field_defect_history),
+                rank=rank,
+            )
             or (
                 int(self.ohm_galerkin_refresh_interval) > 0
                 and (self.ohm_galerkin_stats["exact"] + self.ohm_galerkin_stats["approx_accepted"])
@@ -1172,6 +1187,7 @@ class SectionedRk4Runner:
             source - predicted_source,
         )
         self._ampere_endpoint_history.append((float(time), apar, source))
+        self._ampere_endpoint_count += 1
         self._trim_ampere_endpoint_history()
 
     def _remember_qn_endpoint(self, time: float, phi, source) -> None:
@@ -1192,6 +1208,7 @@ class SectionedRk4Runner:
             rank=int(self.qn_galerkin_rank),
         )
         self._qn_endpoint_history.append((float(time), phi, source))
+        self._qn_endpoint_count += 1
         self._trim_history(self._qn_endpoint_history, max(int(self.qn_galerkin_order) + 1, 1))
 
     def _remember_ohm_endpoint(self, time: float, epar, source) -> None:
@@ -1212,6 +1229,7 @@ class SectionedRk4Runner:
             rank=int(self.ohm_galerkin_rank),
         )
         self._ohm_endpoint_history.append((float(time), epar, source))
+        self._ohm_endpoint_count += 1
         self._trim_history(self._ohm_endpoint_history, max(int(self.ohm_galerkin_order) + 1, 1))
 
     def _append_ampere_defect(self, field_defect, source_defect) -> None:
@@ -1378,6 +1396,10 @@ def _env_float(name: str, default: float) -> float:
 
 def _as_bool(value) -> bool:
     return bool(jax.device_get(value))
+
+
+def _galerkin_history_ready(*, endpoint_count: int, defect_count: int, rank: int) -> bool:
+    return int(rank) > 0 and int(defect_count) >= int(rank) and int(endpoint_count) >= 2 * int(rank)
 
 
 def _galerkin_candidate_accepted(relative, initial_relative, accept_tol: float):

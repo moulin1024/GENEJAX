@@ -67,6 +67,10 @@ def _sectioned_field_experiment_enabled() -> bool:
     )
 
 
+def _skip_field_tolerance_estimate() -> bool:
+    return os.environ.get("GENEJAX_SKIP_FIELD_TOLERANCE_ESTIMATE", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
 def _step_direct_tableau_case(plan: RuntimePlan, state: DynamicState, *, tableau: ButcherTableau) -> StepResult:
     """Advance one global direct-solver state with an explicit RK tableau."""
 
@@ -119,11 +123,15 @@ def _step_direct_tableau_case(plan: RuntimePlan, state: DynamicState, *, tableau
             **evaluate_kwargs,
         )
         derivative = outputs.full.total
-        field_tolerance = estimate_field_tolerance_from_rhs(
-            derivative,
-            derivatives[-1] if derivatives else None,
-            stage_index=stage_index,
-            dt=float(plan.dt),
+        field_tolerance = (
+            None
+            if _skip_field_tolerance_estimate()
+            else estimate_field_tolerance_from_rhs(
+                derivative,
+                derivatives[-1] if derivatives else None,
+                stage_index=stage_index,
+                dt=float(plan.dt),
+            )
         )
         accumulated = state_update(
             accumulated,

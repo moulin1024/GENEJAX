@@ -30,3 +30,9 @@ traces
 .conda-envs
 .conda-pkgs
 cache
+refactor/src/genejax_refactor.egg-info/dependency_links.txt
+refactor/src/genejax_refactor.egg-info/entry_points.txt
+refactor/src/genejax_refactor.egg-info/PKG-INFO
+refactor/src/genejax_refactor.egg-info/requires.txt
+refactor/src/genejax_refactor.egg-info/SOURCES.txt
+refactor/src/genejax_refactor.egg-info/top_level.txt
