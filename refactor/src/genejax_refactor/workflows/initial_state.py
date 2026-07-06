@@ -141,15 +141,7 @@ def _initial_distribution(
 ) -> np.ndarray:
     if run is None:
         raise ValueError("run config is required for current GeneJAX-compatible initialization")
-    if run.initial_condition.use_canonical_maxw:
-        raise NotImplementedError("canonical Maxwellian initialization is not implemented in genejax_refactor yet")
-    profile_rho = jnp.asarray(mesh["rho"][0], dtype=jnp.float64)[:, None, None]
-    if int(run.mesh.equilibrium_type) == 3:
-        profile_rho = jnp.where(
-            jnp.asarray(mesh["is_core"], dtype=jnp.float64)[:, None, None] == 0.0,
-            1.0,
-            profile_rho,
-        )
+    profile_rho = _profile_rho_jax(mesh, run)
     abs_b = jnp.asarray(mesh["abs_b"][0], dtype=jnp.float64)
     vp = jnp.asarray(velocity.vp, dtype=jnp.float64)
     mu = jnp.asarray(velocity.mu, dtype=jnp.float64)
@@ -159,8 +151,12 @@ def _initial_distribution(
             raise ValueError(f"unsupported initial distribution type: {item.dist_initial_type!r}")
         if not item.is_isotropic:
             raise ValueError("runtime initialization only supports isotropic Maxwellians")
-        density = _profile_values_jax(item, profile_rho, kind="density")
-        temperature = _profile_values_jax(item, profile_rho, kind="temperature")
+        if run.initial_condition.use_canonical_maxw:
+            rho = _canonical_rho_for_species_jax(item, mesh, velocity, run)
+        else:
+            rho = profile_rho
+        density = _profile_values_jax(item, rho, kind="density")
+        temperature = _profile_values_jax(item, rho, kind="temperature")
         distributions.append(
             _maxwellian_distribution_jax(
                 density=density,
@@ -201,6 +197,61 @@ def _initial_distribution(
             mu_start=mu_start,
         )
     return np.asarray(f, dtype=np.float64)
+
+
+def _profile_rho_jax(mesh: dict[str, Any], run: RunConfig):
+    profile_rho = jnp.asarray(mesh["rho"][0], dtype=jnp.float64)[:, None, None]
+    if int(run.mesh.equilibrium_type) != 3:
+        return profile_rho
+    return jnp.where(
+        jnp.asarray(mesh["is_core"], dtype=jnp.float64)[:, None, None] == 0.0,
+        1.0,
+        profile_rho,
+    )
+
+
+def _canonical_rho_for_species_jax(
+    species: SpeciesConfig,
+    mesh: dict[str, Any],
+    velocity: VelocityGrid,
+    run: RunConfig,
+):
+    charge = float(species.charge)
+    if charge == 0.0:
+        raise ValueError("canonical Maxwellian requires non-zero species charge")
+
+    vp = jnp.asarray(velocity.vp, dtype=jnp.float64)
+    mu = jnp.asarray(velocity.mu, dtype=jnp.float64)
+    abs_b = jnp.asarray(mesh["abs_b"][0], dtype=jnp.float64)
+    abs_b_max = mesh.get("abs_b_max")
+    if abs_b_max is None:
+        abs_b_max = jnp.max(abs_b)
+    else:
+        abs_b_max = jnp.asarray(float(abs_b_max), dtype=jnp.float64)
+    energy_diff = vp[None, :, None] ** 2 + mu[None, None, :] * (abs_b[:, None, None] - abs_b_max)
+    vp_bar = jnp.sign(vp)[None, :, None] * jnp.sqrt(jnp.maximum(energy_diff, 0.0))
+
+    prefac = (
+        float(run.normalization.rho_ref)
+        / float(run.normalization.l_ref)
+        / charge
+        * np.sqrt(2.0 * float(species.mass) * float(species.temp_scaling))
+    )
+    normb_tor_times_r = jnp.asarray(mesh["normb_tor"][0], dtype=jnp.float64) * jnp.asarray(
+        mesh["r"][0],
+        dtype=jnp.float64,
+    )
+    psi_c = jnp.asarray(mesh["psi"][0], dtype=jnp.float64)[:, None, None] + jnp.asarray(
+        prefac,
+        dtype=jnp.float64,
+    ) * (normb_tor_times_r[:, None, None] * vp[None, :, None] - vp_bar)
+
+    psi_lo = jnp.asarray(float(mesh.get("psi_lo", 0.0)), dtype=jnp.float64)
+    psi_up = jnp.asarray(float(mesh.get("psi_up", 1.0)), dtype=jnp.float64)
+    rho2 = (psi_c - psi_lo) / (psi_up - psi_lo)
+    rho = jnp.sqrt(jnp.maximum(rho2, 0.0))
+    outside_core = jnp.asarray(mesh["is_core"], dtype=jnp.float64) == 0.0
+    return jnp.where(outside_core[:, None, None], 1.0, rho)
 
 
 def _maxwellian_distribution_jax(

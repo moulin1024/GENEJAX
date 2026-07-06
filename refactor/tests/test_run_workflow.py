@@ -47,7 +47,12 @@ from genejax_refactor.workflows import (
     run_case,
     solve_fields_for_state,
 )
-from genejax_refactor.workflows.output import write_initial_outputs, write_run_outputs
+from genejax_refactor.workflows.output import (
+    _append_em_fields,
+    _append_time_only,
+    write_initial_outputs,
+    write_run_outputs,
+)
 
 ORACLE_TOLERANCE = 1.0e-10
 
@@ -346,6 +351,31 @@ def test_initial_state_uses_real_numeric_arrays(tmp_path: Path) -> None:
     assert state.fields.phi.shape == (4, 9)
     assert np.all(np.isfinite(state.distribution))
     assert state.sharding_layout.local_shape(("phi", "mesh")) == (4, 9)
+
+
+def test_canonical_initial_state_uses_real_numeric_arrays(tmp_path: Path) -> None:
+    canonical_params = _write_case(tmp_path / "canonical", n_timesteps=0, use_canonical_maxw=True)
+    canonical_request = RunRequest.from_paths(
+        canonical_params,
+        output_dir=tmp_path / "canonical_out",
+        field_solver="direct",
+    )
+    canonical_static = build_static_model_from_request(canonical_request)
+
+    canonical_state = allocate_initial_state_from_request(canonical_request, canonical_static)
+
+    noncanonical_params = _write_case(tmp_path / "noncanonical", n_timesteps=0)
+    noncanonical_request = RunRequest.from_paths(
+        noncanonical_params,
+        output_dir=tmp_path / "noncanonical_out",
+        field_solver="direct",
+    )
+    noncanonical_static = build_static_model_from_request(noncanonical_request)
+    noncanonical_state = allocate_initial_state_from_request(noncanonical_request, noncanonical_static)
+
+    assert canonical_state.distribution.shape == (4, 2, 9, 8, 3)
+    assert np.all(np.isfinite(canonical_state.distribution))
+    assert not np.allclose(canonical_state.distribution, noncanonical_state.distribution)
 
 
 @pytest.mark.parametrize(
@@ -1197,6 +1227,50 @@ def test_non_primary_writer_does_not_create_output_directory(tmp_path: Path) -> 
     assert not request.paths.output_dir.exists()
 
 
+def test_append_em_fields_recreates_stale_mesh_shape(tmp_path: Path) -> None:
+    path = tmp_path / "em_fields.nc"
+    with Dataset(path, "w") as ds:
+        ds.createDimension("dim_time", None)
+        ds.createDimension("dim_phi", 8)
+        ds.createDimension("dim_RZ", 2142)
+        ds.createVariable("time", "f8", ("dim_time",))
+        ds.createVariable("es_pot", "f8", ("dim_time", "dim_phi", "dim_RZ"))
+        ds.createVariable("A_par", "f8", ("dim_time", "dim_phi", "dim_RZ"))
+        ds.createVariable("B_par", "f8", ("dim_time", "dim_phi", "dim_RZ"))
+        ds["time"][0] = -1.0
+    state = _state_with_field_shape(n_phi=8, n_mesh=2167, time=0.25)
+
+    _append_em_fields(path, state)
+
+    with Dataset(path) as ds:
+        assert len(ds.dimensions["dim_time"]) == 1
+        assert len(ds.dimensions["dim_phi"]) == 8
+        assert len(ds.dimensions["dim_RZ"]) == 2167
+        assert ds["time"][0] == pytest.approx(0.25)
+        np.testing.assert_allclose(ds["es_pot"][0], state.fields.phi)
+        np.testing.assert_allclose(ds["A_par"][0], state.fields.apar)
+        np.testing.assert_allclose(ds["B_par"][0], state.fields.bpar)
+
+
+def test_append_time_only_recreates_stale_mesh_shape(tmp_path: Path) -> None:
+    path = tmp_path / "mom_2d.nc"
+    with Dataset(path, "w") as ds:
+        ds.createDimension("dim_time", None)
+        ds.createDimension("dim_phi", 8)
+        ds.createDimension("dim_RZ", 2142)
+        ds.createVariable("time", "f8", ("dim_time",))
+        ds["time"][0] = -1.0
+    state = _state_with_field_shape(n_phi=8, n_mesh=2167, time=0.5)
+
+    _append_time_only(path, state, n_mesh=2167, n_phi=8)
+
+    with Dataset(path) as ds:
+        assert len(ds.dimensions["dim_time"]) == 1
+        assert len(ds.dimensions["dim_phi"]) == 8
+        assert len(ds.dimensions["dim_RZ"]) == 2167
+        assert ds["time"][0] == pytest.approx(0.5)
+
+
 def test_tcv_direct_field_solve_matches_current_genejax_checkpoint() -> None:
     root = Path(__file__).resolve().parents[2]
     params = root / "data" / "audit_ref" / "default" / "params_in.txt"
@@ -1346,6 +1420,7 @@ def _write_case(
     scheme: str = "rk4",
     start_from_checkpoint: bool = False,
     deterministic_noise: bool = False,
+    use_canonical_maxw: bool = False,
 ) -> Path:
     tmp_path.mkdir(parents=True, exist_ok=True)
     _write_mesh(tmp_path / "mesh.nc", n_phi=n_phi)
@@ -1362,6 +1437,7 @@ def _write_case(
             scheme=scheme,
             start_from_checkpoint=start_from_checkpoint,
             deterministic_noise=deterministic_noise,
+            use_canonical_maxw=use_canonical_maxw,
         ),
         encoding="utf-8",
     )
@@ -1381,6 +1457,18 @@ def _write_one_step_gmg_case(tmp_path: Path, *, case_root: Path) -> Path:
 def _initial_state_for_request(request: RunRequest):
     static_model = build_static_model_from_request(request)
     return solve_fields_for_state(static_model, allocate_initial_state_from_request(request, static_model))
+
+
+def _state_with_field_shape(*, n_phi: int, n_mesh: int, time: float) -> DynamicState:
+    field = np.arange(n_phi * n_mesh, dtype=np.float64).reshape(n_phi, n_mesh)
+    fields = FieldState(
+        phi=field,
+        apar=field + 1.0,
+        bpar=field + 2.0,
+        epar=field + 3.0,
+    )
+    distribution = np.zeros((n_phi, 1, n_mesh, 1, 1), dtype=np.float64)
+    return DynamicState(time=time, step=0, distribution=distribution, fields=fields)
 
 
 def _load_genejax_checkpoint_distribution(path: Path) -> np.ndarray:
@@ -1575,17 +1663,23 @@ def _write_mesh(path: Path, *, n_phi: int = 4) -> None:
         ds.createDimension("dim_RZ", 9)
         rz = ds.createGroup("RZ_grid")
         magnetic = ds.createGroup("magnetic_field")
+        magnetic.setncattr("psi_lo", 0.0)
+        magnetic.setncattr("psi_up", 1.0)
+        magnetic.setncattr("absB_max", 1.0)
         parcon = ds.createGroup("parcon")
         for group, names in (
-            (rz, ("jacobian", "not_ghost")),
-            (magnetic, ("rho", "absB", "curl_normb_y")),
+            (rz, ("R", "jacobian", "not_ghost")),
+            (magnetic, ("rho", "psi", "absB", "normb_tor", "curl_normb_y")),
             (parcon, ("not_in_target",)),
         ):
             for name in names:
                 variable = group.createVariable(name, "f8", ("dim_phi", "dim_RZ"))
                 variable[:] = np.ones((n_phi, 9), dtype=np.float64)
         magnetic.variables["rho"][:] = np.linspace(0.8, 0.95, n_phi * 9).reshape(n_phi, 9)
+        magnetic.variables["psi"][:] = magnetic.variables["rho"][:] ** 2
+        magnetic.variables["normb_tor"][:] = np.full((n_phi, 9), 0.8, dtype=np.float64)
         magnetic.variables["curl_normb_y"][:] = np.zeros((n_phi, 9), dtype=np.float64)
+        rz.variables["R"][:] = np.broadcast_to(np.linspace(0.8, 1.2, 9), (n_phi, 9))
         parcon.variables["not_in_target"][:] = np.zeros((n_phi, 9), dtype=np.float64)
         multigrid = ds.createGroup("multigrid").createGroup("multigrid_plane001")
         level = multigrid.createGroup("mesh_lvl_001")
@@ -1608,8 +1702,10 @@ def _params_in(
     scheme: str,
     start_from_checkpoint: bool = False,
     deterministic_noise: bool = False,
+    use_canonical_maxw: bool = False,
 ) -> str:
     checkpoint_flag = ".true." if start_from_checkpoint else ".false."
+    canonical_flag = ".true." if use_canonical_maxw else ".false."
     initial_condition = (
         """
 &params_initial_condition
@@ -1620,7 +1716,14 @@ def _params_in(
 /
 """
         if deterministic_noise
-        else ""
+        else f"""
+&params_initial_condition
+  initial_perturbation = 'none'
+  use_canonical_maxw = {canonical_flag}
+  noise_level = 0.0
+  noise_seed = 1
+/
+"""
     )
     return f"""
 &params_mesh

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -22,6 +23,7 @@ from genejax_refactor.kinetic.collision_operator import collision_coulomb_logari
 from genejax_refactor.model import StaticModel
 from genejax_refactor.runtime import (
     EventCounter,
+    RuntimeObserver,
     RuntimePlan,
     RuntimeReport,
     RuntimeRunResult,
@@ -153,6 +155,7 @@ def execute_run(
     static_model: StaticModel,
     initial_state: DynamicState,
     runtime_context: RuntimeExecutionContext | None = None,
+    observers: Iterable[RuntimeObserver] = (),
 ) -> RunArtifacts:
     """Execute a prepared run request from an already-built model/state."""
 
@@ -221,7 +224,7 @@ def execute_run(
         runtime_initial_state,
         num_steps=request.n_timesteps,
         step_function=_step_function_for_request(request),
-        observers=(counter,),
+        observers=(counter, *tuple(observers)),
         retain_step_results=retain_step_results,
         step_callback=step_callback,
     )

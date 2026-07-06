@@ -3,11 +3,41 @@
 from __future__ import annotations
 
 import argparse
-import json
+from dataclasses import dataclass
 from pathlib import Path
 
-from genejax_refactor.io import serialize_runtime_report
+from genejax_refactor.runtime.events import RuntimeEvent
 from genejax_refactor.workflows import RunRequest, run_case
+
+
+@dataclass
+class ProgressObserver:
+    """Print concise run progress at the configured diagnostics cadence."""
+
+    total_steps: int
+    diagnostics_every: int
+    dt: float
+
+    def emit(self, event: RuntimeEvent) -> None:
+        if event.name == "run_started":
+            print(
+                f"[run] start steps={self.total_steps} dt={self.dt:g} "
+                f"diagnostics_every={self.diagnostics_every}",
+                flush=True,
+            )
+            return
+        if event.name != "step_finished":
+            return
+        step = int(event.step or 0)
+        if step <= 0:
+            return
+        if step % self.diagnostics_every != 0 and step != self.total_steps:
+            return
+        time_value = float(event.payload.get("time", 0.0))
+        print(f"[run] step {step}/{self.total_steps} t={time_value:.12g}", flush=True)
+
+    def close(self) -> None:
+        return None
 
 
 def parse_args() -> argparse.Namespace:
@@ -77,9 +107,31 @@ def main() -> int:
         restart_dir=args.restart_dir,
         time_scheme=args.time_scheme,
     )
-    artifacts = run_case(request)
-    print(json.dumps(serialize_runtime_report(artifacts.report), indent=2), flush=True)
-    return 0 if bool(dict(artifacts.report.metadata).get("all_finite", False)) else 1
+    diagnostics_every = max(1, int(request.run.time_loop.steps_diagnostics))
+    print(
+        f"[run] params={request.paths.params} mesh={request.paths.mesh} "
+        f"output={request.paths.output_dir} solver={request.field_solver}",
+        flush=True,
+    )
+    artifacts = run_case(
+        request,
+        observers=(
+            ProgressObserver(
+                total_steps=request.n_timesteps,
+                diagnostics_every=diagnostics_every,
+                dt=request.dt,
+            ),
+        ),
+    )
+    metadata = dict(artifacts.report.metadata)
+    all_finite = bool(metadata.get("all_finite", False))
+    print(
+        f"[run] done final_step={artifacts.report.final_step} "
+        f"final_time={artifacts.report.final_time:.12g} all_finite={str(all_finite).lower()} "
+        f"output={artifacts.output_dir}",
+        flush=True,
+    )
+    return 0 if all_finite else 1
 
 
 if __name__ == "__main__":

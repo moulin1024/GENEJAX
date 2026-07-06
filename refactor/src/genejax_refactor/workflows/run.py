@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+
 import jax
 
+from genejax_refactor.runtime import RuntimeObserver
 from genejax_refactor.workflows.execution import (
     RunArtifacts,
     execute_run,
@@ -18,7 +21,7 @@ from genejax_refactor.workflows.static_model import build_static_model_from_requ
 jax.config.update("jax_enable_x64", True)
 
 
-def run_case(request: RunRequest) -> RunArtifacts:
+def run_case(request: RunRequest, *, observers: Iterable[RuntimeObserver] = ()) -> RunArtifacts:
     """Run one validated refactor case through the selected runtime."""
 
     static_model = build_static_model_from_request(request)
@@ -40,4 +43,5 @@ def run_case(request: RunRequest) -> RunArtifacts:
         static_model=static_model,
         initial_state=initial_state,
         runtime_context=runtime_context,
+        observers=observers,
     )

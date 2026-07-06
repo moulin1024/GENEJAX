@@ -437,10 +437,10 @@ def _state_output_root(request: RunRequest, *, process_context=None) -> Path:
 
 
 def _append_em_fields(path: Path, state: DynamicState) -> None:
-    create = not path.exists()
     phi = np.asarray(state.fields.phi, dtype=np.float64)
     apar = np.asarray(state.fields.apar, dtype=np.float64)
     bpar = np.asarray(state.fields.bpar, dtype=np.float64)
+    create = not _em_fields_timeseries_matches(path, field_shape=phi.shape)
     with Dataset(path, "w" if create else "a") as ds:
         if create:
             ds.createDimension("dim_time", None)
@@ -458,7 +458,7 @@ def _append_em_fields(path: Path, state: DynamicState) -> None:
 
 
 def _append_time_only(path: Path, state: DynamicState, *, n_mesh: int | None = None, n_phi: int | None = None) -> None:
-    create = not path.exists()
+    create = not _time_only_timeseries_matches(path, n_mesh=n_mesh, n_phi=n_phi)
     with Dataset(path, "w" if create else "a") as ds:
         if create:
             ds.createDimension("dim_time", None)
@@ -469,3 +469,45 @@ def _append_time_only(path: Path, state: DynamicState, *, n_mesh: int | None = N
             ds.createVariable("time", "f8", ("dim_time",))
         index = len(ds.dimensions["dim_time"])
         ds["time"][index] = float(state.time)
+
+
+def _em_fields_timeseries_matches(path: Path, *, field_shape: tuple[int, ...]) -> bool:
+    if not path.exists():
+        return False
+    if len(field_shape) != 2:
+        return False
+    try:
+        with Dataset(path) as ds:
+            return (
+                "dim_time" in ds.dimensions
+                and "dim_phi" in ds.dimensions
+                and "dim_RZ" in ds.dimensions
+                and "time" in ds.variables
+                and "es_pot" in ds.variables
+                and "A_par" in ds.variables
+                and "B_par" in ds.variables
+                and len(ds.dimensions["dim_phi"]) == int(field_shape[0])
+                and len(ds.dimensions["dim_RZ"]) == int(field_shape[1])
+            )
+    except OSError:
+        return False
+
+
+def _time_only_timeseries_matches(path: Path, *, n_mesh: int | None = None, n_phi: int | None = None) -> bool:
+    if not path.exists():
+        return False
+    try:
+        with Dataset(path) as ds:
+            if "dim_time" not in ds.dimensions or "time" not in ds.variables:
+                return False
+            if n_mesh is not None and (
+                "dim_RZ" not in ds.dimensions or len(ds.dimensions["dim_RZ"]) != int(n_mesh)
+            ):
+                return False
+            if n_phi is not None and (
+                "dim_phi" not in ds.dimensions or len(ds.dimensions["dim_phi"]) != int(n_phi)
+            ):
+                return False
+            return True
+    except OSError:
+        return False
