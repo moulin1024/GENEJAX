@@ -30,6 +30,7 @@ from .frozen_spectrum import (
     one_step_galerkin,
     poisson_field,
     rhs_with_field,
+    two_stream_initial_distribution,
 )
 
 
@@ -378,7 +379,18 @@ def run_comparison(args: argparse.Namespace) -> dict:
         else:
             hermite_filter = hermite_filter * hypercollision_filter
 
-    full_f = initial_distribution(grid, args.alpha)
+    initial_condition = getattr(args, "initial_condition", "landau")
+    if initial_condition == "landau":
+        full_f = initial_distribution(grid, args.alpha)
+    elif initial_condition == "two-stream":
+        full_f = two_stream_initial_distribution(
+            grid,
+            args.alpha,
+            args.stream_velocity,
+            args.thermal_speed,
+        )
+    else:
+        raise ValueError(f"unknown initial condition: {initial_condition!r}")
     cubic_f = np.array(full_f, copy=True)
     galerkin_f = np.array(full_f, copy=True)
     phase_space_only = bool(getattr(args, "phase_space_only", False))
@@ -656,6 +668,9 @@ def run_comparison(args: argparse.Namespace) -> dict:
             "hermite_hypercollision_order": args.hermite_hypercollision_order,
             "hermite_hypercollision_cutoff": args.hermite_hypercollision_cutoff,
             "alpha": args.alpha,
+            "initial_condition": initial_condition,
+            "stream_velocity": args.stream_velocity,
+            "thermal_speed": args.thermal_speed,
             "dt": args.dt,
             "tfinal": args.tfinal,
             "phase_space_only": phase_space_only,
@@ -797,6 +812,11 @@ def build_parser() -> argparse.ArgumentParser:
                         type=float,
                         default=0.97)
     parser.add_argument("--alpha", type=float, default=0.5)
+    parser.add_argument("--initial-condition",
+                        choices=("landau", "two-stream"),
+                        default="landau")
+    parser.add_argument("--stream-velocity", type=float, default=2.4)
+    parser.add_argument("--thermal-speed", type=float, default=1.0)
     parser.add_argument("--dt", type=float, default=0.02)
     parser.add_argument("--tfinal", type=float, default=10.0)
     parser.add_argument("--record-every", type=int, default=5)

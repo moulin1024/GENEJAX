@@ -191,9 +191,21 @@ def write_summary_plot(path: str, payload: dict) -> None:
     ])
 
     config = payload["config"]
+    problem_title = (
+        "Two-stream instability"
+        if config.get("initial_condition") == "two-stream"
+        else "Strong nonlinear Landau damping"
+    )
+    stream_parameters = ""
+    if config.get("initial_condition") == "two-stream":
+        stream_parameters = (
+            rf"$u_0={config['stream_velocity']}$, "
+            rf"$v_{{th}}={config['thermal_speed']}$, "
+        )
     fig.suptitle(
-        "Strong nonlinear Landau damping: prediction vs Galerkin\n"
+        problem_title + ": prediction vs Galerkin\n"
         + rf"$\alpha={config['alpha']}$, $k={config['k_wave']}$, "
+        + stream_parameters
         + rf"$N_x={config['nx']}$, $N_v={config['nv']}$, "
         + rf"$\Delta t={config['dt']}$",
         fontsize=13,

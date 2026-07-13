@@ -187,6 +187,23 @@ snapshot and endpoint histories, then assembles the dense finite-difference
 one-step Jacobian for full RK4, cubic field prediction, Galerkin correction,
 and AM4 PECE.
 
+Run the symmetric two-stream instability comparison.  The initial distribution
+is the equally weighted pair of Maxwellians centered at `v = +/-2.4`, seeded by
+`1 + 1e-3 cos(0.2 x)`.  The figure compares full RK4, pure-predictor RK4, and
+Galerkin RK4 using the same pseudospectral Vlasov-Poisson discretization:
+the cubic predictor and Galerkin methods use full RK4 only for the four-point
+history startup, then require one endpoint Poisson solve per step.
+
+```bash
+python3 -m kinetic_time_schemes.benchmarks.two_stream.compare_rk4 \
+  --nx 64 \
+  --nv 128 \
+  --dt 0.05 \
+  --tfinal 20 \
+  --output /tmp/two_stream_rk4.json \
+  --plot /tmp/two_stream_rk4.png
+```
+
 Render an exact-solution GIF for the Vlasov-Poisson MMS:
 
 ```bash

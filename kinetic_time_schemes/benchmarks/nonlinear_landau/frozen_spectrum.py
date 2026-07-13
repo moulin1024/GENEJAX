@@ -393,6 +393,51 @@ def initial_distribution(grid: Grid, alpha: float) -> Array:
     return project_dealiased_2d(grid, state)
 
 
+def two_stream_initial_distribution(grid: Grid,
+                                    alpha: float,
+                                    stream_velocity: float,
+                                    thermal_speed: float = 1.0) -> Array:
+    """Return a symmetric two-stream equilibrium with a density seed.
+
+    The physical-velocity representation is
+
+        f(x,v,0) = (1 + alpha cos(k x))
+                   [M_sigma(v-u) + M_sigma(v+u)] / 2.
+
+    For Hermite velocity space the exact modal expansion implemented here is
+    for ``thermal_speed == 1``; shifted unit Maxwellians then have coefficients
+    ``u**n / sqrt(n!)`` in this module's normalized Hermite basis.
+    """
+    if thermal_speed <= 0.0:
+        raise ValueError("thermal_speed must be positive")
+    modulation = 1.0 + alpha * np.cos(grid.k_wave * grid.x)
+    if grid.velocity_space == "hermite":
+        if abs(thermal_speed - 1.0) > 1.0e-14:
+            raise ValueError(
+                "Hermite two-stream data currently requires thermal_speed=1; "
+                "use velocity_space='fourier' for other thermal speeds"
+            )
+        coefficients = np.zeros(grid.nv, dtype=float)
+        coefficient = 1.0
+        coefficients[0] = coefficient
+        for mode in range(1, grid.nv):
+            coefficient *= stream_velocity / math.sqrt(mode)
+            if mode % 2 == 0:
+                coefficients[mode] = coefficient
+        state = modulation[:, None] * coefficients[None, :]
+        return project_dealiased_2d(grid, state)
+
+    sigma = thermal_speed
+    normalization = math.sqrt(2.0 * math.pi) * sigma
+    positive = np.exp(-0.5 * ((grid.v - stream_velocity) / sigma) ** 2)
+    negative = np.exp(-0.5 * ((grid.v + stream_velocity) / sigma) ** 2)
+    equilibrium = 0.5 * (positive + negative) / normalization
+    # Restore unit discrete density after truncating the Gaussian tails at vmax.
+    equilibrium = equilibrium / (grid.dv * np.sum(equilibrium))
+    state = modulation[:, None] * equilibrium[None, :]
+    return project_dealiased_2d(grid, state)
+
+
 def derivative_x(grid: Grid, value: Array) -> Array:
     value = project_dealiased_2d(grid, value)
     value_hat = np.fft.fft(value, axis=0)
