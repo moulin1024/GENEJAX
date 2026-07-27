@@ -189,7 +189,8 @@ def reconstruction_companion(streaming: Array,
     n = streaming.shape[0]
     y0 = current_map(n)
     pred0 = history_map(n, 0.0)
-    predh = history_map(n, 0.5)
+    pred13 = history_map(n, 1.0 / 3.0)
+    pred23 = history_map(n, 2.0 / 3.0)
     pred1 = history_map(n, 1.0)
 
     def rhs(stage_state: Array, predicted_state: Array) -> Array:
@@ -200,13 +201,13 @@ def reconstruction_companion(streaming: Array,
         return streaming @ stage_state + response @ rho_stage
 
     k1 = rhs(y0, pred0)
-    y2 = y0 + 0.5 * dt * k1
-    k2 = rhs(y2, predh)
-    y3 = y0 + 0.5 * dt * k2
-    k3 = rhs(y3, predh)
-    y4 = y0 + dt * k3
+    y2 = y0 + (dt / 3.0) * k1
+    k2 = rhs(y2, pred13)
+    y3 = y0 + dt * ((-1.0 / 3.0) * k1 + k2)
+    k3 = rhs(y3, pred23)
+    y4 = y0 + dt * (k1 - k2 + k3)
     k4 = rhs(y4, pred1)
-    ynext = y0 + (dt / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
+    ynext = y0 + (dt / 8.0) * (k1 + 3.0 * k2 + 3.0 * k3 + k4)
 
     matrix = np.zeros((4 * n, 4 * n), dtype=complex)
     matrix[:n, :] = ynext

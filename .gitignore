@@ -36,3 +36,11 @@ refactor/src/genejax_refactor.egg-info/PKG-INFO
 refactor/src/genejax_refactor.egg-info/requires.txt
 refactor/src/genejax_refactor.egg-info/SOURCES.txt
 refactor/src/genejax_refactor.egg-info/top_level.txt
+rank0/
+data/
+*.json
+*.json.in
+*.gif
+kinetic_time_schemes/media
+kinetic_time_schemes/.venv-manim018/
+kinetic_time_schemes/paper

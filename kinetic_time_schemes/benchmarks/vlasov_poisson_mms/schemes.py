@@ -120,7 +120,7 @@ def run_full_rk4(grid: Grid,
         f = rk4_step_with_field_function(grid, params, time, f, config.dt,
                                          full_field)
         time += config.dt
-    return summarize_run(grid, params, config, "full-rk4", steps, f,
+    return summarize_run(grid, params, config, "full-rk4-38", steps, f,
                          field_solves, stable_rel_max)
 
 
@@ -148,7 +148,7 @@ def run_cubic(grid: Grid,
         endpoint = field_solve(grid, params, f)
         field_solves += 1
         append_histories(histories, time, endpoint)
-    return summarize_run(grid, params, config, "pure-cubic", steps, f,
+    return summarize_run(grid, params, config, "cubic-ferk4", steps, f,
                          field_solves, stable_rel_max)
 
 

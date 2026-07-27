@@ -1,0 +1,242 @@
+=================================================
+ genejax_refactor 4-rank run
+=================================================
+ nodes       : 1
+ total ranks : 4
+ coordinator : ravg1122:29892
+ params      : /raven/u/limo/genejax/case/tcv-21/params_in.txt
+ mesh        : /raven/u/limo/genejax/case/tcv-21/mesh.nc
+ equilibrium : /raven/u/limo/genejax/case/tcv-21/TCV-X21.nc
+ output_dir  : /raven/u/limo/genejax/case/tcv-21/refactor_4rank_bench
+=================================================
+[cluster] coordinator=ravg1122:29892 num_processes=4 platform=gpu
+[rank 2/4] up — backend=gpu local_devices=[CudaDevice(id=2)]
+[rank 3/4] up — backend=gpu local_devices=[CudaDevice(id=3)]
+[rank 0/4] up — backend=gpu local_devices=[CudaDevice(id=0)]
+[rank 1/4] up — backend=gpu local_devices=[CudaDevice(id=1)]
+[rank 0/4] n_timesteps=10 field_solver=gmg field_solve_distribution=source_reduce sharding=phi
+[rank 1/4] setup+initial_solve elapsed 29.96s
+[rank 2/4] setup+initial_solve elapsed 29.96s
+[rank 3/4] setup+initial_solve elapsed 29.96s
+[rank 0/4] setup+initial_solve elapsed 29.96s
+[rank 1/4] warmup step 1 elapsed 25.718130s
+[rank 1/4] timing 10 step(s) ...
+[rank 3/4] warmup step 1 elapsed 25.741554s
+[rank 3/4] timing 10 step(s) ...
+[rank 2/4] warmup step 1 elapsed 25.851201s
+[rank 2/4] timing 10 step(s) ...
+[rank 0/4] warmup step 1 elapsed 25.888097s
+[rank 0/4] timing 10 step(s) ...
+[rank 2/4] timed step 1 elapsed 0.951432s
+[rank 3/4] timed step 1 elapsed 0.951742s
+[rank 0/4] timed step 1 elapsed 0.952196s
+[rank 1/4] timed step 1 elapsed 0.952923s
+[rank 0/4] timed step 2 elapsed 0.948083s
+[rank 2/4] timed step 2 elapsed 0.949202s
+[rank 1/4] timed step 2 elapsed 0.950904s
+[rank 3/4] timed step 2 elapsed 0.951054s
+[rank 0/4] timed step 3 elapsed 0.948468s
+[rank 2/4] timed step 3 elapsed 0.949323s
+[rank 1/4] timed step 3 elapsed 0.950501s
+[rank 3/4] timed step 3 elapsed 0.950751s
+[rank 0/4] timed step 4 elapsed 0.945978s
+[rank 1/4] timed step 4 elapsed 0.950385s
+[rank 3/4] timed step 4 elapsed 0.951200s
+[rank 2/4] timed step 4 elapsed 0.952261s
+[rank 0/4] timed step 5 elapsed 0.946205s
+[rank 2/4] timed step 5 elapsed 0.946702s
+[rank 1/4] timed step 5 elapsed 0.951313s
+[rank 3/4] timed step 5 elapsed 0.951729s
+[rank 2/4] timed step 6 elapsed 0.945517s
+[rank 0/4] timed step 6 elapsed 0.945950s
+[rank 1/4] timed step 6 elapsed 0.946458s
+[rank 3/4] timed step 6 elapsed 0.947428s
+[rank 0/4] timed step 7 elapsed 0.939681s
+[rank 2/4] timed step 7 elapsed 0.940135s
+[rank 3/4] timed step 7 elapsed 0.941203s
+[rank 1/4] timed step 7 elapsed 0.941336s
+[rank 0/4] timed step 8 elapsed 0.939610s
+[rank 2/4] timed step 8 elapsed 0.939851s
+[rank 1/4] timed step 8 elapsed 0.941117s
+[rank 3/4] timed step 8 elapsed 0.941930s
+[rank 0/4] timed step 9 elapsed 0.942386s
+[rank 2/4] timed step 9 elapsed 0.942988s
+[rank 1/4] timed step 9 elapsed 0.944204s
+[rank 3/4] timed step 9 elapsed 0.946606s
+[rank 1/4] timed step 10 elapsed 0.944049s
+[rank 0/4] timed step 10 elapsed 0.944412s
+[rank 3/4] timed step 10 elapsed 0.945018s
+[rank 2/4] timed step 10 elapsed 0.945438s
+[rank 3/4] timed avg 0.947866s/step (total 9.478661s over 10 step(s); warmup excluded)
+[rank 1/4] timed avg 0.947319s/step (total 9.473190s over 10 step(s); warmup excluded)
+[rank 0/4] timed avg 0.945297s/step (total 9.452969s over 10 step(s); warmup excluded)
+[rank 0/4] global rank mean step avg 0.946692s; slowest rank avg 0.947866s
+[rank 2/4] timed avg 0.946285s/step (total 9.462850s over 10 step(s); warmup excluded)
+[rank 0/4] timing report: /raven/u/limo/genejax/case/tcv-21/refactor_4rank_phi/distributed_step_timing_rank0.json
+W0617 17:20:26.413230   59777 pjrt_client.cc:1604] WatchTasksAsync failed for task 0: CANCELLED: CANCELLED
+Additional GRPC error information from remote target coordination_service while calling /xla.coordination.CoordinationService/WatchTasks:
+:UNKNOWN:Error received from peer  {grpc_message:"CANCELLED", grpc_status:1} [type.googleapis.com/tensorflow.DerivedStatus='']
+[cluster] coordinator=ravg1122:29892 num_processes=4 platform=gpu
+[rank 0/4] up — backend=gpu local_devices=[CudaDevice(id=0)]
+[rank 1/4] up — backend=gpu local_devices=[CudaDevice(id=1)]
+[rank 2/4] up — backend=gpu local_devices=[CudaDevice(id=2)]
+[rank 3/4] up — backend=gpu local_devices=[CudaDevice(id=3)]
+[rank 0/4] n_timesteps=10 field_solver=gmg field_solve_distribution=source_reduce sharding=v_parallel
+[rank 3/4] setup+initial_solve elapsed 51.83s
+[rank 1/4] setup+initial_solve elapsed 51.83s
+[rank 2/4] setup+initial_solve elapsed 51.83s
+[rank 0/4] setup+initial_solve elapsed 51.83s
+[rank 1/4] warmup step 1 elapsed 55.619236s
+[rank 1/4] timing 10 step(s) ...
+[rank 0/4] warmup step 1 elapsed 55.619408s
+[rank 0/4] timing 10 step(s) ...
+[rank 2/4] warmup step 1 elapsed 55.619351s
+[rank 2/4] timing 10 step(s) ...
+[rank 3/4] warmup step 1 elapsed 55.619569s
+[rank 3/4] timing 10 step(s) ...
+W0617 17:22:40.750394   61999 bfc_allocator.cc:502] Allocator (GPU_0_bfc) ran out of memory trying to allocate 3.40GiB (rounded to 3653632000)requested by op 
+If the cause is memory fragmentation maybe the environment variable 'TF_GPU_ALLOCATOR=cuda_malloc_async' will improve the situation. 
+Current allocation summary follows.
+Current allocation summary follows.
+W0617 17:22:40.751165   61999 bfc_allocator.cc:513] ***********************************__________****************************************_____________**
+[process-local] failed blocking pre-dynamic RHS before vp-sharded Ohm inputs at RK stage 2
+[process-local] failed blocking pre-dynamic RHS before vp-sharded Ohm inputs at RK stage 2
+[process-local] failed blocking pre-dynamic RHS before vp-sharded Ohm inputs at RK stage 2
+[process-local] failed blocking pre-dynamic RHS before vp-sharded Ohm inputs at RK stage 2
+[rank 1] FAILED: JaxRuntimeError('RESOURCE_EXHAUSTED: Out of memory while trying to allocate 3.40GiB.')
+Traceback (most recent call last):
+  File "/raven/u/limo/genejax/tools/run_refactor_distributed_4rank.py", line 312, in _worker
+    step_result = step_context.step_function(step_context.plan, state)
+  File "/raven/u/limo/genejax/refactor/src/genejax_refactor/workflows/execution.py", line 342, in _step_process_local_runner
+    return step_process_local_case(plan, state, global_step=step_direct_case)
+  File "/raven/u/limo/genejax/refactor/src/genejax_refactor/timestep/process_local_runner.py", line 103, in step_process_local_case
+    return step_process_local_source_reduce_case(plan, state, axis=axis, process_count=process_count)
+  File "/raven/u/limo/genejax/refactor/src/genejax_refactor/timestep/process_local_runner.py", line 155, in step_process_local_source_reduce_case
+    outputs = evaluate_process_local_source_reduce_stage(
+        plan,
+    ...<6 lines>...
+        field_guess=previous_field_guess,
+    )
+  File "/raven/u/limo/genejax/refactor/src/genejax_refactor/timestep/process_local_runner.py", line 296, in evaluate_process_local_source_reduce_stage
+    jax.block_until_ready(pre_dynamic_rhs)
+    ~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^
+  File "/u/limo/venvs/numba_cuda_waterboa/lib/python3.13/site-packages/jax/_src/api.py", line 2581, in block_until_ready
+    try_to_block(arrays[0])
+    ~~~~~~~~~~~~^^^^^^^^^^^
+  File "/u/limo/venvs/numba_cuda_waterboa/lib/python3.13/site-packages/jax/_src/api.py", line 2564, in try_to_block
+    return x.block_until_ready()
+           ~~~~~~~~~~~~~~~~~~~^^
+jax.errors.JaxRuntimeError: RESOURCE_EXHAUSTED: Out of memory while trying to allocate 3.40GiB.
+
+[rank 0] FAILED: JaxRuntimeError('RESOURCE_EXHAUSTED: Out of memory while trying to allocate 3.40GiB.')
+Traceback (most recent call last):
+  File "/raven/u/limo/genejax/tools/run_refactor_distributed_4rank.py", line 312, in _worker
+    step_result = step_context.step_function(step_context.plan, state)
+  File "/raven/u/limo/genejax/refactor/src/genejax_refactor/workflows/execution.py", line 342, in _step_process_local_runner
+    return step_process_local_case(plan, state, global_step=step_direct_case)
+  File "/raven/u/limo/genejax/refactor/src/genejax_refactor/timestep/process_local_runner.py", line 103, in step_process_local_case
+    return step_process_local_source_reduce_case(plan, state, axis=axis, process_count=process_count)
+  File "/raven/u/limo/genejax/refactor/src/genejax_refactor/timestep/process_local_runner.py", line 155, in step_process_local_source_reduce_case
+    outputs = evaluate_process_local_source_reduce_stage(
+        plan,
+    ...<6 lines>...
+        field_guess=previous_field_guess,
+    )
+  File "/raven/u/limo/genejax/refactor/src/genejax_refactor/timestep/process_local_runner.py", line 296, in evaluate_process_local_source_reduce_stage
+    jax.block_until_ready(pre_dynamic_rhs)
+    ~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^
+  File "/u/limo/venvs/numba_cuda_waterboa/lib/python3.13/site-packages/jax/_src/api.py", line 2581, in block_until_ready
+    try_to_block(arrays[0])
+    ~~~~~~~~~~~~^^^^^^^^^^^
+  File "/u/limo/venvs/numba_cuda_waterboa/lib/python3.13/site-packages/jax/_src/api.py", line 2564, in try_to_block
+    return x.block_until_ready()
+           ~~~~~~~~~~~~~~~~~~~^^
+jax.errors.JaxRuntimeError: RESOURCE_EXHAUSTED: Out of memory while trying to allocate 3.40GiB.
+
+[rank 3] FAILED: JaxRuntimeError('RESOURCE_EXHAUSTED: Out of memory while trying to allocate 3.40GiB.')
+Traceback (most recent call last):
+  File "/raven/u/limo/genejax/tools/run_refactor_distributed_4rank.py", line 312, in _worker
+    step_result = step_context.step_function(step_context.plan, state)
+  File "/raven/u/limo/genejax/refactor/src/genejax_refactor/workflows/execution.py", line 342, in _step_process_local_runner
+    return step_process_local_case(plan, state, global_step=step_direct_case)
+  File "/raven/u/limo/genejax/refactor/src/genejax_refactor/timestep/process_local_runner.py", line 103, in step_process_local_case
+    return step_process_local_source_reduce_case(plan, state, axis=axis, process_count=process_count)
+  File "/raven/u/limo/genejax/refactor/src/genejax_refactor/timestep/process_local_runner.py", line 155, in step_process_local_source_reduce_case
+    outputs = evaluate_process_local_source_reduce_stage(
+        plan,
+    ...<6 lines>...
+        field_guess=previous_field_guess,
+    )
+  File "/raven/u/limo/genejax/refactor/src/genejax_refactor/timestep/process_local_runner.py", line 296, in evaluate_process_local_source_reduce_stage
+    jax.block_until_ready(pre_dynamic_rhs)
+    ~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^
+  File "/u/limo/venvs/numba_cuda_waterboa/lib/python3.13/site-packages/jax/_src/api.py", line 2581, in block_until_ready
+    try_to_block(arrays[0])
+    ~~~~~~~~~~~~^^^^^^^^^^^
+  File "/u/limo/venvs/numba_cuda_waterboa/lib/python3.13/site-packages/jax/_src/api.py", line 2564, in try_to_block
+    return x.block_until_ready()
+           ~~~~~~~~~~~~~~~~~~~^^
+jax.errors.JaxRuntimeError: RESOURCE_EXHAUSTED: Out of memory while trying to allocate 3.40GiB.
+
+[rank 2] FAILED: JaxRuntimeError('RESOURCE_EXHAUSTED: Out of memory while trying to allocate 3.40GiB.')
+Traceback (most recent call last):
+  File "/raven/u/limo/genejax/tools/run_refactor_distributed_4rank.py", line 312, in _worker
+    step_result = step_context.step_function(step_context.plan, state)
+  File "/raven/u/limo/genejax/refactor/src/genejax_refactor/workflows/execution.py", line 342, in _step_process_local_runner
+    return step_process_local_case(plan, state, global_step=step_direct_case)
+  File "/raven/u/limo/genejax/refactor/src/genejax_refactor/timestep/process_local_runner.py", line 103, in step_process_local_case
+    return step_process_local_source_reduce_case(plan, state, axis=axis, process_count=process_count)
+  File "/raven/u/limo/genejax/refactor/src/genejax_refactor/timestep/process_local_runner.py", line 155, in step_process_local_source_reduce_case
+    outputs = evaluate_process_local_source_reduce_stage(
+        plan,
+    ...<6 lines>...
+        field_guess=previous_field_guess,
+    )
+  File "/raven/u/limo/genejax/refactor/src/genejax_refactor/timestep/process_local_runner.py", line 296, in evaluate_process_local_source_reduce_stage
+    jax.block_until_ready(pre_dynamic_rhs)
+    ~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^
+  File "/u/limo/venvs/numba_cuda_waterboa/lib/python3.13/site-packages/jax/_src/api.py", line 2581, in block_until_ready
+    try_to_block(arrays[0])
+    ~~~~~~~~~~~~^^^^^^^^^^^
+  File "/u/limo/venvs/numba_cuda_waterboa/lib/python3.13/site-packages/jax/_src/api.py", line 2564, in try_to_block
+    return x.block_until_ready()
+           ~~~~~~~~~~~~~~~~~~~^^
+jax.errors.JaxRuntimeError: RESOURCE_EXHAUSTED: Out of memory while trying to allocate 3.40GiB.
+
+W0617 17:22:41.667240   62563 pjrt_client.cc:1604] WatchTasksAsync failed for task 0: CANCELLED: CANCELLED
+Additional GRPC error information from remote target coordination_service while calling /xla.coordination.CoordinationService/WatchTasks:
+:UNKNOWN:Error received from peer  {grpc_status:1, grpc_message:"CANCELLED"} [type.googleapis.com/tensorflow.DerivedStatus='']
+srun: error: ravg1122: task 1: Exited with exit code 1
+srun: Terminating StepId=28125892.1
+slurmstepd: error: *** STEP 28125892.1 ON ravg1122 CANCELLED AT 2026-06-17T17:22:42 ***
+srun: error: ravg1122: tasks 0,2-3: Terminated
+srun: Force Terminated StepId=28125892.1
+                                  
+================================= 
+Global information about the job: 
+================================= 
+  
+Job owner: limo(1954)
+Job name:  run.sh
+Node list: ravg1122
+Job start: Wed Jun 17 17:18:38 CEST 2026
+Job end:   Wed Jun 17 17:22:42 CEST 2026
+Work dir:  /raven/u/limo/genejax
+Command:   /raven/u/limo/genejax/run.sh
+  
+  
+  
+==========================================================================================
+Information on jobsteps (Note: MaxRSS/AveRSS is the maximum/average over all 
+tasks of the per-task memory high-water marks; cf. "man sacct"): 
+==========================================================================================
+  
+JobID            JobName NNodes NTasks  NCPUS       MaxRSS       AveRSS    Elapsed ExitCode
+------------- ---------- ------ ------ ------ ------------ ------------ ---------- --------
+28125892          run.sh      1           144                             00:04:04     15:0
+28125892.0          bash      1      4    144     6350.48M     6341.17M   00:01:47      0:0
+28125892.1          bash      1      4    144     9237.16M     9233.75M   00:02:12     0:15
+  
+Maximum memory per node: 38.743441 GB (defined as MaxRSS*Ntasks/NNodes)
+CPU utilization: 5.0 %
+  
