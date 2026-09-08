@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import cached_property
 from types import SimpleNamespace
 from typing import Any
 
@@ -18,6 +19,14 @@ class FieldSolverStatic:
     """
 
     field_solver_arrays: dict[str, Any]
+
+    @cached_property
+    def native_direct_solver(self):
+        """Run-owned structural plan, prepared only for native direct solves."""
+        from genejax.field_solver.stage.direct_banded import build_banded_solver
+
+        arrays = self.field_solver_arrays
+        return build_banded_solver(arrays["indices"], arrays["indptr"])
 
 
 def as_namespace(static: FieldSolverStatic) -> SimpleNamespace:

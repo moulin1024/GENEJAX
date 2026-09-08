@@ -31,7 +31,7 @@ def solve_field_stage_direct(
     caches,
     **kwargs,
 ) -> FieldSolveOutputs:
-    """Solve quasineutrality and Ampere equations with scipy ``spsolve``."""
+    """Solve field equations with the direct implementation for the active backend."""
 
     ohm_inputs = kwargs.get("ohm_inputs")
     n_phi = int(np.asarray(field_inputs.b_qn).shape[0])
@@ -240,17 +240,10 @@ def solve_field_request_direct(request, static) -> tuple[np.ndarray, dict[str, f
 
 
 def _solve_field_request_jax_csr(request, static) -> tuple[np.ndarray, dict[str, float | int]]:
-    arrays = static.field_solver_arrays
     data = _request_csr_data(request, static)
     rhs = jnp.asarray(request.rhs, dtype=jnp.float64)
-    solution = jax_spsolve(
-        data,
-        jnp.asarray(arrays["indices"], dtype=jnp.int32),
-        jnp.asarray(arrays["indptr"], dtype=jnp.int32),
-        rhs,
-        tol=1.0e-12,
-        reorder=1,
-    )
+    solution = _csr_solver(static)(data, rhs)
+    _check_direct_solution(solution)
     residual = _csr_matvec(data, solution, static) - rhs
     residual_norm = jnp.linalg.norm(residual)
     relative_residual = residual_norm / jnp.maximum(jnp.linalg.norm(rhs), jnp.asarray(1.0e-300, dtype=jnp.float64))
@@ -268,17 +261,11 @@ def _solve_field_requests_jax_csr(requests, static) -> tuple[np.ndarray, Equatio
 
 
 def _solve_csr_data_batch(data, rhs, static) -> tuple[np.ndarray, EquationSolveDiagnostics]:
-    arrays = static.field_solver_arrays
+    solver = _csr_solver(static)
+
     def solve_one(items):
         plane_data, plane_rhs = items
-        solution = jax_spsolve(
-            plane_data,
-            jnp.asarray(arrays["indices"], dtype=jnp.int32),
-            jnp.asarray(arrays["indptr"], dtype=jnp.int32),
-            plane_rhs,
-            tol=1.0e-12,
-            reorder=1,
-        )
+        solution = solver(plane_data, plane_rhs)
         residual = _csr_matvec(plane_data, solution, static) - plane_rhs
         residual_norm = jnp.linalg.norm(residual)
         relative_residual = residual_norm / jnp.maximum(
@@ -288,11 +275,37 @@ def _solve_csr_data_batch(data, rhs, static) -> tuple[np.ndarray, EquationSolveD
         return solution, (residual_norm, relative_residual, jnp.asarray(0, dtype=jnp.int32))
 
     solution, diagnostics = jax.lax.map(solve_one, (data, rhs))
+    _check_direct_solution(solution)
     return np.asarray(solution, dtype=np.float64), EquationSolveDiagnostics(
         max_residual_norm=np.asarray(diagnostics[0], dtype=np.float64),
         max_relative_residual=np.asarray(diagnostics[1], dtype=np.float64),
         iterations=np.asarray(diagnostics[2], dtype=np.int32),
     )
+
+
+def _uses_rocm() -> bool:
+    # Both CUDA and ROCm report device.platform == "gpu".
+    return "rocm" in jax.devices()[0].client.platform_version.lower()
+
+
+def _csr_solver(static):
+    if _uses_rocm():
+        return static.native_direct_solver
+    arrays = static.field_solver_arrays
+
+    def solve(data, rhs):
+        return jax_spsolve(
+            data, jnp.asarray(arrays["indices"], dtype=jnp.int32),
+            jnp.asarray(arrays["indptr"], dtype=jnp.int32), rhs,
+            tol=1.0e-12, reorder=1,
+        )
+
+    return solve
+
+
+def _check_direct_solution(solution):
+    if not np.all(np.isfinite(np.asarray(solution))):
+        raise np.linalg.LinAlgError("direct field solve failed: singular matrix or nonfinite solution")
 
 
 def _request_csr_data(request, static):

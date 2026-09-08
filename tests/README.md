@@ -52,3 +52,8 @@ CI runs this suite once per CPU, CUDA, and AMD ROCm backend. CPU enables two
 virtual JAX devices and checks emulated phi-sharded workflow parity at every
 step against single-process execution. See [backend CI](../docs/validation/ci.md)
 for runner setup, backend checks, and test reports.
+
+The native direct fallback is checked against independent SciPy sparse solves,
+including pivoting and singular systems, and through the phi workflow parity
+test. These checks execute on every backend, even where native dispatch must
+be forced to exercise the ROCm path.

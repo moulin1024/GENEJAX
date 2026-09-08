@@ -4,6 +4,7 @@ GitLab and GitHub each run three independent jobs: CPU, NVIDIA CUDA, and AMD
 ROCm. All call `bash tools/ci/run_tests.sh cpu|cuda|rocm`, which installs GeneJAX,
 requires the requested JAX backend, and invokes the default test suite once.
 Failures are required job failures; accelerator jobs cannot fall back to CPU.
+ROCm direct field solves use the [native JAX fallback](../field_solver/native_direct.md).
 There are no GENEX builds, external fixture dependencies, separate audit gates,
 module-size reports, or deployment steps.
 

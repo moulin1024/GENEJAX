@@ -259,7 +259,8 @@ def test_run_request_rejects_non_rk4(tmp_path: Path) -> None:
         RunRequest.from_paths(params)
 
 
-def test_phi_emulated_run_matches_single_process(tmp_path: Path) -> None:
+@pytest.mark.parametrize("native_direct", [False, True])
+def test_phi_emulated_run_matches_single_process(tmp_path: Path, monkeypatch, native_direct: bool) -> None:
     # Two local ranks with uneven phi slices exercise halo/gather boundaries.
     params = _write_case(tmp_path, n_timesteps=3, n_phi=5, deterministic_noise=True)
     single = run_case(
@@ -271,6 +272,15 @@ def test_phi_emulated_run_matches_single_process(tmp_path: Path) -> None:
         ),
         retention=RunRetention(step_results=True),
     )
+    if native_direct:
+        from genejax.field_solver.stage import direct
+
+        monkeypatch.setattr(direct, "_uses_rocm", lambda: True)
+
+        def unsupported(*args, **kwargs):
+            raise AssertionError("native fallback must not call JAX spsolve")
+
+        monkeypatch.setattr(direct, "jax_spsolve", unsupported)
     sharded = run_case(
         RunRequest.from_paths(
             params,
