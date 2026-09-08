@@ -47,3 +47,8 @@ production GMG/RK4 workflow, and checks analytic accuracy, output, and restart. 
 study is an optional developer tool.
 See [circular MMS](../docs/validation/circular_mms.md) for the equations and
 single-GPU invocation.
+
+CI runs this suite once per CPU, CUDA, and AMD ROCm backend. CPU enables two
+virtual JAX devices and checks emulated phi-sharded workflow parity at every
+step against single-process execution. See [backend CI](../docs/validation/ci.md)
+for runner setup, backend checks, and test reports.

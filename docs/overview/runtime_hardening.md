@@ -20,8 +20,9 @@ resources. All public workflows use this implementation.
    scheduling. Their adapters retain kernel compilation, communication, and buffer
    donation decisions. The kinetic layer owns induction arithmetic, including
    accumulation into an existing RHS buffer.
-5. CPU CI runs the solver independently; the existing audit environment runs
-   a required direct GENEX gate and GMG MMS checks. GENEX fixture comparisons remain explicit gates.
+5. CI runs the test suite independently on CPU, CUDA, and AMD ROCm. CPU checks
+   emulated phi sharding against single-process execution. GMG MMS runs within
+   the suite; GENEX fixture generation and comparison are not CI gates.
 
 ## Python API migration
 
@@ -81,21 +82,8 @@ timing. Compare the same case and hardware without concurrent workloads; investi
 warmed timing or live-memory regressions above 10%. Allocator reservations are
 not the same as live state memory.
 
-The required audit gate runs from the repository root:
-
-```bash
-GENEJAX_DIRECT_CASE=/path/to/genex/direct/output \
-  bash audit/ci/run_genejax_gate.sh
-```
-
-Provision `params_in.txt`, species parameter files, `mesh.nc`, `TCV-X21.nc`, and
-`part_2/{checkpoint_1,em_fields}.nc` from the ten-step direct GENEX case. The
-existing GitLab build job produces the audit fixture. The gate fails explicitly
-if required files are missing; it does not turn missing fixtures into skips.
-The direct gate retains relative-L2 tolerance `1e-10`, respects diagnostic
-cadence, and compares the final recorded reference sample. GMG uses its native
-MMS gate. Other `fixture` tests also require the documented default and TCV case
-trees. The retired Python solver is not required.
+See [CI backend setup](../validation/ci.md) for runner requirements and the
+shared suite launcher. Production GENEX parity is outside the current CI scope.
 
 ## Acceptance evidence and limits
 

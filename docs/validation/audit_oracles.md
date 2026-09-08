@@ -7,7 +7,7 @@ ten-step direct milestone, have been removed from the suite.
 Run the native GMG manufactured-solution checks with:
 
 ```bash
-bash audit/ci/run_genejax_gate.sh
+python -m pytest -q tests/test_gmg_field_solver_mms.py
 ```
 
 The default suite covers architecture, request parsing, numerical contracts,

@@ -11,7 +11,7 @@ from genejax.field_solver.inputs import (
     MaxwellFieldInputs,
     OhmInputs,
 )
-from genejax.runtime import RuntimeReport, RuntimeRunResult
+from genejax.runtime import RunRetention, RuntimeReport, RuntimeRunResult
 from genejax.runtime.materialization import (
     gather_state_from_axis,
     local_rank_layouts,
@@ -259,15 +259,17 @@ def test_run_request_rejects_non_rk4(tmp_path: Path) -> None:
         RunRequest.from_paths(params)
 
 
-def test_phi_sharded_run_case_smoke_matches_single_process(tmp_path: Path) -> None:
-    params = _write_case(tmp_path, n_timesteps=1)
+def test_phi_emulated_run_matches_single_process(tmp_path: Path) -> None:
+    # Two local ranks with uneven phi slices exercise halo/gather boundaries.
+    params = _write_case(tmp_path, n_timesteps=3, n_phi=5, deterministic_noise=True)
     single = run_case(
         RunRequest.from_paths(
             params,
             output_dir=tmp_path / "single",
             field_solver="direct",
             sharding="single",
-        )
+        ),
+        retention=RunRetention(step_results=True),
     )
     sharded = run_case(
         RunRequest.from_paths(
@@ -275,7 +277,8 @@ def test_phi_sharded_run_case_smoke_matches_single_process(tmp_path: Path) -> No
             output_dir=tmp_path / "phi",
             field_solver="direct",
             sharding="phi",
-        )
+        ),
+        retention=RunRetention(step_results=True),
     )
 
     assert sharded.run_result.state.sharding_layout.process_count == 2
@@ -283,9 +286,21 @@ def test_phi_sharded_run_case_smoke_matches_single_process(tmp_path: Path) -> No
     assert metadata["mode"] == "phi"
     assert metadata["storage"] == "global_primary_materialized"
     assert metadata["materialization"] == "gather_to_primary"
-    assert _relative_l2(sharded.run_result.state.distribution, single.run_result.state.distribution) <= ORACLE_TOLERANCE
-    assert _relative_l2(sharded.run_result.state.fields.phi, single.run_result.state.fields.phi) <= ORACLE_TOLERANCE
-    assert _relative_l2(sharded.run_result.state.fields.apar, single.run_result.state.fields.apar) <= ORACLE_TOLERANCE
+    assert single.run_result.completed_steps == sharded.run_result.completed_steps == 3
+    assert len(single.run_result.step_results) == len(sharded.run_result.step_results) == 3
+    for actual_step, expected_step in zip(
+        sharded.run_result.step_results, single.run_result.step_results, strict=True
+    ):
+        actual, expected = actual_step.state, expected_step.state
+        assert (actual.step, actual.time) == (expected.step, expected.time)
+        np.testing.assert_allclose(
+            actual.distribution, expected.distribution, rtol=ORACLE_TOLERANCE, atol=1e-12
+        )
+        for name in ("phi", "apar", "bpar", "epar"):
+            np.testing.assert_allclose(
+                getattr(actual.fields, name), getattr(expected.fields, name),
+                rtol=ORACLE_TOLERANCE, atol=1e-12, err_msg=f"{name} at step {actual.step}",
+            )
     assert (tmp_path / "phi" / "genejax_run_summary.json").exists()
     with (tmp_path / "phi" / "genejax_run_summary.json").open(encoding="utf-8") as handle:
         summary = json.load(handle)
