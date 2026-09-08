@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 import atexit
-from dataclasses import dataclass
 import os
+from dataclasses import dataclass
 
 import numpy as np
-
 
 _CUPY_PSI_GRAD_KERNEL = None
 _CUPY_PROFILE_REGISTERED = False

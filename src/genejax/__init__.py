@@ -1,13 +1,14 @@
-"""GENEJAX Python package."""
+"""Public GeneJAX interface, backed exclusively by the production solver."""
 
-from __future__ import annotations
+from genejax.mesh.pipeline import generate_mesh_nc
+from genejax.runtime import RunRetention
+from genejax.workflows import RunArtifacts, RunPaths, RunRequest, run_case
 
 __all__ = [
-    "backends",
-    "equilibrium",
-    "genex",
-    "geometry",
-    "model",
-    "numerics",
-    "runtime",
+    "RunArtifacts",
+    "RunPaths",
+    "RunRequest",
+    "RunRetention",
+    "generate_mesh_nc",
+    "run_case",
 ]

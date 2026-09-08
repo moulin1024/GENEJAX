@@ -1,2 +1,0 @@
-"""Initial restart preprocessing app."""
-

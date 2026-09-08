@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from .base import ButcherTableau, ExplicitRungeKutta, StepResult, explicit_runge_kutta_step
 
-
 Rk4Tableau = ButcherTableau
 
 

@@ -1,19 +1,26 @@
-from __future__ import annotations
+"""Keep independent numerical test modules from retaining each other's executables."""
 
-from typing import Any
+import gc
+import sys
+
+import pytest
 
 
-def pytest_configure(config: Any) -> None:
-    config._genejax_audit_summaries = []
+@pytest.fixture(scope="module", autouse=True)
+def release_module_executables():
+    yield
+    # Runs stay intact: this is only teardown between independent test modules.
+    if "jax" in sys.modules:
+        sys.modules["jax"].clear_caches()
+    gc.collect()
 
 
-def pytest_terminal_summary(terminalreporter: Any, exitstatus: int, config: Any) -> None:
-    summaries = getattr(config, "_genejax_audit_summaries", [])
-    if not summaries:
-        return
-
-    terminalreporter.section("GENEJAX audit agreement summary", sep="-")
-    for title, lines in summaries:
-        terminalreporter.write_line(f"[{title}]")
-        for line in lines:
-            terminalreporter.write_line(f"  {line}")
+def pytest_runtest_setup(item):
+    if item.get_closest_marker("gpu") is not None:
+        jax = pytest.importorskip("jax")
+        try:
+            devices = jax.devices()
+        except RuntimeError as exc:
+            pytest.skip(f"JAX GPU unavailable: {exc}")
+        if not any(device.platform == "gpu" for device in devices):
+            pytest.skip("requires an available JAX GPU device")

@@ -1,7 +1,6 @@
-"""Generate ``mesh.nc`` for a case namelist."""
+"""Canonical mesh workflow: ``python -m genejax.mesh``."""
 
-from genejax.workflows.build_mesh.cli import main
-
+from genejax.cli.mesh import main
 
 if __name__ == "__main__":
     raise SystemExit(main())
