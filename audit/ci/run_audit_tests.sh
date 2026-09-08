@@ -127,66 +127,10 @@ if required.isdisjoint(observed):
 PY
 fi
 
-if [[ "${GENEJAX_CI_SKIP_GENEX_AUDIT:-0}" == "1" ]]; then
-  echo "Skipping GENEX correctness audit because GENEJAX_CI_SKIP_GENEX_AUDIT=1"
-else
-  mkdir -p "${workflow_report_dir}"
-  workflow_ref_dir="${audit_output_dir}"
-  if [[ "${workflow_ref_dir}" != /* ]]; then
-    workflow_ref_dir="${repo_root}/${workflow_ref_dir}"
-  fi
-  python - <<'PY' "${workflow_ref_dir}/params_in.txt" "${genejax_use_gpu_offload}"
-from pathlib import Path
-import re
-import sys
+# Install and validate the sole production implementation.
+python -m pip install -e ".[dev]"
+JAX_ENABLE_X64="${jax_enable_x64}" python -m pytest -q
 
-path = Path(sys.argv[1])
-enabled = sys.argv[2] == "1"
-text = path.read_text()
-replacement = f"use_gpu_offload                = {'.true.' if enabled else '.false.'}"
-text, count = re.subn(r"use_gpu_offload\s*=\s*\.\w+\.", replacement, text, count=1)
-if count != 1:
-    raise SystemExit(f"could not update use_gpu_offload in {path}")
-if not re.search(r'initial_perturbation\s*=\s*"deterministic_noise"', text):
-    raise SystemExit(f"{path} is not a deterministic-noise audit reference")
-path.write_text(text)
-print(f"Configured GeneJAX audit use_gpu_offload={enabled} in {path}")
-print("Configured GeneJAX audit initial_perturbation=deterministic_noise")
-PY
-
-  GENEJAX_AUDIT_OUTPUT_DIR="${audit_output_dir}" \
-  GENEJAX_WORKFLOW_REPORT_DIR="${workflow_report_dir}" \
-  JAX_ENABLE_X64="${jax_enable_x64}" \
-  python -m pytest \
-    tests/test_dependency_boundaries.py \
-    tests/test_model_api.py \
-    tests/regression/test_audit_suite.py::test_mesh_audit \
-    tests/regression/test_audit_suite.py::test_initial_checkpoint_audit \
-    tests/regression/test_audit_suite.py::test_direct_ten_step_genex_genejax_checkpoint_audit \
-    -q
-fi
-
-mms_platform="${GENEJAX_FIELD_SOLVER_MMS_PLATFORM:-cpu}"
-if [[ "${genejax_use_gpu_offload}" == "1" ]]; then
-  mms_platform="${GENEJAX_FIELD_SOLVER_MMS_PLATFORM:-${JAX_PLATFORMS:-cuda}}"
-fi
-
-if [[ "${GENEJAX_CI_RUN_FIELD_SOLVER_MMS_AUDIT:-1}" == "1" ]]; then
-  GENEJAX_AUDIT_OUTPUT_DIR="${audit_output_dir}" \
-  JAX_ENABLE_X64="${jax_enable_x64}" \
-  GENEJAX_RUN_FIELD_SOLVER_MMS_AUDIT=1 \
-  GENEJAX_FIELD_SOLVER_MMS_PLATFORM="${mms_platform}" \
-  python -m pytest \
-    -o addopts="" \
-    tests/regression/test_iterative_field_solver_mms.py::test_multigrid_field_solver_mms \
-    -q
-fi
-
-if [[ "${genejax_use_gpu_offload}" != "1" && "${GENEJAX_CI_RUN_AXIS_SHARD_2RANK_CPU_TEST:-1}" == "1" ]]; then
-  JAX_ENABLE_X64="${jax_enable_x64}" \
-  GENEJAX_RUN_AXIS_SHARD_2RANK_CPU_TEST=1 \
-  python -m pytest \
-    -o addopts="" \
-    tests/test_phi_sharding_cpu_4rank.py::test_static_rhs_axis_2rank_sharding_matches_reference_on_cpu_processes \
-    -q
+if [[ "${GENEJAX_CI_SKIP_GENEX_AUDIT:-0}" != "1" ]]; then
+  bash "${repo_root}/audit/ci/run_genejax_gate.sh"
 fi

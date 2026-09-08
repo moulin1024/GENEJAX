@@ -16,15 +16,14 @@ from genejax.io.state import (
     InitialConditionConfig,
     MeshConfig,
     NormalizationConfig,
-    NumericalSchemeConfig,
     NumericalEquilibriumConfig,
+    NumericalSchemeConfig,
     ProfileConfig,
     RunConfig,
     SineProfileConfig,
     SpeciesConfig,
     TimeLoopConfig,
 )
-
 
 _ASSIGNMENT_RE = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$")
 

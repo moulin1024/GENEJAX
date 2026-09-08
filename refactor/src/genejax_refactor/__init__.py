@@ -1,2 +1,0 @@
-"""Standalone GeneJAX refactor implementation."""
-

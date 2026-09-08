@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from .numerical_2d import read_numerical_equilibrium_2d
-from .params import read_int_order_from_params, read_normalization_from_params
 from .interface import (
     EquilibriumMetadata,
     MagneticEquilibrium,
@@ -11,6 +9,8 @@ from .interface import (
     load_equilibrium,
     load_numerical_equilibrium,
 )
+from .numerical_2d import read_numerical_equilibrium_2d
+from .params import read_int_order_from_params, read_normalization_from_params
 from .reference import (
     TWO_PI,
     FluxRegion,

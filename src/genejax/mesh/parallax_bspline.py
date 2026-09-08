@@ -18,11 +18,12 @@ from dataclasses import dataclass
 from functools import partial
 
 import jax
+import numpy as np
 
 jax.config.update("jax_enable_x64", True)
 
-import jax.numpy as jnp
-import numpy as np
+# JAX reads the x64 setting before jax.numpy creates arrays/tracers.
+import jax.numpy as jnp  # noqa: E402
 
 
 def parallax_auto_knots(x: np.ndarray, order: int) -> np.ndarray:

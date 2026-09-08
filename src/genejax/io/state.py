@@ -8,7 +8,7 @@ from typing import Any
 
 import numpy as np
 
-from genejax.mesh import EquilibriumMeshProducts
+from genejax.mesh.products import EquilibriumMeshProducts
 
 
 @dataclass(frozen=True)
