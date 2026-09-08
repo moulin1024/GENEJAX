@@ -10,7 +10,7 @@ data/*
 *.pdf
 paccx_py/doc
 paccx_py/iter
-case
+/case/
 tracx
 build-*
 run_genex
@@ -30,3 +30,8 @@ traces
 .conda-envs
 .conda-pkgs
 cache
+__pycache__/
+*.egg-info/
+build/
+local_artifacts/
+.validation/

@@ -7,7 +7,6 @@ from typing import Any
 
 import numpy as np
 
-
 DISTRICT_CORE = 813
 DISTRICT_CLOSED = 814
 DISTRICT_SOL = 815

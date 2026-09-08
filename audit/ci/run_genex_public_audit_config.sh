@@ -11,6 +11,7 @@ config_dir="${GENEJAX_CI_AUDIT_CONFIG_DIR:-audit/config}"
 output_dir="${GENEJAX_CI_AUDIT_OUTPUT_DIR:-audit/output/genex-public-audit-config}"
 mpi_ranks="${GENEJAX_CI_AUDIT_MPI_RANKS:-1}"
 omp_threads="${GENEJAX_CI_AUDIT_OMP_THREADS:-1}"
+use_parallax_gpu_offload="${GENEJAX_CI_USE_PARALLAX_GPU_OFFLOAD:-0}"
 
 if [[ "${build_dir}" != /* ]]; then
   build_dir="${repo_root}/${build_dir}"
@@ -101,18 +102,24 @@ perl -0pi -e 's/steps_checkpoint\s*=\s*\d+/steps_checkpoint        = 10/' \
   "${output_dir}/params_in.txt"
 perl -0pi -e 's/initial_perturbation\s*=\s*"[^"]*"/initial_perturbation = "deterministic_noise"/' \
   "${output_dir}/params_in.txt"
-perl -0pi -e 's/use_parallax_gpu_offload\s*=\s*\.\w+\./use_parallax_gpu_offload       = .false./' \
+if [[ "${use_parallax_gpu_offload}" == "1" ]]; then
+  parallax_gpu_offload_value=".true."
+else
+  parallax_gpu_offload_value=".false."
+fi
+perl -0pi -e "s/use_parallax_gpu_offload\s*=\s*\.\w+\./use_parallax_gpu_offload       = ${parallax_gpu_offload_value}/" \
   "${output_dir}/params_in.txt"
 perl -0pi -e 's/use_parallax_gpu_data_explicit\s*=\s*\.\w+\./use_parallax_gpu_data_explicit = .false./' \
   "${output_dir}/params_in.txt"
 
 if command -v python >/dev/null 2>&1; then
-  python - <<'PY' "${output_dir}/params_in.txt"
+  python - <<'PY' "${output_dir}/params_in.txt" "${use_parallax_gpu_offload}"
 import pathlib
 import re
 import sys
 
 path = pathlib.Path(sys.argv[1])
+use_parallax_gpu_offload = sys.argv[2] == "1"
 text = path.read_text()
 if not re.search(r'time_stepping_scheme\s*=\s*"rk4"', text):
     raise SystemExit(f"{path} does not configure GENEX time_stepping_scheme = \"rk4\"")
@@ -124,9 +131,11 @@ if not re.search(r'steps_checkpoint\s*=\s*10\b', text):
     raise SystemExit(f"{path} does not checkpoint at the final 10-step audit state")
 if not re.search(r'initial_perturbation\s*=\s*"deterministic_noise"', text):
     raise SystemExit(f"{path} does not use deterministic initial noise for the audit")
-if not re.search(r'use_parallax_gpu_offload\s*=\s*\.false\.', text):
-    raise SystemExit(f"{path} does not disable PARALLAX GPU offload for the CPU audit")
+expected_parallax = ".true." if use_parallax_gpu_offload else ".false."
+if not re.search(rf'use_parallax_gpu_offload\s*=\s*{re.escape(expected_parallax)}', text):
+    raise SystemExit(f"{path} does not configure use_parallax_gpu_offload={expected_parallax}")
 print("Configured GENEX audit initial_perturbation=deterministic_noise")
+print(f"Configured GENEX audit use_parallax_gpu_offload={use_parallax_gpu_offload}")
 PY
 fi
 
@@ -150,6 +159,7 @@ echo "  config dir: ${config_dir}"
 echo "  output dir: ${output_dir}"
 echo "  MPI ranks: ${mpi_ranks}"
 echo "  OMP threads: ${OMP_NUM_THREADS}"
+echo "  PARALLAX GPU/PAccX solver path: ${use_parallax_gpu_offload}"
 echo "  PARALLAX_TRACE_INTEGRATOR: ${PARALLAX_TRACE_INTEGRATOR}"
 echo "  PARALLAX_TRACE_RK4_SUBSTEPS: ${PARALLAX_TRACE_RK4_SUBSTEPS}"
 

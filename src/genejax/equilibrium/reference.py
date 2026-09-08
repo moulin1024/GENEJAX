@@ -12,7 +12,6 @@ from scipy.interpolate import RectBivariateSpline
 
 from genejax.numerics.time_integration import CLASSICAL_RK4_STEPPER
 
-
 TWO_PI = 2.0 * np.pi
 
 

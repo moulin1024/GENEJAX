@@ -15,10 +15,11 @@ _cache_root = Path(os.environ.get("GENEJAX_MPL_CACHE", tempfile.gettempdir())) /
 os.environ.setdefault("MPLCONFIGDIR", str(_cache_root / "matplotlib"))
 os.environ.setdefault("XDG_CACHE_HOME", str(_cache_root / "xdg"))
 
-from matplotlib.path import Path as MplPath
-from scipy.interpolate import RegularGridInterpolator
+# Matplotlib reads cache directories at import time.
+from matplotlib.path import Path as MplPath  # noqa: E402
+from scipy.interpolate import RegularGridInterpolator  # noqa: E402
 
-from .types import (
+from .types import (  # noqa: E402
     DISTRICT_CLOSED,
     DISTRICT_CORE,
     DISTRICT_DOME,

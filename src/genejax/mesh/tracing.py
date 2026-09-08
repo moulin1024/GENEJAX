@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import numpy as np
 
-from genejax.numerics.time_integration import CLASSICAL_RK4_STEPPER
 from genejax.equilibrium import NumericalEquilibriumReference, evaluate_components
+from genejax.numerics.time_integration import CLASSICAL_RK4_STEPPER
 
 
 def trace_fieldline(

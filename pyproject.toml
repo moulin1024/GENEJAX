@@ -5,11 +5,11 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "genejax"
 version = "0.1.0"
-description = "JAX-first GENEX/PARALLAX solver components."
+description = "JAX solver for GENEX/PARALLAX cases."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-  "h5py",
+  "matplotlib",
   "netCDF4",
   "numpy",
   "scipy",
@@ -24,38 +24,36 @@ dev = [
   "pytest-cov",
   "ruff",
 ]
-profile = [
-  "matplotlib",
+docs = [
+  "sphinx>=7",
+  "myst-parser>=2",
+  "furo>=2024.1.29",
 ]
 
 [project.scripts]
-genejax = "genejax.workflows.runtime_cli:main"
-"genejax.mesh" = "genejax.workflows.build_mesh.__main__:main"
-"genejax.init" = "genejax.workflows.build_restart.__main__:main"
-"genejax.run" = "genejax.workflows.run_cli:main"
-"genejax.plot" = "genejax.workflows.plot_cli:main"
-"genejax.profile" = "genejax.workflows.profile_cli:main"
-"genejax.memory" = "genejax.workflows.memory_profile_cli:main"
-genejax-mesh = "genejax.workflows.build_mesh.__main__:main"
-genejax-init = "genejax.workflows.build_restart.__main__:main"
-genejax-run = "genejax.workflows.run_cli:main"
-genejax-plot = "genejax.workflows.plot_cli:main"
-genejax-profile = "genejax.workflows.profile_cli:main"
-genejax-memory = "genejax.workflows.memory_profile_cli:main"
-genejax-preprocess = "genejax.workflows.__main__:main"
+genejax = "genejax.__main__:main"
+"genejax.mesh" = "genejax.cli.mesh:main"
+"genejax.run" = "genejax.cli.run:main"
+genejax-mesh = "genejax.cli.mesh:main"
+genejax-run = "genejax.cli.run:main"
+genejax-mesh-audit = "genejax.cli.mesh_audit:main"
+genejax-gmg-field-solver-audit = "genejax.cli.gmg_field_solver_audit:main"
+genejax-alignment-status = "genejax.cli.alignment_status:main"
 
 [tool.setuptools.package-dir]
 "" = "src"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+include = ["genejax", "genejax.*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
-addopts = "-m 'not performance'"
+addopts = "-m 'not jax_distributed'"
 markers = [
-  "performance: expensive CPU/GPU performance audits that are not part of the default test suite",
+  "gpu: requires an available JAX GPU device",
+  "jax_distributed: opt-in JAX distributed smoke and two-process gates",
 ]
 
 [tool.ruff]
