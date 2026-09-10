@@ -79,20 +79,40 @@ def test_jax_process_all_gather_axis_array_trims_padded_uneven_shards(monkeypatc
 
 
 def test_jax_process_halo_axis_array_exchanges_boundary_slabs(monkeypatch) -> None:
-    gathered = iter(
-        (
-            np.asarray([[0.0, 1.0], [10.0, 11.0], [20.0, 21.0]]),
-            np.asarray([[1.0, 2.0], [11.0, 12.0], [21.0, 22.0]]),
-        )
-    )
-    monkeypatch.setattr(jax_collectives, "_process_allgather", lambda array, *, tiled: next(gathered))
+    sent = []
+    incoming = iter(((np.array([2.]), np.array([20.])), (np.array([1.]), np.array([21.]))))
 
+    def exchange(first, last, *, process_count):
+        sent.append((np.asarray(first).item(), np.asarray(last).item()))
+        return next(incoming)
+
+    monkeypatch.setattr(jax_collectives, "_exchange_neighbor_slabs", exchange)
     result = jax_process_halo_axis_array(
-        np.asarray([10.0, 11.0, 12.0]),
-        axis_index=0,
-        process_index=1,
-        process_count=3,
-        width=2,
+        np.asarray([10.0, 11.0, 12.0]), axis_index=0,
+        process_index=1, process_count=3, width=2,
     )
+    np.testing.assert_array_equal(result, [1., 2., 10., 11., 12., 20., 21.])
+    assert sent == [(10., 12.), (11., 11.)]
 
-    np.testing.assert_array_equal(np.asarray(result), np.asarray([1.0, 2.0, 10.0, 11.0, 12.0, 20.0, 21.0]))
+
+def test_halo_single_process_and_thin_shard(monkeypatch):
+    for boundary, expected in (("periodic", [7., 7., 7., 7., 7.]), ("none", [0., 0., 7., 0., 0.])):
+        result = jax_process_halo_axis_array(
+            np.array([7.]), axis_index=0, process_index=0, process_count=1,
+            width=2, boundary=boundary,
+        )
+        np.testing.assert_array_equal(result, expected)
+    incoming = iter(((np.array([5.]), np.array([9.])), (np.array([3.]), np.array([11.]))))
+    sent = []
+
+    def exchange(first, last, *, process_count):
+        sent.append((np.asarray(first).item(), np.asarray(last).item()))
+        return next(incoming)
+
+    monkeypatch.setattr(jax_collectives, "_exchange_neighbor_slabs", exchange)
+    result = jax_process_halo_axis_array(
+        np.array([7.]), axis_index=0, process_index=1, process_count=3,
+        width=2, boundary="periodic",
+    )
+    np.testing.assert_array_equal(result, [3., 5., 7., 9., 11.])
+    assert sent == [(7., 7.), (9., 5.)]

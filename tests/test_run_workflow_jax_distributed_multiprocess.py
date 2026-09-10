@@ -9,21 +9,24 @@ from pathlib import Path
 
 import pytest
 
+from phi_distributed_case import write_phi_case
 from test_run_workflow import _write_case
 
 
 @pytest.mark.jax_distributed
-@pytest.mark.parametrize("axis", ["phi", "v_parallel", "mu", "species"])
-def test_jax_distributed_two_process_axis_gate(tmp_path: Path, axis: str) -> None:
+@pytest.mark.parametrize("axis,solver,parts,scheme", [("phi", "direct", 2, "rk4"), ("phi", "gmg", 3, "rk4"), ("phi", "gmg", 3, "ferk4"), ("v_parallel", "direct", 2, "rk4"), ("mu", "direct", 2, "rk4"), ("species", "direct", 2, "rk4")])
+def test_jax_distributed_axis_gate(tmp_path: Path, axis: str, solver: str, parts: int, scheme: str) -> None:
     if os.environ.get("JAX_DISTRIBUTED_MULTIPROCESS") != "1":
-        pytest.skip("set JAX_DISTRIBUTED_MULTIPROCESS=1 to run the two-process JAX gate")
+        pytest.skip("set JAX_DISTRIBUTED_MULTIPROCESS=1 to run the multi-process JAX gates")
     pytest.importorskip("jax")
 
     del tmp_path
     tmp_root = Path(tempfile.mkdtemp(prefix=f"genejax_jaxdist_{axis}_", dir="/tmp"))
     case_dir = tmp_root / "case"
     case_dir.mkdir(parents=True, exist_ok=True)
-    params = _write_case(case_dir, n_timesteps=1)
+    params = write_phi_case(case_dir) if axis == "phi" else _write_case(case_dir, n_timesteps=1)
+    if scheme == "ferk4":
+        params.write_text(params.read_text().replace("'rk4'", "'ferk4'").replace('n_timesteps = 2', 'n_timesteps = 6'))
     out_dir = tmp_root / f"jax_distributed_{axis}"
     coordinator = f"127.0.0.1:{_free_port()}"
     worker = Path(__file__).with_name("jax_distributed_gate_worker.py")
@@ -44,6 +47,8 @@ def test_jax_distributed_two_process_axis_gate(tmp_path: Path, axis: str) -> Non
                 str(params.parent),
                 str(out_dir),
                 axis,
+                solver,
+                str(parts),
             ],
             cwd=Path(__file__).resolve().parents[1],
             env=env,
@@ -51,12 +56,12 @@ def test_jax_distributed_two_process_axis_gate(tmp_path: Path, axis: str) -> Non
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
         )
-        for process_id in (0, 1)
+        for process_id in range(parts)
     ]
     outputs = []
     try:
         for process in processes:
-            stdout, _stderr = process.communicate(timeout=120)
+            stdout, _stderr = process.communicate(timeout=300)
             outputs.append(stdout)
     finally:
         for process in processes:

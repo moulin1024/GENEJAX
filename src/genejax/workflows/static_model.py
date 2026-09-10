@@ -407,6 +407,7 @@ def _kinetic_static_arrays(run: RunConfig, mesh: dict[str, Any], velocity: Veloc
         {
             "production_static_rhs": True,
             "static_toroidal_kernel": static_cache["toroidal_kernel"],
+            "static_toroidal_center_kernel": static_cache["toroidal_center_kernel"],
             "static_arrays": static_cache["arrays"],
             "static_psolvers": static_cache["psolvers"],
             "static_species_params": jnp.stack(

@@ -8,14 +8,13 @@ import jax
 import jax.numpy as jnp
 
 from genejax.field_solver.inputs import MaxwellFieldInputs
-from genejax.field_solver.inputs.builders import maxwell_field_inputs_kernel
 from genejax.field_solver.runtime import (
     field_initial_guess_from_outputs,
     field_initial_guess_from_state,
     solve_fields_for_state,
 )
 from genejax.field_solver.stage import FieldSolveDiagnostics, FieldSolveOutputs
-from genejax.kinetic import build_dynamic_kinetic_rhs, build_pre_dynamic_kinetic_rhs
+from genejax.kinetic import build_pre_dynamic_kinetic_rhs
 from genejax.kinetic.terms.collision.contract import CollisionDiagnostics
 from genejax.kinetic.terms.induction.contract import InductionDiagnostics
 from genejax.kinetic.terms.static_vlasov.contract import StaticVlasovDiagnostics
@@ -30,6 +29,7 @@ from genejax.numerics.time_integration import StepResult
 from genejax.runtime import RuntimePlan
 from genejax.state import DynamicState, FieldState
 from genejax.timestep.schedule import run_rk4_schedule
+from genejax.timestep.shared_kernels import build_induction_rhs_kernel, build_maxwell_input_kernel
 from genejax.timestep.stage import KineticFieldStageDiagnostics
 
 
@@ -37,6 +37,7 @@ class SectionedRk4Runner:
     """Model-bound RK4 runner with GeneJAX-style section JIT kernels."""
 
     def __init__(self, static_model: StaticModel, *, cached_collog=None, resources):
+        self.resources = resources
         self.static_model = static_model
         self.static_plan = static_model.plans["static_vlasov"]
         self.collision_plan = static_model.plans["collision"]
@@ -61,9 +62,9 @@ class SectionedRk4Runner:
         induction_plan = self.induction_plan
         cached_collog = self.cached_collog
 
-        @jax.jit
-        def field_inputs_kernel(distribution):
-            return maxwell_field_inputs_kernel(distribution, static_model.field_inputs_static)
+        field_inputs_kernel = self.resources.maxwell_input_kernel or build_maxwell_input_kernel(
+            static_model.field_inputs_static,
+        )
 
         @jax.jit
         def pre_dynamic_kernel(distribution, phi, apar, bpar, time):
@@ -92,16 +93,9 @@ class SectionedRk4Runner:
                 rhs = rhs + static_model.prescribed_sources.kinetic(time)
             return rhs
 
-        def _total_rhs(pre_dynamic_rhs, distribution, epar):
-            induction_inputs = KineticTermInputs(
-                distribution=distribution,
-                fields={"epar": epar},
-                static_arrays=induction_arrays,
-            )
-            dynamic = build_dynamic_kinetic_rhs(induction_inputs, induction_plan=induction_plan)
-            return pre_dynamic_rhs + dynamic.dynamic
-
-        total_rhs_kernel = jax.jit(_total_rhs, donate_argnums=(0,))
+        total_rhs_kernel = self.resources.induction_rhs_kernel or build_induction_rhs_kernel(
+            induction_arrays, induction_plan,
+        )
 
         def _state_update(distribution, derivative, scale):
             return (
@@ -261,6 +255,8 @@ def sectioned_rk4_runner_for_plan(plan: RuntimePlan) -> SectionedRk4Runner:
                 or plan.stepper.cached_collog is not plan.cached_collision_logarithm):
             raise ValueError("Prepared plan inputs changed; prepare the run again")
         return plan.stepper
+    if plan.time_stepping_scheme == "ferk4":
+        raise ValueError("FERK4 requires prepare_run so endpoint history persists between steps")
     # Standalone callers may step an unprepared plan, without caching on the model.
     from genejax.runtime.prepared_run import prepare_solver_resources
     return SectionedRk4Runner(

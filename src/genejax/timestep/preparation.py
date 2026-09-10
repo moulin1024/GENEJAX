@@ -7,6 +7,7 @@ from genejax.field_solver.stage import (
     build_jitted_gmg_ohm_solve_runner,
 )
 from genejax.runtime.resources import SolverResources
+from genejax.timestep.shared_kernels import build_induction_rhs_kernel, build_maxwell_input_kernel
 
 
 def prepare_solver_resources(model) -> SolverResources:
@@ -23,4 +24,8 @@ def prepare_solver_resources(model) -> SolverResources:
             model.field_static, model.field_caches, policy["policy"]
         ),
         ohm_input_runner=build_jitted_ohm_input_runner(model.ohm_arrays),
+        maxwell_input_kernel=build_maxwell_input_kernel(model.field_inputs_static),
+        induction_rhs_kernel=build_induction_rhs_kernel(
+            model.kinetic_static_arrays["induction"], model.plans["induction"],
+        ),
     )

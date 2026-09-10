@@ -112,3 +112,78 @@ boundary is wrong. The missing abstraction is likely one of:
 - halo exchange requirements
 - named reductions over partitioned axes
 - backend lowering for a specific layout
+
+## Production phi decomposition
+
+Use one JAX process per participating device. Each process owns a contiguous
+range of toroidal planes, including its distribution, Maxwell fields, Ohm
+field, collision buffers and RK stage buffers. The axisymmetric RZ geometry,
+map matrices and field-solver hierarchy are shared metadata on each process.
+Maxwell and Ohm equations are independent between phi planes, so each process
+solves its own planes with either `direct` or `gmg`. The current CLI names this
+mode `source_reduce`; phi requires no source reduction or field broadcast.
+
+Before each RK stage's production static RHS, the runner exchanges two periodic
+halo planes for the distribution and for packed phi/apar/bpar fields. The
+center kernel evaluates only owned planes. Nonlinear polarization computes its
+h2 stencil from the exchanged phi values. Collision, velocity moments, Ohm
+inputs, and induction operate on owned planes only. Endpoint Maxwell solves
+also remain local.
+
+Halos use JAX `shard_map` and `lax.ppermute` between neighboring devices. Only
+boundary messages have a global sharding descriptor; the distribution is never
+gathered. One-cell forwarding rounds support uneven partitions and even one
+owned plane per rank. Every process must own at least one plane. Two logical
+halo exchanges occur per stage (distribution and packed fields), eight per
+RK4 timestep; each exchange uses two forwarding rounds. Scalar health checks
+still use a process-wide reduction.
+
+For phi GMG, each RK stage solves Maxwell once before evaluating the kinetic
+RHS, retains those outputs, and then solves only Ohm from the resulting source.
+The endpoint performs one additional Maxwell solve: five Maxwell and four Ohm
+solves per RK4 timestep, matching the single-layout sectioned runner. The first
+stage retains the incoming fields for its kinetic RHS, also matching that runner.
+Maxwell and Ohm source construction and the combined induction RHS use the same
+model-bound compiled kernels as the single-layout runner. They are prepared once
+per run; phi-dependent induction coefficients are bound to the owned slice.
+Other sharding axes retain their source-reduction and derivative-reuse paths.
+
+Under Slurm, the CLI initializes JAX using launcher discovery before building
+the model. On Raven, keep the allocation's GPUs visible to all tasks and select
+one device per JAX process with `GENEJAX_JAX_LOCAL_DEVICE_IDS`. Hiding all but one
+GPU separately in each task caused NCCL 2.28.3 to fail with `invalid device
+ordinal`; the following binding completed the four-A100 validation. Inside a
+four-GPU allocation:
+
+```bash
+srun --ntasks=4 --gres=gpu:a100:4 --gpu-bind=none bash -c '
+  export GENEJAX_JAX_LOCAL_DEVICE_IDS=$SLURM_LOCALID
+  exec python -m genejax.cli.run params_in.txt \
+    --sharding phi --distributed-backend jax --jax-mode distributed \
+    --field-solve-distribution source_reduce --field-solver gmg \
+    --output-distribution sharded --output-dir phi_run
+'
+```
+
+For explicit startup, supply `--jax-coordinator-address HOST:PORT`,
+`--jax-process-count N`, and a distinct `--jax-process-id RANK` to each process.
+`GENEJAX_JAX_LOCAL_DEVICE_IDS` optionally selects comma-separated local device
+IDs. Python API callers initialize JAX before calling `run_case`; importing
+GeneJAX does not initialize the process group. The emulated `local` backend
+continues to gather/evaluate global state and is not a distributed-memory run.
+
+Each rank writes its own checkpoint and fields under `rank_XXXXX`. Restart with
+`--restart-dir phi_run` and a namelist with `start_from_checkpoint=.true.` using
+the same partitioning. Profiling and prescribed sources currently support only
+the single-layout path.
+
+The opt-in two- and three-process gates compare production electromagnetic, nonlinear
+polarization, hyperdiffusion and BGK runs with unsharded direct/GMG results.
+They also exercise periodic halos for uneven and one-plane shards and reject
+non-scalar all-gathers in the phi runtime:
+
+```bash
+JAX_PLATFORMS=cpu JAX_DISTRIBUTED_MULTIPROCESS=1 \
+  python -m pytest -o addopts='' -q \
+  tests/test_run_workflow_jax_distributed_multiprocess.py -k phi
+```

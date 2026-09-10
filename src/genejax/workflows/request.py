@@ -199,8 +199,15 @@ def _validate_request(
     output_distribution: str,
     restart_dir: Path | None,
 ) -> None:
-    if str(run.time_loop.time_stepping_scheme).lower() != "rk4":
-        raise ValueError("genejax-run currently supports only rk4")
+    scheme = str(run.time_loop.time_stepping_scheme).lower()
+    if scheme not in {"rk4", "ferk4"}:
+        raise ValueError("genejax-run supports rk4 or ferk4")
+    if scheme == "ferk4" and (
+        _normalize_field_solver(field_solver) != "gmg"
+        or sharding not in {"single", "phi"}
+        or (sharding == "phi" and distributed_backend != "jax")
+    ):
+        raise ValueError("ferk4 requires GMG with single or JAX phi execution")
     if int(run.time_loop.n_timesteps) < 0:
         raise ValueError("n_timesteps must be non-negative")
     if _normalize_field_solver(field_solver) not in {"direct", "gmg"}:
