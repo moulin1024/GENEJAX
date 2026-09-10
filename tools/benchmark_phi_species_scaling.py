@@ -22,6 +22,7 @@ def main():
     parser.add_argument("--species-partitions", type=int, required=True)
     parser.add_argument("--warmup", type=int, default=2)
     parser.add_argument("--steps", type=int, default=5)
+    parser.add_argument("--scheme", choices=("rk4", "ferk4"), default=None)
     args = parser.parse_args()
     if args.warmup < 1 or args.steps < 1:
         parser.error("warmup and steps must be positive")
@@ -29,6 +30,7 @@ def main():
     request = RunRequest.from_paths(
         args.params, sharding="phi_species", distributed_backend="jax",
         phi_partitions=args.phi_partitions, species_partitions=args.species_partitions,
+        time_stepping_scheme=args.scheme,
         iterative_tol=1.e-10, iterative_atol=1.e-12, iterative_maxiter=50,
     )
     start = time.perf_counter()

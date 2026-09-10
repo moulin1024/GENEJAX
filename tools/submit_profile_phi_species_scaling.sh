@@ -19,6 +19,7 @@ export XLA_PYTHON_CLIENT_PREALLOCATE=false JAX_ENABLE_X64=true
 export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
 params=case/tcv-x21-rz0032-phi16-vp20-mu16-sp2-gmg5-20260910/params_in.txt
 out=local_artifacts/phi_sp_profile_${SLURM_JOB_ID}
+scheme=${SCHEME:-rk4}
 for layout in 1x1 1x2 2x2; do
-    srun --ntasks=1 --gpu-bind=none python tools/diagnose_phi_species.py "$params" "$out/$layout.json" --phi "${layout%x*}" --sp "${layout#*x}"
+    srun --ntasks=1 --gpu-bind=none python tools/diagnose_phi_species.py "$params" "$out/$layout.json" --phi "${layout%x*}" --sp "${layout#*x}" --scheme "$scheme"
 done

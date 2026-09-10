@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from genejax.field_solver.stage import GMGPolicy
@@ -106,9 +106,14 @@ class RunRequest:
         profile_warmup_steps: int = 3,
         phi_partitions: int = 1,
         species_partitions: int = 1,
+        time_stepping_scheme: str | None = None,
     ) -> RunRequest:
         params = Path(params)
         run = read_run_config(params)
+        if time_stepping_scheme is not None:
+            run = replace(run, time_loop=replace(
+                run.time_loop, time_stepping_scheme=str(time_stepping_scheme).lower(),
+            ))
         paths = RunPaths(
             params=params,
             mesh=Path(mesh) if mesh is not None else params.parent / "mesh.nc",

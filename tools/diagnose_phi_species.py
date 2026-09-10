@@ -11,7 +11,7 @@ import jax.numpy as jnp
 from genejax.workflows import RunRequest, build_static_model_from_request, build_step_context
 from genejax.workflows.execution import runtime_context_for_request, runtime_layout_for_request, solve_initial_fields_for_runtime_state
 from genejax.workflows.initial_state import allocate_initial_state_from_request
-from genejax.timestep.profiled_runner import ProfiledSectionedRk4Runner
+from genejax.timestep.profiled_runner import ProfiledFerk4Runner, ProfiledSectionedRk4Runner
 
 
 def main():
@@ -21,11 +21,13 @@ def main():
     parser.add_argument("--single", action="store_true")
     parser.add_argument("--phi", type=int, default=1)
     parser.add_argument("--sp", type=int, default=1)
+    parser.add_argument("--scheme", choices=("rk4", "ferk4"), default=None)
     args = parser.parse_args()
     request = RunRequest.from_paths(
         args.params, sharding="single" if args.single else "phi_species",
         distributed_backend="local" if args.single else "jax",
         phi_partitions=args.phi, species_partitions=args.sp,
+        time_stepping_scheme=args.scheme,
         iterative_tol=1.e-10, iterative_atol=1.e-12, iterative_maxiter=50,
     )
     model = build_static_model_from_request(request)
@@ -33,7 +35,8 @@ def main():
     state = allocate_initial_state_from_request(request, model, layout_builder=runtime_layout_for_request)
     state = solve_initial_fields_for_runtime_state(request, model, state, runtime_context=context)
     prepared = build_step_context(request, static_model=model, initial_state=state, runtime_context=context)
-    runner = ProfiledSectionedRk4Runner(prepared.plan.static_model, cached_collog=prepared.plan.cached_collision_logarithm, resources=prepared.plan.resources)
+    runner_type = ProfiledFerk4Runner if args.scheme == "ferk4" else ProfiledSectionedRk4Runner
+    runner = runner_type(prepared.plan.static_model, cached_collog=prepared.plan.cached_collision_logarithm, resources=prepared.plan.resources)
     plan = replace(prepared.plan, stepper=runner)
     solver_diagnostics = []
     for i in range(4):
