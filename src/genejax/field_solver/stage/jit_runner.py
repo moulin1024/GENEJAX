@@ -20,8 +20,18 @@ from genejax.field_solver.stage.types import (
 )
 
 
-def build_jitted_gmg_field_stage_runner(static, caches, policy: GMGPolicy) -> Callable[..., FieldSolveOutputs]:
+def build_jitted_gmg_field_stage_runner(
+    static, caches, policy: GMGPolicy, *, equation_mesh=None,
+) -> Callable[..., FieldSolveOutputs]:
     """Build a model-specialized JIT runner for GMG field stages."""
+
+    equation_sharding = None
+    if equation_mesh is not None:
+        from jax.sharding import NamedSharding, PartitionSpec
+
+        if equation_mesh.shape.get("species") != 2:
+            raise ValueError("concurrent Maxwell equations require exactly two species partitions")
+        equation_sharding = NamedSharding(equation_mesh, PartitionSpec("species", "phi"))
 
     @jax.jit
     def solve_maxwell(co_qn, b_qn, b_amps_law, b_bpar, guess_phi, guess_apar):
@@ -36,6 +46,7 @@ def build_jitted_gmg_field_stage_runner(static, caches, policy: GMGPolicy) -> Ca
             caches,
             policy=policy,
             initial_guess=FieldInitialGuess(phi=guess_phi, apar=guess_apar),
+            equation_sharding=equation_sharding,
         )
         return (
             outputs.phi,
@@ -63,6 +74,7 @@ def build_jitted_gmg_field_stage_runner(static, caches, policy: GMGPolicy) -> Ca
             ohm_inputs=OhmInputs(lambda_ohm=lambda_ohm, b_ohm=b_ohm),
             policy=policy,
             initial_guess=FieldInitialGuess(phi=guess_phi, apar=guess_apar, epar=guess_epar),
+            equation_sharding=equation_sharding,
         )
         return (
             outputs.phi,

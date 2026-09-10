@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from math import prod
 
+import jax
 import jax.numpy as jnp
 
 from genejax.field_solver.equations import (
@@ -34,6 +35,7 @@ def solve_field_stage(
     policy: GMGPolicy | None = None,
     initial_guess: FieldInitialGuess | None = None,
     placement: FieldSolverPlacement | None = None,
+    equation_sharding=None,
 ) -> FieldSolveOutputs:
     """Solve Maxwell fields and optional Ohm field for one stage."""
 
@@ -46,6 +48,7 @@ def solve_field_stage(
         caches,
         policy=policy,
         initial_guess=initial_guess,
+        equation_sharding=equation_sharding,
     )
     epar = None
     ohm_diagnostics = None
@@ -78,6 +81,7 @@ def solve_maxwell_fields(
     *,
     policy: GMGPolicy | None = None,
     initial_guess: FieldInitialGuess | None = None,
+    equation_sharding=None,
 ):
     """Solve quasineutrality and Ampere requests for all planes."""
 
@@ -101,14 +105,22 @@ def solve_maxwell_fields(
     amp_batch = _stack_requests(amp_requests)
     batch_shape = (2, n_phi)
     x0 = _stack_maxwell_initial_guess(initial_guess, qn_batch["rhs"], amp_batch["rhs"])
+
+    def place(value):
+        if equation_sharding is None or value is None:
+            return value
+        # Equation axis: QN on species group 0, Ampere on group 1.
+        # Preserve phi ownership throughout the batched GMG/Krylov solve.
+        return jax.tree.map(lambda a: jax.lax.with_sharding_constraint(a, equation_sharding), value)
+
     solution, info = _solve_batched_field_system(
-        _stack_system_axis(qn_batch["coeffs"], amp_batch["coeffs"]),
-        _stack_system_axis(qn_batch["rhs"], amp_batch["rhs"]),
-        _stack_system_axis(qn_batch["diag"], amp_batch["diag"]),
+        place(_stack_system_axis(qn_batch["coeffs"], amp_batch["coeffs"])),
+        place(_stack_system_axis(qn_batch["rhs"], amp_batch["rhs"])),
+        place(_stack_system_axis(qn_batch["diag"], amp_batch["diag"])),
         static,
         policy=policy,
-        level_operators=_stack_level_operator_system_axis(qn_batch["level_operators"], amp_batch["level_operators"]),
-        x0=x0,
+        level_operators=place(_stack_level_operator_system_axis(qn_batch["level_operators"], amp_batch["level_operators"])),
+        x0=place(x0),
         batch_shape=batch_shape,
     )
     phi_values = solution[0]

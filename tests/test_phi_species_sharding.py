@@ -1,0 +1,48 @@
+from dataclasses import replace
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+
+from genejax.backend.phi_species import PhiSpeciesSharding
+from genejax.sharding import AxisShardingSpec
+from genejax.workflows import RunRequest
+
+
+@pytest.mark.parametrize("species_count,species_parts", [(3, 1), (2, 3)])
+def test_reject_more_than_two_species(species_count, species_parts):
+    with pytest.raises(ValueError, match="at most 2"):
+        PhiSpeciesSharding.build(phi_parts=1, species_parts=species_parts, species_count=species_count, n_phi=4)
+
+
+def test_species_spec_limit():
+    with pytest.raises(ValueError, match="at most 2"):
+        AxisShardingSpec("species", parts=3)
+
+
+def test_request_rejects_third_species():
+    request = RunRequest.from_paths("case/tcv-x21-rz0032-phi16-vp40-mu10-sp2-gmg5-20260910/params_in.txt")
+    with pytest.raises(ValueError, match="at most 2"):
+        replace(request, sharding="species", run=replace(request.run, species=(*request.run.species, request.run.species[0])))
+
+
+@pytest.mark.parametrize("phi_parts,species_parts", [(1, 1), (1, 2), (2, 2)])
+def test_sharded_phi_stencil_and_species_source(phi_parts, species_parts):
+    if jax.local_device_count() < phi_parts * species_parts:
+        pytest.skip("requires four devices; use XLA_FLAGS=--xla_force_host_platform_device_count=4")
+    layout = PhiSpeciesSharding.build(phi_parts=phi_parts, species_parts=species_parts, species_count=2, n_phi=8)
+    host = np.arange(8 * 2 * 3 * 4 * 2, dtype=np.float64).reshape(8, 2, 3, 4, 2)
+    distribution = jax.device_put(host, layout.distribution)
+
+    @jax.jit
+    def stencil_and_source(f):
+        derivative = (jnp.roll(f, -1, axis=0) - jnp.roll(f, 1, axis=0)) / 2
+        return derivative, jnp.sum(derivative * jnp.array([1., -1.])[None, :, None, None, None], axis=(1, 3, 4))
+
+    actual, source = stencil_and_source(distribution)
+    expected = (np.roll(host, -1, axis=0) - np.roll(host, 1, axis=0)) / 2
+    np.testing.assert_array_equal(actual, expected)
+    np.testing.assert_array_equal(source, np.sum(expected * np.array([1., -1.])[None, :, None, None, None], axis=(1, 3, 4)))
+    assert actual.sharding.is_equivalent_to(layout.distribution, 5)
+    assert all(s.data.shape == (8 // phi_parts, 2 // species_parts, 3, 4, 2) for s in actual.addressable_shards)

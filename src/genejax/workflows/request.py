@@ -42,8 +42,27 @@ class RunRequest:
     restart_dir: Path | None = None
     profile: bool = False
     profile_warmup_steps: int = 3
+    phi_partitions: int = 1
+    species_partitions: int = 1
 
     def __post_init__(self) -> None:
+        if self.phi_partitions < 1 or self.species_partitions < 1:
+            raise ValueError("phi and species partition counts must be positive")
+        if self.species_partitions > 2:
+            raise ValueError("at most 2 species partitions are supported (ion and electron)")
+        if self.sharding in {"species", "sp", "phi_species"}:
+            if len(self.run.species) > 2:
+                raise ValueError("species sharding supports at most 2 species (ion and electron)")
+            charges = [float(s.charge) for s in self.run.species]
+            if len(charges) != 2 or sum(c > 0 for c in charges) != 1 or sum(c < 0 for c in charges) != 1:
+                raise ValueError("species sharding requires one ion and one electron")
+        if self.sharding == "phi_species":
+            if self.distributed_backend != "jax" or self.jax_mode != "single_host":
+                raise ValueError("phi_species requires distributed_backend='jax' and jax_mode='single_host'")
+            if self.field_solver != "gmg":
+                raise ValueError("phi_species currently requires GMG")
+        elif self.phi_partitions != 1 or self.species_partitions != 1:
+            raise ValueError("explicit phi/species partitions require sharding='phi_species'")
         if self.profile_warmup_steps < 0:
             raise ValueError("profile_warmup_steps must be non-negative")
         if self.profile and (
@@ -85,6 +104,8 @@ class RunRequest:
         restart_dir: Path | None = None,
         profile: bool = False,
         profile_warmup_steps: int = 3,
+        phi_partitions: int = 1,
+        species_partitions: int = 1,
     ) -> RunRequest:
         params = Path(params)
         run = read_run_config(params)
@@ -129,6 +150,8 @@ class RunRequest:
             restart_dir=restart,
             profile=bool(profile),
             profile_warmup_steps=profile_warmup_steps,
+            phi_partitions=phi_partitions,
+            species_partitions=species_partitions,
         )
 
 
@@ -233,7 +256,7 @@ def _validate_request(
     if str(field_solve_distribution) == "distributed_solver":
         raise NotImplementedError("distributed field solver is planned but not implemented")
     normalized_sharding = _normalize_sharding(sharding)
-    if normalized_sharding not in {"single", "phi", "v_parallel", "mu", "species"}:
+    if normalized_sharding not in {"single", "phi", "v_parallel", "mu", "species", "phi_species"}:
         raise NotImplementedError(
             "genejax run_case currently supports sharding='single'|'phi'|'vp'|'mu'|'sp'"
         )

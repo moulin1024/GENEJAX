@@ -661,9 +661,9 @@ def static_toroidal_kernel(
             with_nlin_polarization=with_nlin_polarization,
         )
 
-        def species_body(species_index, species_params):
+        def species_body(species_f, species_params, species_dfdvp, species_hyp_vp):
             return static_species_kernel(
-                f[phi_index, species_index],
+                species_f[phi_index],
                 phi[phi_index],
                 apar[phi_index],
                 bpar[phi_index],
@@ -671,8 +671,8 @@ def static_toroidal_kernel(
                 species_params,
                 arrays,
                 psolvers,
-                dfdvp_all=dfdvp_stack[phi_index, species_index],
-                hyp_vp_all=hyp_vp_stack[phi_index, species_index],
+                dfdvp_all=species_dfdvp[phi_index],
+                hyp_vp_all=species_hyp_vp[phi_index],
                 use_external_vp_terms=use_external_vp_terms,
                 with_bpar=with_bpar,
                 with_em_flutter=with_em_flutter,
@@ -680,15 +680,21 @@ def static_toroidal_kernel(
                 with_hyp_xz=with_hyp_xz,
                 with_hyp_vp=with_hyp_vp,
                 with_buffer_diffusion=with_buffer_diffusion,
-                f_toroidal=f[:, species_index],
+                f_toroidal=species_f,
                 phi_index=phi_index,
                 use_lax_mu_map=use_lax_mu_map,
             )
 
         if use_lax_species_map:
-            species_indices = jnp.arange(f.shape[1])
-            return jax.lax.map(lambda item: species_body(*item), (species_indices, species_params_stack))
-        return jax.vmap(species_body)(jnp.arange(f.shape[1]), species_params_stack)
+            return jax.lax.map(lambda item: species_body(*item), (
+                jnp.moveaxis(f, 1, 0), species_params_stack,
+                jnp.moveaxis(dfdvp_stack, 1, 0), jnp.moveaxis(hyp_vp_stack, 1, 0),
+            ))
+        # Batch arrays directly: vmapping integer indices introduces gathers
+        # that SPMD implements with distribution-sized species all-reduces.
+        return jax.vmap(species_body, in_axes=(1, 0, 1, 1))(
+            f, species_params_stack, dfdvp_stack, hyp_vp_stack,
+        )
 
     if use_lax_phi_map:
         return jax.lax.map(plane_body, jnp.arange(f.shape[0]))
@@ -739,9 +745,9 @@ def static_toroidal_center_kernel(
             with_nlin_polarization=with_nlin_polarization,
         )
 
-        def species_body(species_index, species_params):
+        def species_body(species_f, species_params, species_dfdvp, species_hyp_vp):
             return static_species_kernel(
-                f[phi_index, species_index],
+                species_f[phi_index],
                 phi[phi_index],
                 apar[phi_index],
                 bpar[phi_index],
@@ -749,8 +755,8 @@ def static_toroidal_center_kernel(
                 species_params,
                 arrays,
                 psolvers,
-                dfdvp_all=dfdvp_stack[phi_index, species_index],
-                hyp_vp_all=hyp_vp_stack[phi_index, species_index],
+                dfdvp_all=species_dfdvp[phi_index],
+                hyp_vp_all=species_hyp_vp[phi_index],
                 use_external_vp_terms=use_external_vp_terms,
                 with_bpar=with_bpar,
                 with_em_flutter=with_em_flutter,
@@ -758,15 +764,19 @@ def static_toroidal_center_kernel(
                 with_hyp_xz=with_hyp_xz,
                 with_hyp_vp=with_hyp_vp,
                 with_buffer_diffusion=with_buffer_diffusion,
-                f_toroidal=f[:, species_index],
+                f_toroidal=species_f,
                 phi_index=phi_index,
                 use_lax_mu_map=use_lax_mu_map,
             )
 
         if use_lax_species_map:
-            species_indices = jnp.arange(f.shape[1])
-            return jax.lax.map(lambda item: species_body(*item), (species_indices, species_params_stack))
-        return jax.vmap(species_body)(jnp.arange(f.shape[1]), species_params_stack)
+            return jax.lax.map(lambda item: species_body(*item), (
+                jnp.moveaxis(f, 1, 0), species_params_stack,
+                jnp.moveaxis(dfdvp_stack, 1, 0), jnp.moveaxis(hyp_vp_stack, 1, 0),
+            ))
+        return jax.vmap(species_body, in_axes=(1, 0, 1, 1))(
+            f, species_params_stack, dfdvp_stack, hyp_vp_stack,
+        )
 
     phi_indices = jnp.arange(start, start + size)
     if use_lax_phi_map:
@@ -855,6 +865,14 @@ def static_species_kernel(
             psolvers["prefac_hyp_vp"],
             with_hyp_vp=with_hyp_vp,
         )
+
+    # Keep mapped toroidal reductions separate from velocity-stencil consumers.
+    # Fusing these paths for vp=20, mu=16 produces a spilling GPU kernel (see
+    # docs/parallelism/phi_species_slowdown_20260910.md). The barrier is an
+    # identity and leaves the stencil formulas unchanged.
+    dfdy_all, hyp_y_all, dfdvp_stage_all, hyp_vp_stage_all = jax.lax.optimization_barrier(
+        (dfdy_all, hyp_y_all, dfdvp_stage_all, hyp_vp_stage_all)
+    )
 
     def mu_body(m_index):
         mu_value = arrays["mu"][m_index]

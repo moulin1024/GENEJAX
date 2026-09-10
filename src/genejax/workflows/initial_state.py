@@ -109,7 +109,7 @@ def default_runtime_layout_for_request(
         "v_parallel": int(velocity.vp.size),
         "mu": int(velocity.mu.size),
     }
-    if request.sharding == "single":
+    if request.sharding in {"single", "phi_species"}:
         return single_process_layout(axis_sizes)
     if not is_axis_sharded_request(request):
         raise NotImplementedError(f"unsupported sharding mode: {request.sharding!r}")
