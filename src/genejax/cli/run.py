@@ -38,6 +38,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--jax-coordinator-address", default=None)
     parser.add_argument("--output-distribution", choices=("auto", "sharded", "global"), default="auto")
     parser.add_argument("--restart-dir", type=Path, default=None)
+    parser.add_argument("--profile", action="store_true", help="Record synchronized timestep components (single-layout GMG).")
+    parser.add_argument("--profile-warmup-steps", type=int, default=3, help="Initial steps excluded from profile averages (default: 3).")
     return parser.parse_args()
 
 
@@ -61,6 +63,8 @@ def main() -> int:
         jax_coordinator_address=args.jax_coordinator_address,
         output_distribution=args.output_distribution,
         restart_dir=args.restart_dir,
+        profile=args.profile,
+        profile_warmup_steps=args.profile_warmup_steps,
     )
     artifacts = run_case(request)
     print(json.dumps(serialize_runtime_report(artifacts.report), indent=2), flush=True)
