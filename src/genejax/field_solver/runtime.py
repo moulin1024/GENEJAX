@@ -38,10 +38,13 @@ def solve_fields_for_state(
     initial_guess: FieldInitialGuess | None = None,
     materialize: bool = True,
     field_solver=None,
+    field_input_builder=None,
 ) -> DynamicState:
     """Return ``state`` with solved Maxwell fields for its distribution."""
 
-    field_inputs = build_maxwell_field_inputs(state.distribution, static_model.field_inputs_static)
+    field_inputs = (field_input_builder or build_maxwell_field_inputs)(
+        state.distribution, static_model.field_inputs_static,
+    )
     if static_model.prescribed_sources is not None:
         qn, amp, bpar = static_model.prescribed_sources.maxwell(jnp.asarray(state.time))
         field_inputs = replace(

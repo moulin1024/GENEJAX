@@ -107,3 +107,63 @@ Forbidden direct dependencies:
 
 The runtime can invoke injected timestep functions, but it must not import
 physics or field-solver internals directly.
+
+## Opt-in timestep component profiling
+
+For single-layout GMG runs, enable synchronized component timing with:
+
+```bash
+python -m genejax.cli.run params_in.txt --field-solver gmg --sharding single \
+  --profile --profile-warmup-steps 3 --output-dir profiled_run
+```
+
+The workflow writes `profiled_run/profile.json`, with one record per completed
+step and mean, median, minimum, and maximum times after the configured warmup.
+Warmup steps are ordinary simulation steps: they advance the state, count toward
+`n_timesteps`, and remain in the records. If no steps remain after warmup, the
+summary is `null`. No extra steps are run. The Python API exposes the same options
+as `RunRequest.from_paths(..., profile=True, profile_warmup_steps=3)`.
+
+All times are host wall seconds with device synchronization. Component calls
+are summed across the entire RK4 timestep:
+
+| Component | Included work |
+| --- | --- |
+| `static_rhs_collision` | Fused static Vlasov and collision RHS, composition, and any prescribed kinetic source |
+| `exchange` | Zero for the supported single layout |
+| `maxwell_solver` | Maxwell solves, including the endpoint solve |
+| `ohm_solver` | Ohm solves |
+| `maxwell_inputs_stage` | Maxwell inputs for the four RK stages, including stage Maxwell sources |
+| `maxwell_inputs_endpoint` | Endpoint Maxwell inputs using the unchanged production endpoint builder |
+| `ohm_inputs` | Ohm coefficients and source construction |
+| `induction_rhs` | Dynamic induction RHS and addition to the pre-dynamic RHS |
+| `rk_stage_update` | Three intermediate RK distribution updates |
+| `rk_accumulation_initial` | First weighted accumulation into a new buffer |
+| `rk_accumulation_update` | Three subsequent weighted accumulations with buffer donation |
+| `input_synchronization` | Readiness waits and input inspection before all component calls |
+| `rest` | Residual host orchestration, buffer release, record construction, uninstrumented source corrections, and profiling overhead |
+| `total` | Complete synchronized timestep |
+
+Input construction is excluded from solver timings. Input buffers are ready
+before each component's timer starts; output buffers are ready before it stops.
+Initial model/state construction, output, and observers are outside the timestep
+timer. Per-step call counts make the covered evaluations explicit. Forced cases
+also include their additional endpoint RHS and Ohm evaluations.
+
+Profiling retains the production fused static RHS/collision kernel and records
+its combined time. Schema `genejax.step_profile.v3` retains the combined
+`static_rhs_collision` measurement from v2 and decomposes the former `rest`
+into input construction, induction, RK updates, synchronization, and a smaller
+residual. Every component time is exclusive; component times plus `rest` sum
+to `total`. Call counts describe the number of evaluations within each step.
+The endpoint builder keeps its original compilation boundaries, separate from
+the stage input kernel.
+Synchronization still adds overhead, so profiled totals need not match ordinary
+steady-state timings. With profiling disabled, the existing fused execution path
+is retained, and no profile file is written. Axis-sharded and direct-solver runs
+currently reject profiling rather than reporting incomplete component timings.
+
+Completed records are also written when the timestep loop raises an exception;
+a failed, incomplete step is excluded. A process killed externally may not flush
+the report. For callers using `build_step_context`, records are available at
+`prepared.plan.stepper.profiler.records`; only `run_case` writes the JSON file.

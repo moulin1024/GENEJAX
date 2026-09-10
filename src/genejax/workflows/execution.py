@@ -139,6 +139,7 @@ def build_step_context(
         plan=plan,
         step_function=_step_function_for_request(request),
         state=initial_state,
+        profile=request.profile,
     )
 
 
@@ -198,6 +199,14 @@ def execute_run(
         counter.close()
         if event_stream is not None:
             event_stream.close()
+        if request.profile and jax_context.primary_writer:
+            from genejax.io.profiling import write_step_profile
+
+            write_step_profile(
+                request.paths.output_dir / "profile.json",
+                prepared.plan.stepper.profiler.records,
+                warmup_steps=request.profile_warmup_steps,
+            )
     output_run_result = run_result
     all_finite = _state_all_finite_across_processes(output_run_result.state, process_context=process_context)
     report = build_runtime_report(

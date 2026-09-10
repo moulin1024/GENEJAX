@@ -40,6 +40,19 @@ class RunRequest:
     jax_coordinator_address: str | None = None
     output_distribution: str = "auto"
     restart_dir: Path | None = None
+    profile: bool = False
+    profile_warmup_steps: int = 3
+
+    def __post_init__(self) -> None:
+        if self.profile_warmup_steps < 0:
+            raise ValueError("profile_warmup_steps must be non-negative")
+        if self.profile and (
+            self.field_solver != "gmg"
+            or self.sharding != "single"
+            or self.distributed_backend != "local"
+            or self.jax_mode != "single_host"
+        ):
+            raise ValueError("profiling currently requires single-layout GMG with a local backend")
 
     @property
     def n_timesteps(self) -> int:
@@ -70,6 +83,8 @@ class RunRequest:
         jax_coordinator_address: str | None = None,
         output_distribution: str = "auto",
         restart_dir: Path | None = None,
+        profile: bool = False,
+        profile_warmup_steps: int = 3,
     ) -> RunRequest:
         params = Path(params)
         run = read_run_config(params)
@@ -112,6 +127,8 @@ class RunRequest:
             jax_coordinator_address=jax_coordinator_address,
             output_distribution=_normalize_output_distribution(output_distribution),
             restart_dir=restart,
+            profile=bool(profile),
+            profile_warmup_steps=profile_warmup_steps,
         )
 
 

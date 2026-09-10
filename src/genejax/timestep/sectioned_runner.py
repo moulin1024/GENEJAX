@@ -181,10 +181,7 @@ class SectionedRk4Runner:
             return kernel(distribution, derivative, jnp.asarray(scale, dtype=jnp.float64))
 
         def finish(next_state, guess):
-            result = solve_fields_for_state(
-                self.static_model, next_state, initial_guess=guess, materialize=False,
-                field_solver=self.field_solver,
-            )
+            result = self._solve_endpoint_fields(next_state, guess)
             if self.static_model.prescribed_sources is not None:
                 result = self.solve_endpoint_ohm(result)
             return result
@@ -192,6 +189,12 @@ class SectionedRk4Runner:
         return run_rk4_schedule(
             state, plan.dt, initial_guess=field_initial_guess_from_state(state),
             evaluate=evaluate, update=update, finish=finish,
+        )
+
+    def _solve_endpoint_fields(self, state, guess):
+        return solve_fields_for_state(
+            self.static_model, state, initial_guess=guess, materialize=False,
+            field_solver=self.field_solver,
         )
 
     def solve_endpoint_ohm(self, state):
