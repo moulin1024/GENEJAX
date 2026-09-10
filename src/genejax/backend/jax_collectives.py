@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import cache
 from typing import Any
 
 import numpy as np
@@ -65,49 +66,93 @@ def jax_process_halo_axis_array(
     width: int,
     boundary: str = "none",
 ):
-    """Return one shard with neighbor boundary slabs prepended/appended.
+    """Attach halos using device-resident nearest-neighbor collective permutes.
 
-    This exchanges only ``width`` cells at each process boundary. It is for
-    stencil halos and must not be used to materialize a full distribution.
+    Only boundary slabs enter the global device mesh. The distribution stays
+    process-local, including with uneven partitions. Thin shards forward one
+    cell per round so a halo can span multiple ranks.
     """
-
     values = _jnp().asarray(array)
     width = int(width)
-    if int(process_count) == 1 or width == 0:
-        return values
     if width < 0:
         raise ValueError("halo width must be non-negative")
-    axis_index = int(axis_index)
-    if axis_index < 0:
-        axis_index += values.ndim
-    if int(values.shape[axis_index]) < width:
-        raise ValueError("local shard size must be at least the halo width")
+    if boundary not in {"none", "periodic"}:
+        raise ValueError("halo boundary must be 'none' or 'periodic'")
+    if process_count < 1 or not 0 <= process_index < process_count:
+        raise ValueError("invalid halo process topology")
+    if not -values.ndim <= axis_index < values.ndim:
+        raise ValueError("invalid halo axis")
+    axis_index %= values.ndim
+    size = int(values.shape[axis_index])
+    if size == 0:
+        raise ValueError("halo exchange requires nonempty shards")
+    if width == 0:
+        return values
+    if process_count == 1:
+        indices = _jnp().arange(-width, size + width)
+        result = _jnp().take(values, indices % size, axis=axis_index)
+        if boundary == "none":
+            mask_shape = [1] * values.ndim
+            mask_shape[axis_index] = size + 2 * width
+            mask = ((indices >= 0) & (indices < size)).reshape(mask_shape)
+            result = _jnp().where(mask, result, 0)
+        return result
 
-    left_slab = _axis_slice(values, axis_index=axis_index, start=0, end=width)
-    right_slab = _axis_slice(
-        values,
-        axis_index=axis_index,
-        start=int(values.shape[axis_index]) - width,
-        end=int(values.shape[axis_index]),
+    # At depth d, values already has d halos on each side. The outgoing
+    # planes lie d cells inward from each original edge: indices 2*d and
+    # size-1 in this extended array. Thin shards forward earlier halos.
+    # Every rank sends the same one-cell message shape, even for uneven sizes.
+    for depth in range(width):
+        first = _axis_slice(values, axis_index=axis_index, start=2 * depth, end=2 * depth + 1)
+        last = _axis_slice(values, axis_index=axis_index, start=size - 1, end=size)
+        left, right = _exchange_neighbor_slabs(first, last, process_count=process_count)
+        if boundary == "none":
+            if process_index == 0:
+                left = _jnp().zeros_like(left)
+            if process_index == process_count - 1:
+                right = _jnp().zeros_like(right)
+        values = _jnp().concatenate((left, values, right), axis=axis_index)
+    return values
+
+
+def _exchange_neighbor_slabs(first, last, *, process_count):
+    import jax
+
+    sharding, exchange = _neighbor_exchange(process_count)
+    packet = _jnp().stack((first, last))[None, ...]
+    devices = sharding.addressable_devices
+    if len(devices) != 1:
+        raise ValueError("halo exchange requires one participating device per process")
+    packet = jax.device_put(packet, next(iter(devices)))
+    global_packet = jax.make_array_from_single_device_arrays(
+        (process_count, *packet.shape[1:]), sharding, [packet],
     )
-    left_by_rank = _rank_tuple(_process_allgather(left_slab, tiled=False), process_count=int(process_count))
-    right_by_rank = _rank_tuple(_process_allgather(right_slab, tiled=False), process_count=int(process_count))
-    rank = int(process_index)
-    left = (
-        right_by_rank[rank - 1]
-        if rank > 0
-        else right_by_rank[-1]
-        if boundary == "periodic"
-        else _jnp().zeros_like(left_slab)
-    )
-    right = (
-        left_by_rank[rank + 1]
-        if rank < int(process_count) - 1
-        else left_by_rank[0]
-        if boundary == "periodic"
-        else _jnp().zeros_like(right_slab)
-    )
-    return _jnp().concatenate((_jnp().asarray(left), values, _jnp().asarray(right)), axis=axis_index)
+    received = exchange(global_packet).addressable_shards[0].data[0]
+    return received[0], received[1]
+
+
+@cache
+def _neighbor_exchange(process_count):
+    import jax
+    from jax.sharding import Mesh, NamedSharding
+    from jax.sharding import PartitionSpec as P
+
+    if jax.process_count() != process_count:
+        raise ValueError("halo process count does not match initialized JAX topology")
+    devices = [next(d for d in jax.devices() if d.process_index == rank)
+               for rank in range(process_count)]
+    mesh = Mesh(np.asarray(devices), ("halo_rank",))
+    sharding = NamedSharding(mesh, P("halo_rank"))
+
+    def exchange(packet):
+        first, last = packet[0, 0], packet[0, 1]
+        left = jax.lax.ppermute(last, "halo_rank", [(r, (r + 1) % process_count) for r in range(process_count)])
+        right = jax.lax.ppermute(first, "halo_rank", [(r, (r - 1) % process_count) for r in range(process_count)])
+        return _jnp().stack((left, right))[None, ...]
+
+    return sharding, jax.jit(jax.shard_map(
+        exchange, mesh=mesh, in_specs=P("halo_rank"), out_specs=P("halo_rank"),
+    ))
 
 
 def jax_broadcast_from_primary(array: Any, *, primary: int = 0, process_count: int = 1):
@@ -141,15 +186,6 @@ def _axis_slice(array, *, axis_index: int, start: int, end: int):
     selectors = [slice(None)] * array.ndim
     selectors[int(axis_index)] = slice(int(start), int(end))
     return array[tuple(selectors)]
-
-
-def _rank_tuple(gathered: Any, *, process_count: int) -> tuple[Any, ...]:
-    if isinstance(gathered, tuple):
-        return gathered
-    values = _jnp().asarray(gathered)
-    if values.ndim == 0 or int(values.shape[0]) != int(process_count):
-        raise ValueError("JAX process_allgather did not return per-process slabs")
-    return tuple(values[index] for index in range(int(process_count)))
 
 
 def _jnp():

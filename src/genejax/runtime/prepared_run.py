@@ -29,10 +29,35 @@ def prepare_run(plan: RuntimePlan, state: DynamicState, step_function, *, profil
         or plan.execution.parts != 1
     ):
         raise ValueError("profiling currently requires single-layout GMG with a local backend")
+    if plan.time_stepping_scheme not in {"rk4", "ferk4"}:
+        raise ValueError("unsupported time stepping scheme")
+    if plan.time_stepping_scheme == "ferk4" and (
+        plan.static_model.policies.get("field", {}).get("solver") != "gmg"
+        or plan.execution.axis not in {"single", "phi"}
+        or (plan.execution.axis == "phi" and plan.execution.backend != "jax")
+        or profile
+    ):
+        raise ValueError("ferk4 requires unprofiled GMG with single or JAX phi execution")
     resources = plan.resources or prepare_solver_resources(plan.static_model)
+    if plan.execution.axis == "phi" and plan.execution.backend == "jax" and resources.induction_rhs_kernel is not None:
+        from genejax.timestep.process_local_runner import (
+            _local_kinetic_static_arrays,
+            _process_local_runtime_context_for_state,
+        )
+        from genejax.timestep.shared_kernels import build_induction_rhs_kernel
+
+        context = _process_local_runtime_context_for_state(plan.static_model, axis="phi", state=state)
+        arrays = _local_kinetic_static_arrays(plan.static_model, context=context, axis="phi")
+        resources = replace(resources, induction_rhs_kernel=build_induction_rhs_kernel(
+            arrays["induction"], plan.static_model.plans["induction"],
+        ))
     plan = replace(plan, resources=resources)
     if plan.static_model.policies.get("field", {}).get("solver") == "gmg":
         runner_type = SectionedRk4Runner
+        if plan.time_stepping_scheme == "ferk4":
+            from genejax.timestep.ferk4_runner import Ferk4Runner
+
+            runner_type = Ferk4Runner
         if profile:
             from genejax.timestep.profiled_runner import ProfiledSectionedRk4Runner
 

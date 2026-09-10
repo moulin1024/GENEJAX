@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 
+from genejax.backend.jax_process import initialize_jax_distributed
 from genejax.io import serialize_runtime_report
 from genejax.workflows import RunRequest, run_case
 
@@ -36,6 +38,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--jax-axis", choices=("phi", "vp", "v_parallel", "mu", "sp", "species"), default=None)
     parser.add_argument("--jax-process-count", default="auto")
     parser.add_argument("--jax-coordinator-address", default=None)
+    parser.add_argument("--jax-process-id", type=int, default=None, help="Rank for explicit JAX startup; otherwise discover from the launcher.")
     parser.add_argument("--output-distribution", choices=("auto", "sharded", "global"), default="auto")
     parser.add_argument("--restart-dir", type=Path, default=None)
     parser.add_argument("--profile", action="store_true", help="Record synchronized timestep components (single-layout GMG).")
@@ -45,6 +48,14 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = parse_args()
+    if args.jax_mode == "distributed" and args.distributed_backend == "jax":
+        local_ids = os.environ.get("GENEJAX_JAX_LOCAL_DEVICE_IDS")
+        initialize_jax_distributed(
+            coordinator_address=args.jax_coordinator_address,
+            num_processes=None if args.jax_process_count == "auto" else int(args.jax_process_count),
+            process_id=args.jax_process_id,
+            local_device_ids=None if local_ids is None else tuple(int(value) for value in local_ids.split(",")),
+        )
     request = RunRequest.from_paths(
         args.namelist,
         mesh=args.mesh,

@@ -170,6 +170,8 @@ def process_local_context(
     """Build the process-local runtime context for one JAX process."""
 
     axis = _normalize_axis(axis)
+    if process_count > axis_sizes[axis]:
+        raise ValueError(f"{axis} sharding requires at least one owned entry per process")
     layouts = local_rank_layouts(axis_sizes, axis=axis, parts=process_count)
     local_layout = layouts[int(process_index)]
     return ProcessLocalRuntimeContext(

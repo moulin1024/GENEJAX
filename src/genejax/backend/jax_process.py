@@ -71,20 +71,24 @@ def current_jax_process_context(
 
 def initialize_jax_distributed(
     *,
-    coordinator_address: str,
-    num_processes: int,
-    process_id: int,
+    coordinator_address: str | None = None,
+    num_processes: int | None = None,
+    process_id: int | None = None,
     local_device_ids: tuple[int, ...] | None = None,
 ) -> None:
-    """Initialize JAX distributed runtime from explicit caller-provided values."""
+    """Initialize before device use, with explicit values or launcher discovery."""
 
     import jax
 
-    kwargs: dict[str, Any] = {
-        "coordinator_address": coordinator_address,
-        "num_processes": int(num_processes),
-        "process_id": int(process_id),
-    }
+    if jax.distributed.is_initialized():
+        return
+    kwargs: dict[str, Any] = {}
+    if coordinator_address is not None:
+        kwargs["coordinator_address"] = coordinator_address
+    if num_processes is not None:
+        kwargs["num_processes"] = int(num_processes)
+    if process_id is not None:
+        kwargs["process_id"] = int(process_id)
     if local_device_ids is not None:
         kwargs["local_device_ids"] = tuple(int(item) for item in local_device_ids)
     jax.distributed.initialize(**kwargs)

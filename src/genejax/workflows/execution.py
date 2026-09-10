@@ -109,6 +109,7 @@ def build_step_context(
     plan = RuntimePlan(
         static_model=_runtime_static_model_for_request(static_model, request),
         dt=request.dt,
+        time_stepping_scheme=str(request.run.time_loop.time_stepping_scheme).lower(),
         resources=runtime_context.resources,
         execution=ExecutionSpec(request.sharding, request.distributed_backend, runtime_context.sharding_parts),
         cached_collision_logarithm=_cached_collision_logarithm(static_model, initial_state),
@@ -288,6 +289,7 @@ def solve_initial_fields_for_runtime_state(
     plan = RuntimePlan(
         static_model=_runtime_static_model_for_request(static_model, request),
         dt=request.dt,
+        time_stepping_scheme=str(request.run.time_loop.time_stepping_scheme).lower(),
         resources=runtime_context.resources,
         execution=ExecutionSpec(request.sharding, request.distributed_backend, runtime_context.sharding_parts),
         sharding_spec=axis_sharding_spec(request.sharding, parts=runtime_context.sharding_parts),
@@ -358,7 +360,11 @@ def _runtime_static_model_for_request(static_model: StaticModel, request: RunReq
     return replace(
         static_model,
         sharding_spec=axis_sharding_spec(request.sharding, parts=_effective_sharding_parts(request)),
-        field_solver_placement=FieldSolverPlacement(mode="delegated"),
+        field_solver_placement=(
+            FieldSolverPlacement(mode="local", replicated_inputs=False, returns_global_fields=False)
+            if request.sharding == "phi" and _is_jax_process_local_request(request)
+            else FieldSolverPlacement(mode="delegated")
+        ),
     )
 
 

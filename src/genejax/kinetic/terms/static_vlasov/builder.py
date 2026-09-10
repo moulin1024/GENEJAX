@@ -28,7 +28,10 @@ def build_static_vlasov_rhs(
 
     plan = StaticVlasovPlan.from_inputs(inputs) if plan is None else plan
     if inputs.static_arrays.get("production_static_rhs"):
-        rhs = inputs.static_arrays["static_toroidal_kernel"](
+        owned = inputs.static_arrays.get("owned_phi_range")
+        kernel = inputs.static_arrays["static_toroidal_kernel"] if owned is None else inputs.static_arrays["static_toroidal_center_kernel"]
+        kwargs = {} if owned is None else {"local_start": owned[0], "local_size": owned[1]}
+        rhs = kernel(
             jnp.asarray(inputs.distribution, dtype=jnp.float64),
             jnp.asarray(inputs.fields["phi"], dtype=jnp.float64),
             jnp.asarray(inputs.fields["apar"], dtype=jnp.float64),
@@ -36,6 +39,7 @@ def build_static_vlasov_rhs(
             inputs.static_arrays["static_species_params"],
             inputs.static_arrays["static_arrays"],
             inputs.static_arrays["static_psolvers"],
+            **kwargs,
         )
         return KineticTermResult(
             rhs=rhs,

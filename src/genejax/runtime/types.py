@@ -28,6 +28,7 @@ class RuntimePlan:
     execution: ExecutionSpec = field(default_factory=ExecutionSpec)
     stepper: Any | None = None
     metadata: tuple[tuple[str, Any], ...] = ()
+    time_stepping_scheme: str = "rk4"
 
 
 @dataclass(frozen=True)
