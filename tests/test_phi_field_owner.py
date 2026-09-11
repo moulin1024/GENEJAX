@@ -13,7 +13,9 @@ from genejax.field_solver.stage import EquationSolveDiagnostics, FieldSolveDiagn
 
 
 @pytest.mark.parametrize("mu", [1, 2])
-def test_only_phi_owners_execute_solves(monkeypatch, mu):
+@pytest.mark.parametrize("placement", ["mu_zero", "mu_round_robin", "redundant"])
+def test_only_phi_owners_execute_solves(monkeypatch, mu, placement):
+    monkeypatch.setenv("GENEJAX_FIELD_OWNER_PLACEMENT", placement)
     if jax.device_count() < 4 * mu:
         pytest.skip("requires up to eight devices")
     monkeypatch.setenv("GENEJAX_MU_MESH_ORDER", "mu_phi_species")
@@ -25,7 +27,13 @@ def test_only_phi_owners_execute_solves(monkeypatch, mu):
         with lock:
             calls.append((int(kind), int(phi), int(species), int(mu_index)))
     def diagnostic():
-        return EquationSolveDiagnostics(jax.lax.axis_index("phi") + 1., jnp.asarray(.01), jnp.asarray(3))
+        residual = jax.lax.axis_index("phi") + 1.
+        if placement == "redundant":
+            # Deliberately disagree across replicas to check the global max.
+            residual += 10 * jax.lax.axis_index("species")
+            if mu > 1:
+                residual += 100 * jax.lax.axis_index("mu")
+        return EquationSolveDiagnostics(residual, jnp.asarray(.01), jnp.asarray(3))
     def mark(kind):
         jax.debug.callback(record, kind, jax.lax.axis_index("phi"), jax.lax.axis_index("species"),
                            jax.lax.axis_index("mu") if mu > 1 else 0)
@@ -44,14 +52,40 @@ def test_only_phi_owners_execute_solves(monkeypatch, mu):
     epar, ohm_ds = owner.ohm(value, value, value)
     jax.block_until_ready((phi, apar, bpar, epar, ds, ohm_ds))
     jax.effects_barrier()
-    assert sorted(calls) == [(kind, p, 0, 0) for kind in (0, 1) for p in (0, 1)]
+    target_mu = lambda p: p % mu if placement == "mu_round_robin" else 0
+    if placement == "redundant":
+        assert sorted(calls) == [(kind, p, sp, m) for kind in (0, 1)
+                                for p in (0, 1) for sp in (0, 1) for m in range(mu)]
+        # Retain only scalar diagnostic max-reductions, never field psums.
+        assert "psum" not in str(jax.make_jaxpr(owner.maxwell)(value, value, value, value, value, value))
+        assert "psum" not in str(jax.make_jaxpr(owner.ohm)(value, value, value))
+    else:
+        assert sorted(calls) == [(kind, p, 0, target_mu(p)) for kind in (0, 1) for p in (0, 1)]
     for result in (phi, apar, epar):
         np.testing.assert_array_equal(result, 2 * value)
         assert result.sharding.is_equivalent_to(layout.fields, 2)
     np.testing.assert_array_equal(bpar, value)
-    np.testing.assert_allclose(ds, [[2., .01, 3.], [2., .01, 3.]])
-    np.testing.assert_allclose(ohm_ds, [2., .01, 3.])
+    max_residual = 12. + 100 * (mu - 1) if placement == "redundant" else 2.
+    np.testing.assert_allclose(ds, [[max_residual, .01, 3.], [max_residual, .01, 3.]])
+    np.testing.assert_allclose(ohm_ds, [max_residual, .01, 3.])
+    if placement == "redundant":
+        import re
+        for fn, args in ((owner.maxwell, (value,) * 6), (owner.ohm, (value,) * 3)):
+            hlo = fn.lower(*args).compile().as_text()
+            reductions = [line for line in hlo.splitlines()
+                          if re.search(r"all-reduce(?:-start)?\(", line)]
+            assert reductions
+            for line in reductions:
+                group_spec = re.search(r"replica_groups=(\{\{.*?\}\}),", line)
+                assert group_spec, line
+                groups = re.findall(r"\{([\d,]+)\}", group_spec.group(1))
+                assert groups, line
+                assert max(len(g.split(',')) for g in groups) <= max(2, 2 * mu), line
     flags = np.asarray(owner.owner_flags())
     expected = np.zeros((2, mu, 2), dtype=np.int32)
-    expected[:, 0, 0] = 1
+    if placement == "redundant":
+        expected[:] = 1
+    else:
+        for p in range(2):
+            expected[p, target_mu(p), 0] = 1
     np.testing.assert_array_equal(flags, expected)

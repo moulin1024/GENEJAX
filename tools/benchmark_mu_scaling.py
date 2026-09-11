@@ -46,13 +46,20 @@ print(json.dumps({"phase": "start", "layout": [args.phi_parts, 1, args.mu_parts,
     "environment": {k: os.environ.get(k) for k in (
         "GENEJAX_MAP_BATCH_ROWS", "GENEJAX_PHI_HALO_SCHEDULE", "GENEJAX_OVERLAP_PLANES",
         "GENEJAX_PACK_FIELD_BRIDGE", "NCCL_NCHANNELS_PER_NET_PEER", "NCCL_P2P_NET_CHUNKSIZE",
+        "NCCL_PROTO", "NCCL_ALGO",
         "GENEJAX_MU_MESH_ORDER",
         "GENEJAX_FIELD_OWNERS",
+        "GENEJAX_FIELD_OWNER_PLACEMENT",
+        "GENEJAX_BATCH_FIELD_DISPATCH",
         "GENEJAX_PHI_HALO_SELECT",
         "GENEJAX_FUSE_Y_MAPS",
         "GENEJAX_LOCAL_PREFIX_UNROLL",
         "GENEJAX_MAP_BACKEND",
         "GENEJAX_GMG_SMOOTHER_UNROLL",
+        "GENEJAX_TUPLE_STENCIL",
+        "GENEJAX_OVERLAP_ALLOW_PARTIAL",
+        "GENEJAX_SOLVER_DETAIL", "GENEJAX_TRACE_WRAPPER",
+        "JAX_ENABLE_PGLE", "JAX_PGLE_PROFILING_RUNS",
         "XLA_FLAGS", "XLA_PYTHON_CLIENT_MEM_FRACTION")}}), flush=True)
 model = build_static_model_from_request(request)
 context = runtime_context_for_request(request, model)

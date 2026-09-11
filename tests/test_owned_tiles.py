@@ -31,15 +31,21 @@ def model_state(tmp_path, n_phi=4, n_mu=3):
     return model, DynamicState(distribution=f, fields=fields, time=0., step=0)
 
 
-@pytest.mark.parametrize("phi_parts,species_parts", [(1, 1), (1, 2), (2, 2), (4, 1)])
-def test_owned_rhs_moments_updates_and_communication(tmp_path, phi_parts, species_parts):
+@pytest.mark.parametrize("phi_parts,species_parts,n_phi,partial", [
+    (1, 1, 4, False), (1, 2, 4, False), (2, 2, 4, False), (4, 1, 4, False),
+    (4, 2, 16, True)])
+@pytest.mark.parametrize("tuple_stencil", [False, True])
+def test_owned_rhs_moments_updates_and_communication(tmp_path, phi_parts, species_parts, n_phi, partial, tuple_stencil, monkeypatch):
+    monkeypatch.setenv("GENEJAX_TUPLE_STENCIL", str(int(tuple_stencil)))
+    monkeypatch.setenv("GENEJAX_OVERLAP_ALLOW_PARTIAL", str(int(partial)))
+    monkeypatch.setenv("GENEJAX_OVERLAP_PLANES", "2")
     if jax.local_device_count() < phi_parts * species_parts:
         pytest.skip("requires four CPU/GPU devices")
-    model, state = model_state(tmp_path)
+    model, state = model_state(tmp_path, n_phi=n_phi)
     model = replace(model, ohm_arrays={**model.ohm_arrays,
         "not_in_target": jnp.zeros_like(model.ohm_arrays["not_in_target"])})
     layout = PhiSpeciesSharding.build(phi_parts=phi_parts, species_parts=species_parts,
-                                      species_count=2, n_phi=4)
+                                      species_count=2, n_phi=n_phi)
     owned = layout.place_state(state)
     kernels = OwnedTileKernels(model, layout=layout)
     reference = SectionedRk4Runner(model, resources=prepare_solver_resources(model))

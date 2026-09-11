@@ -13,7 +13,17 @@ from genejax.field_solver.stage import EquationSolveDiagnostics, FieldSolveDiagn
 from genejax.kinetic.owned_tiles import OwnedTileKernels
 from genejax.numerics.time_integration import StepResult
 from genejax.state import FieldState
-from genejax.timestep.ferk4_runner import predict_fields, HALF_STEP_WEIGHTS, ENDPOINT_WEIGHTS
+from genejax.timestep.ferk4_runner import predict_fields, predict_field_pair, HALF_STEP_WEIGHTS, ENDPOINT_WEIGHTS
+
+
+@jax.jit
+def _unpack_maxwell_diagnostics(ds):
+    return tuple(tuple(ds[row, col] for col in range(3)) for row in range(2))
+
+
+@jax.jit
+def _unpack_ohm_diagnostics(ds):
+    return tuple(ds[col] for col in range(3))
 
 
 def _cached_update(original, rhs, weight, scale):
@@ -72,6 +82,7 @@ class BoundedRkRunner:
         self.expected = None
         self.timing_enabled = os.environ.get("GENEJAX_TIMING", "0") == "1"
         self.last_timing = None
+        self.batch_field_dispatch = os.environ.get("GENEJAX_BATCH_FIELD_DISPATCH", "0") == "1"
 
     def _timed(self, name, fn, *args):
         start = time.perf_counter() if self.timing_enabled else None
@@ -94,6 +105,9 @@ class BoundedRkRunner:
         if self.phi_field_owner is not None:
             phi, apar, bpar, ds = self.phi_field_owner.maxwell(
                 *self.tiles.maxwell(f), fields.phi, fields.apar)
+            if self.batch_field_dispatch:
+                return replace(fields, phi=phi, apar=apar, bpar=bpar), FieldSolveDiagnostics(
+                    *[EquationSolveDiagnostics(*row) for row in _unpack_maxwell_diagnostics(ds)])
             return replace(fields, phi=phi, apar=apar, bpar=bpar), FieldSolveDiagnostics(
                 *[EquationSolveDiagnostics(row[0], row[1], row[2]) for row in ds])
         if self.field_owner is not None:
@@ -129,7 +143,8 @@ class BoundedRkRunner:
         values = kernel(f, fields.phi, fields.apar, fields.bpar, log)
         if self.phi_field_owner is not None:
             epar, ds = self.phi_field_owner.ohm(*values[:2], fields.epar)
-            diag = EquationSolveDiagnostics(ds[0], ds[1], ds[2])
+            diag = (EquationSolveDiagnostics(*_unpack_ohm_diagnostics(ds)) if self.batch_field_dispatch
+                    else EquationSolveDiagnostics(ds[0], ds[1], ds[2]))
         elif self.field_owner is None:
             source = OhmInputs(*map(self._owner, values[:2]))
             epar, diag = self.resources.ohm_solver(source, initial_guess=self._owner(fields.epar))
@@ -171,8 +186,11 @@ class BoundedRkRunner:
             fields, _ = self._timed("ohm", self._ohm, state.distribution, fields, log)
             self.history.append(fields)
         steady = ferk and len(self.history) == 4
-        half = predict_fields(self.history, HALF_STEP_WEIGHTS) if steady else None
-        end = predict_fields(self.history, ENDPOINT_WEIGHTS) if steady else None
+        if steady and self.batch_field_dispatch:
+            half, end = predict_field_pair(self.history)
+        else:
+            half = predict_fields(self.history, HALF_STEP_WEIGHTS) if steady else None
+            end = predict_fields(self.history, ENDPOINT_WEIGHTS) if steady else None
 
         original = state.distribution
         accumulated = None

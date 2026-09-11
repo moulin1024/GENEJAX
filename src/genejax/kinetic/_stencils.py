@@ -321,11 +321,11 @@ def y_first_hyper(center, maps, prefac, *, with_hyp_y: bool):
 
 def y_first_hyper_toroidal(center, values, maps, prefac, phi_index, *, with_hyp_y: bool):
 
-    if _FUSE_Y_MAPS and _MAP_BACKEND == "tile" and center.ndim > 1:
+    if _FUSE_Y_MAPS and _MAP_BACKEND == "tile" and center.ndim > 1 and not isinstance(values, tuple):
         return _tiled_y_first_hyper(center, values, maps, prefac, phi_index,
                                     with_hyp_y=with_hyp_y)
     p = y_prefac_for(center, prefac)
-    n_phi = values.shape[0]
+    n_phi = len(values) if isinstance(values, tuple) else values.shape[0]
     dfdy = p["cd_o"] * center
     if not with_hyp_y:
         for offset, map_name, cd_key in (
@@ -334,7 +334,7 @@ def y_first_hyper_toroidal(center, values, maps, prefac, phi_index, *, with_hyp_
             (1, "p", "cd_p"),
             (2, "pp", "cd_pp"),
         ):
-            values_plane = values[(phi_index + offset) % n_phi]
+            values_plane = values[2 + offset] if isinstance(values, tuple) else values[(phi_index + offset) % n_phi]
             mapped = padded_map_apply(values_plane, maps[map_name])
             dfdy = dfdy + p[cd_key] * mapped
         return dfdy, jnp.zeros_like(center)
@@ -346,7 +346,7 @@ def y_first_hyper_toroidal(center, values, maps, prefac, phi_index, *, with_hyp_
         (1, "p", "cd_p", "hyp_p"),
         (2, "pp", "cd_pp", "hyp_pp"),
     ):
-        values_plane = values[(phi_index + offset) % n_phi]
+        values_plane = values[2 + offset] if isinstance(values, tuple) else values[(phi_index + offset) % n_phi]
         mapped = padded_map_apply(values_plane, maps[map_name])
         dfdy = dfdy + p[cd_key] * mapped
         hyp_y = hyp_y + p[hyp_key] * mapped

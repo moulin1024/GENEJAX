@@ -1,4 +1,5 @@
 """Device-resident field solves: one GPU per owned phi block, never split RZ."""
+import os
 import jax
 import jax.numpy as jnp
 from jax.sharding import PartitionSpec as P
@@ -12,15 +13,19 @@ from genejax.field_solver.stage import FieldInitialGuess
 
 
 class PhiFieldOwner:
-    """Solve independent local phi planes on species=0, mu=0 of each phi block.
+    """Solve local phi planes on one owner, or redundantly on every replica.
 
-    Inputs are already velocity/species-reduced, field-sized arrays. Only
-    fields are broadcast within each phi group; no host staging or global
-    phi gather is needed. Every spatial GMG/Krylov system stays on one GPU.
+    Inputs are already velocity/species-reduced, field-sized arrays. Owner
+    modes broadcast fields within each phi group; redundant mode solves on
+    every replica without field-result communication. No host staging or
+    global phi gather is needed. Every spatial system stays on one GPU.
     """
 
     def __init__(self, model, resources, layout):
         self.model, self.resources, self.layout = model, resources, layout
+        self.owner_placement = os.environ.get("GENEJAX_FIELD_OWNER_PLACEMENT", "mu_zero")
+        if self.owner_placement not in {"mu_zero", "mu_round_robin", "redundant"}:
+            raise ValueError("GENEJAX_FIELD_OWNER_PLACEMENT must be mu_zero, mu_round_robin or redundant")
         self.axes = tuple(name for name in ("species", "mu") if name in layout.mesh.shape)
         fields = P("phi")
         self.maxwell = self._lift(self._maxwell, (fields,) * 6, (fields, fields, fields, P()))
@@ -36,13 +41,31 @@ class PhiFieldOwner:
                                 out_specs=outputs, check_rep=False))
 
     def _is_owner(self):
+        if self.owner_placement == "redundant":
+            return jnp.asarray(True)
         owner = jnp.asarray(True)
         for axis in self.axes:
-            owner = owner & (jax.lax.axis_index(axis) == 0)
+            target = 0
+            if axis == "mu" and self.owner_placement == "mu_round_robin":
+                # Species remains zero. With four adjacent phi ranks/node,
+                # mu=4 spreads their field solves over four hosts instead of
+                # concentrating all four on the mu=0 host. Inputs/outputs are
+                # already mu-replicated; no new collective or buffer is needed.
+                target = jax.lax.axis_index("phi") % self.layout.mesh.shape["mu"]
+            owner = owner & (jax.lax.axis_index(axis) == target)
         return owner
 
     def _broadcast(self, result):
         return jax.tree_util.tree_map(lambda x: jax.lax.psum(x, self.axes), result)
+
+    def _global_diagnostic_max(self, diagnostics):
+        # Reuse the moment/broadcast groups and then the phi groups. Preserve
+        # the maximum over every replica without a full-mesh communicator.
+        grouped = jax.lax.pmax(diagnostics, self.axes)
+        # GPU AllReduceFolder otherwise combines adjacent reductions into
+        # the full mesh again. This is a compiler boundary, not a host sync.
+        grouped = jax.lax.optimization_barrier(grouped)
+        return jax.lax.pmax(grouped, "phi")
 
     @staticmethod
     def _diagnostic(diag):
@@ -61,6 +84,12 @@ class PhiFieldOwner:
         def idle():
             return (jnp.zeros_like(co_qn), jnp.zeros_like(co_qn), jnp.zeros_like(co_qn),
                     jnp.zeros((2, 3), dtype=jnp.float64))
+        if self.owner_placement == "redundant":
+            # The source moments and guesses are already replicated across
+            # mu/species. Solve locally without an owner conditional or field
+            # broadcast. Only six scalar diagnostics are globally reduced.
+            phi, apar, bpar, diagnostics = solve()
+            return phi, apar, bpar, self._global_diagnostic_max(diagnostics)
         phi, apar, bpar, diagnostics = self._broadcast(jax.lax.cond(self._is_owner(), solve, idle))
         return phi, apar, bpar, jax.lax.pmax(diagnostics, "phi")
 
@@ -70,5 +99,8 @@ class PhiFieldOwner:
             return epar, self._diagnostic(diagnostics)
         def idle():
             return jnp.zeros_like(lam), jnp.zeros(3, dtype=jnp.float64)
+        if self.owner_placement == "redundant":
+            epar, diagnostics = solve()
+            return epar, self._global_diagnostic_max(diagnostics)
         epar, diagnostics = self._broadcast(jax.lax.cond(self._is_owner(), solve, idle))
         return epar, jax.lax.pmax(diagnostics, "phi")

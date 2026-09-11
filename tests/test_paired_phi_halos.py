@@ -11,7 +11,8 @@ from genejax.backend.phi_species import phi_halos
 
 
 @pytest.mark.parametrize("parts,local_phi", [(1, 1), (2, 1), (2, 2), (2, 5),
-                                             (3, 2), (4, 1), (4, 2), (4, 5)])
+                                             (3, 2), (4, 1), (4, 2), (4, 5),
+                                             (8, 1), (8, 2), (8, 5)])
 @pytest.mark.parametrize("selection", ["conditional", "dataflow"])
 @pytest.mark.parametrize("ndim", [3, 5])
 def test_paired_halos_preserve_periodic_plane_order(parts, local_phi, selection, ndim):
@@ -22,7 +23,7 @@ def test_paired_halos_preserve_periodic_plane_order(parts, local_phi, selection,
     if ndim == 5:
         value = value.reshape(parts * local_phi, 1, 2, 1, 3)
     results = []
-    for schedule in ("ring", "paired"):
+    for schedule in ("ring", "paired", "striped"):
         fn = jax.jit(shard_map(lambda x: phi_halos(x, parts, schedule=schedule, selection=selection),
             mesh=mesh, in_specs=P("phi"), out_specs=(P("phi"), P("phi")), check_rep=False))
         results.append(fn(value))

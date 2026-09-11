@@ -758,6 +758,9 @@ def static_toroidal_center_kernel(
         raise ValueError("rhs_part must be full, local, or toroidal")
     if rhs_part != "full" and size != 1:
         raise ValueError("split RHS requires a single center plane")
+    tuple_stencil = isinstance(f, tuple)
+    if tuple_stencil and (size != 1 or len(f) != 5):
+        raise ValueError("tuple stencil requires five neighbors and one center plane")
     use_external_vp_terms = dfdvp_stack is not None and hyp_vp_stack is not None
     if not use_external_vp_terms:
         dfdvp_stack = f
@@ -776,7 +779,7 @@ def static_toroidal_center_kernel(
         )
 
         def species_body(species_f, species_params, species_dfdvp, species_hyp_vp):
-            f_index = 0 if rhs_part == "local" else phi_index
+            f_index = 2 if tuple_stencil else (0 if rhs_part == "local" else phi_index)
             return static_species_kernel(
                 species_f[f_index],
                 phi[phi_index],
@@ -804,10 +807,16 @@ def static_toroidal_center_kernel(
         if use_lax_species_map:
             # Slice inside the loop rather than transpose full distributions.
             def indexed_species(index):
+                if tuple_stencil:
+                    return species_body(tuple(plane[index] for plane in f), species_params_stack[index],
+                                        tuple(plane[index] for plane in dfdvp_stack),
+                                        tuple(plane[index] for plane in hyp_vp_stack))
                 return species_body(f[:, index], species_params_stack[index],
                                     dfdvp_stack[:, index], hyp_vp_stack[:, index])
-            return jax.lax.map(indexed_species, jnp.arange(f.shape[1]))
-        return jax.vmap(species_body, in_axes=(1, 0, 1, 1))(
+            species_count = f[2].shape[0] if tuple_stencil else f.shape[1]
+            return jax.lax.map(indexed_species, jnp.arange(species_count))
+        species_axis = 0 if tuple_stencil else 1
+        return jax.vmap(species_body, in_axes=(species_axis, 0, species_axis, species_axis))(
             f, species_params_stack, dfdvp_stack, hyp_vp_stack,
         )
 

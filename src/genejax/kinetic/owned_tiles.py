@@ -44,6 +44,7 @@ class OwnedTileKernels:
         self.overlap_planes = overlap if self.block.phi_parts > 1 else 0
         self.overlap_allow_partial = os.environ.get("GENEJAX_OVERLAP_ALLOW_PARTIAL", "0") == "1"
         self.unroll_local_prefix = os.environ.get("GENEJAX_LOCAL_PREFIX_UNROLL", "0") == "1"
+        self.tuple_stencil = os.environ.get("GENEJAX_TUPLE_STENCIL", "0") == "1"
         self.model = model
         self.cached = cached_collog is not None
         self.collog = cached_collog
@@ -120,7 +121,8 @@ class OwnedTileKernels:
     def _pre(self, f, field, f_halos, field_halos, index, coeff, collog, previous=None):
         ft = stencil_tile(field, field_halos, index)
         def static(part):
-            return self._static_part(stencil_tile(f, f_halos, index, previous), ft, coeff, part)
+            return self._static_part(stencil_tile(f, f_halos, index, previous,
+                                                  stack=not self.tuple_stencil), ft, coeff, part)
         def full():
             return static("full") + self._collision_part(f[index], index, coeff, collog)
         if self._overlap_count(f):
@@ -132,9 +134,10 @@ class OwnedTileKernels:
         return full()
 
     def _static_part(self, distribution, fields, coeff, part):
+        shape_source = distribution[2] if isinstance(distribution, tuple) else distribution
         return self.static["static_toroidal_center_kernel"](
             distribution, fields[..., 0], fields[..., 1], fields[..., 2],
-            coeff[1], self._mu_arrays(self.static["static_arrays"], distribution), self.static["static_psolvers"],
+            coeff[1], self._mu_arrays(self.static["static_arrays"], shape_source), self.static["static_psolvers"],
             local_start=2, local_size=1, sequential_species=True, rhs_part=part)[0]
 
     def _collision_part(self, local, index, coeff, collog):

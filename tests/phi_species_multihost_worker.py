@@ -47,9 +47,29 @@ if runner.phi_field_owner is None:
 else:
     import jax.numpy as jnp
     flags = runner.phi_field_owner.owner_flags()
-    assert int(jnp.sum(flags)) == distributed.phi_partitions
+    redundant = runner.phi_field_owner.owner_placement == "redundant"
+    if redundant:
+        # Audit optimized GPU HLO: adjacent maxima must not fold back into
+        # a full-mesh reduction, even though that would be numerically valid.
+        import re
+        field = owned.state.fields.phi
+        for fn, nargs in ((runner.phi_field_owner.maxwell, 6), (runner.phi_field_owner.ohm, 3)):
+            hlo = fn.lower(*((field,) * nargs)).compile().as_text()
+            reductions = [line for line in hlo.splitlines()
+                          if re.search(r"all-reduce(?:-start)?\(", line)]
+            assert reductions, "missing diagnostic all-reduces"
+            for line in reductions:
+                groups = re.search(r"replica_groups=(\{\{.*?\}\}),", line)
+                assert groups, line
+                sizes = [len(g.split(',')) for g in re.findall(r"\{([\d,]+)\}", groups.group(1))]
+                assert max(sizes) <= max(2 * mu_parts, distributed.phi_partitions), line
+        print("hierarchical GPU diagnostic groups verified", flush=True)
+    assert int(jnp.sum(flags)) == (jax.device_count() if redundant else distributed.phi_partitions)
     for shard in flags.addressable_shards:
-        expected_owner = (shard.index[1].start or 0) == 0 and (shard.index[2].start or 0) == 0
+        phi_rank = shard.index[0].start or 0
+        target_mu = (phi_rank % mu_parts
+                     if runner.phi_field_owner.owner_placement == "mu_round_robin" else 0)
+        expected_owner = redundant or ((shard.index[1].start or 0) == target_mu and (shard.index[2].start or 0) == 0)
         assert bool(np.asarray(shard.data).item()) == expected_owner
 local_state, owned_state = local.state, owned.state
 for shard in owned_state.distribution.addressable_shards:
