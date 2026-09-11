@@ -318,6 +318,12 @@ def _bgk_pair_psolvers(arrays, params):
 
 
 def _jax_collision_moments(f_stack, arrays, params):
+    return _jax_normalize_collision_moments(
+        _jax_collision_raw_moments(f_stack, arrays, params), params)
+
+
+def _jax_collision_raw_moments(f_stack, arrays, params):
+    """Linear density, parallel momentum and energy; safe to sum across velocity shards."""
 
     mass = arrays["mass"]
     charge = arrays["charge"]
@@ -351,13 +357,19 @@ def _jax_collision_moments(f_stack, arrays, params):
         + curl_factor * moment_vp3
         + abs_factor * (abs_factor * moment_mu + curl_factor * moment_vp_mu)
     )
+    return jnp.moveaxis(jnp.stack([density, flow, energy], axis=-1), 0, -1)
+
+
+def _jax_normalize_collision_moments(raw, params):
+    """Normalize only after all velocity contributions have been reduced."""
+    density, momentum, energy = raw[..., 0, :], raw[..., 1, :], raw[..., 2, :]
     density = jnp.maximum(density, params["dens_floor"])
-    flow = flow / density
+    flow = momentum / density
     temperature = jnp.maximum(
         (2.0 / 3.0) * (energy / density - flow * flow),
         params["temp_floor"],
     )
-    return jnp.moveaxis(jnp.stack([density, flow, temperature], axis=-1), 0, -1)
+    return jnp.stack([density, flow, temperature], axis=-2)
 
 
 def _jax_coulomb_logarithm(moments, params):

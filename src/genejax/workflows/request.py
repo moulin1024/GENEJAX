@@ -44,12 +44,17 @@ class RunRequest:
     profile_warmup_steps: int = 3
     phi_partitions: int = 1
     species_partitions: int = 1
+    mu_partitions: int = 1
     memory_mode: str = "auto"
     cache_endpoint_rhs: bool = False
 
     def __post_init__(self) -> None:
         if self.memory_mode not in {"auto", "bounded", "legacy"}:
             raise ValueError("memory_mode must be auto, bounded, or legacy")
+        if self.mu_partitions < 1:
+            raise ValueError("mu partition count must be positive")
+        if self.mu_partitions > 1 and (self.sharding != "phi_species" or self.memory_mode == "legacy"):
+            raise ValueError("mu partitions require bounded phi_species execution")
         if self.phi_partitions < 1 or self.species_partitions < 1:
             raise ValueError("phi and species partition counts must be positive")
         if self.species_partitions > 2:
@@ -114,6 +119,7 @@ class RunRequest:
         profile_warmup_steps: int = 3,
         phi_partitions: int = 1,
         species_partitions: int = 1,
+        mu_partitions: int = 1,
         time_stepping_scheme: str | None = None,
         memory_mode: str = "auto",
         cache_endpoint_rhs: bool = False,
@@ -167,6 +173,7 @@ class RunRequest:
             profile_warmup_steps=profile_warmup_steps,
             phi_partitions=phi_partitions,
             species_partitions=species_partitions,
+            mu_partitions=mu_partitions,
             memory_mode=memory_mode,
             cache_endpoint_rhs=cache_endpoint_rhs,
         )

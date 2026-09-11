@@ -21,9 +21,9 @@ from genejax.workflows import RunRequest, build_static_model_from_request
 from phi_distributed_case import write_phi_case
 
 
-def model_state(tmp_path, n_phi=4):
+def model_state(tmp_path, n_phi=4, n_mu=3):
     model = build_static_model_from_request(RunRequest.from_paths(
-        write_phi_case(tmp_path, n_phi=n_phi), field_solver="gmg"))
+        write_phi_case(tmp_path, n_phi=n_phi, n_mu=n_mu), field_solver="gmg"))
     rng = np.random.default_rng(64)
     f = jnp.asarray(rng.uniform(.1, 1., (n_phi, 2, 9, model.velocity_grid.vp.size, model.velocity_grid.mu.size)))
     fields = FieldState(**{k: jnp.asarray(rng.normal(size=(n_phi, 9)) * .001)

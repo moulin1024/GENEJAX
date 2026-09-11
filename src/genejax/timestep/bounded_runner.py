@@ -57,7 +57,14 @@ class BoundedRkRunner:
         device = layout.mesh.devices.flat[0] if layout is not None else jax.local_devices()[0]
         self.owner = SingleDeviceSharding(device)
         self.field_owner = None
-        if layout is not None and jax.process_count() > 1:
+        self.phi_field_owner = None
+        field_layout = os.environ.get("GENEJAX_FIELD_OWNERS", "global")
+        if field_layout not in {"global", "phi"}:
+            raise ValueError("GENEJAX_FIELD_OWNERS must be global or phi")
+        if layout is not None and field_layout == "phi":
+            from genejax.backend.phi_field_owner import PhiFieldOwner
+            self.phi_field_owner = PhiFieldOwner(model, resources, layout)
+        elif layout is not None and jax.process_count() > 1:
             from genejax.backend.field_owner import FieldOwner
             self.field_owner = FieldOwner(device)
         self.history = []
@@ -84,6 +91,11 @@ class BoundedRkRunner:
             for key in ("phi", "apar", "bpar", "epar") if getattr(fields, key) is not None})
 
     def _maxwell(self, f, fields):
+        if self.phi_field_owner is not None:
+            phi, apar, bpar, ds = self.phi_field_owner.maxwell(
+                *self.tiles.maxwell(f), fields.phi, fields.apar)
+            return replace(fields, phi=phi, apar=apar, bpar=bpar), FieldSolveDiagnostics(
+                *[EquationSolveDiagnostics(row[0], row[1], row[2]) for row in ds])
         if self.field_owner is not None:
             bridge = self.field_owner
             gathered = bridge.gather_many((*self.tiles.maxwell(f),
@@ -115,7 +127,10 @@ class BoundedRkRunner:
     def _ohm(self, f, fields, log, retain=False):
         kernel = self.tiles.ohm_cached if retain else self.tiles.ohm
         values = kernel(f, fields.phi, fields.apar, fields.bpar, log)
-        if self.field_owner is None:
+        if self.phi_field_owner is not None:
+            epar, ds = self.phi_field_owner.ohm(*values[:2], fields.epar)
+            diag = EquationSolveDiagnostics(ds[0], ds[1], ds[2])
+        elif self.field_owner is None:
             source = OhmInputs(*map(self._owner, values[:2]))
             epar, diag = self.resources.ohm_solver(source, initial_guess=self._owner(fields.epar))
         else:

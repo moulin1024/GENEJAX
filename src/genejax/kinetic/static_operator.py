@@ -446,6 +446,13 @@ def _jax_padded_maps(maps: dict[str, sparse.csr_matrix], n_mesh: int, jnp: Any) 
             "indices": jnp.asarray(indices, dtype=jnp.int32),
             "data": jnp.asarray(data, dtype=jnp.float64),
         }
+        if os.environ.get("GENEJAX_MAP_BACKEND", "tile") == "csr":
+            # Keep the original sparse row ordering and coefficients. Fields
+            # retain their small padded gathers; distribution maps use SpMM.
+            result[name].update(
+                csr_data=jnp.asarray(csr.data, dtype=jnp.float64),
+                csr_indices=jnp.asarray(csr.indices, dtype=jnp.int32),
+                csr_indptr=jnp.asarray(csr.indptr, dtype=jnp.int32))
     return result
 
 

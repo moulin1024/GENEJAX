@@ -1,0 +1,74 @@
+"""Device-resident field solves: one GPU per owned phi block, never split RZ."""
+import jax
+import jax.numpy as jnp
+from jax.sharding import PartitionSpec as P
+try:
+    from jax import shard_map
+except ImportError:
+    from jax.experimental.shard_map import shard_map
+
+from genejax.field_solver.inputs import MaxwellFieldInputs, OhmInputs
+from genejax.field_solver.stage import FieldInitialGuess
+
+
+class PhiFieldOwner:
+    """Solve independent local phi planes on species=0, mu=0 of each phi block.
+
+    Inputs are already velocity/species-reduced, field-sized arrays. Only
+    fields are broadcast within each phi group; no host staging or global
+    phi gather is needed. Every spatial GMG/Krylov system stays on one GPU.
+    """
+
+    def __init__(self, model, resources, layout):
+        self.model, self.resources, self.layout = model, resources, layout
+        self.axes = tuple(name for name in ("species", "mu") if name in layout.mesh.shape)
+        fields = P("phi")
+        self.maxwell = self._lift(self._maxwell, (fields,) * 6, (fields, fields, fields, P()))
+        self.ohm = self._lift(self._ohm, (fields,) * 3, (fields, P()))
+        # Expose the exact owner predicate for placement validation. This is
+        # a tiny mesh-sized array, not a field or distribution gather.
+        self.owner_flags = self._lift(
+            lambda: self._is_owner().astype(jnp.int32).reshape(1, 1, 1), (),
+            P("phi", "mu" if "mu" in layout.mesh.shape else None, "species"))
+
+    def _lift(self, fn, inputs, outputs):
+        return jax.jit(shard_map(fn, mesh=self.layout.mesh, in_specs=inputs,
+                                out_specs=outputs, check_rep=False))
+
+    def _is_owner(self):
+        owner = jnp.asarray(True)
+        for axis in self.axes:
+            owner = owner & (jax.lax.axis_index(axis) == 0)
+        return owner
+
+    def _broadcast(self, result):
+        return jax.tree_util.tree_map(lambda x: jax.lax.psum(x, self.axes), result)
+
+    @staticmethod
+    def _diagnostic(diag):
+        return jnp.stack((diag.max_residual_norm, diag.max_relative_residual,
+                          jnp.asarray(diag.iterations, dtype=jnp.float64)))
+
+    def _maxwell(self, co_qn, b_qn, b_amp, b_bpar, guess_phi, guess_apar):
+        def solve():
+            result = self.resources.field_solver(
+                MaxwellFieldInputs(co_qn, b_qn, b_amp, b_bpar),
+                self.model.field_static, self.model.field_caches,
+                initial_guess=FieldInitialGuess(phi=guess_phi, apar=guess_apar))
+            diagnostics = jnp.stack((self._diagnostic(result.diagnostics.quasineutrality),
+                                     self._diagnostic(result.diagnostics.ampere)))
+            return result.phi, result.apar, result.bpar, diagnostics
+        def idle():
+            return (jnp.zeros_like(co_qn), jnp.zeros_like(co_qn), jnp.zeros_like(co_qn),
+                    jnp.zeros((2, 3), dtype=jnp.float64))
+        phi, apar, bpar, diagnostics = self._broadcast(jax.lax.cond(self._is_owner(), solve, idle))
+        return phi, apar, bpar, jax.lax.pmax(diagnostics, "phi")
+
+    def _ohm(self, lam, source, guess):
+        def solve():
+            epar, diagnostics = self.resources.ohm_solver(OhmInputs(lam, source), initial_guess=guess)
+            return epar, self._diagnostic(diagnostics)
+        def idle():
+            return jnp.zeros_like(lam), jnp.zeros(3, dtype=jnp.float64)
+        epar, diagnostics = self._broadcast(jax.lax.cond(self._is_owner(), solve, idle))
+        return epar, jax.lax.pmax(diagnostics, "phi")

@@ -9,10 +9,15 @@ from __future__ import annotations
 import os
 import jax
 import jax.numpy as jnp
+from jax.custom_batching import sequential_vmap
 
 _MAP_BATCH_ROWS = int(os.environ.get("GENEJAX_MAP_BATCH_ROWS", "128"))
 if not 1 <= _MAP_BATCH_ROWS <= 4096:
     raise ValueError("GENEJAX_MAP_BATCH_ROWS must be between 1 and 4096")
+_FUSE_Y_MAPS = os.environ.get("GENEJAX_FUSE_Y_MAPS", "0") == "1"
+_MAP_BACKEND = os.environ.get("GENEJAX_MAP_BACKEND", "tile")
+if _MAP_BACKEND not in {"tile", "csr"}:
+    raise ValueError("GENEJAX_MAP_BACKEND must be tile or csr")
 
 
 def take_at(values, indices):
@@ -259,6 +264,9 @@ def y_stencils_toroidal(values, maps, phi_index):
 
 
 def padded_map_apply(values, padded_map):
+    if _MAP_BACKEND == "csr" and values.ndim > 1 and "csr_data" in padded_map:
+        return _csr_map_apply(values, padded_map["csr_data"],
+                              padded_map["csr_indices"], padded_map["csr_indptr"])
     # Large distribution gathers expand by the interpolation stencil width.
     # Bound the expansion in mesh rows while retaining the same reduction.
     # Configurable at process startup for memory/launch-overhead tradeoffs.
@@ -274,6 +282,19 @@ def padded_map_apply(values, padded_map):
     weights = padded_map["data"]
     weight_shape = weights.shape + (1,) * (gathered.ndim - weights.ndim)
     return jnp.sum(weights.reshape(weight_shape) * gathered, axis=1)
+
+
+@sequential_vmap
+def _csr_map_apply(values, data, indices, indptr):
+    """FP64 sparse map times batched velocity columns; no padded expansion.
+
+    CSR has no native vmap rule in JAX 0.4.34. Preserve bounded independent
+    batches with sequential_vmap; the production owned-tile path already
+    sequences phi/species and keeps all local velocity columns together.
+    """
+    from jax.experimental.sparse import CSR, csr_matmat
+    matrix = CSR((data, indices, indptr), shape=(values.shape[0], values.shape[0]))
+    return csr_matmat(matrix, values.reshape(values.shape[0], -1)).reshape(values.shape)
 
 
 def y_first_hyper(center, maps, prefac, *, with_hyp_y: bool):
@@ -300,6 +321,9 @@ def y_first_hyper(center, maps, prefac, *, with_hyp_y: bool):
 
 def y_first_hyper_toroidal(center, values, maps, prefac, phi_index, *, with_hyp_y: bool):
 
+    if _FUSE_Y_MAPS and _MAP_BACKEND == "tile" and center.ndim > 1:
+        return _tiled_y_first_hyper(center, values, maps, prefac, phi_index,
+                                    with_hyp_y=with_hyp_y)
     p = y_prefac_for(center, prefac)
     n_phi = values.shape[0]
     dfdy = p["cd_o"] * center
@@ -327,6 +351,31 @@ def y_first_hyper_toroidal(center, values, maps, prefac, phi_index, *, with_hyp_
         dfdy = dfdy + p[cd_key] * mapped
         hyp_y = hyp_y + p[hyp_key] * mapped
     return dfdy, -hyp_y
+
+
+def _tiled_y_first_hyper(center, values, maps, prefac, phi_index, *, with_hyp_y):
+    """Accumulate four mapped neighbours inside one bounded mesh-row tile.
+
+    Keep the original neighbour and interpolation reduction order. Only the
+    derivative and hyperdiffusion outputs survive the tile, not four full
+    mapped distribution planes. The velocity axes remain batched.
+    """
+    names = ("mm", "m", "p", "pp")
+    planes = tuple(values[(phi_index + offset) % values.shape[0]]
+                   for offset in (-2, -1, 1, 2))
+    row_maps = tuple((maps[name]["indices"], maps[name]["data"]) for name in names)
+    def row(item):
+        center_row, coefficients, entries = item
+        derivative = coefficients["cd_o"] * center_row
+        hyper = coefficients["hyp_o"] * center_row if with_hyp_y else jnp.zeros_like(center_row)
+        for name, plane, (indices, weights) in zip(names, planes, entries):
+            mapped = jnp.sum(weights.reshape((-1,) + (1,) * (center.ndim - 1))
+                             * plane[indices], axis=0)
+            derivative = derivative + coefficients["cd_" + name] * mapped
+            if with_hyp_y:
+                hyper = hyper + coefficients["hyp_" + name] * mapped
+        return derivative, -hyper
+    return jax.lax.map(row, (center, prefac, row_maps), batch_size=_MAP_BATCH_ROWS)
 
 
 def y_prefac_for(values, prefac):

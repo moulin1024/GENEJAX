@@ -1,7 +1,8 @@
-"""Owned phi/species tiles with bounded kinetic and moment workspace.
+"""Owned phi/species/mu tiles with bounded kinetic and moment workspace.
 
 Only two boundary planes cross phi ranks. Species communication contains
-collision moments or field sources; velocity distributions remain owned.
+collision moments or field sources. Mu communicates only raw moments and
+field sources; velocity distributions remain owned.
 """
 
 import os
@@ -15,6 +16,8 @@ except ImportError:  # JAX 0.4.34
 
 from genejax.kinetic.collision_operator import (
     _jax_collision_moments, _jax_bgk_collision_kernel_from_moments,
+    _jax_collision_raw_moments, _jax_normalize_collision_moments,
+    _jax_coulomb_logarithm,
 )
 from genejax.kinetic.terms.induction.epar import accumulate_dynamic_induction
 from genejax.field_solver.inputs.builders import maxwell_field_inputs_kernel
@@ -28,17 +31,19 @@ def _species_arrays(arrays, keys, start, count):
 
 
 class OwnedTileKernels:
-    """Local kernels, optionally lifted over the existing phi × species mesh."""
+    """Local kernels lifted over the phi × species mesh and optional mu axis."""
 
     def __init__(self, model, *, layout=None, cached_collog=None):
         self.layout = layout
         self.block = LocalBlock() if layout is None else LocalBlock(
-            layout.mesh.shape["phi"], layout.mesh.shape["species"])
+            layout.mesh.shape["phi"], layout.mesh.shape["species"],
+            mu_parts=layout.mesh.shape.get("mu", 1))
         overlap = int(os.environ.get("GENEJAX_OVERLAP_PLANES", "0"))
         if not 0 <= overlap <= 2:
             raise ValueError("GENEJAX_OVERLAP_PLANES must be between 0 and 2")
         self.overlap_planes = overlap if self.block.phi_parts > 1 else 0
         self.overlap_allow_partial = os.environ.get("GENEJAX_OVERLAP_ALLOW_PARTIAL", "0") == "1"
+        self.unroll_local_prefix = os.environ.get("GENEJAX_LOCAL_PREFIX_UNROLL", "0") == "1"
         self.model = model
         self.cached = cached_collog is not None
         self.collog = cached_collog
@@ -47,7 +52,8 @@ class OwnedTileKernels:
         self.induction = model.kinetic_static_arrays["induction"]["dynamic_arrays"]
         if model.prescribed_sources is not None or model.plans["collision"].include_relaxation:
             raise ValueError("bounded tiles currently require production BGK without prescribed sources or extra relaxation")
-        d, f = P("phi", "species"), P("phi")
+        d, f = (P("phi", "species") if layout is None else layout.distribution_spec), P("phi")
+        self.coulomb_log = self._lift(self._coulomb_log, (d,), f)
         self.maxwell = self._lift(self._maxwell, (d,), (f, f, f, f))
         self.ohm = self._lift(self._ohm, (d, f, f, f, f), (f, f))
         self.ohm_cached = self._lift(self._ohm_cached, (d, f, f, f, f), (f, f, d))
@@ -81,10 +87,35 @@ class OwnedTileKernels:
         local_ohm = _species_arrays(self.model.ohm_arrays,
             {"lambda_psolvers", "b_psolvers", "prefac_bps"}, start, count)
         species = jax.lax.dynamic_slice_in_dim(self.static["static_species_params"], start, count)
-        return start, species, local_collision, local_induction, local_maxwell, local_ohm
+        return (start, species, self._mu_arrays(local_collision, f), local_induction,
+                self._mu_arrays(local_maxwell, f), self._mu_arrays(local_ohm, f))
+
+    def _mu_arrays(self, arrays, f):
+        if self.block.mu_parts == 1:
+            return arrays
+        count = f.shape[-1]
+        start = jax.lax.axis_index("mu") * count
+        return _species_arrays(arrays, {"mu", "mu_weights"}, start, count)
 
     def _sum_species(self, values):
-        return jax.tree_util.tree_map(lambda x: jax.lax.psum(x, "species"), values) if self.layout is not None else values
+        axes = ("species", "mu") if self.block.mu_parts > 1 else "species"
+        return jax.tree_util.tree_map(lambda x: jax.lax.psum(x, axes), values) if self.layout is not None else values
+
+    def _collision_moment_stack(self, f, arrays):
+        params = self.collision["collision_params"]
+        if self.block.mu_parts > 1:
+            raw = jax.lax.map(lambda plane: _jax_collision_raw_moments(plane, arrays, params), f)
+            raw = jax.lax.psum(raw, "mu")
+            moments = _jax_normalize_collision_moments(raw, params)
+        else:
+            moments = jax.lax.map(lambda plane: _jax_collision_moments(plane, arrays, params), f)
+        if self.block.species_parts > 1:
+            moments = jax.lax.all_gather(moments, "species", axis=moments.ndim - 1, tiled=True)
+        return moments
+
+    def _coulomb_log(self, f):
+        moments = self._collision_moment_stack(f, self._coefficients(f)[2])
+        return _jax_coulomb_logarithm(moments, self.collision["collision_params"])
 
     def _pre(self, f, field, f_halos, field_halos, index, coeff, collog, previous=None):
         ft = stencil_tile(field, field_halos, index)
@@ -103,18 +134,18 @@ class OwnedTileKernels:
     def _static_part(self, distribution, fields, coeff, part):
         return self.static["static_toroidal_center_kernel"](
             distribution, fields[..., 0], fields[..., 1], fields[..., 2],
-            coeff[1], self.static["static_arrays"], self.static["static_psolvers"],
+            coeff[1], self._mu_arrays(self.static["static_arrays"], distribution), self.static["static_psolvers"],
             local_start=2, local_size=1, sequential_species=True, rhs_part=part)[0]
 
     def _collision_part(self, local, index, coeff, collog):
         start, _, ca, _, _, _ = coeff[:6]
-        if self.block.species_parts > 1:
+        if self.block.species_parts > 1 or self.block.mu_parts > 1:
             moments = coeff[6][index]
         else:
             moments = _jax_collision_moments(local, ca, self.collision["collision_params"])
         return _jax_bgk_collision_kernel_from_moments(
             local, moments, collog[index] if self.cached else None,
-            self.collision["collision_arrays"], self.collision["collision_params"],
+            self._mu_arrays(self.collision["collision_arrays"], local), self.collision["collision_params"],
             species_offset=start)
 
     def _overlap_count(self, f):
@@ -129,14 +160,11 @@ class OwnedTileKernels:
     def _setup(self, f, phi, apar, bpar, collog):
         field = jnp.stack((phi, apar, bpar), axis=-1)
         coeff = self._coefficients(f)
-        if self.block.species_parts > 1:
+        if self.block.species_parts > 1 or self.block.mu_parts > 1:
             # Reduce one owned plane at a time, then exchange only the small
             # moment stack once per stage. No collective remains in the
             # kinetic plane loop. Snapshot before donated stage overwrites.
-            moments = jax.lax.map(lambda plane: _jax_collision_moments(
-                plane, coeff[2], self.collision["collision_params"]), f)
-            moments = jax.lax.all_gather(
-                moments, "species", axis=moments.ndim - 1, tiled=True)
+            moments = self._collision_moment_stack(f, coeff[2])
             coeff = (*coeff, moments)
         else:
             coeff = (*coeff, None)
@@ -149,11 +177,20 @@ class OwnedTileKernels:
                 ft = stencil_tile(field, eh, i)
                 return (self._static_part(f[i][None], ft, coeff, "local")
                         + self._collision_part(f[i], i, coeff, collog))
-            # Expose this bounded prefix directly to the GPU scheduler. A
-            # separate while loop can be scheduled only after halo completion
-            # even though its numerical inputs do not depend on those halos.
-            prefix = jnp.stack([local_plane(i)
-                for i in range(self._overlap_count(f))])
+            # Preserve the measured unrolled mu=1 profile. For mu sharding,
+            # prefer a one-plane workspace bound over exposing both planes
+            # concurrently; this does not serialize work across devices.
+            if self.block.mu_parts > 1 and not self.unroll_local_prefix:
+                # Unrolling both local planes at local_mu=10 produced >9 GB
+                # of simultaneous XLA temporaries on GH200. Keep local-term
+                # workspace bounded to one plane while retaining the split.
+                prefix = jax.lax.map(local_plane, jnp.arange(self._overlap_count(f)))
+            else:
+                # At most two owned planes. Optional for mu sharding to
+                # expose local work to the latency-hiding scheduler; measure
+                # workspace before adopting this on a new velocity layout.
+                prefix = jnp.stack([local_plane(i)
+                    for i in range(self._overlap_count(f))])
             return field, fh, eh, (*coeff, prefix)
         return (field, phi_halos(f, self.block.phi_parts),
                 phi_halos(field, self.block.phi_parts), coeff)

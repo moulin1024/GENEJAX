@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import os
 import jax
 import jax.numpy as jnp
 
 from genejax.field_solver.operators import is_base_lambda_operator
+
+_SMOOTHER_UNROLL = int(os.environ.get("GENEJAX_GMG_SMOOTHER_UNROLL", "1"))
+if not 1 <= _SMOOTHER_UNROLL <= 10:
+    raise ValueError("GENEJAX_GMG_SMOOTHER_UNROLL must be between 1 and 10")
 
 
 def level_inner_weighted_jacobi_batched(
@@ -63,7 +68,10 @@ def level_inner_weighted_jacobi_batched(
         values = values.at[:, level["inner0"]].add(correction_inner.astype(values.dtype), unique_indices=True)
         return update_boundary_and_ghost(values), None
 
-    x, _ = jax.lax.scan(sweep, update_boundary_and_ghost(x), None, length=int(n_sweeps))
+    # The sweep count and formulas are unchanged; only fixed-loop lowering
+    # changes. Bound the unroll factor to the configured small GMG sweeps.
+    x, _ = jax.lax.scan(sweep, update_boundary_and_ghost(x), None,
+                        length=int(n_sweeps), unroll=_SMOOTHER_UNROLL)
     return x
 
 
