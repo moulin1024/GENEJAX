@@ -21,9 +21,10 @@ request = RunRequest.from_paths(sys.argv[1] if slurm else sys.argv[3], field_sol
     time_stepping_scheme="ferk4", memory_mode="bounded", cache_endpoint_rhs=True)
 model = build_static_model_from_request(request)
 mu_parts = int(os.environ.get("GENEJAX_MU_PARTS", "1"))
+vp_parts = int(os.environ.get("GENEJAX_VP_PARTS", "1"))
 distributed = replace(request, sharding="phi_species", distributed_backend="jax",
-                      jax_mode="distributed", phi_partitions=jax.device_count() // (2 * mu_parts),
-                      species_partitions=2, mu_partitions=mu_parts)
+                      jax_mode="distributed", phi_partitions=jax.device_count() // (2 * mu_parts * vp_parts),
+                      species_partitions=2, mu_partitions=mu_parts, vp_partitions=vp_parts)
 
 def prepare(req):
     ctx = runtime_context_for_request(req, model)
@@ -62,14 +63,17 @@ else:
                 groups = re.search(r"replica_groups=(\{\{.*?\}\}),", line)
                 assert groups, line
                 sizes = [len(g.split(',')) for g in re.findall(r"\{([\d,]+)\}", groups.group(1))]
-                assert max(sizes) <= max(2 * mu_parts, distributed.phi_partitions), line
+                assert max(sizes) <= max(2 * mu_parts * vp_parts, distributed.phi_partitions), line
         print("hierarchical GPU diagnostic groups verified", flush=True)
     assert int(jnp.sum(flags)) == (jax.device_count() if redundant else distributed.phi_partitions)
     for shard in flags.addressable_shards:
         phi_rank = shard.index[0].start or 0
         target_mu = (phi_rank % mu_parts
                      if runner.phi_field_owner.owner_placement == "mu_round_robin" else 0)
-        expected_owner = redundant or ((shard.index[1].start or 0) == target_mu and (shard.index[2].start or 0) == 0)
+        mu_axis, sp_axis = (2, 3) if vp_parts > 1 else (1, 2)
+        expected_owner = redundant or ((shard.index[mu_axis].start or 0) == target_mu
+                                      and (shard.index[sp_axis].start or 0) == 0
+                                      and (vp_parts == 1 or (shard.index[1].start or 0) == 0))
         assert bool(np.asarray(shard.data).item()) == expected_owner
 local_state, owned_state = local.state, owned.state
 for shard in owned_state.distribution.addressable_shards:

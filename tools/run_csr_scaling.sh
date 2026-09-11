@@ -12,6 +12,7 @@ PHI_PARTS="${2:?phi partitions required}"
 MU_PARTS="${3:?mu partitions required}"
 SPECIES_PARTS="${4:?species partitions required}"
 STEPS="${5:-10}"
+VP_PARTS="${6:-1}"
 REPO_DIR="${GENEJAX_REPO_DIR:?repository required}"
 test -f "$CASE_DIR/mesh.nc"
 # The JAX module sets XLA_FLAGS (CUDA data directory). Preserve explicit
@@ -41,11 +42,12 @@ if [[ -n "${GENEJAX_TRACE_WRAPPER:-}" ]]; then
 fi
 if [[ "${GENEJAX_NUMERICAL_CHECK:-0}" == 1 ]]; then
     export GENEJAX_MU_PARTS="$MU_PARTS"
+    export GENEJAX_VP_PARTS="$VP_PARTS"
     srun --gpu-bind=none --kill-on-bad-exit=1 --output="csr-scaling.%j.rank%t.out" --error="csr-scaling.%j.rank%t.err" \
         python "$REPO_DIR/tests/phi_species_multihost_worker.py" "$CASE_DIR/params_in.txt"
     exit
 fi
 srun --gpu-bind=none --kill-on-bad-exit=1 --output="csr-scaling.%j.rank%t.out" --error="csr-scaling.%j.rank%t.err" \
     "${launcher[@]}" "$REPO_DIR/tools/benchmark_mu_scaling.py" "$CASE_DIR/params_in.txt" \
-    --phi-parts "$PHI_PARTS" --mu-parts "$MU_PARTS" --species-parts "$SPECIES_PARTS" \
+    --phi-parts "$PHI_PARTS" --vp-parts "$VP_PARTS" --mu-parts "$MU_PARTS" --species-parts "$SPECIES_PARTS" \
     --warmup "${GENEJAX_WARMUP_STEPS:-5}" --steps "$STEPS"

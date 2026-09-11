@@ -154,6 +154,13 @@ def ohm_lambda_components_from_distribution(distribution, arrays):
 
     lambda_psolvers = arrays["lambda_psolvers"]
     prefac_bps = arrays["prefac_bps"]
+    if "vp_lambda_weights" in arrays:
+        # The transpose of the GLOBAL zero-ghost stencil has already been
+        # applied to quadrature weights before slicing them into vp shards.
+        # Sum these linear contributions across shards before boundary masks.
+        return (reduce_species_velocity(distribution, lambda_psolvers, arrays["vp_lambda_weights"]),
+                reduce_species_velocity(distribution, lambda_psolvers, arrays["vp2_lambda_weights"],
+                                        species_factor=prefac_bps))
     vp = arrays["vp"]
     velocity_area_vp = ohm_velocity_weights(vp, arrays["vp_weights"], arrays["mu_weights"])
     velocity_area_vp2 = velocity_area_vp * vp[:, None]
@@ -184,6 +191,17 @@ def centered_vp_derivative_4th(values, vp):
     """Backward-compatible alias for the math-ops stencil."""
 
     return _centered_vp_derivative_4th(values, vp)
+
+
+def adjoint_vp_weights(weights, vp):
+    """Global D-transpose weights for exact linear Ohm derivative moments."""
+    from genejax.math_ops.stencils import CENTERED_4TH_OFFSETS, vp_shift_slices
+    result = jnp.zeros_like(weights)
+    inv_dv = 1.0 / (vp[1] - vp[0])
+    for offset, coefficient in CENTERED_4TH_OFFSETS:
+        target, source = vp_shift_slices(offset)
+        result = result.at[source, :].add(coefficient * inv_dv * weights[target, :])
+    return result
 
 
 def ohm_velocity_weights(vp, vp_weights, mu_weights):

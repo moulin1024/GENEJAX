@@ -56,6 +56,18 @@ def centered_vp_derivative_4th(values, vp):
     return (-right2 / 12.0 + 2.0 * right1 / 3.0 - 2.0 * left1 / 3.0 + left2 / 12.0) / (vp[1] - vp[0])
 
 
+def vp_shift_with_halos(values, halos, offset):
+    """Read a shifted owned velocity tile using two boundary cells per side."""
+    if offset == 0:
+        return values
+    if offset not in (-2, -1, 1, 2):
+        raise ValueError(f"unsupported vp offset {offset}")
+    lower, upper = halos
+    if offset > 0:
+        return jnp.concatenate((values[..., offset:, :], upper[..., :offset, :]), axis=-2)
+    return jnp.concatenate((lower[..., offset:, :], values[..., :offset, :]), axis=-2)
+
+
 def shifted_vp_derivative_reduction(values, vp, reducer):
     """Apply a centered ``vp`` derivative while reducing each shifted source."""
 

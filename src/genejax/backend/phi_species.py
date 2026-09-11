@@ -1,4 +1,4 @@
-"""Global phi × species placement, optionally extended with mu ownership."""
+"""Global phi × vp × mu × species placement with owned velocity tiles."""
 
 from dataclasses import dataclass, replace
 from functools import cache
@@ -23,11 +23,35 @@ def _reshard_to(sharding):
 
 @dataclass(frozen=True)
 class LocalBlock:
-    """Static ownership contract; mesh and vp stay local, mu may be partitioned."""
+    """Static ownership contract; RZ stays local, velocity may be partitioned."""
     phi_parts: int = 1
     species_parts: int = 1
     halo_width: int = 2
     mu_parts: int = 1
+    vp_parts: int = 1
+
+
+def vp_halos(value, parts):
+    """Two vp cells per edge, with zero ghosts only at global endpoints.
+
+    Exchange the whole owned phi block before any donated stage is updated.
+    Even/odd matchings keep both directions of an edge in one transfer.
+    """
+    if value.shape[-2] < 2:
+        raise ValueError("vp halos require at least two owned velocity cells")
+    if parts == 1:
+        zeros = jnp.zeros_like(value[..., :2, :])
+        return zeros, zeros
+    if parts % 2:
+        return (jax.lax.ppermute(value[..., -2:, :], "vp", [(i, i + 1) for i in range(parts - 1)]),
+                jax.lax.ppermute(value[..., :2, :], "vp", [(i + 1, i) for i in range(parts - 1)]))
+    odd = jax.lax.axis_index("vp") % 2 == 1
+    even_edges = [(i, i ^ 1) for i in range(parts)]
+    odd_edges = [(i, i + (1 if i % 2 else -1)) for i in range(1, parts - 1)]
+    even = jax.lax.ppermute(jnp.where(odd, value[..., :2, :], value[..., -2:, :]), "vp", even_edges)
+    other = (jax.lax.ppermute(jnp.where(odd, value[..., -2:, :], value[..., :2, :]), "vp", odd_edges)
+             if odd_edges else jnp.zeros_like(even))
+    return jnp.where(odd, even, other), jnp.where(odd, other, even)
 
 
 def _striped_odd_exchange(value, parts):
@@ -130,7 +154,12 @@ class PhiSpeciesSharding:
 
     @classmethod
     def build(cls, *, phi_parts: int, species_parts: int, species_count: int, n_phi: int,
-              mu_parts: int = 1, n_mu: int | None = None):
+              mu_parts: int = 1, n_mu: int | None = None,
+              vp_parts: int = 1, n_vp: int | None = None):
+        if vp_parts < 1:
+            raise ValueError("vp partition count must be positive")
+        if vp_parts > 1 and (n_vp is None or n_vp % vp_parts or n_vp // vp_parts < 2):
+            raise ValueError("vp partitions must evenly divide n_vp with at least two cells per shard")
         if phi_parts < 1 or species_parts < 1 or mu_parts < 1:
             raise ValueError("phi, species and mu partition counts must be positive")
         if mu_parts > 1 and (n_mu is None or n_mu < mu_parts or n_mu % mu_parts):
@@ -141,12 +170,32 @@ class PhiSpeciesSharding:
             raise ValueError("species partitions must evenly divide the species count")
         if n_phi < phi_parts or n_phi % phi_parts:
             raise ValueError("phi partitions must evenly divide n_phi")
-        count = phi_parts * species_parts * mu_parts
+        count = phi_parts * species_parts * mu_parts * vp_parts
         devices = sorted(jax.devices(), key=lambda d: (d.process_index, d.id))
         if jax.process_count() > 1 and len(devices) != count:
             raise ValueError("distributed phi_species must use all initialized devices")
         if len(devices) < count:
             raise ValueError(f"JAX exposes {len(devices)} devices, but {count} are required")
+        if vp_parts > 1:
+            axes = ("phi", "vp", "mu", "species")
+            sizes = dict(zip(axes, (phi_parts, vp_parts, mu_parts, species_parts)))
+            placement = os.environ.get("GENEJAX_VP_MESH_ORDER", "species_mu_vp_phi")
+            if placement == "phi_vp_2x2":
+                if phi_parts % 2 or vp_parts % 2:
+                    raise ValueError("phi_vp_2x2 placement requires even phi and vp partitions")
+                # Four consecutive devices: a 2-phi x 2-vp rectangle. Balance
+                # the two halo directions over GH200's four GPUs/NICs instead
+                # of concentrating every off-node edge in one mesh axis.
+                grid = np.asarray(devices[:count]).reshape(
+                    species_parts, mu_parts, vp_parts // 2, phi_parts // 2, 2, 2)
+                grid = grid.transpose(3, 4, 2, 5, 1, 0).reshape(
+                    phi_parts, vp_parts, mu_parts, species_parts)
+                return cls(Mesh(grid, axes))
+            order = tuple(placement.split("_"))
+            if len(order) != 4 or set(order) != set(axes):
+                raise ValueError("GENEJAX_VP_MESH_ORDER must permute phi, vp, mu, species or be phi_vp_2x2")
+            grid = np.asarray(devices[:count]).reshape(*(sizes[a] for a in order))
+            return cls(Mesh(grid.transpose(*(order.index(a) for a in axes)), axes))
         order = os.environ.get("GENEJAX_MU_MESH_ORDER", "phi_mu_species")
         if order == "phi_mu_species":
             device_grid = np.asarray(devices[:count]).reshape(phi_parts, mu_parts, species_parts)
@@ -173,7 +222,7 @@ class PhiSpeciesSharding:
 
     @property
     def distribution_spec(self):
-        return PartitionSpec("phi", "species", None, None,
+        return PartitionSpec("phi", "species", None, "vp" if "vp" in self.mesh.shape else None,
                              "mu" if "mu" in self.mesh.shape else None)
 
     @property

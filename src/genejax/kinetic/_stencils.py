@@ -169,14 +169,14 @@ def xz_distribution_stencils_and_arakawa(
     return jplusplus + jpluscross + jcrossplus, d_dx, d_dz, hyp_xz, dif_xz
 
 
-def vp_terms_all(distribution, prefac_cd_vp, prefac_hyp_vp, *, with_hyp_vp: bool):
+def vp_terms_all(distribution, prefac_cd_vp, prefac_hyp_vp, *, with_hyp_vp: bool, halos=None):
 
-    zero1 = jnp.zeros_like(distribution[:, :1, :])
-    zero2 = jnp.zeros_like(distribution[:, :2, :])
-    right1 = jnp.concatenate((distribution[:, 1:, :], zero1), axis=1)
-    right2 = jnp.concatenate((distribution[:, 2:, :], zero2), axis=1)
-    left1 = jnp.concatenate((zero1, distribution[:, :-1, :]), axis=1)
-    left2 = jnp.concatenate((zero2, distribution[:, :-2, :]), axis=1)
+    from genejax.math_ops.stencils import vp_shift_with_halos
+    if halos is None:
+        zero = jnp.zeros_like(distribution[..., :2, :])
+        halos = zero, zero
+    right1, right2, left1, left2 = (vp_shift_with_halos(distribution, halos, offset)
+                                  for offset in (1, 2, -1, -2))
     dfdvp = prefac_cd_vp * (
         -right2 / 12.0
         + 2.0 * right1 / 3.0

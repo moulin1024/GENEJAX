@@ -83,6 +83,7 @@ class BoundedRkRunner:
         self.timing_enabled = os.environ.get("GENEJAX_TIMING", "0") == "1"
         self.last_timing = None
         self.batch_field_dispatch = os.environ.get("GENEJAX_BATCH_FIELD_DISPATCH", "0") == "1"
+        self.bpar_only = os.environ.get("GENEJAX_BPAR_ONLY", "0") == "1"
 
     def _timed(self, name, fn, *args):
         start = time.perf_counter() if self.timing_enabled else None
@@ -140,6 +141,9 @@ class BoundedRkRunner:
 
     def _ohm(self, f, fields, log, retain=False):
         kernel = self.tiles.ohm_cached if retain else self.tiles.ohm
+        reuse_halos = retain and self.tiles.reuse_vp_halos
+        if reuse_halos:
+            kernel = self.tiles.ohm_cached_halos
         values = kernel(f, fields.phi, fields.apar, fields.bpar, log)
         if self.phi_field_owner is not None:
             epar, ds = self.phi_field_owner.ohm(*values[:2], fields.epar)
@@ -161,13 +165,15 @@ class BoundedRkRunner:
         fields = self._place_fields(replace(fields, epar=epar))
         if retain:
             pre = values[2]
+            boundary = values[3:] if reuse_halos else ()
             del values
-            self.endpoint_rhs = self.tiles.finish_rhs(pre, f, fields.epar)
+            self.endpoint_rhs = (self.tiles.finish_rhs_halos(pre, f, fields.epar, *boundary)
+                                 if reuse_halos else self.tiles.finish_rhs(pre, f, fields.epar))
         return fields, diag
 
     def _source_bpar(self, f, fields):
         if self.static_model.policies["field"]["policy"].bpar_mode == "source":
-            return replace(fields, bpar=self.tiles.maxwell(f)[3])
+            return replace(fields, bpar=self.tiles.bpar(f) if self.bpar_only else self.tiles.maxwell(f)[3])
         return fields
 
     def step(self, plan, state):

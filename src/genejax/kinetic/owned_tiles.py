@@ -1,8 +1,9 @@
-"""Owned phi/species/mu tiles with bounded kinetic and moment workspace.
+"""Owned phi/vp/mu/species tiles with bounded kinetic and moment workspace.
 
 Only two boundary planes cross phi ranks. Species communication contains
 collision moments or field sources. Mu communicates only raw moments and
-field sources; velocity distributions remain owned.
+field sources. Vp exchanges two boundary cells for fourth-order stencils;
+all interior distribution cells remain owned.
 """
 
 import os
@@ -20,9 +21,10 @@ from genejax.kinetic.collision_operator import (
     _jax_coulomb_logarithm,
 )
 from genejax.kinetic.terms.induction.epar import accumulate_dynamic_induction
-from genejax.field_solver.inputs.builders import maxwell_field_inputs_kernel
-from genejax.field_solver.ohm.builders import ohm_inputs_from_distribution_kernel
-from genejax.backend.phi_species import LocalBlock, phi_halos, stencil_tile
+from genejax.field_solver.inputs.builders import maxwell_field_inputs_kernel, maxwell_b_bpar_kernel
+from genejax.field_solver.ohm.builders import ohm_inputs_from_distribution_kernel, adjoint_vp_weights, ohm_velocity_weights
+from genejax.backend.phi_species import LocalBlock, phi_halos, vp_halos, stencil_tile
+from genejax.kinetic._stencils import vp_terms_all
 
 
 def _species_arrays(arrays, keys, start, count):
@@ -31,33 +33,53 @@ def _species_arrays(arrays, keys, start, count):
 
 
 class OwnedTileKernels:
-    """Local kernels lifted over the phi × species mesh and optional mu axis."""
+    """Local kernels lifted over the phi/species mesh and optional vp/mu axes."""
 
     def __init__(self, model, *, layout=None, cached_collog=None):
         self.layout = layout
         self.block = LocalBlock() if layout is None else LocalBlock(
             layout.mesh.shape["phi"], layout.mesh.shape["species"],
-            mu_parts=layout.mesh.shape.get("mu", 1))
+            mu_parts=layout.mesh.shape.get("mu", 1), vp_parts=layout.mesh.shape.get("vp", 1))
         overlap = int(os.environ.get("GENEJAX_OVERLAP_PLANES", "0"))
         if not 0 <= overlap <= 2:
             raise ValueError("GENEJAX_OVERLAP_PLANES must be between 0 and 2")
         self.overlap_planes = overlap if self.block.phi_parts > 1 else 0
         self.overlap_allow_partial = os.environ.get("GENEJAX_OVERLAP_ALLOW_PARTIAL", "0") == "1"
         self.unroll_local_prefix = os.environ.get("GENEJAX_LOCAL_PREFIX_UNROLL", "0") == "1"
-        self.tuple_stencil = os.environ.get("GENEJAX_TUPLE_STENCIL", "0") == "1"
+        self.tuple_stencil = os.environ.get("GENEJAX_TUPLE_STENCIL", "0") == "1" or self.block.vp_parts > 1
         self.model = model
         self.cached = cached_collog is not None
         self.collog = cached_collog
         self.static = model.kinetic_static_arrays["static"]
         self.collision = model.kinetic_static_arrays["collision"]
         self.induction = model.kinetic_static_arrays["induction"]["dynamic_arrays"]
+        self.velocity_axes = tuple(a for a in ("mu", "vp")
+                                   if layout is not None and layout.mesh.shape.get(a, 1) > 1)
+        self.ohm_arrays = model.ohm_arrays
+        if self.block.vp_parts > 1:
+            a = self.ohm_arrays
+            weights = ohm_velocity_weights(a["vp"], a["vp_weights"], a["mu_weights"])
+            self.ohm_arrays = {**a, "vp_lambda_weights": adjoint_vp_weights(weights, a["vp"]),
+                               "vp2_lambda_weights": adjoint_vp_weights(weights * a["vp"][:, None], a["vp"])}
         if model.prescribed_sources is not None or model.plans["collision"].include_relaxation:
             raise ValueError("bounded tiles currently require production BGK without prescribed sources or extra relaxation")
         d, f = (P("phi", "species") if layout is None else layout.distribution_spec), P("phi")
         self.coulomb_log = self._lift(self._coulomb_log, (d,), f)
         self.maxwell = self._lift(self._maxwell, (d,), (f, f, f, f))
+        self.bpar = self._lift(self._bpar, (d,), f)
         self.ohm = self._lift(self._ohm, (d, f, f, f, f), (f, f))
         self.ohm_cached = self._lift(self._ohm_cached, (d, f, f, f, f), (f, f, d))
+        self.reuse_vp_halos = self.block.vp_parts > 1 and os.environ.get("GENEJAX_REUSE_VP_HALOS", "0") == "1"
+        if self.block.vp_parts > 1:
+            # Boundary outputs use the same ownership spec as f, with a
+            # global vp extent of 2 * vp_parts (two cells per owner).
+            self.ohm_cached_halos = self._lift(
+                lambda *args: self._ohm_impl(*args, retain=True, return_halos=True),
+                (d, f, f, f, f), (f, f, d, d, d))
+            self.finish_rhs_halos = self._lift(
+                lambda pre, original, epar, lower, upper:
+                    self._finish_rhs(pre, original, epar, boundary=(lower, upper)),
+                (d, d, f, d, d), d, donate=(0,))
         self.finish_rhs = self._lift(self._finish_rhs, (d, d, f), d, donate=(0,))
         self.rhs = self._lift(self._rhs, (d, f, f, f, f, f), d)
         self.first = self._lift(self._first,
@@ -85,28 +107,37 @@ class OwnedTileKernels:
             {"mass", "charge", "temp_scaling"}, start, count)
         local_maxwell = _species_arrays(self.model.field_inputs_static,
             {"charge", "prefac_co_qn", "prefac_b_amp", "prefac_b_bpar", "prefac_bps"}, start, count)
-        local_ohm = _species_arrays(self.model.ohm_arrays,
+        local_ohm = _species_arrays(self.ohm_arrays,
             {"lambda_psolvers", "b_psolvers", "prefac_bps"}, start, count)
         species = jax.lax.dynamic_slice_in_dim(self.static["static_species_params"], start, count)
-        return (start, species, self._mu_arrays(local_collision, f), local_induction,
+        return (start, species, self._mu_arrays(local_collision, f), self._mu_arrays(local_induction, f),
                 self._mu_arrays(local_maxwell, f), self._mu_arrays(local_ohm, f))
 
     def _mu_arrays(self, arrays, f):
+        # Slice original global quadrature, preserving Simpson endpoint weights
+        # and the global dv even when a shard begins in the middle of vp.
+        if self.block.vp_parts > 1:
+            count = f.shape[-2]
+            start = jax.lax.axis_index("vp") * count
+            arrays = {**arrays, "inv_dv": 1.0 / (arrays["vp"][1] - arrays["vp"][0])}
+            arrays = _species_arrays(arrays, {"vp", "vp_weights", "vp_lambda_weights", "vp2_lambda_weights"}, start, count)
         if self.block.mu_parts == 1:
             return arrays
         count = f.shape[-1]
         start = jax.lax.axis_index("mu") * count
-        return _species_arrays(arrays, {"mu", "mu_weights"}, start, count)
+        arrays = _species_arrays(arrays, {"mu", "mu_weights"}, start, count)
+        return {k: (jax.lax.dynamic_slice_in_dim(v, start, count, axis=1)
+                    if k in {"vp_lambda_weights", "vp2_lambda_weights"} else v) for k, v in arrays.items()}
 
     def _sum_species(self, values):
-        axes = ("species", "mu") if self.block.mu_parts > 1 else "species"
+        axes = ("species", *self.velocity_axes)
         return jax.tree_util.tree_map(lambda x: jax.lax.psum(x, axes), values) if self.layout is not None else values
 
     def _collision_moment_stack(self, f, arrays):
         params = self.collision["collision_params"]
-        if self.block.mu_parts > 1:
+        if self.velocity_axes:
             raw = jax.lax.map(lambda plane: _jax_collision_raw_moments(plane, arrays, params), f)
-            raw = jax.lax.psum(raw, "mu")
+            raw = jax.lax.psum(raw, self.velocity_axes)
             moments = _jax_normalize_collision_moments(raw, params)
         else:
             moments = jax.lax.map(lambda plane: _jax_collision_moments(plane, arrays, params), f)
@@ -122,7 +153,8 @@ class OwnedTileKernels:
         ft = stencil_tile(field, field_halos, index)
         def static(part):
             return self._static_part(stencil_tile(f, f_halos, index, previous,
-                                                  stack=not self.tuple_stencil), ft, coeff, part)
+                                                  stack=not self.tuple_stencil), ft, coeff, part,
+                                     self._vp_boundary(coeff, index))
         def full():
             return static("full") + self._collision_part(f[index], index, coeff, collog)
         if self._overlap_count(f):
@@ -133,16 +165,30 @@ class OwnedTileKernels:
             return jax.lax.cond(index < coeff[7].shape[0], finish, full)
         return full()
 
-    def _static_part(self, distribution, fields, coeff, part):
+    @staticmethod
+    def _vp_boundary(coeff, index, *, with_phi=False):
+        if coeff[8] is None:
+            return None
+        return tuple(v[index][None] if with_phi else v[index] for v in coeff[8])
+
+    def _static_part(self, distribution, fields, coeff, part, boundary=None):
         shape_source = distribution[2] if isinstance(distribution, tuple) else distribution
+        extra = {}
+        if self.block.vp_parts > 1 and part != "toroidal":
+            center = distribution[2] if isinstance(distribution, tuple) else distribution[0]
+            ps = self.static["static_psolvers"]
+            d, h = vp_terms_all(center, ps["prefac_cd_vp"], ps["prefac_hyp_vp"],
+                                with_hyp_vp=self.static["with_hyp_vp"], halos=boundary)
+            extra = dict(dfdvp_stack=(d,) * 5 if isinstance(distribution, tuple) else d[None],
+                         hyp_vp_stack=(h,) * 5 if isinstance(distribution, tuple) else h[None])
         return self.static["static_toroidal_center_kernel"](
             distribution, fields[..., 0], fields[..., 1], fields[..., 2],
             coeff[1], self._mu_arrays(self.static["static_arrays"], shape_source), self.static["static_psolvers"],
-            local_start=2, local_size=1, sequential_species=True, rhs_part=part)[0]
+            local_start=2, local_size=1, sequential_species=True, rhs_part=part, **extra)[0]
 
     def _collision_part(self, local, index, coeff, collog):
         start, _, ca, _, _, _ = coeff[:6]
-        if self.block.species_parts > 1 or self.block.mu_parts > 1:
+        if self.block.species_parts > 1 or self.velocity_axes:
             moments = coeff[6][index]
         else:
             moments = _jax_collision_moments(local, ca, self.collision["collision_params"])
@@ -163,7 +209,7 @@ class OwnedTileKernels:
     def _setup(self, f, phi, apar, bpar, collog):
         field = jnp.stack((phi, apar, bpar), axis=-1)
         coeff = self._coefficients(f)
-        if self.block.species_parts > 1 or self.block.mu_parts > 1:
+        if self.block.species_parts > 1 or self.velocity_axes:
             # Reduce one owned plane at a time, then exchange only the small
             # moment stack once per stage. No collective remains in the
             # kinetic plane loop. Snapshot before donated stage overwrites.
@@ -171,6 +217,7 @@ class OwnedTileKernels:
             coeff = (*coeff, moments)
         else:
             coeff = (*coeff, None)
+        vh = vp_halos(f, self.block.vp_parts) if self.block.vp_parts > 1 else None
         if self._overlap_count(f):
             # Small field halos must be ready for local field derivatives;
             # distribution halo transfer is independent of the local prefix.
@@ -178,7 +225,8 @@ class OwnedTileKernels:
             fh = phi_halos(f, self.block.phi_parts)
             def local_plane(i):
                 ft = stencil_tile(field, eh, i)
-                return (self._static_part(f[i][None], ft, coeff, "local")
+                return (self._static_part(f[i][None], ft, coeff, "local",
+                                         None if vh is None else tuple(v[i] for v in vh))
                         + self._collision_part(f[i], i, coeff, collog))
             # Preserve the measured unrolled mu=1 profile. For mu sharding,
             # prefer a one-plane workspace bound over exposing both planes
@@ -194,14 +242,21 @@ class OwnedTileKernels:
                 # workspace before adopting this on a new velocity layout.
                 prefix = jnp.stack([local_plane(i)
                     for i in range(self._overlap_count(f))])
-            return field, fh, eh, (*coeff, prefix)
+            return field, fh, eh, (*coeff, prefix, vh)
         return (field, phi_halos(f, self.block.phi_parts),
-                phi_halos(field, self.block.phi_parts), coeff)
+                phi_halos(field, self.block.phi_parts), (*coeff, None, vh))
 
     def _maxwell(self, f):
         coeff = self._coefficients(f)[4]
         values = jax.lax.map(lambda plane: tuple(x[0] for x in
             maxwell_field_inputs_kernel(plane[None], coeff)), f)
+        return self._sum_species(values)
+
+    def _bpar(self, f):
+        # FERK4's predicted stages need only B_parallel. Do not form and
+        # reduce the three discarded quasineutrality/Ampere sources.
+        coeff = self._coefficients(f)[4]
+        values = jax.lax.map(lambda plane: maxwell_b_bpar_kernel(plane[None], coeff)[0], f)
         return self._sum_species(values)
 
     def _ohm(self, f, phi, apar, bpar, collog):
@@ -210,7 +265,7 @@ class OwnedTileKernels:
     def _ohm_cached(self, f, phi, apar, bpar, collog):
         return self._ohm_impl(f, phi, apar, bpar, collog, retain=True)
 
-    def _ohm_impl(self, f, phi, apar, bpar, collog, *, retain):
+    def _ohm_impl(self, f, phi, apar, bpar, collog, *, retain, return_halos=False):
         field, fh, eh, coeff = self._setup(f, phi, apar, bpar, collog)
         def plane(index):
             pre = self._pre(f, field, fh, eh, index, coeff, collog)
@@ -224,21 +279,28 @@ class OwnedTileKernels:
         arrays = self.model.ohm_arrays
         boundary = (arrays["is_compute"] != 1) & (arrays["not_in_target"] == 0)
         moments = (jnp.where(boundary[None], 1.0, lam), rhs)
+        if return_halos:
+            return (*moments, values[2], *coeff[8])
         return (*moments, values[2]) if retain else moments
 
-    def _finish_rhs(self, pre, f, epar):
+    def _finish_rhs(self, pre, f, epar, *, boundary=None):
         """Donate the retained pre-dynamic RHS; induction scratch is one plane."""
         coeff = self._coefficients(f)[3]
+        vh = boundary
+        if vh is None and self.block.vp_parts > 1:
+            vh = vp_halos(f, self.block.vp_parts)
         def body(i, out):
             rhs = accumulate_dynamic_induction(out[i][None], f[i][None],
-                                                epar[i][None], coeff)[0]
+                                                epar[i][None], coeff,
+                                                vp_halos=None if vh is None else tuple(v[i][None] for v in vh))[0]
             return jax.lax.dynamic_update_index_in_dim(out, rhs, i, axis=0)
         return jax.lax.fori_loop(0, f.shape[0], body, pre)
 
     def _derivative(self, f, field, fh, eh, index, coeff, collog, epar, previous=None):
         pre = self._pre(f, field, fh, eh, index, coeff, collog, previous)
         return accumulate_dynamic_induction(pre[None], f[index][None],
-                                            epar[index][None], coeff[3])[0]
+                                            epar[index][None], coeff[3],
+                                            vp_halos=self._vp_boundary(coeff, index, with_phi=True))[0]
 
     def _rhs(self, f, phi, apar, bpar, epar, collog):
         field, fh, eh, coeff = self._setup(f, phi, apar, bpar, collog)

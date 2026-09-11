@@ -1,4 +1,4 @@
-"""Bounded FERK4 benchmark for single- and multi-host phi/species/mu layouts."""
+"""Bounded FERK4 benchmark for single- and multi-host phi/vp/mu/species layouts."""
 import argparse
 import json
 import os
@@ -7,6 +7,10 @@ import statistics
 import time
 
 import jax
+
+if os.environ.get("GENEJAX_STARTUP_DEBUG") == "1":
+    import faulthandler
+    faulthandler.dump_traceback_later(120, repeat=True)
 
 if int(os.environ.get("SLURM_NTASKS", "1")) > 1:
     jax.distributed.initialize(
@@ -24,13 +28,14 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("params", type=Path)
 parser.add_argument("--phi-parts", type=int, default=16)
 parser.add_argument("--mu-parts", type=int, default=1)
+parser.add_argument("--vp-parts", type=int, default=1)
 parser.add_argument("--species-parts", type=int, default=2)
 parser.add_argument("--warmup", type=int, default=5)
 parser.add_argument("--steps", type=int, default=10)
 args = parser.parse_args()
 if args.warmup < 5 or args.steps < 5:
     parser.error("use at least five warmup and five measured steps")
-requested_devices = args.phi_parts * args.mu_parts * args.species_parts
+requested_devices = args.phi_parts * args.vp_parts * args.mu_parts * args.species_parts
 if requested_devices != jax.device_count():
     parser.error(f"layout requires {requested_devices} GPUs, JAX exposes {jax.device_count()}")
 request = RunRequest.from_paths(args.params, field_solver="gmg",
@@ -38,8 +43,9 @@ request = RunRequest.from_paths(args.params, field_solver="gmg",
     distributed_backend="local" if requested_devices == 1 else "jax",
     jax_mode="distributed" if jax.process_count() > 1 else "single_host",
     phi_partitions=args.phi_parts, mu_partitions=args.mu_parts, species_partitions=args.species_parts,
+    vp_partitions=args.vp_parts,
     time_stepping_scheme="ferk4", memory_mode="bounded", cache_endpoint_rhs=True)
-print(json.dumps({"phase": "start", "layout": [args.phi_parts, 1, args.mu_parts, args.species_parts],
+print(json.dumps({"phase": "start", "layout": [args.phi_parts, args.vp_parts, args.mu_parts, args.species_parts],
     "process_index": jax.process_index(), "process_count": jax.process_count(),
     "device_count": jax.device_count(), "warmup": args.warmup, "timed_steps": args.steps,
     "params": str(args.params), "jax_version": jax.__version__,
@@ -48,6 +54,9 @@ print(json.dumps({"phase": "start", "layout": [args.phi_parts, 1, args.mu_parts,
         "GENEJAX_PACK_FIELD_BRIDGE", "NCCL_NCHANNELS_PER_NET_PEER", "NCCL_P2P_NET_CHUNKSIZE",
         "NCCL_PROTO", "NCCL_ALGO",
         "GENEJAX_MU_MESH_ORDER",
+        "GENEJAX_VP_MESH_ORDER",
+        "GENEJAX_REUSE_VP_HALOS",
+        "GENEJAX_BPAR_ONLY",
         "GENEJAX_FIELD_OWNERS",
         "GENEJAX_FIELD_OWNER_PLACEMENT",
         "GENEJAX_BATCH_FIELD_DISPATCH",
@@ -62,10 +71,14 @@ print(json.dumps({"phase": "start", "layout": [args.phi_parts, 1, args.mu_parts,
         "JAX_ENABLE_PGLE", "JAX_PGLE_PROFILING_RUNS",
         "XLA_FLAGS", "XLA_PYTHON_CLIENT_MEM_FRACTION")}}), flush=True)
 model = build_static_model_from_request(request)
+print(json.dumps({"phase": "model_ready"}), flush=True)
 context = runtime_context_for_request(request, model)
 state = allocate_initial_state_from_request(request, model)
+print(json.dumps({"phase": "distribution_ready"}), flush=True)
 state = solve_initial_fields_for_runtime_state(request, model, state, runtime_context=context)
+print(json.dumps({"phase": "initial_fields_ready"}), flush=True)
 prepared = build_step_context(request, static_model=model, initial_state=state, runtime_context=context)
+print(json.dumps({"phase": "stepper_ready"}), flush=True)
 plan, step, state = prepared.plan, prepared.step_function, prepared.state
 del prepared
 if os.environ.get("GENEJAX_COMPILE_STATS") == "1":
@@ -104,9 +117,13 @@ if os.environ.get("GENEJAX_SOLVER_DETAIL") == "1":
         return call
     runner = plan.stepper
     runner.tiles.maxwell = measured("maxwell_source", runner.tiles.maxwell)
+    runner.tiles.bpar = measured("bpar_source", runner.tiles.bpar)
     runner.tiles.ohm_cached = measured("ohm_source_cached", runner.tiles.ohm_cached)
     runner.tiles.ohm = measured("ohm_source", runner.tiles.ohm)
     runner.tiles.finish_rhs = measured("endpoint_induction", runner.tiles.finish_rhs)
+    if runner.tiles.reuse_vp_halos:
+        runner.tiles.ohm_cached_halos = measured("ohm_source_cached", runner.tiles.ohm_cached_halos)
+        runner.tiles.finish_rhs_halos = measured("endpoint_induction", runner.tiles.finish_rhs_halos)
     runner.resources = replace(runner.resources,
         field_solver=measured("maxwell_solve", runner.resources.field_solver, fields=True),
         ohm_solver=measured("ohm_solve", runner.resources.ohm_solver))

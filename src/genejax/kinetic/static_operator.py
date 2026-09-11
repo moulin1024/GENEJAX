@@ -323,6 +323,8 @@ def static_operator_cache(
         local_size,
         sequential_species=False,
         rhs_part="full",
+        dfdvp_stack=None,
+        hyp_vp_stack=None,
     ):
         return static_toroidal_center_kernel(
             f,
@@ -335,6 +337,8 @@ def static_operator_cache(
             local_start=local_start,
             local_size=local_size,
             rhs_part=rhs_part,
+            dfdvp_stack=dfdvp_stack,
+            hyp_vp_stack=hyp_vp_stack,
             with_bpar=with_bpar,
             with_em_flutter=with_em_flutter,
             with_nlin_polarization=with_nlin_polarization,

@@ -41,7 +41,7 @@ def dynamic_induction_rhs_from_distribution(distribution, epar, arrays: Inductio
     return accumulate_dynamic_induction(jnp.zeros_like(distribution), distribution, epar, arrays)
 
 
-def accumulate_dynamic_induction(out, distribution, epar, arrays: InductionArrays):
+def accumulate_dynamic_induction(out, distribution, epar, arrays: InductionArrays, *, vp_halos=None):
     """Add induction to an existing RHS buffer, preserving stencil order."""
 
     charge = arrays["charge"]
@@ -61,7 +61,12 @@ def accumulate_dynamic_induction(out, distribution, epar, arrays: InductionArray
         * epar[:, None, :, None, None]
         * is_compute[None, None, :, None, None]
     )
-    inv_dv = 1.0 / (arrays["vp"][1] - arrays["vp"][0])
+    inv_dv = arrays.get("inv_dv", 1.0 / (arrays["vp"][1] - arrays["vp"][0]))
+    if vp_halos is not None:
+        from genejax.math_ops.stencils import vp_shift_with_halos
+        for offset, coefficient in CENTERED_4TH_OFFSETS:
+            out = out + coefficient * inv_dv * psolver * vp_shift_with_halos(distribution, vp_halos, offset)
+        return out
     for offset, coefficient in CENTERED_4TH_OFFSETS:
         target_v, source_v = vp_shift_slices(offset)
         out = out.at[:, :, :, target_v, :].add(

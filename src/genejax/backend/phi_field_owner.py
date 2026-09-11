@@ -26,15 +26,16 @@ class PhiFieldOwner:
         self.owner_placement = os.environ.get("GENEJAX_FIELD_OWNER_PLACEMENT", "mu_zero")
         if self.owner_placement not in {"mu_zero", "mu_round_robin", "redundant"}:
             raise ValueError("GENEJAX_FIELD_OWNER_PLACEMENT must be mu_zero, mu_round_robin or redundant")
-        self.axes = tuple(name for name in ("species", "mu") if name in layout.mesh.shape)
+        self.axes = tuple(name for name in ("species", "mu", "vp") if name in layout.mesh.shape)
         fields = P("phi")
         self.maxwell = self._lift(self._maxwell, (fields,) * 6, (fields, fields, fields, P()))
         self.ohm = self._lift(self._ohm, (fields,) * 3, (fields, P()))
         # Expose the exact owner predicate for placement validation. This is
         # a tiny mesh-sized array, not a field or distribution gather.
+        flag_axes = (("phi", "vp", "mu", "species") if "vp" in layout.mesh.shape
+                     else ("phi", "mu" if "mu" in layout.mesh.shape else None, "species"))
         self.owner_flags = self._lift(
-            lambda: self._is_owner().astype(jnp.int32).reshape(1, 1, 1), (),
-            P("phi", "mu" if "mu" in layout.mesh.shape else None, "species"))
+            lambda: self._is_owner().astype(jnp.int32).reshape((1,) * len(flag_axes)), (), P(*flag_axes))
 
     def _lift(self, fn, inputs, outputs):
         return jax.jit(shard_map(fn, mesh=self.layout.mesh, in_specs=inputs,
