@@ -61,8 +61,12 @@ class RunRequest:
             if len(charges) != 2 or sum(c > 0 for c in charges) != 1 or sum(c < 0 for c in charges) != 1:
                 raise ValueError("species sharding requires one ion and one electron")
         if self.sharding == "phi_species":
-            if self.distributed_backend != "jax" or self.jax_mode != "single_host":
-                raise ValueError("phi_species requires distributed_backend='jax' and jax_mode='single_host'")
+            if self.distributed_backend != "jax" or self.jax_mode not in {"single_host", "distributed"}:
+                raise ValueError("phi_species requires the JAX backend")
+            if self.jax_mode == "distributed" and self.memory_mode == "legacy":
+                raise ValueError("distributed phi_species requires bounded execution")
+            if self.jax_mode == "distributed" and self.run.time_loop.start_from_checkpoint:
+                raise NotImplementedError("multi-host phi_species checkpoint loading is not supported yet")
             if self.field_solver != "gmg":
                 raise ValueError("phi_species currently requires GMG")
         elif self.phi_partitions != 1 or self.species_partitions != 1:
@@ -288,7 +292,7 @@ def _validate_request(
     if normalized_output not in {"auto", "sharded", "global"}:
         raise ValueError("output_distribution must be auto, sharded, or global")
     if _normalize_distributed_backend(distributed_backend) == "jax" and _normalize_jax_mode(jax_mode) == "distributed":
-        if str(field_solve_distribution) != "source_reduce":
+        if normalized_sharding != "phi_species" and str(field_solve_distribution) != "source_reduce":
             raise ValueError("JAX distributed process-local v1 requires field_solve_distribution='source_reduce'")
         if normalized_output == "global":
             raise ValueError("JAX distributed process-local v1 does not support global distribution output")

@@ -4,6 +4,7 @@ Only two boundary planes cross phi ranks. Species communication contains
 collision moments or field sources; velocity distributions remain owned.
 """
 
+import os
 import jax
 import jax.numpy as jnp
 from jax.sharding import PartitionSpec as P
@@ -33,6 +34,11 @@ class OwnedTileKernels:
         self.layout = layout
         self.block = LocalBlock() if layout is None else LocalBlock(
             layout.mesh.shape["phi"], layout.mesh.shape["species"])
+        overlap = int(os.environ.get("GENEJAX_OVERLAP_PLANES", "0"))
+        if not 0 <= overlap <= 2:
+            raise ValueError("GENEJAX_OVERLAP_PLANES must be between 0 and 2")
+        self.overlap_planes = overlap if self.block.phi_parts > 1 else 0
+        self.overlap_allow_partial = os.environ.get("GENEJAX_OVERLAP_ALLOW_PARTIAL", "0") == "1"
         self.model = model
         self.cached = cached_collog is not None
         self.collog = cached_collog
@@ -81,26 +87,76 @@ class OwnedTileKernels:
         return jax.tree_util.tree_map(lambda x: jax.lax.psum(x, "species"), values) if self.layout is not None else values
 
     def _pre(self, f, field, f_halos, field_halos, index, coeff, collog, previous=None):
-        start, species, ca, _, _, _ = coeff
         ft = stencil_tile(field, field_halos, index)
-        local = f[index]
-        static_rhs = self.static["static_toroidal_center_kernel"](
-            stencil_tile(f, f_halos, index, previous), ft[..., 0], ft[..., 1], ft[..., 2],
-            species, self.static["static_arrays"], self.static["static_psolvers"],
-            local_start=2, local_size=1, sequential_species=True)[0]
-        moments = _jax_collision_moments(local, ca, self.collision["collision_params"])
+        def static(part):
+            return self._static_part(stencil_tile(f, f_halos, index, previous), ft, coeff, part)
+        def full():
+            return static("full") + self._collision_part(f[index], index, coeff, collog)
+        if self._overlap_count(f):
+            def finish():
+                return coeff[7][index] + static("toroidal")
+            if coeff[7].shape[0] == f.shape[0]:
+                return finish()
+            return jax.lax.cond(index < coeff[7].shape[0], finish, full)
+        return full()
+
+    def _static_part(self, distribution, fields, coeff, part):
+        return self.static["static_toroidal_center_kernel"](
+            distribution, fields[..., 0], fields[..., 1], fields[..., 2],
+            coeff[1], self.static["static_arrays"], self.static["static_psolvers"],
+            local_start=2, local_size=1, sequential_species=True, rhs_part=part)[0]
+
+    def _collision_part(self, local, index, coeff, collog):
+        start, _, ca, _, _, _ = coeff[:6]
         if self.block.species_parts > 1:
-            moments = jax.lax.all_gather(moments, "species", axis=moments.ndim-1, tiled=True)
-        collision_rhs = _jax_bgk_collision_kernel_from_moments(
+            moments = coeff[6][index]
+        else:
+            moments = _jax_collision_moments(local, ca, self.collision["collision_params"])
+        return _jax_bgk_collision_kernel_from_moments(
             local, moments, collog[index] if self.cached else None,
             self.collision["collision_arrays"], self.collision["collision_params"],
             species_offset=start)
-        return static_rhs + collision_rhs
 
-    def _setup(self, f, phi, apar, bpar):
+    def _overlap_count(self, f):
+        # A mixed split/unsplit loop inflated XLA workspace and regressed
+        # larger owned blocks. Keep the normal fused path unless the whole
+        # block fits the bounded prefix. Partial overlap remains an explicit
+        # diagnostic option for numerical and compiler experiments.
+        if self.overlap_allow_partial or f.shape[0] <= self.overlap_planes:
+            return min(self.overlap_planes, f.shape[0])
+        return 0
+
+    def _setup(self, f, phi, apar, bpar, collog):
         field = jnp.stack((phi, apar, bpar), axis=-1)
+        coeff = self._coefficients(f)
+        if self.block.species_parts > 1:
+            # Reduce one owned plane at a time, then exchange only the small
+            # moment stack once per stage. No collective remains in the
+            # kinetic plane loop. Snapshot before donated stage overwrites.
+            moments = jax.lax.map(lambda plane: _jax_collision_moments(
+                plane, coeff[2], self.collision["collision_params"]), f)
+            moments = jax.lax.all_gather(
+                moments, "species", axis=moments.ndim - 1, tiled=True)
+            coeff = (*coeff, moments)
+        else:
+            coeff = (*coeff, None)
+        if self._overlap_count(f):
+            # Small field halos must be ready for local field derivatives;
+            # distribution halo transfer is independent of the local prefix.
+            eh = phi_halos(field, self.block.phi_parts)
+            fh = phi_halos(f, self.block.phi_parts)
+            def local_plane(i):
+                ft = stencil_tile(field, eh, i)
+                return (self._static_part(f[i][None], ft, coeff, "local")
+                        + self._collision_part(f[i], i, coeff, collog))
+            # Expose this bounded prefix directly to the GPU scheduler. A
+            # separate while loop can be scheduled only after halo completion
+            # even though its numerical inputs do not depend on those halos.
+            prefix = jnp.stack([local_plane(i)
+                for i in range(self._overlap_count(f))])
+            return field, fh, eh, (*coeff, prefix)
         return (field, phi_halos(f, self.block.phi_parts),
-                phi_halos(field, self.block.phi_parts), self._coefficients(f))
+                phi_halos(field, self.block.phi_parts), coeff)
 
     def _maxwell(self, f):
         coeff = self._coefficients(f)[4]
@@ -115,7 +171,7 @@ class OwnedTileKernels:
         return self._ohm_impl(f, phi, apar, bpar, collog, retain=True)
 
     def _ohm_impl(self, f, phi, apar, bpar, collog, *, retain):
-        field, fh, eh, coeff = self._setup(f, phi, apar, bpar)
+        field, fh, eh, coeff = self._setup(f, phi, apar, bpar, collog)
         def plane(index):
             pre = self._pre(f, field, fh, eh, index, coeff, collog)
             moments = tuple(x[0] for x in ohm_inputs_from_distribution_kernel(
@@ -145,13 +201,13 @@ class OwnedTileKernels:
                                             epar[index][None], coeff[3])[0]
 
     def _rhs(self, f, phi, apar, bpar, epar, collog):
-        field, fh, eh, coeff = self._setup(f, phi, apar, bpar)
+        field, fh, eh, coeff = self._setup(f, phi, apar, bpar, collog)
         return jax.lax.map(lambda i: self._derivative(
             f, field, fh, eh, i, coeff, collog, epar), jnp.arange(f.shape[0]))
 
     def _first(self, original, phi, apar, bpar, epar, collog, weight, next_scale):
         """Produce both stage-1 outputs directly; original stays read-only."""
-        field, fh, eh, coeff = self._setup(original, phi, apar, bpar)
+        field, fh, eh, coeff = self._setup(original, phi, apar, bpar, collog)
         def plane(i):
             rhs = self._derivative(original, field, fh, eh, i, coeff, collog, epar)
             return original[i] + weight * rhs, original[i] + next_scale * rhs
@@ -161,7 +217,7 @@ class OwnedTileKernels:
                  phi, apar, bpar, epar, collog, weight, next_scale):
         # Donation matches inputs and outputs in order. Matching accumulator
         # then stage avoids two full-size copies around the loop on XLA GPU.
-        field, fh, eh, coeff = self._setup(stage, phi, apar, bpar)
+        field, fh, eh, coeff = self._setup(stage, phi, apar, bpar, collog)
         def body(i, buffers):
             acc, current, previous = buffers
             rhs = self._derivative(current, field, fh, eh, i, coeff, collog, epar, previous)
@@ -173,7 +229,7 @@ class OwnedTileKernels:
         return acc, nxt
 
     def _final(self, stage, accumulated, phi, apar, bpar, epar, collog, weight):
-        field, fh, eh, coeff = self._setup(stage, phi, apar, bpar)
+        field, fh, eh, coeff = self._setup(stage, phi, apar, bpar, collog)
         def body(i, acc):
             rhs = self._derivative(stage, field, fh, eh, i, coeff, collog, epar)
             return jax.lax.dynamic_update_index_in_dim(acc, acc[i] + weight * rhs, i, axis=0)

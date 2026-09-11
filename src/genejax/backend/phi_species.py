@@ -1,11 +1,22 @@
-"""One-host phi × species placement for the production JAX kernels."""
+"""Global phi × species placement for the production JAX kernels."""
 
 from dataclasses import dataclass, replace
+from functools import cache
+import os
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 from jax.sharding import Mesh, NamedSharding, PartitionSpec
+
+_PHI_HALO_SCHEDULE = os.environ.get("GENEJAX_PHI_HALO_SCHEDULE", "ring")
+if _PHI_HALO_SCHEDULE not in {"ring", "paired"}:
+    raise ValueError("GENEJAX_PHI_HALO_SCHEDULE must be ring or paired")
+
+
+@cache
+def _reshard_to(sharding):
+    return jax.jit(lambda value: value, out_shardings=sharding)
 
 @dataclass(frozen=True)
 class LocalBlock:
@@ -15,11 +26,40 @@ class LocalBlock:
     halo_width: int = 2
 
 
-def phi_halos(value, parts):
+def phi_halos(value, parts, *, schedule=None):
     """Return boundary buffers only, never concatenate a copy of the interior."""
     if parts == 1:
         indices = jnp.arange(2)
         return value[(value.shape[0] - 2 + indices) % value.shape[0]], value[indices % value.shape[0]]
+    schedule = _PHI_HALO_SCHEDULE if schedule is None else schedule
+    if schedule not in {"ring", "paired"}:
+        raise ValueError("halo schedule must be ring or paired")
+    if schedule == "paired" and parts % 2 == 0 and value.shape[0] >= 2:
+        # Two matchings of the periodic ring. Each matching exchanges BOTH
+        # directions across its edges, so inter-host send and receive can
+        # progress concurrently instead of occupying separate directional
+        # rounds. Payload remains exactly two owned boundary planes.
+        odd = jax.lax.axis_index("phi") % 2 == 1
+        even_edges = [(i, i ^ 1) for i in range(parts)]
+        odd_edges = [(i, (i + (1 if i % 2 else -1)) % parts)
+                     for i in range(parts)]
+        if value.ndim < 5:
+            # Keep field-sized selection in GPU dataflow. A host-controlled
+            # conditional between async halo starts and local field consumers
+            # can obstruct latency hiding. Distribution buffers retain the
+            # conditional path below to avoid full-boundary selection copies.
+            recv_even = jax.lax.ppermute(jnp.where(odd, value[:2], value[-2:]),
+                                       "phi", even_edges)
+            recv_odd = jax.lax.ppermute(jnp.where(odd, value[-2:], value[:2]),
+                                      "phi", odd_edges)
+            return (jnp.where(odd, recv_even, recv_odd),
+                    jnp.where(odd, recv_odd, recv_even))
+        send_even = jax.lax.cond(odd, lambda: value[:2], lambda: value[-2:])
+        send_odd = jax.lax.cond(odd, lambda: value[-2:], lambda: value[:2])
+        recv_even = jax.lax.ppermute(send_even, "phi", even_edges)
+        recv_odd = jax.lax.ppermute(send_odd, "phi", odd_edges)
+        return jax.lax.cond(odd, lambda: (recv_even, recv_odd),
+                            lambda: (recv_odd, recv_even))
     right = [(i, (i + 1) % parts) for i in range(parts)]
     left = [(i, (i - 1) % parts) for i in range(parts)]
     if value.shape[0] >= 2:
@@ -60,12 +100,12 @@ class PhiSpeciesSharding:
             raise ValueError("species partitions must evenly divide the species count")
         if n_phi < phi_parts or n_phi % phi_parts:
             raise ValueError("phi partitions must evenly divide n_phi")
-        if jax.process_count() != 1:
-            raise ValueError("phi_species sharding currently requires one host and one JAX process")
         count = phi_parts * species_parts
-        devices = jax.local_devices()
+        devices = sorted(jax.devices(), key=lambda d: (d.process_index, d.id))
+        if jax.process_count() > 1 and len(devices) != count:
+            raise ValueError("distributed phi_species must use all initialized devices")
         if len(devices) < count:
-            raise ValueError(f"JAX exposes {len(devices)} local devices, but {count} are required")
+            raise ValueError(f"JAX exposes {len(devices)} devices, but {count} are required")
         return cls(Mesh(np.asarray(devices[:count]).reshape(phi_parts, species_parts), ("phi", "species")))
 
     @property
@@ -79,10 +119,19 @@ class PhiSpeciesSharding:
     def place_state(self, state):
         return replace(
             state,
-            distribution=jax.device_put(state.distribution, self.distribution),
+            distribution=self.place_array(state.distribution, self.distribution),
             fields=replace(state.fields, **{
-                name: jax.device_put(getattr(state.fields, name), self.fields)
+                name: self.place_array(getattr(state.fields, name), self.fields)
                 for name in ("phi", "apar", "bpar", "epar")
                 if getattr(state.fields, name) is not None
             }),
         )
+
+    @staticmethod
+    def place_array(value, sharding):
+        if isinstance(value, jax.Array) and not value.is_fully_addressable:
+            return _reshard_to(sharding)(value)
+        if jax.process_count() == 1:
+            return jax.device_put(value, sharding)
+        host = np.asarray(value)
+        return jax.make_array_from_callback(host.shape, sharding, lambda index: host[index])

@@ -44,6 +44,30 @@ does not first allocate a global distribution on GPU 0. Legacy checkpoint
 loading, output, and existing multi-process execution retain their previous
 behavior.
 
+## Multi-host phi/species stepping
+
+The bounded step API accepts `jax_mode="distributed"` and builds its mesh
+from all initialized JAX devices, ordered by process and local device ID.
+Initialize JAX before constructing the model; the model workflow also calls
+the idempotent initialization helper. For Slurm, run one process per node,
+expose all four GPUs, and set `GENEJAX_JAX_LOCAL_DEVICE_IDS=0,1,2,3` when using
+launcher discovery. Explicit coordinator/process arguments are also supported.
+The phi/species partition product must equal the global device count.
+
+Distribution initialization uses addressable-shard callbacks. Phi halo
+permutations and species-moment collectives run on the global device mesh;
+cached derivatives retain the same sharding. Field-sized sources and guesses
+are gathered to host buffers, the first global GPU solves Maxwell and Ohm,
+and solved fields/diagnostics are broadcast back to the owning shards.
+This initial field bridge uses host staging, so its cost must be included in
+scaling measurements. No distribution or derivative enters this bridge.
+
+Use `runtime_context_for_request`, `allocate_initial_state_from_request`,
+`solve_initial_fields_for_runtime_state`, and `build_step_context` for this
+path. The legacy `run_case` output writer and checkpoint loading explicitly
+reject this layout until addressable-shard checkpoint I/O is implemented.
+The older process-local axis runtime is unchanged.
+
 The production workflow transfers initial-state ownership into the runtime
 loop. Its caller frames do not retain an extra initial distribution throughout
 the run. Callers of the lower-level stepping API should similarly release
@@ -147,3 +171,115 @@ cache/restart behavior, workflow/output compatibility, deterministic
 initialization, and release of the initial state. The GPU-only noise
 allocation test was skipped in the CPU regression suite; production GPU
 execution was checked separately by the Slurm smoke jobs.
+## Batched species moments for strong scaling
+
+The owned-tile setup reduces collision moments one plane at a time, then
+performs one species all-gather of the entire owned moment stack before the
+kinetic update loop. Previously that collective ran inside every plane
+iteration. With cached FERK4, this reduces species moment exchanges from
+`4 * local_phi` to four per steady timestep, without exchanging distributions.
+
+Only density, flow, and temperature are retained: the gathered stack has
+`local_phi * mesh_points * 3 * total_species` entries. At rz=0.004 with
+26,918 mesh points this is 41.35 MB for 1x2 and 2.58 MB for 16x2 (FP64).
+Velocity-space reduction workspace remains bounded to one owned plane.
+For donated stage updates these moments are computed from the input stage
+before any plane is overwritten. Single-species-part execution retains its
+existing fused per-plane reduction and does not allocate the moment stack.
+
+This removes an avoidable synchronization point; it does not remove the
+fixed-width phi halo traffic or the one-GPU field-solve scaling floor.
+
+## Experimental bidirectional paired halo schedule
+
+Set `GENEJAX_PHI_HALO_SCHEDULE=paired` before process startup to exchange the
+same two-plane halos using two matchings of an even periodic phi ring:
+
+- Even edges pair (0,1), (2,3), ... . Even ranks send their upper boundary;
+  odd ranks send their lower boundary.
+- Odd edges pair (1,2), (3,4), ..., (last,0). Each rank sends the other boundary.
+
+Each round is bidirectional across its participating edges. With two phi
+partitions per host this separates intra-host from inter-host edges and permits
+inter-host sends and receives in the same round. The original two directional
+ring rounds separated those transfers. No interpolation formula, field solve,
+distribution precision, or source rank changes. Received buffers are reordered
+back into the existing lower/upper contract before stencil evaluation.
+
+Odd partition counts and one-owned-plane blocks retain the original ring and
+two-hop forwarding implementation. `GENEJAX_PHI_HALO_SCHEDULE=ring` retains
+the baseline everywhere. Paired exchange is experimental until GPU runtime,
+peak memory, and full numerical checks establish the tradeoff; it is not a
+claim of computation/communication overlap.
+
+`GENEJAX_MAP_BATCH_ROWS` separately controls bounded interpolation batches
+(default 128; permitted 1–4096). Larger values reduce loop/launch count but
+can increase interpolation scratch. Keep this setting explicit in benchmark
+comparisons; it is independent of halo correctness and scheduling.
+
+## Accepted GH200 scaling profile (2026-09-11)
+
+The following opt-in launch environment was measured with JAX 0.4.34/CUDA 12
+on four-GPU GH200 nodes. Set it consistently on every process before startup:
+
+```sh
+export GENEJAX_MAP_BATCH_ROWS=1024
+export GENEJAX_PHI_HALO_SCHEDULE=paired
+export GENEJAX_OVERLAP_PLANES=2
+export GENEJAX_OVERLAP_ALLOW_PARTIAL=0
+export GENEJAX_PACK_FIELD_BRIDGE=1
+export NCCL_NCHANNELS_PER_NET_PEER=8
+export NCCL_P2P_NET_CHUNKSIZE=524288
+export XLA_PYTHON_CLIENT_PREALLOCATE=true
+export XLA_PYTHON_CLIENT_MEM_FRACTION=0.90
+export JAX_ENABLE_X64=true
+export XLA_FLAGS="${XLA_FLAGS:-} --xla_gpu_enable_latency_hiding_scheduler=true"
+```
+
+Use bounded FERK4 with endpoint RHS caching and one owner GPU for field solves.
+No AutoPGLE or experimental profile-sharing patch is required. These settings
+are a measured hardware-specific profile, not new universal defaults.
+
+The local/toroidal RHS split exposes local spatial/velocity work and collisions
+independently of distribution halos. Its temporary prefix is bounded to two
+owned planes. By default it is enabled only when the entire local phi block
+fits that bound; single-phi-part execution and larger blocks use the fused
+path. Partial-prefix experiments increased compiler workspace and regressed
+performance, so `GENEJAX_OVERLAP_ALLOW_PARTIAL=1` is diagnostic only.
+Actual overlap remains limited: a traced selected-profile step had about
+143 ms of halo-kernel activity with only 1.4 ms overlapping non-NCCL kernels.
+Thus the speedup is not evidence that halo traffic is fully hidden.
+
+The optional packed field bridge gathers matching rank-2 fields together and
+broadcasts results plus failure status in one payload. Aligned uint64 transport
+under x64 JAX preserves mixed result dtypes without byte-reduction promotion
+inflating traffic. No distribution or endpoint derivative is host-gathered.
+
+TCV-X21: rz=0.004, phi=32, vp=80, mu=20, species=2, GMG4, cached FERK4.
+Each run uses five warmup and five timed steps. Reported time is the median
+of the slowest rank at each timed step; speedup uses the same-code 1x1 run.
+Peak memory is maximum live allocation across devices, including startup,
+in decimal GB, not the reserved 90% allocator pool.
+
+| Phi x species | GPUs | Job | Seconds/step | Speedup | Efficiency | Peak GB/GPU |
+|---|---:|---|---:|---:|---:|---:|
+| 1x1 | 1 | 1758288 | 7.925284 | 1.00x | 100.0% | 79.52 |
+| 1x2 | 2 | 1758289_1 | 4.414589 | 1.80x | 89.8% | 48.58 |
+| 2x2 | 4 | 1758289_2 | 2.288663 | 3.46x | 86.6% | 26.37 |
+| 4x2 | 8 | 1758290 | 1.308700 | 6.06x | 75.7% | 15.03 |
+| 8x2 | 16 | 1758291 | 0.753837 | 10.51x | 65.7% | 10.44 |
+| 16x2 | 32 | 1758292 | 0.452840 | 17.50x | 54.7% | 8.35 |
+
+All ranks completed with finite output. The user accepted a 50% efficiency
+threshold at 32 GPUs; this short sweep exceeds it. Finite output is not a
+long-time physics validation. Separate kernel/RK/cache reference tests and
+the two-host GPU numerical gate (1758088) cover numerical equivalence.
+The multi-host production output/checkpoint restriction above still applies.
+
+Tracing identified insufficient NCCL channels per peer, serial directional
+halo rounds, and excessive interpolation loop launches. Paired rounds plus
+the explicit transport profile reduced representative 32-GPU halo-kernel
+activity from about 346 ms to 139 ms before the RHS split. Kernel durations
+include waiting, not just transferred-byte bandwidth. Remaining costs include
+network halo traffic and the intentionally centralized field-source/solve
+bridge; neither is eliminated by this profile.

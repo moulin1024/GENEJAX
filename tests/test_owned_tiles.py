@@ -21,12 +21,12 @@ from genejax.workflows import RunRequest, build_static_model_from_request
 from phi_distributed_case import write_phi_case
 
 
-def model_state(tmp_path):
+def model_state(tmp_path, n_phi=4):
     model = build_static_model_from_request(RunRequest.from_paths(
-        write_phi_case(tmp_path, n_phi=4), field_solver="gmg"))
+        write_phi_case(tmp_path, n_phi=n_phi), field_solver="gmg"))
     rng = np.random.default_rng(64)
-    f = jnp.asarray(rng.uniform(.1, 1., (4, 2, 9, model.velocity_grid.vp.size, model.velocity_grid.mu.size)))
-    fields = FieldState(**{k: jnp.asarray(rng.normal(size=(4, 9)) * .001)
+    f = jnp.asarray(rng.uniform(.1, 1., (n_phi, 2, 9, model.velocity_grid.vp.size, model.velocity_grid.mu.size)))
+    fields = FieldState(**{k: jnp.asarray(rng.normal(size=(n_phi, 9)) * .001)
                            for k in ("phi", "apar", "bpar", "epar")})
     return model, DynamicState(distribution=f, fields=fields, time=0., step=0)
 
@@ -76,11 +76,16 @@ def test_owned_rhs_moments_updates_and_communication(tmp_path, phi_parts, specie
     acc, nxt = kernels.advance(f, .3 * f, jnp.copy(f), *args, .01, .02)
     np.testing.assert_allclose(acc, .3 * state.distribution + .01 * expected_rhs, rtol=2.e-11, atol=2.e-11)
     np.testing.assert_allclose(nxt, state.distribution + .02 * expected_rhs, rtol=2.e-11, atol=2.e-11)
+    final = kernels.final(f, .3 * f, *args, .01)
+    np.testing.assert_allclose(final, .3 * state.distribution + .01 * expected_rhs,
+                               rtol=2.e-11, atol=2.e-11)
     # All-gathers and reductions may contain only moments; full f can cross
     # phi boundaries solely through bounded collective-permute halo buffers.
     executable = kernels.rhs.lower(f, *args).compile()
     for line in executable.as_text().splitlines():
         if re.search(r"\b(?:all-reduce|all-gather)(?:-start)?\(", line):
+            # Species moment exchange must be outside the kinetic plane loop.
+            assert "while/body/all_gather" not in line, line
             for shape in re.findall(r"f64\[([\d,]+)\]", line):
                 assert np.prod([int(n) for n in shape.split(",")]) <= 4 * 9 * 2 * 6, line
 
@@ -159,3 +164,38 @@ def test_native_initialization_matches_global_noise(tmp_path):
     np.testing.assert_array_equal(actual.distribution, reference.distribution)
     assert len(actual.distribution.addressable_shards) == 4
     assert all(shard.data.shape[:2] == (2, 1) for shard in actual.distribution.addressable_shards)
+
+
+@pytest.mark.parametrize("overlap", [1, 2])
+def test_overlap_prefix_and_unsplit_tail_match_reference(tmp_path, monkeypatch, overlap):
+    if jax.local_device_count() < 4:
+        pytest.skip("requires four devices")
+    monkeypatch.setenv("GENEJAX_OVERLAP_PLANES", str(overlap))
+    monkeypatch.setenv("GENEJAX_OVERLAP_ALLOW_PARTIAL", "1")
+    model, state = model_state(tmp_path, n_phi=8)
+    layout = PhiSpeciesSharding.build(phi_parts=2, species_parts=2, species_count=2, n_phi=8)
+    owned = layout.place_state(state)
+    kernels = OwnedTileKernels(model, layout=layout)
+    assert kernels.overlap_planes == overlap
+    ref = SectionedRk4Runner(model, resources=prepare_solver_resources(model))
+    fields = state.fields
+    pre = ref.pre_dynamic_kernel(state.distribution, fields.phi, fields.apar, fields.bpar, 0.)
+    rhs = ref.total_rhs_kernel(pre, state.distribution, fields.epar)
+    f, fields = owned.distribution, owned.fields
+    args = (fields.phi, fields.apar, fields.bpar, fields.epar, kernels.log_for(f))
+    np.testing.assert_allclose(kernels.rhs(f, *args), rhs, rtol=2.e-11, atol=2.e-11)
+    acc, stage = kernels.advance(f, .3 * f, jnp.copy(f), *args, .01, .02)
+    np.testing.assert_allclose(acc, .3 * state.distribution + .01 * rhs, rtol=2.e-11, atol=2.e-11)
+    np.testing.assert_allclose(stage, state.distribution + .02 * rhs, rtol=2.e-11, atol=2.e-11)
+
+
+def test_overlap_default_rejects_partial_owned_block(tmp_path, monkeypatch):
+    if jax.local_device_count() < 4:
+        pytest.skip("requires four devices")
+    monkeypatch.setenv("GENEJAX_OVERLAP_PLANES", "2")
+    monkeypatch.delenv("GENEJAX_OVERLAP_ALLOW_PARTIAL", raising=False)
+    model, state = model_state(tmp_path, n_phi=8)
+    layout = PhiSpeciesSharding.build(phi_parts=2, species_parts=2, species_count=2, n_phi=8)
+    kernels = OwnedTileKernels(model, layout=layout)
+    assert kernels._overlap_count(jnp.zeros((4, 1, 9, 2, 2))) == 0
+    assert kernels._overlap_count(jnp.zeros((2, 1, 9, 2, 2))) == 2

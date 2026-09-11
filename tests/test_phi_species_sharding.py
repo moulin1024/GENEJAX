@@ -21,8 +21,9 @@ def test_species_spec_limit():
         AxisShardingSpec("species", parts=3)
 
 
-def test_request_rejects_third_species():
-    request = RunRequest.from_paths("case/tcv-x21-rz0032-phi16-vp40-mu10-sp2-gmg5-20260910/params_in.txt")
+def test_request_rejects_third_species(tmp_path):
+    from phi_distributed_case import write_phi_case
+    request = RunRequest.from_paths(write_phi_case(tmp_path, n_phi=4))
     with pytest.raises(ValueError, match="at most 2"):
         replace(request, sharding="species", run=replace(request.run, species=(*request.run.species, request.run.species[0])))
 

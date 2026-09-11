@@ -322,6 +322,7 @@ def static_operator_cache(
         local_start,
         local_size,
         sequential_species=False,
+        rhs_part="full",
     ):
         return static_toroidal_center_kernel(
             f,
@@ -333,6 +334,7 @@ def static_operator_cache(
             psolvers,
             local_start=local_start,
             local_size=local_size,
+            rhs_part=rhs_part,
             with_bpar=with_bpar,
             with_em_flutter=with_em_flutter,
             with_nlin_polarization=with_nlin_polarization,
@@ -394,7 +396,7 @@ def static_operator_cache(
             "toroidal_kernel_with_vp_terms": jax.jit(toroidal_kernel_with_vp_terms),
             "toroidal_center_kernel": jax.jit(
                 toroidal_center_kernel,
-                static_argnames=("local_size", "sequential_species"),
+                static_argnames=("local_size", "sequential_species", "rhs_part"),
             ),
             "toroidal_center_kernel_with_vp_terms": jax.jit(
                 toroidal_center_kernel_with_vp_terms,
@@ -740,10 +742,15 @@ def static_toroidal_center_kernel(
     use_lax_phi_map: bool = False,
     use_lax_species_map: bool = False,
     use_lax_mu_map: bool = False,
+    rhs_part: str = "full",
 ):
 
     start = jnp.asarray(local_start, dtype=jnp.int32)
     size = int(local_size)
+    if rhs_part not in {"full", "local", "toroidal"}:
+        raise ValueError("rhs_part must be full, local, or toroidal")
+    if rhs_part != "full" and size != 1:
+        raise ValueError("split RHS requires a single center plane")
     use_external_vp_terms = dfdvp_stack is not None and hyp_vp_stack is not None
     if not use_external_vp_terms:
         dfdvp_stack = f
@@ -762,8 +769,9 @@ def static_toroidal_center_kernel(
         )
 
         def species_body(species_f, species_params, species_dfdvp, species_hyp_vp):
+            f_index = 0 if rhs_part == "local" else phi_index
             return static_species_kernel(
-                species_f[phi_index],
+                species_f[f_index],
                 phi[phi_index],
                 apar[phi_index],
                 bpar[phi_index],
@@ -771,8 +779,8 @@ def static_toroidal_center_kernel(
                 species_params,
                 arrays,
                 psolvers,
-                dfdvp_all=species_dfdvp[phi_index],
-                hyp_vp_all=species_hyp_vp[phi_index],
+                dfdvp_all=species_dfdvp[f_index],
+                hyp_vp_all=species_hyp_vp[f_index],
                 use_external_vp_terms=use_external_vp_terms,
                 with_bpar=with_bpar,
                 with_em_flutter=with_em_flutter,
@@ -783,6 +791,7 @@ def static_toroidal_center_kernel(
                 f_toroidal=species_f,
                 phi_index=phi_index,
                 use_lax_mu_map=use_lax_mu_map,
+                rhs_part=rhs_part,
             )
 
         if use_lax_species_map:
@@ -823,6 +832,7 @@ def static_species_kernel(
     f_toroidal=None,
     phi_index=None,
     use_lax_mu_map: bool = False,
+    rhs_part: str = "full",
 ):
 
     mass, charge, temp_scaling, prefac_bpar, with_em_flutter_param = species_params
@@ -856,7 +866,9 @@ def static_species_kernel(
         - prefac_flutter_xyz * apar[..., None] * vp_row
         + mass * field_terms["h2"][..., None]
     )
-    if f_toroidal is None:
+    if rhs_part == "local":
+        dfdy_all, hyp_y_all = jnp.zeros_like(f), jnp.zeros_like(f)
+    elif f_toroidal is None:
         dfdy_all, hyp_y_all = y_first_hyper(
             f,
             arrays["maps"],
@@ -872,7 +884,9 @@ def static_species_kernel(
             phi_index,
             with_hyp_y=with_hyp_y,
         )
-    if use_external_vp_terms:
+    if rhs_part == "toroidal":
+        dfdvp_stage_all, hyp_vp_stage_all = jnp.zeros_like(f), jnp.zeros_like(f)
+    elif use_external_vp_terms:
         dfdvp_stage_all = dfdvp_all
         hyp_vp_stage_all = hyp_vp_all
     else:
@@ -899,6 +913,20 @@ def static_species_kernel(
         f_mu = f[:, :, m_index]
         dfdy = dfdy_all[:, :, m_index]
         hyp_y = hyp_y_all[:, :, m_index]
+        if rhs_part == "toroidal":
+            # Exactly the distribution-y terms of the full operator. Field
+            # derivatives remain complete, including nonlinear polarization.
+            pb_y = -dfdy * (
+                -arrays["gyx"][:, None]
+                * (grad_h_z[..., None] - prefac_flutter_xyz * field_terms["dadz"][..., None] * vp_row)
+                + arrays["gyz"][:, None]
+                * (grad_h_x[..., None] - prefac_flutter_xyz * field_terms["dadx"][..., None] * vp_row))
+            bx_y = pb_y * arrays["inv_g"][:, None] * prefac_orth
+            bs_y = -2.0 * prefac_par * arrays["abs_b"][:, None] * dfdy * vp_row
+            bs_y = bs_y + 2.0 * prefac_orth * vp_row * vp_row * (
+                (arrays["dgyzdx_over_g"] - arrays["dgyxdz_over_g"])[:, None] * dfdy)
+            bs_y = bs_y * temp_scaling
+            return ((bs_y + bx_y) / bps + hyp_y) * arrays["is_compute"][:, None]
         zeta_base = zeta_base_no_mu
         if with_bpar:
             zeta_base = zeta_base + prefac_bpar * mu_value * bpar[..., None]

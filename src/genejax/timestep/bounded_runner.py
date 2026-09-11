@@ -2,12 +2,14 @@
 from dataclasses import replace
 import os
 import time
+import numpy as np
 
 import jax
 from jax.sharding import SingleDeviceSharding
 
 from genejax.field_solver.inputs import MaxwellFieldInputs, OhmInputs
 from genejax.field_solver.stage import FieldInitialGuess
+from genejax.field_solver.stage import EquationSolveDiagnostics, FieldSolveDiagnostics
 from genejax.kinetic.owned_tiles import OwnedTileKernels
 from genejax.numerics.time_integration import StepResult
 from genejax.state import FieldState
@@ -52,8 +54,12 @@ class BoundedRkRunner:
         self.layout = layout
         self.tiles = OwnedTileKernels(model, layout=layout, cached_collog=cached_collog)
         self.cache_endpoint_rhs = cache_endpoint_rhs
-        device = layout.mesh.devices.flat[0] if layout is not None else jax.devices()[0]
+        device = layout.mesh.devices.flat[0] if layout is not None else jax.local_devices()[0]
         self.owner = SingleDeviceSharding(device)
+        self.field_owner = None
+        if layout is not None and jax.process_count() > 1:
+            from genejax.backend.field_owner import FieldOwner
+            self.field_owner = FieldOwner(device)
         self.history = []
         self.endpoint_rhs = None
         self.expected = None
@@ -74,10 +80,28 @@ class BoundedRkRunner:
     def _place_fields(self, fields):
         if self.layout is None:
             return fields
-        return replace(fields, **{key: jax.device_put(getattr(fields, key), self.layout.fields)
+        return replace(fields, **{key: self.layout.place_array(getattr(fields, key), self.layout.fields)
             for key in ("phi", "apar", "bpar", "epar") if getattr(fields, key) is not None})
 
     def _maxwell(self, f, fields):
+        if self.field_owner is not None:
+            bridge = self.field_owner
+            gathered = bridge.gather_many((*self.tiles.maxwell(f),
+                *(getattr(fields, k) for k in ("phi", "apar", "epar"))))
+            sources, guesses = gathered[:4], gathered[4:]
+            def solve():
+                result = self.resources.field_solver(
+                    MaxwellFieldInputs(*map(self._owner, sources)),
+                    self.static_model.field_static, self.static_model.field_caches,
+                    initial_guess=FieldInitialGuess(*map(self._owner, guesses)))
+                ds = (result.diagnostics.quasineutrality, result.diagnostics.ampere)
+                diagnostics = np.asarray([[d.max_residual_norm, d.max_relative_residual, d.iterations]
+                                          for d in ds], dtype=np.float64)
+                return result.phi, result.apar, result.bpar, diagnostics
+            phi, apar, bpar, ds = bridge.call(solve,
+                (*[np.zeros_like(sources[0]) for _ in range(3)], np.zeros((2, 3))))
+            return self._place_fields(replace(fields, phi=phi, apar=apar, bpar=bpar)), FieldSolveDiagnostics(
+                *[EquationSolveDiagnostics(row[0], row[1], int(row[2])) for row in ds])
         source = MaxwellFieldInputs(*map(self._owner, self.tiles.maxwell(f)))
         outputs = self.resources.field_solver(
             source, self.static_model.field_static, self.static_model.field_caches,
@@ -91,8 +115,19 @@ class BoundedRkRunner:
     def _ohm(self, f, fields, log, retain=False):
         kernel = self.tiles.ohm_cached if retain else self.tiles.ohm
         values = kernel(f, fields.phi, fields.apar, fields.bpar, log)
-        source = OhmInputs(*map(self._owner, values[:2]))
-        epar, diag = self.resources.ohm_solver(source, initial_guess=self._owner(fields.epar))
+        if self.field_owner is None:
+            source = OhmInputs(*map(self._owner, values[:2]))
+            epar, diag = self.resources.ohm_solver(source, initial_guess=self._owner(fields.epar))
+        else:
+            bridge = self.field_owner
+            gathered = bridge.gather_many((*values[:2], fields.epar))
+            sources, guess = gathered[:2], gathered[2]
+            def solve():
+                e, d = self.resources.ohm_solver(OhmInputs(*map(self._owner, sources)),
+                                               initial_guess=self._owner(guess))
+                return e, np.asarray([d.max_residual_norm, d.max_relative_residual, d.iterations], dtype=np.float64)
+            epar, ds = bridge.call(solve, (np.zeros_like(guess), np.zeros(3)))
+            diag = EquationSolveDiagnostics(ds[0], ds[1], int(ds[2]))
         fields = self._place_fields(replace(fields, epar=epar))
         if retain:
             pre = values[2]

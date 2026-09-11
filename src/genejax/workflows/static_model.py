@@ -30,6 +30,9 @@ from genejax.workflows.request import RunRequest, field_policy_for_request
 def build_static_model_from_request(request: RunRequest) -> StaticModel:
     """Build the first production-alignment static model from run files."""
 
+    from genejax.backend.jax_process import initialize_jax_for_request
+    initialize_jax_for_request(request)
+
     mesh = _read_mesh_summary(request.paths.mesh)
     velocity = build_velocity_grid(request.run.mesh)
     solver_static = _field_solver_static_from_mesh(mesh, request.run)

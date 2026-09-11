@@ -80,7 +80,13 @@ def initialize_jax_distributed(
 
     import jax
 
-    if jax.distributed.is_initialized():
+    is_initialized = getattr(jax.distributed, "is_initialized", None)
+    if is_initialized is None:  # JAX 0.4.34, before the public query existed
+        from jax._src.distributed import global_state
+        initialized = global_state.client is not None
+    else:
+        initialized = is_initialized()
+    if initialized:
         return
     kwargs: dict[str, Any] = {}
     if coordinator_address is not None:
@@ -92,3 +98,19 @@ def initialize_jax_distributed(
     if local_device_ids is not None:
         kwargs["local_device_ids"] = tuple(int(item) for item in local_device_ids)
     jax.distributed.initialize(**kwargs)
+
+
+def initialize_jax_for_request(request):
+    """Initialize distributed runs before model construction touches devices."""
+    if request.distributed_backend != "jax" or request.jax_mode != "distributed":
+        return
+    import os
+    ids = os.environ.get("GENEJAX_JAX_LOCAL_DEVICE_IDS")
+    count = request.jax_process_count
+    coordinator = request.jax_coordinator_address or os.environ.get("GENEJAX_COORDINATOR")
+    initialize_jax_distributed(
+        coordinator_address=coordinator,
+        num_processes=(int(os.environ["SLURM_NTASKS"]) if count == "auto" and coordinator
+                       and "SLURM_NTASKS" in os.environ else None if count == "auto" else int(count)),
+        process_id=int(os.environ["SLURM_PROCID"]) if coordinator and "SLURM_PROCID" in os.environ else None,
+        local_device_ids=None if ids is None else tuple(int(x) for x in ids.split(",")))

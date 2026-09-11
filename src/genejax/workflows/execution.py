@@ -162,6 +162,11 @@ def execute_run(
 ) -> RunArtifacts:
     """Execute a prepared run request from an already-built model/state."""
 
+    if request.sharding == "phi_species" and request.jax_mode == "distributed":
+        raise NotImplementedError(
+            "multi-host phi_species supports build_step_context and direct stepping; "
+            "the legacy run_case output/checkpoint writer does not support global sharded arrays")
+
     initial_state = initial_state() if callable(initial_state) else initial_state
     runtime_context = runtime_context_for_request(request, static_model) if runtime_context is None else runtime_context
     jax_context = runtime_context.jax_context
@@ -280,6 +285,8 @@ def runtime_context_for_request(request: RunRequest, static_model: StaticModel) 
 
     device_sharding = None
     if request.sharding == "phi_species":
+        if request.jax_mode == "distributed" and not _uses_bounded_execution(request, static_model):
+            raise ValueError("multi-host phi_species currently requires supported bounded physics")
         from genejax.backend.phi_species import PhiSpeciesSharding
 
         device_sharding = PhiSpeciesSharding.build(
