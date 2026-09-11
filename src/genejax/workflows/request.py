@@ -44,8 +44,12 @@ class RunRequest:
     profile_warmup_steps: int = 3
     phi_partitions: int = 1
     species_partitions: int = 1
+    memory_mode: str = "auto"
+    cache_endpoint_rhs: bool = False
 
     def __post_init__(self) -> None:
+        if self.memory_mode not in {"auto", "bounded", "legacy"}:
+            raise ValueError("memory_mode must be auto, bounded, or legacy")
         if self.phi_partitions < 1 or self.species_partitions < 1:
             raise ValueError("phi and species partition counts must be positive")
         if self.species_partitions > 2:
@@ -107,6 +111,8 @@ class RunRequest:
         phi_partitions: int = 1,
         species_partitions: int = 1,
         time_stepping_scheme: str | None = None,
+        memory_mode: str = "auto",
+        cache_endpoint_rhs: bool = False,
     ) -> RunRequest:
         params = Path(params)
         run = read_run_config(params)
@@ -157,6 +163,8 @@ class RunRequest:
             profile_warmup_steps=profile_warmup_steps,
             phi_partitions=phi_partitions,
             species_partitions=species_partitions,
+            memory_mode=memory_mode,
+            cache_endpoint_rhs=cache_endpoint_rhs,
         )
 
 
@@ -232,7 +240,7 @@ def _validate_request(
         raise ValueError("genejax-run supports rk4 or ferk4")
     if scheme == "ferk4" and (
         _normalize_field_solver(field_solver) != "gmg"
-        or sharding not in {"single", "phi"}
+        or sharding not in {"single", "phi", "phi_species"}
         or (sharding == "phi" and distributed_backend != "jax")
     ):
         raise ValueError("ferk4 requires GMG with single or JAX phi execution")

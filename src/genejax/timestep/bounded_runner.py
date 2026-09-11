@@ -1,0 +1,185 @@
+"""Memory-first RK4/FERK4 with owned tiles and one-device field solves."""
+from dataclasses import replace
+import os
+import time
+
+import jax
+from jax.sharding import SingleDeviceSharding
+
+from genejax.field_solver.inputs import MaxwellFieldInputs, OhmInputs
+from genejax.field_solver.stage import FieldInitialGuess
+from genejax.kinetic.owned_tiles import OwnedTileKernels
+from genejax.numerics.time_integration import StepResult
+from genejax.state import FieldState
+from genejax.timestep.ferk4_runner import predict_fields, HALF_STEP_WEIGHTS, ENDPOINT_WEIGHTS
+
+
+def _cached_update(original, rhs, weight, scale):
+    return original + weight * rhs, original + scale * rhs
+
+
+# Cache storage transfers to an output buffer on consumption.
+_cached_update = jax.jit(_cached_update, donate_argnums=(1,))
+
+
+def supports_bounded(model, axis, *, profile=False):
+    """Keep automatic selection explicit; other physics retain their runner."""
+    return (
+        model.policies.get("field", {}).get("solver") == "gmg"
+        and axis in {"single", "phi_species"}
+        and model.kinetic_static_arrays["static"].get("production_static_rhs")
+        and model.kinetic_static_arrays["collision"].get("production_collision_rhs")
+        and model.kinetic_static_arrays["induction"].get("production_dynamic_rhs")
+        and model.plans["induction"].include_epar
+        and not model.plans["collision"].include_relaxation
+        and model.prescribed_sources is None
+        and not profile
+    )
+
+
+class BoundedRkRunner:
+    """Three distribution buffers at internal stages, plus bounded tile scratch.
+
+    History contains fields only. With cache_endpoint_rhs=False (default),
+    no RHS survives a stage or timestep. Ohm stages use a moment pass followed
+    by recomputation after the field solve.
+    """
+    def __init__(self, model, *, resources, layout=None, cached_collog=None,
+                 cache_endpoint_rhs=False):
+        self.static_model = model
+        self.cached_collog = cached_collog
+        self.resources = resources
+        self.layout = layout
+        self.tiles = OwnedTileKernels(model, layout=layout, cached_collog=cached_collog)
+        self.cache_endpoint_rhs = cache_endpoint_rhs
+        device = layout.mesh.devices.flat[0] if layout is not None else jax.devices()[0]
+        self.owner = SingleDeviceSharding(device)
+        self.history = []
+        self.endpoint_rhs = None
+        self.expected = None
+        self.timing_enabled = os.environ.get("GENEJAX_TIMING", "0") == "1"
+        self.last_timing = None
+
+    def _timed(self, name, fn, *args):
+        start = time.perf_counter() if self.timing_enabled else None
+        result = fn(*args)
+        if self.timing_enabled:
+            jax.block_until_ready(result)
+            self._timing[name] = self._timing.get(name, 0.0) + time.perf_counter() - start
+        return result
+
+    def _owner(self, value):
+        return None if value is None else jax.device_put(value, self.owner)
+
+    def _place_fields(self, fields):
+        if self.layout is None:
+            return fields
+        return replace(fields, **{key: jax.device_put(getattr(fields, key), self.layout.fields)
+            for key in ("phi", "apar", "bpar", "epar") if getattr(fields, key) is not None})
+
+    def _maxwell(self, f, fields):
+        source = MaxwellFieldInputs(*map(self._owner, self.tiles.maxwell(f)))
+        outputs = self.resources.field_solver(
+            source, self.static_model.field_static, self.static_model.field_caches,
+            initial_guess=FieldInitialGuess(
+                phi=self._owner(fields.phi), apar=self._owner(fields.apar),
+                epar=self._owner(fields.epar)))
+        result = self._place_fields(FieldState(
+            phi=outputs.phi, apar=outputs.apar, bpar=outputs.bpar, epar=fields.epar))
+        return result, outputs.diagnostics
+
+    def _ohm(self, f, fields, log, retain=False):
+        kernel = self.tiles.ohm_cached if retain else self.tiles.ohm
+        values = kernel(f, fields.phi, fields.apar, fields.bpar, log)
+        source = OhmInputs(*map(self._owner, values[:2]))
+        epar, diag = self.resources.ohm_solver(source, initial_guess=self._owner(fields.epar))
+        fields = self._place_fields(replace(fields, epar=epar))
+        if retain:
+            pre = values[2]
+            del values
+            self.endpoint_rhs = self.tiles.finish_rhs(pre, f, fields.epar)
+        return fields, diag
+
+    def _source_bpar(self, f, fields):
+        if self.static_model.policies["field"]["policy"].bpar_mode == "source":
+            return replace(fields, bpar=self.tiles.maxwell(f)[3])
+        return fields
+
+    def step(self, plan, state):
+        step_start = time.perf_counter() if self.timing_enabled else None
+        self._timing = {}
+        ferk = plan.time_stepping_scheme == "ferk4"
+        signature = (state.distribution, state.fields, state.time, state.step, plan.dt)
+        valid = (self.expected is not None and signature[0] is self.expected[0]
+                 and signature[1] is self.expected[1] and signature[2:] == self.expected[2:])
+        self.expected = None
+        log = self.tiles.log_for(state.distribution)
+        fields = self._place_fields(state.fields)
+        if ferk and not valid:
+            self.history = []
+            self.endpoint_rhs = None
+            fields, _ = self._timed("ohm", self._ohm, state.distribution, fields, log)
+            self.history.append(fields)
+        steady = ferk and len(self.history) == 4
+        half = predict_fields(self.history, HALF_STEP_WEIGHTS) if steady else None
+        end = predict_fields(self.history, ENDPOINT_WEIGHTS) if steady else None
+
+        original = state.distribution
+        accumulated = None
+        stage = original
+        diagnostics = []
+        cached, self.endpoint_rhs = self.endpoint_rhs, None
+        for index, (weight, next_scale) in enumerate(
+            ((1/6, .5), (1/3, .5), (1/3, 1.), (1/6, 0.)), start=1
+        ):
+            if steady:
+                stage_fields = fields if index == 1 else self._source_bpar(
+                    stage, half if index in (2, 3) else end)
+                diag = None
+            else:
+                solved, diag = self._timed("maxwell", self._maxwell, stage, fields)
+                stage_fields = fields if index == 1 else solved
+                stage_fields, ohm_diag = self._timed("ohm", self._ohm, stage, stage_fields, log)
+                diag = replace(diag, ohm=ohm_diag)
+                fields = stage_fields
+            args = (stage_fields.phi, stage_fields.apar, stage_fields.bpar,
+                    stage_fields.epar, log)
+            if index == 4:
+                accumulated = self._timed("kinetic_fused", self.tiles.final,
+                                          stage, accumulated, *args, weight * plan.dt)
+            elif index == 1 and steady and cached is not None:
+                stage = None
+                accumulated, next_stage = self._timed("kinetic_fused", _cached_update,
+                    original, cached, weight * plan.dt, next_scale * plan.dt)
+                cached = None
+                stage = next_stage
+            elif index == 1:
+                accumulated, next_stage = self._timed("kinetic_fused", self.tiles.first,
+                    original, *args, weight * plan.dt, next_scale * plan.dt)
+                stage = next_stage
+            else:
+                accumulated, next_stage = self._timed("kinetic_fused", self.tiles.advance,
+                    original, accumulated, stage, *args,
+                    weight * plan.dt, next_scale * plan.dt)
+                stage = next_stage
+            diagnostics.append(diag)
+        stage = cached = next_stage = None
+        endpoint_fields, diag = self._timed("maxwell", self._maxwell, accumulated, fields)
+        if ferk:
+            endpoint_fields, ohm_diag = self._timed("ohm", self._ohm,
+                accumulated, endpoint_fields, log,
+                self.cache_endpoint_rhs and len(self.history) >= 3)
+            diag = replace(diag, ohm=ohm_diag)
+            self.history = [*self.history[-3:], endpoint_fields]
+        next_state = replace(state, distribution=accumulated, fields=endpoint_fields,
+                             time=float(state.time + plan.dt), step=state.step + 1)
+        jax.block_until_ready((next_state.distribution, next_state.fields.epar, self.endpoint_rhs))
+        if self.timing_enabled:
+            self._timing["other"] = max(0.0, time.perf_counter() - step_start
+                                         - sum(self._timing.values()))
+            self.last_timing = dict(self._timing)
+        if ferk:
+            self.expected = (next_state.distribution, next_state.fields,
+                             next_state.time, next_state.step, plan.dt)
+        return StepResult(state=next_state, derivative=None,
+                          stage_diagnostics=(*diagnostics, diag))

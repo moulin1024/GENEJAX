@@ -266,7 +266,7 @@ def _jax_bgk_collision_kernel_from_moments(
     # causes SPMD to exchange entire velocity distributions across species.
     # Only the small cross-species moments need to be shared.
     return jax.vmap(species_body)(
-        f_stack, jnp.arange(species_offset, species_offset + n_sp),
+        f_stack, species_offset + jnp.arange(n_sp),
     )
 
 

@@ -10,7 +10,9 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 import numpy as np
+from jax.custom_batching import custom_vmap
 from scipy import sparse
+
 
 from ._stencils import (
     vp_terms_all,
@@ -23,6 +25,18 @@ from ._stencils import (
     y_stencils,
     y_stencils_toroidal,
 )
+
+
+@custom_vmap
+def _batchable_barrier(values):
+    """Preserve the fusion boundary under species vmap on JAX 0.4.34."""
+    return jax.lax.optimization_barrier(values)
+
+
+@_batchable_barrier.def_vmap
+def _batchable_barrier_rule(axis_size, in_batched, values):
+    return jax.lax.optimization_barrier(values), in_batched[0]
+
 
 _PACKED_STATIC_ARRAY_KEYS = (
     "neighbor",
@@ -307,6 +321,7 @@ def static_operator_cache(
         *,
         local_start,
         local_size,
+        sequential_species=False,
     ):
         return static_toroidal_center_kernel(
             f,
@@ -326,7 +341,7 @@ def static_operator_cache(
             with_hyp_vp=with_hyp_vp,
             with_buffer_diffusion=with_buffer_diffusion,
             use_lax_phi_map=use_lax_phi_map,
-            use_lax_species_map=use_lax_species_map,
+            use_lax_species_map=use_lax_species_map or sequential_species,
             use_lax_mu_map=use_lax_mu_map,
         )
 
@@ -379,11 +394,11 @@ def static_operator_cache(
             "toroidal_kernel_with_vp_terms": jax.jit(toroidal_kernel_with_vp_terms),
             "toroidal_center_kernel": jax.jit(
                 toroidal_center_kernel,
-                static_argnames=("local_start", "local_size"),
+                static_argnames=("local_size", "sequential_species"),
             ),
             "toroidal_center_kernel_with_vp_terms": jax.jit(
                 toroidal_center_kernel_with_vp_terms,
-                static_argnames=("local_start", "local_size"),
+                static_argnames=("local_size",),
             ),
         }
     )
@@ -686,10 +701,11 @@ def static_toroidal_kernel(
             )
 
         if use_lax_species_map:
-            return jax.lax.map(lambda item: species_body(*item), (
-                jnp.moveaxis(f, 1, 0), species_params_stack,
-                jnp.moveaxis(dfdvp_stack, 1, 0), jnp.moveaxis(hyp_vp_stack, 1, 0),
-            ))
+            # Slice inside the loop rather than transpose full distributions.
+            def indexed_species(index):
+                return species_body(f[:, index], species_params_stack[index],
+                                    dfdvp_stack[:, index], hyp_vp_stack[:, index])
+            return jax.lax.map(indexed_species, jnp.arange(f.shape[1]))
         # Batch arrays directly: vmapping integer indices introduces gathers
         # that SPMD implements with distribution-sized species all-reduces.
         return jax.vmap(species_body, in_axes=(1, 0, 1, 1))(
@@ -726,7 +742,7 @@ def static_toroidal_center_kernel(
     use_lax_mu_map: bool = False,
 ):
 
-    start = int(local_start)
+    start = jnp.asarray(local_start, dtype=jnp.int32)
     size = int(local_size)
     use_external_vp_terms = dfdvp_stack is not None and hyp_vp_stack is not None
     if not use_external_vp_terms:
@@ -770,15 +786,16 @@ def static_toroidal_center_kernel(
             )
 
         if use_lax_species_map:
-            return jax.lax.map(lambda item: species_body(*item), (
-                jnp.moveaxis(f, 1, 0), species_params_stack,
-                jnp.moveaxis(dfdvp_stack, 1, 0), jnp.moveaxis(hyp_vp_stack, 1, 0),
-            ))
+            # Slice inside the loop rather than transpose full distributions.
+            def indexed_species(index):
+                return species_body(f[:, index], species_params_stack[index],
+                                    dfdvp_stack[:, index], hyp_vp_stack[:, index])
+            return jax.lax.map(indexed_species, jnp.arange(f.shape[1]))
         return jax.vmap(species_body, in_axes=(1, 0, 1, 1))(
             f, species_params_stack, dfdvp_stack, hyp_vp_stack,
         )
 
-    phi_indices = jnp.arange(start, start + size)
+    phi_indices = start + jnp.arange(size)
     if use_lax_phi_map:
         return jax.lax.map(plane_body, phi_indices)
     return jax.vmap(plane_body)(phi_indices)
@@ -870,7 +887,7 @@ def static_species_kernel(
     # Fusing these paths for vp=20, mu=16 produces a spilling GPU kernel (see
     # docs/parallelism/phi_species_slowdown_20260910.md). The barrier is an
     # identity and leaves the stencil formulas unchanged.
-    dfdy_all, hyp_y_all, dfdvp_stage_all, hyp_vp_stage_all = jax.lax.optimization_barrier(
+    dfdy_all, hyp_y_all, dfdvp_stage_all, hyp_vp_stage_all = _batchable_barrier(
         (dfdy_all, hyp_y_all, dfdvp_stage_all, hyp_vp_stage_all)
     )
 

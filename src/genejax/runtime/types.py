@@ -29,6 +29,9 @@ class RuntimePlan:
     stepper: Any | None = None
     metadata: tuple[tuple[str, Any], ...] = ()
     time_stepping_scheme: str = "rk4"
+    memory_mode: str = "legacy"
+    cache_endpoint_rhs: bool = False
+    device_sharding: Any | None = None
 
 
 @dataclass(frozen=True)

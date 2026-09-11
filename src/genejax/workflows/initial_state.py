@@ -6,6 +6,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 from netCDF4 import Dataset
@@ -57,13 +58,30 @@ def allocate_initial_state_from_request(
         species_count=len(request.run.species),
         velocity=velocity,
     )
-    distribution = _initial_distribution(
-        request.run.species,
-        mesh,
-        velocity,
-        request.run,
-        **slices,
-    )
+    if request.sharding == "phi_species" and process_context is None:
+        from genejax.backend.phi_species import PhiSpeciesSharding
+
+        placement = PhiSpeciesSharding.build(
+            phi_parts=request.phi_partitions, species_parts=request.species_partitions,
+            species_count=len(request.run.species), n_phi=int(mesh["n_phi"]))
+        shape = (int(mesh["n_phi"]), len(request.run.species), int(mesh["n_mesh"]),
+                 int(velocity.vp.size), int(velocity.mu.size))
+        def local_initial(index):
+            # Reuse existing local initialization, including global noise
+            # offsets and the full-species plane neutrality correction.
+            return _initial_distribution(
+                request.run.species, mesh, velocity, request.run,
+                phi_start=index[0].start or 0, phi_end=index[0].stop or shape[0],
+                species_start=index[1].start or 0, species_end=index[1].stop or shape[1])
+        distribution = jax.make_array_from_callback(shape, placement.distribution, local_initial)
+    else:
+        distribution = _initial_distribution(
+            request.run.species,
+            mesh,
+            velocity,
+            request.run,
+            **slices,
+        )
     field_phi_size = distribution.shape[0] if process_context is not None and process_context.axis == "phi" else int(mesh["n_phi"])
     zero_field = np.zeros((field_phi_size, mesh["n_mesh"]), dtype=np.float64)
     state = DynamicState(
@@ -311,21 +329,28 @@ def _apply_full_toroidal_deterministic_noise_jax(
     noise_level = float(run.initial_condition.noise_level)
     if noise_level == 0.0:
         return f
+    mask = jnp.asarray(mesh["not_in_target"][0] * mesh["not_ghost"][0] * mesh["not_filler"][0], dtype=jnp.float64)
+    return _fused_deterministic_noise(f, mask, int(run.initial_condition.noise_seed), noise_level,
+                                    phi_start, species_start, vp_start, mu_start)
+
+
+@jax.jit
+def _fused_deterministic_noise(f, mask, noise_seed, noise_level,
+                             phi_start, species_start, vp_start, mu_start):
+    """Fuse RNG arithmetic without materializing full-size temporary arrays."""
     n_phi, n_sp, n_mesh, n_vp, n_mu = f.shape
-    seed = jnp.asarray(int(run.initial_condition.noise_seed), dtype=jnp.int64)
-    species = jnp.arange(int(species_start) + 1, int(species_start) + n_sp + 1, dtype=jnp.int64)[
+    seed = jnp.asarray(noise_seed, dtype=jnp.int64)
+    species = (jnp.arange(n_sp, dtype=jnp.int64) + species_start + 1)[
         None, :, None, None, None
     ]
-    phi = jnp.arange(int(phi_start) + 1, int(phi_start) + n_phi + 1, dtype=jnp.int64)[:, None, None, None, None]
+    phi = (jnp.arange(n_phi, dtype=jnp.int64) + phi_start + 1)[:, None, None, None, None]
     point = jnp.arange(1, n_mesh + 1, dtype=jnp.int64)[None, None, :, None, None]
-    vp = jnp.arange(int(vp_start) + 1, int(vp_start) + n_vp + 1, dtype=jnp.int64)[None, None, None, :, None]
-    mu = jnp.arange(int(mu_start) + 1, int(mu_start) + n_mu + 1, dtype=jnp.int64)[None, None, None, None, :]
+    vp = (jnp.arange(n_vp, dtype=jnp.int64) + vp_start + 1)[None, None, None, :, None]
+    mu = (jnp.arange(n_mu, dtype=jnp.int64) + mu_start + 1)[None, None, None, None, :]
     key = seed + species * 1000003 + phi * 10007 + point * 101 + vp * 17 + mu
     random_int = jnp.mod(key * 1103515245 + 12345, 2147483648)
     noise = random_int.astype(jnp.float64) / jnp.asarray(2147483648.0, dtype=jnp.float64)
-    mask = jnp.asarray(mesh["not_in_target"][0] * mesh["not_ghost"][0] * mesh["not_filler"][0], dtype=jnp.float64)[
-        None, None, :, None, None
-    ]
+    mask = mask[None, None, :, None, None]
     return f * (1.0 + jnp.asarray(noise_level, dtype=jnp.float64) * noise * mask)
 
 

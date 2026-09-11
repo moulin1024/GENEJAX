@@ -20,11 +20,18 @@ Forbidden responsibilities:
 ## FERK4
 
 Set `time_stepping_scheme = 'ferk4'` in `params_time_loop`. The prepared
-runner supports GMG with single execution or JAX phi sharding. The built-in
+runner supports GMG with single execution, JAX phi sharding, or the bounded
+one-host phi/species mesh. The built-in
 `--profile` observer currently supports RK4 only; external kernel timing can
 instrument FERK4's shared callables.
 
 The implementation follows `genex/src/timestep/ferk4_s.f90`:
+
+The schedule below describes the legacy cached-RHS runner. Production single
+and phi/species runs now default to a bounded runner that stores only field
+history and recomputes RHS tiles. Its buffer budget, shared halo contract,
+two-pass Ohm calculation, and optional endpoint cache are documented in
+`docs/parallelism/bounded_memory_execution.md`.
 
 - Complete the initial endpoint Ohm solve and RHS, then take three conventional
   RK4 startup steps to obtain four solved field endpoints.

@@ -6,6 +6,7 @@ plane-mapping y-stencils, the Arakawa Poisson bracket, and hyperdiffusion terms.
 
 from __future__ import annotations
 
+import jax
 import jax.numpy as jnp
 
 
@@ -253,7 +254,16 @@ def y_stencils_toroidal(values, maps, phi_index):
 
 
 def padded_map_apply(values, padded_map):
-
+    # Large distribution gathers expand by the interpolation stencil width.
+    # Bound that expansion to 128 mesh rows while retaining the same reduction.
+    indices = padded_map["indices"]
+    weights = padded_map["data"]
+    if values.ndim > 1 and values.size * indices.shape[1] > 1_000_000:
+        def apply_row(item):
+            row_indices, row_weights = item
+            gathered = values[row_indices]
+            return jnp.sum(row_weights.reshape((-1,) + (1,) * (values.ndim - 1)) * gathered, axis=0)
+        return jax.lax.map(apply_row, (indices, weights), batch_size=128)
     gathered = values[padded_map["indices"]]
     weights = padded_map["data"]
     weight_shape = weights.shape + (1,) * (gathered.ndim - weights.ndim)

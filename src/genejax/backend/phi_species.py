@@ -3,8 +3,47 @@
 from dataclasses import dataclass, replace
 
 import jax
+import jax.numpy as jnp
 import numpy as np
 from jax.sharding import Mesh, NamedSharding, PartitionSpec
+
+@dataclass(frozen=True)
+class LocalBlock:
+    """Static ownership contract; complete mesh and velocity axes stay local."""
+    phi_parts: int = 1
+    species_parts: int = 1
+    halo_width: int = 2
+
+
+def phi_halos(value, parts):
+    """Return boundary buffers only, never concatenate a copy of the interior."""
+    if parts == 1:
+        indices = jnp.arange(2)
+        return value[(value.shape[0] - 2 + indices) % value.shape[0]], value[indices % value.shape[0]]
+    right = [(i, (i + 1) % parts) for i in range(parts)]
+    left = [(i, (i - 1) % parts) for i in range(parts)]
+    if value.shape[0] >= 2:
+        return (jax.lax.ppermute(value[-2:], "phi", right),
+                jax.lax.ppermute(value[:2], "phi", left))
+    lower = jax.lax.ppermute(value, "phi", right)
+    upper = jax.lax.ppermute(value, "phi", left)
+    return (jnp.concatenate((jax.lax.ppermute(lower, "phi", right), lower)),
+            jnp.concatenate((upper, jax.lax.ppermute(upper, "phi", left))))
+
+
+def stencil_tile(value, halos, index, previous=None):
+    """Read five planes from owned storage plus two small boundary buffers."""
+    lower, upper = halos
+    n = value.shape[0]
+    def read(i):
+        def interior():
+            if previous is None:
+                return value[i]
+            return jax.lax.cond(i < index, lambda: previous[2 + i - index],
+                                lambda: value[i])
+        return jax.lax.cond(i < 0, lambda: lower[i + 2],
+            lambda: jax.lax.cond(i >= n, lambda: upper[i - n], interior))
+    return jnp.stack([read(index + offset) for offset in (-2, -1, 0, 1, 2)])
 
 
 @dataclass(frozen=True)

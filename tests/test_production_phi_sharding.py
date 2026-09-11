@@ -130,7 +130,7 @@ def test_phi_gmg_reuses_stage_maxwell_outputs(tmp_path, monkeypatch):
     )
     from genejax.workflows.initial_state import allocate_initial_state_from_request
 
-    request = RunRequest.from_paths(write_phi_case(tmp_path), field_solver="gmg")
+    request = RunRequest.from_paths(write_phi_case(tmp_path), field_solver="gmg", memory_mode="legacy")
     model = build_static_model_from_request(request)
     context = runtime_context_for_request(request, model)
     state = allocate_initial_state_from_request(

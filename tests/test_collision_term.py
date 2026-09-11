@@ -63,3 +63,30 @@ def test_build_collision_rhs_rejects_empty_plan() -> None:
 
     with pytest.raises(ValueError, match="at least one subterm"):
         build_collision_rhs(inputs, plan=CollisionPlan(include_relaxation=False))
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_production_collision_plane_map_matches_vmap(tmp_path, cached):
+    import jax
+    import jax.numpy as jnp
+    from genejax.workflows import RunRequest, build_static_model_from_request
+    from phi_distributed_case import write_phi_case
+
+    model = build_static_model_from_request(RunRequest.from_paths(write_phi_case(tmp_path)))
+    arrays = dict(model.kinetic_static_arrays["collision"])
+    f = jnp.asarray(np.random.default_rng(7).uniform(
+        0.1, 1.0, (5, 2, 9, model.velocity_grid.vp.size, 3)))
+    kernel = arrays["collision_kernel"]
+    args = (arrays["collision_arrays"], arrays["collision_params"])
+    if cached:
+        from genejax.kinetic.collision_operator import collision_coulomb_logarithm
+        collog = collision_coulomb_logarithm(f, *args)
+        arrays["collision_collog"] = collog
+        expected = jax.vmap(lambda plane, log: kernel(plane, log, *args))(f, collog)
+    else:
+        expected = jax.vmap(lambda plane: kernel(plane, None, *args))(f)
+    actual = jax.jit(lambda x: build_collision_rhs(
+        KineticTermInputs(distribution=x, static_arrays=arrays),
+        plan=model.plans["collision"],
+    ).rhs)(f)
+    np.testing.assert_allclose(actual, expected, rtol=1e-12, atol=1e-12)
