@@ -20,6 +20,9 @@ operators and buffer schedule also support classical RK4.
 
 ## Ownership and communication
 
+The optional [mu-sharding extension](mu_sharding.md) partitions velocity bins
+inside this same bounded runner; its benchmark uses a fixed phi/species layout.
+
 The shared backend contract is `LocalBlock` in `backend/phi_species.py`.
 The existing mesh placement and halo exchange are reused. Each device owns its
 phi/species block with complete mesh and velocity dimensions.

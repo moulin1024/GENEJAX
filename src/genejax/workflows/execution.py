@@ -119,7 +119,8 @@ def build_step_context(
         device_sharding=runtime_context.device_sharding,
         resources=runtime_context.resources,
         execution=ExecutionSpec(request.sharding, request.distributed_backend, runtime_context.sharding_parts),
-        cached_collision_logarithm=_cached_collision_logarithm(static_model, initial_state),
+        cached_collision_logarithm=_cached_collision_logarithm(
+            static_model, initial_state, layout=runtime_context.device_sharding),
         sharding_spec=axis_sharding_spec(request.sharding, parts=sharding_parts)
         if is_axis_sharded_request(request)
         else None,
@@ -285,13 +286,14 @@ def runtime_context_for_request(request: RunRequest, static_model: StaticModel) 
 
     device_sharding = None
     if request.sharding == "phi_species":
-        if request.jax_mode == "distributed" and not _uses_bounded_execution(request, static_model):
+        if (request.jax_mode == "distributed" or request.mu_partitions > 1) and not _uses_bounded_execution(request, static_model):
             raise ValueError("multi-host phi_species currently requires supported bounded physics")
         from genejax.backend.phi_species import PhiSpeciesSharding
 
         device_sharding = PhiSpeciesSharding.build(
             phi_parts=request.phi_partitions, species_parts=request.species_partitions,
             species_count=len(static_model.species), n_phi=int(static_model.mesh["n_phi"]),
+            mu_parts=request.mu_partitions, n_mu=int(static_model.velocity_grid.mu.size),
         )
     jax_context = _jax_process_context_for_request(request)
     sharding_parts = _effective_sharding_parts(request, jax_context=jax_context)
@@ -404,10 +406,13 @@ def _state_all_finite_across_processes(state: DynamicState, *, process_context) 
     return bool(np.asarray(reduced) == int(process_context.process_count))
 
 
-def _cached_collision_logarithm(static_model: StaticModel, state: DynamicState):
+def _cached_collision_logarithm(static_model: StaticModel, state: DynamicState, *, layout=None):
     collision = static_model.kinetic_static_arrays.get("collision", {})
     if not collision.get("production_collision_rhs"):
         return None
+    if layout is not None and layout.mesh.shape.get("mu", 1) > 1:
+        from genejax.kinetic.owned_tiles import OwnedTileKernels
+        return OwnedTileKernels(static_model, layout=layout).coulomb_log(state.distribution)
     distribution = (
         state.distribution
         if static_model.prescribed_sources is None

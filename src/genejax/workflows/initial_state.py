@@ -63,7 +63,8 @@ def allocate_initial_state_from_request(
 
         placement = PhiSpeciesSharding.build(
             phi_parts=request.phi_partitions, species_parts=request.species_partitions,
-            species_count=len(request.run.species), n_phi=int(mesh["n_phi"]))
+            species_count=len(request.run.species), n_phi=int(mesh["n_phi"]),
+            mu_parts=request.mu_partitions, n_mu=int(velocity.mu.size))
         shape = (int(mesh["n_phi"]), len(request.run.species), int(mesh["n_mesh"]),
                  int(velocity.vp.size), int(velocity.mu.size))
         def local_initial(index):
@@ -72,7 +73,8 @@ def allocate_initial_state_from_request(
             return _initial_distribution(
                 request.run.species, mesh, velocity, request.run,
                 phi_start=index[0].start or 0, phi_end=index[0].stop or shape[0],
-                species_start=index[1].start or 0, species_end=index[1].stop or shape[1])
+                species_start=index[1].start or 0, species_end=index[1].stop or shape[1],
+                mu_start=index[4].start or 0, mu_end=index[4].stop or shape[4])
         distribution = jax.make_array_from_callback(shape, placement.distribution, local_initial)
     else:
         distribution = _initial_distribution(

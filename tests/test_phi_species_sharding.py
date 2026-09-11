@@ -28,8 +28,10 @@ def test_request_rejects_third_species(tmp_path):
         replace(request, sharding="species", run=replace(request.run, species=(*request.run.species, request.run.species[0])))
 
 
+@pytest.mark.parametrize("order", ["phi_mu_species", "mu_phi_species", "species_mu_phi"])
 @pytest.mark.parametrize("phi_parts,species_parts", [(1, 1), (1, 2), (2, 2)])
-def test_sharded_phi_stencil_and_species_source(phi_parts, species_parts):
+def test_sharded_phi_stencil_and_species_source(phi_parts, species_parts, order, monkeypatch):
+    monkeypatch.setenv("GENEJAX_MU_MESH_ORDER", order)
     if jax.local_device_count() < phi_parts * species_parts:
         pytest.skip("requires four devices; use XLA_FLAGS=--xla_force_host_platform_device_count=4")
     layout = PhiSpeciesSharding.build(phi_parts=phi_parts, species_parts=species_parts, species_count=2, n_phi=8)
@@ -47,3 +49,23 @@ def test_sharded_phi_stencil_and_species_source(phi_parts, species_parts):
     np.testing.assert_array_equal(source, np.sum(expected * np.array([1., -1.])[None, :, None, None, None], axis=(1, 3, 4)))
     assert actual.sharding.is_equivalent_to(layout.distribution, 5)
     assert all(s.data.shape == (8 // phi_parts, 2 // species_parts, 3, 4, 2) for s in actual.addressable_shards)
+
+
+@pytest.mark.parametrize("mu", [1, 2])
+@pytest.mark.parametrize("order", ["phi_mu_species", "mu_phi_species", "species_mu_phi"])
+def test_physical_mesh_order(mu, order, monkeypatch):
+    count = 4 * mu
+    if jax.device_count() < count:
+        pytest.skip("requires eight host devices")
+    monkeypatch.setenv("GENEJAX_MU_MESH_ORDER", order)
+    layout = PhiSpeciesSharding.build(phi_parts=2, species_parts=2, species_count=2,
+                                      n_phi=4, mu_parts=mu, n_mu=4)
+    devices = np.asarray(sorted(jax.devices(), key=lambda d: (d.process_index, d.id))[:count])
+    if order == "phi_mu_species":
+        expected = devices.reshape(2, mu, 2)
+    elif order == "mu_phi_species":
+        expected = devices.reshape(mu, 2, 2).transpose(1, 0, 2)
+    else:
+        expected = devices.reshape(2, mu, 2).transpose(2, 1, 0)
+    np.testing.assert_array_equal(layout.mesh.devices, expected[:, 0, :] if mu == 1 else expected)
+    assert layout.mesh.axis_names == (("phi", "species") if mu == 1 else ("phi", "mu", "species"))

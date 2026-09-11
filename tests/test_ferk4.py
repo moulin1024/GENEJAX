@@ -14,6 +14,7 @@ from genejax.timestep.ferk4_runner import (
     HALF_STEP_WEIGHTS,
     Ferk4Runner,
     predict_fields,
+    predict_field_pair,
 )
 
 
@@ -26,6 +27,21 @@ def test_cubic_prediction(node, weights):
         ]
         actual = predict_fields(history, weights)
         np.testing.assert_allclose(actual.phi, node**degree, atol=1.0e-14)
+
+
+def test_batched_field_prediction_and_diagnostics():
+    from genejax.timestep.bounded_runner import _unpack_maxwell_diagnostics, _unpack_ohm_diagnostics
+    rng = np.random.default_rng(721)
+    names = ("phi", "apar", "bpar", "epar")
+    history = [FieldState(**{name: jnp.asarray(rng.normal(size=(4, 7))) for name in names})
+               for _ in range(4)]
+    for actual, weights in zip(predict_field_pair(history), (HALF_STEP_WEIGHTS, ENDPOINT_WEIGHTS)):
+        expected = predict_fields(history, weights)
+        for name in names:
+            np.testing.assert_allclose(getattr(actual, name), getattr(expected, name), rtol=1e-14, atol=1e-14)
+    ds = jnp.asarray([[.5, .01, 7], [1.5, .03, 9]])
+    np.testing.assert_array_equal(_unpack_maxwell_diagnostics(ds), ds)
+    np.testing.assert_array_equal(_unpack_ohm_diagnostics(ds[0]), ds[0])
 
 
 class ScalarFerk4(Ferk4Runner):

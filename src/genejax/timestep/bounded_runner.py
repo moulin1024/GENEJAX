@@ -13,7 +13,17 @@ from genejax.field_solver.stage import EquationSolveDiagnostics, FieldSolveDiagn
 from genejax.kinetic.owned_tiles import OwnedTileKernels
 from genejax.numerics.time_integration import StepResult
 from genejax.state import FieldState
-from genejax.timestep.ferk4_runner import predict_fields, HALF_STEP_WEIGHTS, ENDPOINT_WEIGHTS
+from genejax.timestep.ferk4_runner import predict_fields, predict_field_pair, HALF_STEP_WEIGHTS, ENDPOINT_WEIGHTS
+
+
+@jax.jit
+def _unpack_maxwell_diagnostics(ds):
+    return tuple(tuple(ds[row, col] for col in range(3)) for row in range(2))
+
+
+@jax.jit
+def _unpack_ohm_diagnostics(ds):
+    return tuple(ds[col] for col in range(3))
 
 
 def _cached_update(original, rhs, weight, scale):
@@ -57,7 +67,14 @@ class BoundedRkRunner:
         device = layout.mesh.devices.flat[0] if layout is not None else jax.local_devices()[0]
         self.owner = SingleDeviceSharding(device)
         self.field_owner = None
-        if layout is not None and jax.process_count() > 1:
+        self.phi_field_owner = None
+        field_layout = os.environ.get("GENEJAX_FIELD_OWNERS", "global")
+        if field_layout not in {"global", "phi"}:
+            raise ValueError("GENEJAX_FIELD_OWNERS must be global or phi")
+        if layout is not None and field_layout == "phi":
+            from genejax.backend.phi_field_owner import PhiFieldOwner
+            self.phi_field_owner = PhiFieldOwner(model, resources, layout)
+        elif layout is not None and jax.process_count() > 1:
             from genejax.backend.field_owner import FieldOwner
             self.field_owner = FieldOwner(device)
         self.history = []
@@ -65,6 +82,7 @@ class BoundedRkRunner:
         self.expected = None
         self.timing_enabled = os.environ.get("GENEJAX_TIMING", "0") == "1"
         self.last_timing = None
+        self.batch_field_dispatch = os.environ.get("GENEJAX_BATCH_FIELD_DISPATCH", "0") == "1"
 
     def _timed(self, name, fn, *args):
         start = time.perf_counter() if self.timing_enabled else None
@@ -84,6 +102,14 @@ class BoundedRkRunner:
             for key in ("phi", "apar", "bpar", "epar") if getattr(fields, key) is not None})
 
     def _maxwell(self, f, fields):
+        if self.phi_field_owner is not None:
+            phi, apar, bpar, ds = self.phi_field_owner.maxwell(
+                *self.tiles.maxwell(f), fields.phi, fields.apar)
+            if self.batch_field_dispatch:
+                return replace(fields, phi=phi, apar=apar, bpar=bpar), FieldSolveDiagnostics(
+                    *[EquationSolveDiagnostics(*row) for row in _unpack_maxwell_diagnostics(ds)])
+            return replace(fields, phi=phi, apar=apar, bpar=bpar), FieldSolveDiagnostics(
+                *[EquationSolveDiagnostics(row[0], row[1], row[2]) for row in ds])
         if self.field_owner is not None:
             bridge = self.field_owner
             gathered = bridge.gather_many((*self.tiles.maxwell(f),
@@ -115,7 +141,11 @@ class BoundedRkRunner:
     def _ohm(self, f, fields, log, retain=False):
         kernel = self.tiles.ohm_cached if retain else self.tiles.ohm
         values = kernel(f, fields.phi, fields.apar, fields.bpar, log)
-        if self.field_owner is None:
+        if self.phi_field_owner is not None:
+            epar, ds = self.phi_field_owner.ohm(*values[:2], fields.epar)
+            diag = (EquationSolveDiagnostics(*_unpack_ohm_diagnostics(ds)) if self.batch_field_dispatch
+                    else EquationSolveDiagnostics(ds[0], ds[1], ds[2]))
+        elif self.field_owner is None:
             source = OhmInputs(*map(self._owner, values[:2]))
             epar, diag = self.resources.ohm_solver(source, initial_guess=self._owner(fields.epar))
         else:
@@ -156,8 +186,11 @@ class BoundedRkRunner:
             fields, _ = self._timed("ohm", self._ohm, state.distribution, fields, log)
             self.history.append(fields)
         steady = ferk and len(self.history) == 4
-        half = predict_fields(self.history, HALF_STEP_WEIGHTS) if steady else None
-        end = predict_fields(self.history, ENDPOINT_WEIGHTS) if steady else None
+        if steady and self.batch_field_dispatch:
+            half, end = predict_field_pair(self.history)
+        else:
+            half = predict_fields(self.history, HALF_STEP_WEIGHTS) if steady else None
+            end = predict_fields(self.history, ENDPOINT_WEIGHTS) if steady else None
 
         original = state.distribution
         accumulated = None

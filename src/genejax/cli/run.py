@@ -39,6 +39,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--jax-process-count", default="auto")
     parser.add_argument("--phi-partitions", type=int, default=1)
     parser.add_argument("--species-partitions", type=int, default=1)
+    parser.add_argument("--mu-partitions", type=int, default=1,
+                        help="Mu partitions within bounded phi_species execution.")
     parser.add_argument("--memory-mode", choices=("auto", "bounded", "legacy"), default="auto")
     parser.add_argument("--cache-endpoint-rhs", action="store_true",
                         help="Retain one full endpoint RHS in bounded FERK4; default recomputes it.")
@@ -83,6 +85,7 @@ def main() -> int:
         profile_warmup_steps=args.profile_warmup_steps,
         phi_partitions=args.phi_partitions,
         species_partitions=args.species_partitions,
+        mu_partitions=args.mu_partitions,
         memory_mode=args.memory_mode,
         cache_endpoint_rhs=args.cache_endpoint_rhs,
     )

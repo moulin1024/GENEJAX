@@ -6,8 +6,8 @@ from netCDF4 import Dataset
 from test_run_workflow import _write_case
 
 
-def write_phi_case(root, *, n_phi=9):
-    params = _write_case(root, n_timesteps=2, n_phi=n_phi, deterministic_noise=True)
+def write_phi_case(root, *, n_phi=9, n_mu=3, n_vp=8):
+    params = _write_case(root, n_timesteps=2, n_phi=n_phi, n_mu=n_mu, n_vp=n_vp, deterministic_noise=True)
     text = params.read_text().replace("dt = 0.001", "dt = 0.00001").replace("0.0005486", "1.0")
     text = text.replace("n_levels = 1", "n_levels = 2\n  spacing_RZ = 1.0")
     text += """
