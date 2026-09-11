@@ -2,8 +2,10 @@
 
 from dataclasses import replace
 
+import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
 
 from genejax.kinetic.terms.static_vlasov import build_static_vlasov_rhs
 from genejax.model import StageContext
@@ -14,6 +16,40 @@ from genejax.timestep.stage_inputs import build_kinetic_field_stage_inputs
 from genejax.workflows import RunRequest
 from genejax.workflows.static_model import build_static_model_from_request
 from phi_distributed_case import write_phi_case
+
+
+def test_production_species_batch_stays_local(tmp_path):
+    from genejax.backend.phi_species import PhiSpeciesSharding
+    from genejax.kinetic.types import KineticTermInputs
+
+    if jax.local_device_count() < 2:
+        pytest.skip("requires two JAX devices")
+    model = build_static_model_from_request(
+        RunRequest.from_paths(write_phi_case(tmp_path), field_solver="direct")
+    )
+    rng = np.random.default_rng(17)
+    shape = (4, 2, 9, model.velocity_grid.vp.size, model.velocity_grid.mu.size)
+    f = rng.uniform(.1, 1., size=shape)
+    fields = [rng.normal(size=(4, 9)) * .01 for _ in range(3)]
+
+    @jax.jit
+    def evaluate(distribution, phi, apar, bpar):
+        return build_static_vlasov_rhs(KineticTermInputs(
+            distribution, {"phi": phi, "apar": apar, "bpar": bpar},
+            model.kinetic_static_arrays["static"],
+        )).rhs
+
+    expected = evaluate(jnp.asarray(f), *(jnp.asarray(v) for v in fields))
+    layout = PhiSpeciesSharding.build(phi_parts=1, species_parts=2, species_count=2, n_phi=4)
+    arguments = (jax.device_put(f, layout.distribution),
+                 *(jax.device_put(v, layout.fields) for v in fields))
+    compiled = evaluate.lower(*arguments).compile()
+    hlo = compiled.as_text()
+    assert "all-reduce" not in hlo
+    assert "all-gather" not in hlo
+    actual = compiled(*arguments)
+    np.testing.assert_allclose(actual, expected, rtol=1.e-12, atol=1.e-12)
+    assert actual.sharding.is_equivalent_to(layout.distribution, 5)
 
 
 def test_production_phi_stencil_and_metadata_match_global(tmp_path, monkeypatch):
@@ -94,7 +130,7 @@ def test_phi_gmg_reuses_stage_maxwell_outputs(tmp_path, monkeypatch):
     )
     from genejax.workflows.initial_state import allocate_initial_state_from_request
 
-    request = RunRequest.from_paths(write_phi_case(tmp_path), field_solver="gmg")
+    request = RunRequest.from_paths(write_phi_case(tmp_path), field_solver="gmg", memory_mode="legacy")
     model = build_static_model_from_request(request)
     context = runtime_context_for_request(request, model)
     state = allocate_initial_state_from_request(

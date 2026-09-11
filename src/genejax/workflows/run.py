@@ -61,10 +61,13 @@ def run_case(
         initial_state,
         runtime_context=runtime_context,
     )
+    # Transfer the state lazily so this frame does not pin its GPU buffers.
+    state_transfer = [initial_state]
+    del initial_state
     return execute_run(
         request,
         static_model=static_model,
-        initial_state=initial_state,
+        initial_state=state_transfer.pop,
         runtime_context=runtime_context,
         retention=retention,
     )

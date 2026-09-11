@@ -33,7 +33,7 @@ def prepare_run(plan: RuntimePlan, state: DynamicState, step_function, *, profil
         raise ValueError("unsupported time stepping scheme")
     if plan.time_stepping_scheme == "ferk4" and (
         plan.static_model.policies.get("field", {}).get("solver") != "gmg"
-        or plan.execution.axis not in {"single", "phi"}
+        or plan.execution.axis not in {"single", "phi", "phi_species"}
         or (plan.execution.axis == "phi" and plan.execution.backend != "jax")
         or profile
     ):
@@ -52,6 +52,32 @@ def prepare_run(plan: RuntimePlan, state: DynamicState, step_function, *, profil
             arrays["induction"], plan.static_model.plans["induction"],
         ))
     plan = replace(plan, resources=resources)
+    model = plan.static_model
+    from genejax.timestep.bounded_runner import supports_bounded
+    bounded_supported = supports_bounded(model, plan.execution.axis, profile=profile)
+    if plan.memory_mode == "bounded" and not bounded_supported:
+        raise ValueError("bounded memory requires unprofiled production GMG/BGK, single or phi_species, without prescribed sources")
+    if bounded_supported and plan.memory_mode in {"auto", "bounded"}:
+        from genejax.timestep.bounded_runner import BoundedRkRunner
+
+        runner = BoundedRkRunner(
+            model, resources=resources,
+            layout=plan.device_sharding,
+            cached_collog=plan.cached_collision_logarithm,
+            cache_endpoint_rhs=plan.cache_endpoint_rhs,
+        )
+        plan = replace(plan, stepper=runner, memory_mode="bounded",
+                       metadata=(*plan.metadata, ("memory_mode", "bounded"),
+                                 ("endpoint_rhs_cache", plan.cache_endpoint_rhs)))
+        import jax
+        if plan.device_sharding is not None:
+            state = plan.device_sharding.place_state(state)
+        else:
+            state = replace(state, distribution=jax.device_put(state.distribution, runner.owner))
+        return PreparedRun(plan=plan, step_function=step_function, state=state)
+    if plan.execution.axis == "phi_species" and plan.time_stepping_scheme == "ferk4":
+        raise ValueError("phi_species FERK4 requires bounded memory execution")
+    plan = replace(plan, memory_mode="legacy")
     if plan.static_model.policies.get("field", {}).get("solver") == "gmg":
         runner_type = SectionedRk4Runner
         if plan.time_stepping_scheme == "ferk4":

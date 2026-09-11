@@ -25,7 +25,7 @@ from genejax.state import DynamicState
 
 def run_steps(
     plan: RuntimePlan,
-    initial_state: DynamicState,
+    initial_state: DynamicState | Callable[[], DynamicState],
     *,
     num_steps: int,
     step_function: Callable[[RuntimePlan, DynamicState], Any],
@@ -40,12 +40,15 @@ def run_steps(
 
     counter = EventCounter()
     observer_set = ObserverSet((*as_observer_set(observers).observers, counter))
-    state = initial_state
+    # A factory lets production transfer ownership without a caller frame
+    # retaining the initial distribution throughout the run.
+    state = initial_state() if callable(initial_state) else initial_state
+    initial_state = None
     step_results: list[RuntimeStepResult] = []
     started = runtime_event(
         "run_started",
-        step=initial_state.step,
-        time=initial_state.time,
+        step=state.step,
+        time=state.time,
         steps=num_steps,
     )
     observer_set.emit(started)

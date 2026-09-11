@@ -30,13 +30,18 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--sharding",
-        choices=("single", "single_process", "phi", "vp", "v_parallel", "mu", "sp", "species"),
+        choices=("single", "single_process", "phi", "vp", "v_parallel", "mu", "sp", "species", "phi_species"),
         default="single",
     )
     parser.add_argument("--distributed-backend", choices=("local", "jax"), default="local")
     parser.add_argument("--jax-mode", choices=("single_host", "distributed"), default="single_host")
     parser.add_argument("--jax-axis", choices=("phi", "vp", "v_parallel", "mu", "sp", "species"), default=None)
     parser.add_argument("--jax-process-count", default="auto")
+    parser.add_argument("--phi-partitions", type=int, default=1)
+    parser.add_argument("--species-partitions", type=int, default=1)
+    parser.add_argument("--memory-mode", choices=("auto", "bounded", "legacy"), default="auto")
+    parser.add_argument("--cache-endpoint-rhs", action="store_true",
+                        help="Retain one full endpoint RHS in bounded FERK4; default recomputes it.")
     parser.add_argument("--jax-coordinator-address", default=None)
     parser.add_argument("--jax-process-id", type=int, default=None, help="Rank for explicit JAX startup; otherwise discover from the launcher.")
     parser.add_argument("--output-distribution", choices=("auto", "sharded", "global"), default="auto")
@@ -76,6 +81,10 @@ def main() -> int:
         restart_dir=args.restart_dir,
         profile=args.profile,
         profile_warmup_steps=args.profile_warmup_steps,
+        phi_partitions=args.phi_partitions,
+        species_partitions=args.species_partitions,
+        memory_mode=args.memory_mode,
+        cache_endpoint_rhs=args.cache_endpoint_rhs,
     )
     artifacts = run_case(request)
     print(json.dumps(serialize_runtime_report(artifacts.report), indent=2), flush=True)

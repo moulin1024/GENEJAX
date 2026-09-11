@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from genejax.field_solver.stage import GMGPolicy
@@ -42,8 +42,35 @@ class RunRequest:
     restart_dir: Path | None = None
     profile: bool = False
     profile_warmup_steps: int = 3
+    phi_partitions: int = 1
+    species_partitions: int = 1
+    memory_mode: str = "auto"
+    cache_endpoint_rhs: bool = False
 
     def __post_init__(self) -> None:
+        if self.memory_mode not in {"auto", "bounded", "legacy"}:
+            raise ValueError("memory_mode must be auto, bounded, or legacy")
+        if self.phi_partitions < 1 or self.species_partitions < 1:
+            raise ValueError("phi and species partition counts must be positive")
+        if self.species_partitions > 2:
+            raise ValueError("at most 2 species partitions are supported (ion and electron)")
+        if self.sharding in {"species", "sp", "phi_species"}:
+            if len(self.run.species) > 2:
+                raise ValueError("species sharding supports at most 2 species (ion and electron)")
+            charges = [float(s.charge) for s in self.run.species]
+            if len(charges) != 2 or sum(c > 0 for c in charges) != 1 or sum(c < 0 for c in charges) != 1:
+                raise ValueError("species sharding requires one ion and one electron")
+        if self.sharding == "phi_species":
+            if self.distributed_backend != "jax" or self.jax_mode not in {"single_host", "distributed"}:
+                raise ValueError("phi_species requires the JAX backend")
+            if self.jax_mode == "distributed" and self.memory_mode == "legacy":
+                raise ValueError("distributed phi_species requires bounded execution")
+            if self.jax_mode == "distributed" and self.run.time_loop.start_from_checkpoint:
+                raise NotImplementedError("multi-host phi_species checkpoint loading is not supported yet")
+            if self.field_solver != "gmg":
+                raise ValueError("phi_species currently requires GMG")
+        elif self.phi_partitions != 1 or self.species_partitions != 1:
+            raise ValueError("explicit phi/species partitions require sharding='phi_species'")
         if self.profile_warmup_steps < 0:
             raise ValueError("profile_warmup_steps must be non-negative")
         if self.profile and (
@@ -85,9 +112,18 @@ class RunRequest:
         restart_dir: Path | None = None,
         profile: bool = False,
         profile_warmup_steps: int = 3,
+        phi_partitions: int = 1,
+        species_partitions: int = 1,
+        time_stepping_scheme: str | None = None,
+        memory_mode: str = "auto",
+        cache_endpoint_rhs: bool = False,
     ) -> RunRequest:
         params = Path(params)
         run = read_run_config(params)
+        if time_stepping_scheme is not None:
+            run = replace(run, time_loop=replace(
+                run.time_loop, time_stepping_scheme=str(time_stepping_scheme).lower(),
+            ))
         paths = RunPaths(
             params=params,
             mesh=Path(mesh) if mesh is not None else params.parent / "mesh.nc",
@@ -129,6 +165,10 @@ class RunRequest:
             restart_dir=restart,
             profile=bool(profile),
             profile_warmup_steps=profile_warmup_steps,
+            phi_partitions=phi_partitions,
+            species_partitions=species_partitions,
+            memory_mode=memory_mode,
+            cache_endpoint_rhs=cache_endpoint_rhs,
         )
 
 
@@ -204,7 +244,7 @@ def _validate_request(
         raise ValueError("genejax-run supports rk4 or ferk4")
     if scheme == "ferk4" and (
         _normalize_field_solver(field_solver) != "gmg"
-        or sharding not in {"single", "phi"}
+        or sharding not in {"single", "phi", "phi_species"}
         or (sharding == "phi" and distributed_backend != "jax")
     ):
         raise ValueError("ferk4 requires GMG with single or JAX phi execution")
@@ -233,7 +273,7 @@ def _validate_request(
     if str(field_solve_distribution) == "distributed_solver":
         raise NotImplementedError("distributed field solver is planned but not implemented")
     normalized_sharding = _normalize_sharding(sharding)
-    if normalized_sharding not in {"single", "phi", "v_parallel", "mu", "species"}:
+    if normalized_sharding not in {"single", "phi", "v_parallel", "mu", "species", "phi_species"}:
         raise NotImplementedError(
             "genejax run_case currently supports sharding='single'|'phi'|'vp'|'mu'|'sp'"
         )
@@ -252,7 +292,7 @@ def _validate_request(
     if normalized_output not in {"auto", "sharded", "global"}:
         raise ValueError("output_distribution must be auto, sharded, or global")
     if _normalize_distributed_backend(distributed_backend) == "jax" and _normalize_jax_mode(jax_mode) == "distributed":
-        if str(field_solve_distribution) != "source_reduce":
+        if normalized_sharding != "phi_species" and str(field_solve_distribution) != "source_reduce":
             raise ValueError("JAX distributed process-local v1 requires field_solve_distribution='source_reduce'")
         if normalized_output == "global":
             raise ValueError("JAX distributed process-local v1 does not support global distribution output")

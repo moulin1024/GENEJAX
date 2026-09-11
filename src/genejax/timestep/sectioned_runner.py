@@ -68,6 +68,31 @@ class SectionedRk4Runner:
 
         @jax.jit
         def pre_dynamic_kernel(distribution, phi, apar, bpar, time):
+            if (static_arrays.get("production_static_rhs")
+                    and collision_arrays.get("production_collision_rhs")
+                    and not collision_plan.include_relaxation):
+                # Form and combine both contributions within one plane's
+                # workspace. Toroidal stencils still read the full input.
+                def plane_rhs(index):
+                    plane = jax.lax.dynamic_index_in_dim(distribution, index, keepdims=True)
+                    local_static = dict(static_arrays, owned_phi_range=(index, 1))
+                    local_collision = dict(collision_arrays, collision_target=plane)
+                    if cached_collog is not None:
+                        local_collision["collision_collog"] = jax.lax.dynamic_index_in_dim(
+                            cached_collog, index, keepdims=True,
+                        )
+                    fields = {"phi": phi, "apar": apar, "bpar": bpar}
+                    result = build_pre_dynamic_kinetic_rhs(
+                        KineticTermInputs(distribution=distribution, fields=fields, static_arrays=local_static),
+                        KineticTermInputs(distribution=plane, fields=fields, static_arrays=local_collision),
+                        static_plan=static_plan, collision_plan=collision_plan,
+                    )
+                    return result.pre_dynamic[0]
+
+                rhs = jax.lax.map(plane_rhs, jnp.arange(distribution.shape[0]))
+                if static_model.prescribed_sources is not None:
+                    rhs = rhs + static_model.prescribed_sources.kinetic(time)
+                return rhs
             collision = dict(collision_arrays)
             collision["collision_target"] = distribution
             if cached_collog is not None:
@@ -250,7 +275,8 @@ class SectionedRk4Runner:
 def sectioned_rk4_runner_for_plan(plan: RuntimePlan) -> SectionedRk4Runner:
     """Return the cached model-bound sectioned RK4 runner for ``plan``."""
 
-    if isinstance(plan.stepper, SectionedRk4Runner):
+    from genejax.timestep.bounded_runner import BoundedRkRunner
+    if isinstance(plan.stepper, (SectionedRk4Runner, BoundedRkRunner)):
         if (plan.stepper.static_model is not plan.static_model
                 or plan.stepper.cached_collog is not plan.cached_collision_logarithm):
             raise ValueError("Prepared plan inputs changed; prepare the run again")

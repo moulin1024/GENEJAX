@@ -84,3 +84,19 @@ def test_run_steps_rejects_negative_step_count() -> None:
 
 def _unused_step_function(plan, state):
     raise AssertionError("step function should not be called")
+
+
+def test_transferred_initial_state_is_released_during_run():
+    import weakref
+    state_transfer = [DynamicState(time=0., step=0, distribution=1)]
+    original = weakref.ref(state_transfer[0])
+    plan = RuntimePlan(static_model=StaticModel(), dt=.1)
+    def step(plan, state):
+        if state.step:
+            assert original() is None
+        return SimpleNamespace(state=DynamicState(
+            time=state.time + plan.dt, step=state.step + 1,
+            distribution=state.distribution + 1), stage_diagnostics=())
+    result = run_steps(plan, state_transfer.pop, num_steps=2, step_function=step)
+    assert result.state.distribution == 3
+    assert not state_transfer

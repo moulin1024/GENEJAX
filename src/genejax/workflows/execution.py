@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -88,6 +89,7 @@ class RuntimeExecutionContext:
     process_context: Any | None
     sharding_parts: int
     resources: SolverResources | None = None
+    device_sharding: Any | None = None
 
 
 def build_step_context(
@@ -107,9 +109,14 @@ def build_step_context(
         assert_process_local_distribution(initial_state, context=runtime_context.process_context)
     sharding_parts = runtime_context.sharding_parts
     plan = RuntimePlan(
-        static_model=_runtime_static_model_for_request(static_model, request),
+        static_model=_runtime_static_model_for_request(
+            static_model, request, device_sharding=runtime_context.device_sharding,
+        ),
         dt=request.dt,
         time_stepping_scheme=str(request.run.time_loop.time_stepping_scheme).lower(),
+        memory_mode=request.memory_mode,
+        cache_endpoint_rhs=request.cache_endpoint_rhs,
+        device_sharding=runtime_context.device_sharding,
         resources=runtime_context.resources,
         execution=ExecutionSpec(request.sharding, request.distributed_backend, runtime_context.sharding_parts),
         cached_collision_logarithm=_cached_collision_logarithm(static_model, initial_state),
@@ -127,11 +134,12 @@ def build_step_context(
                 "runtime_storage",
                 "process_local"
                 if runtime_context.process_context is not None
-                else "global_primary_materialized",
+                else ("device_sharded" if runtime_context.device_sharding is not None else "global_primary_materialized"),
             ),
             (
                 "distribution_storage",
-                "process_local" if runtime_context.process_context is not None else "global",
+                "process_local" if runtime_context.process_context is not None else
+                ("phi_species_sharded" if runtime_context.device_sharding is not None else "global"),
             ),
             *(() if runtime_context.process_context is None else runtime_context.process_context.metadata()),
         ),
@@ -148,12 +156,18 @@ def execute_run(
     request: RunRequest,
     *,
     static_model: StaticModel,
-    initial_state: DynamicState,
+    initial_state: DynamicState | Callable[[], DynamicState],
     runtime_context: RuntimeExecutionContext | None = None,
     retention: RunRetention = DEFAULT_RETENTION,
 ) -> RunArtifacts:
     """Execute a prepared run request from an already-built model/state."""
 
+    if request.sharding == "phi_species" and request.jax_mode == "distributed":
+        raise NotImplementedError(
+            "multi-host phi_species supports build_step_context and direct stepping; "
+            "the legacy run_case output/checkpoint writer does not support global sharded arrays")
+
+    initial_state = initial_state() if callable(initial_state) else initial_state
     runtime_context = runtime_context_for_request(request, static_model) if runtime_context is None else runtime_context
     jax_context = runtime_context.jax_context
     sharding_parts = runtime_context.sharding_parts
@@ -167,8 +181,12 @@ def execute_run(
         runtime_context=runtime_context,
     )
     plan = prepared.plan
+    runtime_initial_state = prepared.state
+    step_function = prepared.step_function
+    del prepared
+    initial_state = None
     if static_model.prescribed_sources is not None:
-        runtime_initial_state = prepared.plan.stepper.solve_endpoint_ohm(runtime_initial_state)
+        runtime_initial_state = plan.stepper.solve_endpoint_ohm(runtime_initial_state)
     counter = EventCounter()
     output_manifest: list[dict[str, Any]] = []
     event_stream = JsonEventStream(request.paths.output_dir / "events.json") if jax_context.primary_writer else None
@@ -186,10 +204,14 @@ def execute_run(
             primary_writer=jax_context.primary_writer,
             process_context=process_context,
         ))
+        state_transfer = [runtime_initial_state]
+        initial_summary = DynamicState(time=runtime_initial_state.time,
+                                       step=runtime_initial_state.step, distribution=None)
+        runtime_initial_state = None
         run_result = run_steps(
-            plan, runtime_initial_state,
+            plan, state_transfer.pop,
             num_steps=request.n_timesteps,
-            step_function=prepared.step_function,
+            step_function=step_function,
             observers=(counter,) + (() if event_stream is None else (event_stream,)),
             retention=retention,
             step_callback=step_callback,
@@ -205,7 +227,7 @@ def execute_run(
 
             write_step_profile(
                 request.paths.output_dir / "profile.json",
-                prepared.plan.stepper.profiler.records,
+                plan.stepper.profiler.records,
                 warmup_steps=request.profile_warmup_steps,
             )
     output_run_result = run_result
@@ -230,8 +252,13 @@ def execute_run(
             ("sharding_axis", request.sharding if is_axis_sharded_request(request) else "none"),
             ("sharding_materialization", "none" if process_context is not None else ("gather_to_primary" if is_axis_sharded_request(request) else "none")),
             ("output_materialization", "sharded_process_local" if process_context is not None else "global"),
-            ("runtime_storage", "process_local" if process_context is not None else "global_primary_materialized"),
-            ("distribution_storage", "process_local" if process_context is not None else "global"),
+            ("runtime_storage", "process_local" if process_context is not None else
+             ("device_sharded" if runtime_context.device_sharding is not None else "global_primary_materialized")),
+            ("distribution_storage", "process_local" if process_context is not None else
+             ("phi_species_sharded" if runtime_context.device_sharding is not None else "global")),
+            ("memory_mode", plan.memory_mode),
+            ("endpoint_rhs_cache", getattr(plan.stepper, "cache_endpoint_rhs",
+                                           plan.time_stepping_scheme == "ferk4")),
             ("output_distribution", output_distribution),
             ("global_distribution_gather_count", 0 if process_context is not None else (1 if is_axis_sharded_request(request) else 0)),
             *jax_context.metadata(),
@@ -239,7 +266,7 @@ def execute_run(
         ),
     )
     output_manifest.extend(write_final_outputs(
-        request, runtime_initial_state, output_run_result, report,
+        request, initial_summary, output_run_result, report,
         manifest=tuple(output_manifest),
         primary_writer=jax_context.primary_writer,
         process_context=process_context,
@@ -256,6 +283,16 @@ def execute_run(
 def runtime_context_for_request(request: RunRequest, static_model: StaticModel) -> RuntimeExecutionContext:
     """Return the JAX/process-local context implied by a request before allocation."""
 
+    device_sharding = None
+    if request.sharding == "phi_species":
+        if request.jax_mode == "distributed" and not _uses_bounded_execution(request, static_model):
+            raise ValueError("multi-host phi_species currently requires supported bounded physics")
+        from genejax.backend.phi_species import PhiSpeciesSharding
+
+        device_sharding = PhiSpeciesSharding.build(
+            phi_parts=request.phi_partitions, species_parts=request.species_partitions,
+            species_count=len(static_model.species), n_phi=int(static_model.mesh["n_phi"]),
+        )
     jax_context = _jax_process_context_for_request(request)
     sharding_parts = _effective_sharding_parts(request, jax_context=jax_context)
     process_context = (
@@ -263,15 +300,30 @@ def runtime_context_for_request(request: RunRequest, static_model: StaticModel) 
         if _is_jax_process_local_request(request)
         else None
     )
+    resources = prepare_solver_resources(static_model)
+    if device_sharding is not None and request.species_partitions == 2 and not _uses_bounded_execution(request, static_model):
+        from genejax.field_solver.stage import build_jitted_gmg_field_stage_runner
+
+        resources = replace(resources, field_solver=build_jitted_gmg_field_stage_runner(
+            static_model.field_static, static_model.field_caches,
+            static_model.policies["field"]["policy"], equation_mesh=device_sharding.mesh,
+        ))
     return RuntimeExecutionContext(
         jax_context=jax_context,
         process_context=process_context,
         sharding_parts=sharding_parts,
-        resources=prepare_solver_resources(static_model),
+        resources=resources,
+        device_sharding=device_sharding,
     )
 
 
 runtime_execution_context_for_request = runtime_context_for_request
+
+
+def _uses_bounded_execution(request, static_model):
+    from genejax.timestep.bounded_runner import supports_bounded
+    return request.memory_mode != "legacy" and supports_bounded(
+        static_model, request.sharding, profile=request.profile)
 
 
 def solve_initial_fields_for_runtime_state(
@@ -283,8 +335,22 @@ def solve_initial_fields_for_runtime_state(
 ) -> DynamicState:
     """Solve initial fields without gathering a process-local distribution."""
 
+    from genejax.timestep.bounded_runner import BoundedRkRunner
+    if _uses_bounded_execution(request, static_model):
+        if runtime_context.device_sharding is not None:
+            state = runtime_context.device_sharding.place_state(state)
+        initial_runner = BoundedRkRunner(
+            static_model, resources=runtime_context.resources,
+            layout=runtime_context.device_sharding)
+        if runtime_context.device_sharding is None:
+            state = replace(state, distribution=jax.device_put(state.distribution, initial_runner.owner))
+        fields, _ = initial_runner._maxwell(state.distribution, state.fields)
+        return replace(state, fields=fields)
     if runtime_context.process_context is None:
-        return solve_fields_for_state(static_model, state, field_solver=runtime_context.resources.field_solver if runtime_context.resources else None)
+        if runtime_context.device_sharding is not None:
+            state = runtime_context.device_sharding.place_state(state)
+        state = solve_fields_for_state(static_model, state, field_solver=runtime_context.resources.field_solver if runtime_context.resources else None)
+        return runtime_context.device_sharding.place_state(state) if runtime_context.device_sharding is not None else state
     assert_process_local_distribution(state, context=runtime_context.process_context)
     plan = RuntimePlan(
         static_model=_runtime_static_model_for_request(static_model, request),
@@ -354,7 +420,18 @@ def _cached_collision_logarithm(static_model: StaticModel, state: DynamicState):
     )
 
 
-def _runtime_static_model_for_request(static_model: StaticModel, request: RunRequest) -> StaticModel:
+def _runtime_static_model_for_request(
+    static_model: StaticModel, request: RunRequest, *, device_sharding=None,
+) -> StaticModel:
+    if request.sharding == "phi_species" and device_sharding is not None and not _uses_bounded_execution(request, static_model):
+        from genejax.kinetic.phi_species import mesh_local_static_kernel
+
+        static = static_model.kinetic_static_arrays["static"]
+        if static.get("production_static_rhs"):
+            return replace(static_model, kinetic_static_arrays={
+                **static_model.kinetic_static_arrays,
+                "static": {**static, "static_toroidal_kernel": mesh_local_static_kernel(static, device_sharding)},
+            })
     if not is_axis_sharded_request(request):
         return static_model
     return replace(
@@ -415,7 +492,7 @@ def runtime_layout_for_request(
     """Return the global or primary local layout implied by the run request."""
 
     axis_sizes = _axis_sizes_from_request(request, mesh=mesh, velocity=velocity)
-    if request.sharding == "single":
+    if request.sharding in {"single", "phi_species"}:
         return single_process_layout(axis_sizes)
     if not is_axis_sharded_request(request):
         raise NotImplementedError(f"unsupported sharding mode: {request.sharding!r}")

@@ -218,9 +218,8 @@ def _jax_bgk_collision_kernel_from_moments(
     temp_scaling_beta = temp_scaling.reshape(beta_shape)
     prefac_vth_beta = jnp.sqrt(temp_scaling / mass).reshape(beta_shape)
     collog_beta = collog[..., None]
-    outputs = []
-    for alpha in range(n_sp):
-        alpha_global = species_offset + alpha
+
+    def species_body(f_alpha, alpha_global):
         m_alpha = mass[alpha_global]
         temp_alpha = temp_scaling[alpha_global]
         prefac_bps = prefac_bps_all[alpha_global]
@@ -260,10 +259,15 @@ def _jax_bgk_collision_kernel_from_moments(
                 / t_ab[..., None, None]
             )
         )
-        rhs_beta = nu[..., None, None] * (maxw - f_stack[alpha][..., None, :, :]) * is_compute_grid
-        rhs = jnp.sum(rhs_beta, axis=field_rank)
-        outputs.append(rhs)
-    return jnp.stack(outputs, axis=0)
+        rhs_beta = nu[..., None, None] * (maxw - f_alpha[..., None, :, :]) * is_compute_grid
+        return jnp.sum(rhs_beta, axis=field_rank)
+
+    # Preserve alpha as a batch axis. Unrolling alpha and slicing f_stack
+    # causes SPMD to exchange entire velocity distributions across species.
+    # Only the small cross-species moments need to be shared.
+    return jax.vmap(species_body)(
+        f_stack, species_offset + jnp.arange(n_sp),
+    )
 
 
 def _bgk_pair_psolvers(arrays, params):

@@ -10,7 +10,9 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 import numpy as np
+from jax.custom_batching import custom_vmap
 from scipy import sparse
+
 
 from ._stencils import (
     vp_terms_all,
@@ -23,6 +25,18 @@ from ._stencils import (
     y_stencils,
     y_stencils_toroidal,
 )
+
+
+@custom_vmap
+def _batchable_barrier(values):
+    """Preserve the fusion boundary under species vmap on JAX 0.4.34."""
+    return jax.lax.optimization_barrier(values)
+
+
+@_batchable_barrier.def_vmap
+def _batchable_barrier_rule(axis_size, in_batched, values):
+    return jax.lax.optimization_barrier(values), in_batched[0]
+
 
 _PACKED_STATIC_ARRAY_KEYS = (
     "neighbor",
@@ -307,6 +321,8 @@ def static_operator_cache(
         *,
         local_start,
         local_size,
+        sequential_species=False,
+        rhs_part="full",
     ):
         return static_toroidal_center_kernel(
             f,
@@ -318,6 +334,7 @@ def static_operator_cache(
             psolvers,
             local_start=local_start,
             local_size=local_size,
+            rhs_part=rhs_part,
             with_bpar=with_bpar,
             with_em_flutter=with_em_flutter,
             with_nlin_polarization=with_nlin_polarization,
@@ -326,7 +343,7 @@ def static_operator_cache(
             with_hyp_vp=with_hyp_vp,
             with_buffer_diffusion=with_buffer_diffusion,
             use_lax_phi_map=use_lax_phi_map,
-            use_lax_species_map=use_lax_species_map,
+            use_lax_species_map=use_lax_species_map or sequential_species,
             use_lax_mu_map=use_lax_mu_map,
         )
 
@@ -379,11 +396,11 @@ def static_operator_cache(
             "toroidal_kernel_with_vp_terms": jax.jit(toroidal_kernel_with_vp_terms),
             "toroidal_center_kernel": jax.jit(
                 toroidal_center_kernel,
-                static_argnames=("local_start", "local_size"),
+                static_argnames=("local_size", "sequential_species", "rhs_part"),
             ),
             "toroidal_center_kernel_with_vp_terms": jax.jit(
                 toroidal_center_kernel_with_vp_terms,
-                static_argnames=("local_start", "local_size"),
+                static_argnames=("local_size",),
             ),
         }
     )
@@ -661,9 +678,9 @@ def static_toroidal_kernel(
             with_nlin_polarization=with_nlin_polarization,
         )
 
-        def species_body(species_index, species_params):
+        def species_body(species_f, species_params, species_dfdvp, species_hyp_vp):
             return static_species_kernel(
-                f[phi_index, species_index],
+                species_f[phi_index],
                 phi[phi_index],
                 apar[phi_index],
                 bpar[phi_index],
@@ -671,8 +688,8 @@ def static_toroidal_kernel(
                 species_params,
                 arrays,
                 psolvers,
-                dfdvp_all=dfdvp_stack[phi_index, species_index],
-                hyp_vp_all=hyp_vp_stack[phi_index, species_index],
+                dfdvp_all=species_dfdvp[phi_index],
+                hyp_vp_all=species_hyp_vp[phi_index],
                 use_external_vp_terms=use_external_vp_terms,
                 with_bpar=with_bpar,
                 with_em_flutter=with_em_flutter,
@@ -680,15 +697,22 @@ def static_toroidal_kernel(
                 with_hyp_xz=with_hyp_xz,
                 with_hyp_vp=with_hyp_vp,
                 with_buffer_diffusion=with_buffer_diffusion,
-                f_toroidal=f[:, species_index],
+                f_toroidal=species_f,
                 phi_index=phi_index,
                 use_lax_mu_map=use_lax_mu_map,
             )
 
         if use_lax_species_map:
-            species_indices = jnp.arange(f.shape[1])
-            return jax.lax.map(lambda item: species_body(*item), (species_indices, species_params_stack))
-        return jax.vmap(species_body)(jnp.arange(f.shape[1]), species_params_stack)
+            # Slice inside the loop rather than transpose full distributions.
+            def indexed_species(index):
+                return species_body(f[:, index], species_params_stack[index],
+                                    dfdvp_stack[:, index], hyp_vp_stack[:, index])
+            return jax.lax.map(indexed_species, jnp.arange(f.shape[1]))
+        # Batch arrays directly: vmapping integer indices introduces gathers
+        # that SPMD implements with distribution-sized species all-reduces.
+        return jax.vmap(species_body, in_axes=(1, 0, 1, 1))(
+            f, species_params_stack, dfdvp_stack, hyp_vp_stack,
+        )
 
     if use_lax_phi_map:
         return jax.lax.map(plane_body, jnp.arange(f.shape[0]))
@@ -718,10 +742,15 @@ def static_toroidal_center_kernel(
     use_lax_phi_map: bool = False,
     use_lax_species_map: bool = False,
     use_lax_mu_map: bool = False,
+    rhs_part: str = "full",
 ):
 
-    start = int(local_start)
+    start = jnp.asarray(local_start, dtype=jnp.int32)
     size = int(local_size)
+    if rhs_part not in {"full", "local", "toroidal"}:
+        raise ValueError("rhs_part must be full, local, or toroidal")
+    if rhs_part != "full" and size != 1:
+        raise ValueError("split RHS requires a single center plane")
     use_external_vp_terms = dfdvp_stack is not None and hyp_vp_stack is not None
     if not use_external_vp_terms:
         dfdvp_stack = f
@@ -739,9 +768,10 @@ def static_toroidal_center_kernel(
             with_nlin_polarization=with_nlin_polarization,
         )
 
-        def species_body(species_index, species_params):
+        def species_body(species_f, species_params, species_dfdvp, species_hyp_vp):
+            f_index = 0 if rhs_part == "local" else phi_index
             return static_species_kernel(
-                f[phi_index, species_index],
+                species_f[f_index],
                 phi[phi_index],
                 apar[phi_index],
                 bpar[phi_index],
@@ -749,8 +779,8 @@ def static_toroidal_center_kernel(
                 species_params,
                 arrays,
                 psolvers,
-                dfdvp_all=dfdvp_stack[phi_index, species_index],
-                hyp_vp_all=hyp_vp_stack[phi_index, species_index],
+                dfdvp_all=species_dfdvp[f_index],
+                hyp_vp_all=species_hyp_vp[f_index],
                 use_external_vp_terms=use_external_vp_terms,
                 with_bpar=with_bpar,
                 with_em_flutter=with_em_flutter,
@@ -758,17 +788,23 @@ def static_toroidal_center_kernel(
                 with_hyp_xz=with_hyp_xz,
                 with_hyp_vp=with_hyp_vp,
                 with_buffer_diffusion=with_buffer_diffusion,
-                f_toroidal=f[:, species_index],
+                f_toroidal=species_f,
                 phi_index=phi_index,
                 use_lax_mu_map=use_lax_mu_map,
+                rhs_part=rhs_part,
             )
 
         if use_lax_species_map:
-            species_indices = jnp.arange(f.shape[1])
-            return jax.lax.map(lambda item: species_body(*item), (species_indices, species_params_stack))
-        return jax.vmap(species_body)(jnp.arange(f.shape[1]), species_params_stack)
+            # Slice inside the loop rather than transpose full distributions.
+            def indexed_species(index):
+                return species_body(f[:, index], species_params_stack[index],
+                                    dfdvp_stack[:, index], hyp_vp_stack[:, index])
+            return jax.lax.map(indexed_species, jnp.arange(f.shape[1]))
+        return jax.vmap(species_body, in_axes=(1, 0, 1, 1))(
+            f, species_params_stack, dfdvp_stack, hyp_vp_stack,
+        )
 
-    phi_indices = jnp.arange(start, start + size)
+    phi_indices = start + jnp.arange(size)
     if use_lax_phi_map:
         return jax.lax.map(plane_body, phi_indices)
     return jax.vmap(plane_body)(phi_indices)
@@ -796,6 +832,7 @@ def static_species_kernel(
     f_toroidal=None,
     phi_index=None,
     use_lax_mu_map: bool = False,
+    rhs_part: str = "full",
 ):
 
     mass, charge, temp_scaling, prefac_bpar, with_em_flutter_param = species_params
@@ -829,7 +866,9 @@ def static_species_kernel(
         - prefac_flutter_xyz * apar[..., None] * vp_row
         + mass * field_terms["h2"][..., None]
     )
-    if f_toroidal is None:
+    if rhs_part == "local":
+        dfdy_all, hyp_y_all = jnp.zeros_like(f), jnp.zeros_like(f)
+    elif f_toroidal is None:
         dfdy_all, hyp_y_all = y_first_hyper(
             f,
             arrays["maps"],
@@ -845,7 +884,9 @@ def static_species_kernel(
             phi_index,
             with_hyp_y=with_hyp_y,
         )
-    if use_external_vp_terms:
+    if rhs_part == "toroidal":
+        dfdvp_stage_all, hyp_vp_stage_all = jnp.zeros_like(f), jnp.zeros_like(f)
+    elif use_external_vp_terms:
         dfdvp_stage_all = dfdvp_all
         hyp_vp_stage_all = hyp_vp_all
     else:
@@ -856,6 +897,14 @@ def static_species_kernel(
             with_hyp_vp=with_hyp_vp,
         )
 
+    # Keep mapped toroidal reductions separate from velocity-stencil consumers.
+    # Fusing these paths for vp=20, mu=16 produces a spilling GPU kernel (see
+    # docs/parallelism/phi_species_slowdown_20260910.md). The barrier is an
+    # identity and leaves the stencil formulas unchanged.
+    dfdy_all, hyp_y_all, dfdvp_stage_all, hyp_vp_stage_all = _batchable_barrier(
+        (dfdy_all, hyp_y_all, dfdvp_stage_all, hyp_vp_stage_all)
+    )
+
     def mu_body(m_index):
         mu_value = arrays["mu"][m_index]
         grad_h_x = grad_h_x_base + mu_value * grad_h_x_mu
@@ -864,6 +913,20 @@ def static_species_kernel(
         f_mu = f[:, :, m_index]
         dfdy = dfdy_all[:, :, m_index]
         hyp_y = hyp_y_all[:, :, m_index]
+        if rhs_part == "toroidal":
+            # Exactly the distribution-y terms of the full operator. Field
+            # derivatives remain complete, including nonlinear polarization.
+            pb_y = -dfdy * (
+                -arrays["gyx"][:, None]
+                * (grad_h_z[..., None] - prefac_flutter_xyz * field_terms["dadz"][..., None] * vp_row)
+                + arrays["gyz"][:, None]
+                * (grad_h_x[..., None] - prefac_flutter_xyz * field_terms["dadx"][..., None] * vp_row))
+            bx_y = pb_y * arrays["inv_g"][:, None] * prefac_orth
+            bs_y = -2.0 * prefac_par * arrays["abs_b"][:, None] * dfdy * vp_row
+            bs_y = bs_y + 2.0 * prefac_orth * vp_row * vp_row * (
+                (arrays["dgyzdx_over_g"] - arrays["dgyxdz_over_g"])[:, None] * dfdy)
+            bs_y = bs_y * temp_scaling
+            return ((bs_y + bx_y) / bps + hyp_y) * arrays["is_compute"][:, None]
         zeta_base = zeta_base_no_mu
         if with_bpar:
             zeta_base = zeta_base + prefac_bpar * mu_value * bpar[..., None]
