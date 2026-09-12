@@ -229,6 +229,10 @@ class PhiSpeciesSharding:
     def fields(self):
         return NamedSharding(self.mesh, PartitionSpec("phi", None))
 
+    @property
+    def field_spec(self):
+        return PartitionSpec("phi")
+
     def place_state(self, state):
         return replace(
             state,

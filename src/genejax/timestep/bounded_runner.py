@@ -57,12 +57,22 @@ class BoundedRkRunner:
     by recomputation after the field solve.
     """
     def __init__(self, model, *, resources, layout=None, cached_collog=None,
-                 cache_endpoint_rhs=False):
+                 cache_endpoint_rhs=False, minimum_memory=False):
+        if minimum_memory and cache_endpoint_rhs:
+            raise ValueError("minimum memory mode cannot retain endpoint RHS")
+        self.minimum_memory = minimum_memory
         self.static_model = model
         self.cached_collog = cached_collog
         self.resources = resources
         self.layout = layout
-        self.tiles = OwnedTileKernels(model, layout=layout, cached_collog=cached_collog)
+        rz_sharded = layout is not None and "rz" in layout.mesh.shape
+        if rz_sharded:
+            from genejax.kinetic.rz_tiles import RZTileKernels
+            self.tiles = RZTileKernels(model, layout=layout, cached_collog=cached_collog,
+                                      minimum_memory=minimum_memory)
+        else:
+            self.tiles = OwnedTileKernels(model, layout=layout, cached_collog=cached_collog,
+                                         minimum_memory=minimum_memory)
         self.cache_endpoint_rhs = cache_endpoint_rhs
         device = layout.mesh.devices.flat[0] if layout is not None else jax.local_devices()[0]
         self.owner = SingleDeviceSharding(device)
@@ -71,7 +81,10 @@ class BoundedRkRunner:
         field_layout = os.environ.get("GENEJAX_FIELD_OWNERS", "global")
         if field_layout not in {"global", "phi"}:
             raise ValueError("GENEJAX_FIELD_OWNERS must be global or phi")
-        if layout is not None and field_layout == "phi":
+        if rz_sharded:
+            from genejax.backend.rz_field_owner import RZFieldOwner
+            self.phi_field_owner = RZFieldOwner(model, layout)
+        elif layout is not None and field_layout == "phi":
             from genejax.backend.phi_field_owner import PhiFieldOwner
             self.phi_field_owner = PhiFieldOwner(model, resources, layout)
         elif layout is not None and jax.process_count() > 1:
@@ -83,7 +96,7 @@ class BoundedRkRunner:
         self.timing_enabled = os.environ.get("GENEJAX_TIMING", "0") == "1"
         self.last_timing = None
         self.batch_field_dispatch = os.environ.get("GENEJAX_BATCH_FIELD_DISPATCH", "0") == "1"
-        self.bpar_only = os.environ.get("GENEJAX_BPAR_ONLY", "0") == "1"
+        self.bpar_only = minimum_memory or rz_sharded or os.environ.get("GENEJAX_BPAR_ONLY", "0") == "1"
 
     def _timed(self, name, fn, *args):
         start = time.perf_counter() if self.timing_enabled else None

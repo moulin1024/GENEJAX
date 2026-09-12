@@ -46,16 +46,27 @@ class RunRequest:
     species_partitions: int = 1
     mu_partitions: int = 1
     vp_partitions: int = 1
+    rz_partitions: int = 1
     memory_mode: str = "auto"
     cache_endpoint_rhs: bool = False
 
     def __post_init__(self) -> None:
+        if str(self.run.time_loop.time_stepping_scheme).lower() == "fe-lsrk54" and (
+            self.memory_mode != "minimum" or self.cache_endpoint_rhs or self.profile
+            or self.sharding not in {"single", "phi_species"}):
+            raise ValueError("fe-lsrk54 requires unprofiled minimum memory, single/phi_species, and no RHS cache")
+        if self.rz_partitions < 1 or self.rz_partitions & (self.rz_partitions - 1):
+            raise ValueError("RZ partition count must be a positive power of two")
+        if self.rz_partitions > 1 and (self.sharding != "phi_species" or self.memory_mode == "legacy"):
+            raise ValueError("RZ partitions require bounded phi_species execution")
         if self.vp_partitions < 1:
             raise ValueError("vp partition count must be positive")
         if self.vp_partitions > 1 and (self.sharding != "phi_species" or self.memory_mode == "legacy"):
             raise ValueError("vp partitions require bounded phi_species execution")
-        if self.memory_mode not in {"auto", "bounded", "legacy"}:
-            raise ValueError("memory_mode must be auto, bounded, or legacy")
+        if self.memory_mode not in {"auto", "bounded", "minimum", "legacy"}:
+            raise ValueError("memory_mode must be auto, bounded, minimum, or legacy")
+        if self.memory_mode == "minimum" and self.cache_endpoint_rhs:
+            raise ValueError("minimum memory mode recomputes the endpoint RHS; disable cache_endpoint_rhs")
         if self.mu_partitions < 1:
             raise ValueError("mu partition count must be positive")
         if self.mu_partitions > 1 and (self.sharding != "phi_species" or self.memory_mode == "legacy"):
@@ -126,6 +137,7 @@ class RunRequest:
         species_partitions: int = 1,
         mu_partitions: int = 1,
         vp_partitions: int = 1,
+        rz_partitions: int = 1,
         time_stepping_scheme: str | None = None,
         memory_mode: str = "auto",
         cache_endpoint_rhs: bool = False,
@@ -181,6 +193,7 @@ class RunRequest:
             species_partitions=species_partitions,
             mu_partitions=mu_partitions,
             vp_partitions=vp_partitions,
+            rz_partitions=rz_partitions,
             memory_mode=memory_mode,
             cache_endpoint_rhs=cache_endpoint_rhs,
         )
@@ -254,9 +267,9 @@ def _validate_request(
     restart_dir: Path | None,
 ) -> None:
     scheme = str(run.time_loop.time_stepping_scheme).lower()
-    if scheme not in {"rk4", "ferk4"}:
-        raise ValueError("genejax-run supports rk4 or ferk4")
-    if scheme == "ferk4" and (
+    if scheme not in {"rk4", "ferk4", "fe-lsrk54"}:
+        raise ValueError("genejax-run supports rk4, ferk4 or fe-lsrk54")
+    if scheme in {"ferk4", "fe-lsrk54"} and (
         _normalize_field_solver(field_solver) != "gmg"
         or sharding not in {"single", "phi", "phi_species"}
         or (sharding == "phi" and distributed_backend != "jax")

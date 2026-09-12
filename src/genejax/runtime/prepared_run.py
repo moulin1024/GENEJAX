@@ -29,7 +29,7 @@ def prepare_run(plan: RuntimePlan, state: DynamicState, step_function, *, profil
         or plan.execution.parts != 1
     ):
         raise ValueError("profiling currently requires single-layout GMG with a local backend")
-    if plan.time_stepping_scheme not in {"rk4", "ferk4"}:
+    if plan.time_stepping_scheme not in {"rk4", "ferk4", "fe-lsrk54"}:
         raise ValueError("unsupported time stepping scheme")
     if plan.time_stepping_scheme == "ferk4" and (
         plan.static_model.policies.get("field", {}).get("solver") != "gmg"
@@ -55,19 +55,28 @@ def prepare_run(plan: RuntimePlan, state: DynamicState, step_function, *, profil
     model = plan.static_model
     from genejax.timestep.bounded_runner import supports_bounded
     bounded_supported = supports_bounded(model, plan.execution.axis, profile=profile)
-    if plan.memory_mode == "bounded" and not bounded_supported:
+    if plan.time_stepping_scheme == "fe-lsrk54" and (
+        not bounded_supported or plan.memory_mode != "minimum" or plan.cache_endpoint_rhs):
+        raise ValueError("fe-lsrk54 requires minimum bounded execution without RHS caching")
+    if plan.memory_mode in {"bounded", "minimum"} and not bounded_supported:
         raise ValueError("bounded memory requires unprofiled production GMG/BGK, single or phi_species, without prescribed sources")
-    if bounded_supported and plan.memory_mode in {"auto", "bounded"}:
+    if bounded_supported and plan.memory_mode in {"auto", "bounded", "minimum"}:
         from genejax.timestep.bounded_runner import BoundedRkRunner
 
-        runner = BoundedRkRunner(
+        runner_type = BoundedRkRunner
+        if plan.time_stepping_scheme == "fe-lsrk54":
+            from genejax.timestep.lsrk54_runner import FeLsrk54Runner
+            runner_type = FeLsrk54Runner
+        runner = runner_type(
             model, resources=resources,
             layout=plan.device_sharding,
             cached_collog=plan.cached_collision_logarithm,
             cache_endpoint_rhs=plan.cache_endpoint_rhs,
+            minimum_memory=plan.memory_mode == "minimum",
         )
-        plan = replace(plan, stepper=runner, memory_mode="bounded",
-                       metadata=(*plan.metadata, ("memory_mode", "bounded"),
+        mode = "minimum" if plan.memory_mode == "minimum" else "bounded"
+        plan = replace(plan, stepper=runner, memory_mode=mode,
+                       metadata=(*plan.metadata, ("memory_mode", mode),
                                  ("endpoint_rhs_cache", plan.cache_endpoint_rhs)))
         import jax
         if plan.device_sharding is not None:

@@ -37,6 +37,8 @@ def run_steps(
 
     if num_steps < 0:
         raise ValueError("num_steps must be non-negative")
+    if retention.step_results and getattr(getattr(plan, "stepper", None), "consumes_distribution", False):
+        raise ValueError("consuming low-storage stepping cannot retain step_results; write snapshots in step_callback")
 
     counter = EventCounter()
     observer_set = ObserverSet((*as_observer_set(observers).observers, counter))

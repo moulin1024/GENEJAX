@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from functools import partial
+import os
 from pathlib import Path
 from typing import Any
 
@@ -37,6 +39,8 @@ def allocate_initial_state_from_request(
     layout_builder = default_runtime_layout_for_request if layout_builder is None else layout_builder
     mesh = static_model.mesh
     velocity = static_model.velocity_grid
+    if request.rz_partitions > 1 and request.run.time_loop.start_from_checkpoint:
+        raise NotImplementedError("RZ restart requires packed ownership metadata; legacy checkpoint loading is disabled")
     restart = _restart_state_from_request(
         request,
         static_model,
@@ -65,18 +69,30 @@ def allocate_initial_state_from_request(
             phi_parts=request.phi_partitions, species_parts=request.species_partitions,
             species_count=len(request.run.species), n_phi=int(mesh["n_phi"]),
             mu_parts=request.mu_partitions, n_mu=int(velocity.mu.size),
-            vp_parts=request.vp_partitions, n_vp=int(velocity.vp.size))
-        shape = (int(mesh["n_phi"]), len(request.run.species), int(mesh["n_mesh"]),
+            vp_parts=request.vp_partitions, n_vp=int(velocity.vp.size)) if request.rz_partitions == 1 else None
+        if request.rz_partitions > 1:
+            from genejax.backend.rz import RZSharding
+            placement = RZSharding.from_request(request, static_model)
+        packed_mesh_size = (placement.rz_plan.packed_size if request.rz_partitions > 1 else int(mesh["n_mesh"]))
+        shape = (int(mesh["n_phi"]), len(request.run.species), packed_mesh_size,
                  int(velocity.vp.size), int(velocity.mu.size))
         def local_initial(index):
             # Reuse existing local initialization, including global noise
             # offsets and the full-species plane neutrality correction.
-            return _initial_distribution(
+            extra = {}
+            if request.rz_partitions > 1:
+                rows = placement.rz_plan.distribution
+                rank = (index[2].start or 0) // rows.width
+                extra["mesh_rows"] = rows.owned_ids[rank]
+            result = _initial_distribution(
                 request.run.species, mesh, velocity, request.run,
                 phi_start=index[0].start or 0, phi_end=index[0].stop or shape[0],
                 species_start=index[1].start or 0, species_end=index[1].stop or shape[1],
                 vp_start=index[3].start or 0, vp_end=index[3].stop or shape[3],
-                mu_start=index[4].start or 0, mu_end=index[4].stop or shape[4])
+                mu_start=index[4].start or 0, mu_end=index[4].stop or shape[4], **extra)
+            if request.rz_partitions > 1:
+                result = result * rows.owned_valid[rank][None, None, :, None, None]
+            return result
         distribution = jax.make_array_from_callback(shape, placement.distribution, local_initial)
     else:
         distribution = _initial_distribution(
@@ -87,7 +103,7 @@ def allocate_initial_state_from_request(
             **slices,
         )
     field_phi_size = distribution.shape[0] if process_context is not None and process_context.axis == "phi" else int(mesh["n_phi"])
-    zero_field = np.zeros((field_phi_size, mesh["n_mesh"]), dtype=np.float64)
+    zero_field = np.zeros((field_phi_size, distribution.shape[2] if request.rz_partitions > 1 else mesh["n_mesh"]), dtype=np.float64)
     state = DynamicState(
         time=0.0,
         step=0,
@@ -160,11 +176,18 @@ def _initial_distribution(
     vp_end: int | None = None,
     mu_start: int = 0,
     mu_end: int | None = None,
+    mesh_rows=None,
 ) -> np.ndarray:
     if run is None:
         raise ValueError("run config is required for current GeneJAX-compatible initialization")
     if run.initial_condition.use_canonical_maxw:
         raise NotImplementedError("canonical Maxwellian initialization is not implemented in genejax yet")
+    if mesh_rows is not None:
+        # Neutrality is pointwise in RZ: retain full velocity quadrature but
+        # allocate only this owner's spatial rows. Noise keeps global IDs.
+        names = ("rho", "abs_b", "curl_normb_y", "not_in_target", "not_ghost", "not_filler")
+        mesh = {**mesh, **{key: np.asarray(mesh[key])[:, mesh_rows] for key in names}}
+        mesh["is_core"] = np.asarray(mesh["is_core"])[mesh_rows]
     profile_rho = jnp.asarray(mesh["rho"][0], dtype=jnp.float64)[:, None, None]
     if int(run.mesh.equilibrium_type) == 3:
         profile_rho = jnp.where(
@@ -211,7 +234,9 @@ def _initial_distribution(
     local_n_phi = int(phi_end) - int(phi_start)
     if local_n_phi <= 0:
         raise ValueError("local phi slice must contain at least one plane")
-    f = jnp.broadcast_to(f_plane[None, ...], (local_n_phi,) + f_plane.shape)
+    fused_initial = (os.environ.get('GENEJAX_FUSED_INITIAL_BROADCAST') == '1'
+                     and _uses_deterministic_initial_noise(run))
+    f = f_plane if fused_initial else jnp.broadcast_to(f_plane[None, ...], (local_n_phi,) + f_plane.shape)
     if _uses_deterministic_initial_noise(run):
         f = _apply_full_toroidal_deterministic_noise_jax(
             f,
@@ -221,6 +246,8 @@ def _initial_distribution(
             species_start=species_start,
             vp_start=vp_start,
             mu_start=mu_start,
+            mesh_rows=mesh_rows,
+            broadcast_n_phi=local_n_phi if fused_initial else None,
         )
     return np.asarray(f, dtype=np.float64)
 
@@ -329,18 +356,24 @@ def _apply_full_toroidal_deterministic_noise_jax(
     species_start: int = 0,
     vp_start: int = 0,
     mu_start: int = 0,
+    mesh_rows=None,
+    broadcast_n_phi=None,
 ):
     noise_level = float(run.initial_condition.noise_level)
     if noise_level == 0.0:
-        return f
+        return f if broadcast_n_phi is None else jnp.broadcast_to(f[None], (broadcast_n_phi,*f.shape))
     mask = jnp.asarray(mesh["not_in_target"][0] * mesh["not_ghost"][0] * mesh["not_filler"][0], dtype=jnp.float64)
+    if broadcast_n_phi is not None:
+        return _fused_initial_broadcast(f,mask,int(run.initial_condition.noise_seed),noise_level,
+                                       phi_start,species_start,vp_start,mu_start,mesh_rows,
+                                       n_phi=broadcast_n_phi)
     return _fused_deterministic_noise(f, mask, int(run.initial_condition.noise_seed), noise_level,
-                                    phi_start, species_start, vp_start, mu_start)
+                                    phi_start, species_start, vp_start, mu_start, mesh_rows)
 
 
 @jax.jit
 def _fused_deterministic_noise(f, mask, noise_seed, noise_level,
-                             phi_start, species_start, vp_start, mu_start):
+                             phi_start, species_start, vp_start, mu_start, mesh_rows=None):
     """Fuse RNG arithmetic without materializing full-size temporary arrays."""
     n_phi, n_sp, n_mesh, n_vp, n_mu = f.shape
     seed = jnp.asarray(noise_seed, dtype=jnp.int64)
@@ -348,7 +381,8 @@ def _fused_deterministic_noise(f, mask, noise_seed, noise_level,
         None, :, None, None, None
     ]
     phi = (jnp.arange(n_phi, dtype=jnp.int64) + phi_start + 1)[:, None, None, None, None]
-    point = jnp.arange(1, n_mesh + 1, dtype=jnp.int64)[None, None, :, None, None]
+    ids = jnp.arange(n_mesh, dtype=jnp.int64) if mesh_rows is None else jnp.asarray(mesh_rows, dtype=jnp.int64)
+    point = (ids + 1)[None, None, :, None, None]
     vp = (jnp.arange(n_vp, dtype=jnp.int64) + vp_start + 1)[None, None, None, :, None]
     mu = (jnp.arange(n_mu, dtype=jnp.int64) + mu_start + 1)[None, None, None, None, :]
     key = seed + species * 1000003 + phi * 10007 + point * 101 + vp * 17 + mu
@@ -356,6 +390,15 @@ def _fused_deterministic_noise(f, mask, noise_seed, noise_level,
     noise = random_int.astype(jnp.float64) / jnp.asarray(2147483648.0, dtype=jnp.float64)
     mask = mask[None, None, :, None, None]
     return f * (1.0 + jnp.asarray(noise_level, dtype=jnp.float64) * noise * mask)
+
+
+@partial(jax.jit, static_argnames=('n_phi',))
+def _fused_initial_broadcast(plane,mask,noise_seed,noise_level,
+                             phi_start,species_start,vp_start,mu_start,mesh_rows=None,*,n_phi):
+    """Construct one full owned block, without first materializing its broadcast."""
+    f = jnp.broadcast_to(plane[None],(n_phi,*plane.shape))
+    return _fused_deterministic_noise(f,mask,noise_seed,noise_level,
+                                    phi_start,species_start,vp_start,mu_start,mesh_rows)
 
 
 def _uses_deterministic_initial_noise(run: RunConfig) -> bool:

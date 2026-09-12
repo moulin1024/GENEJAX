@@ -163,6 +163,10 @@ def execute_run(
 ) -> RunArtifacts:
     """Execute a prepared run request from an already-built model/state."""
 
+    if request.rz_partitions > 1:
+        raise NotImplementedError(
+            "RZ ownership supports build_step_context and direct stepping; "
+            "legacy output/checkpoint writers do not encode packed RZ row IDs")
     if request.sharding == "phi_species" and request.jax_mode == "distributed":
         raise NotImplementedError(
             "multi-host phi_species supports build_step_context and direct stepping; "
@@ -286,7 +290,7 @@ def runtime_context_for_request(request: RunRequest, static_model: StaticModel) 
 
     device_sharding = None
     if request.sharding == "phi_species":
-        if (request.jax_mode == "distributed" or request.mu_partitions > 1 or request.vp_partitions > 1) and not _uses_bounded_execution(request, static_model):
+        if (request.jax_mode == "distributed" or request.mu_partitions > 1 or request.vp_partitions > 1 or request.rz_partitions > 1) and not _uses_bounded_execution(request, static_model):
             raise ValueError("multi-host phi_species currently requires supported bounded physics")
         from genejax.backend.phi_species import PhiSpeciesSharding
 
@@ -295,7 +299,10 @@ def runtime_context_for_request(request: RunRequest, static_model: StaticModel) 
             species_count=len(static_model.species), n_phi=int(static_model.mesh["n_phi"]),
             mu_parts=request.mu_partitions, n_mu=int(static_model.velocity_grid.mu.size),
             vp_parts=request.vp_partitions, n_vp=int(static_model.velocity_grid.vp.size),
-        )
+        ) if request.rz_partitions == 1 else None
+        if request.rz_partitions > 1:
+            from genejax.backend.rz import RZSharding
+            device_sharding = RZSharding.from_request(request, static_model)
     jax_context = _jax_process_context_for_request(request)
     sharding_parts = _effective_sharding_parts(request, jax_context=jax_context)
     process_context = (
@@ -344,7 +351,8 @@ def solve_initial_fields_for_runtime_state(
             state = runtime_context.device_sharding.place_state(state)
         initial_runner = BoundedRkRunner(
             static_model, resources=runtime_context.resources,
-            layout=runtime_context.device_sharding)
+            layout=runtime_context.device_sharding,
+            minimum_memory=request.memory_mode == "minimum")
         if runtime_context.device_sharding is None:
             state = replace(state, distribution=jax.device_put(state.distribution, initial_runner.owner))
         fields, _ = initial_runner._maxwell(state.distribution, state.fields)
@@ -411,6 +419,9 @@ def _cached_collision_logarithm(static_model: StaticModel, state: DynamicState, 
     collision = static_model.kinetic_static_arrays.get("collision", {})
     if not collision.get("production_collision_rhs"):
         return None
+    if layout is not None and "rz" in layout.mesh.shape:
+        from genejax.kinetic.rz_tiles import RZTileKernels
+        return RZTileKernels(static_model, layout=layout).coulomb_log(state.distribution)
     if layout is not None and any(layout.mesh.shape.get(axis, 1) > 1 for axis in ("mu", "vp")):
         from genejax.kinetic.owned_tiles import OwnedTileKernels
         return OwnedTileKernels(static_model, layout=layout).coulomb_log(state.distribution)

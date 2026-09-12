@@ -25,6 +25,8 @@ vp_parts = int(os.environ.get("GENEJAX_VP_PARTS", "1"))
 distributed = replace(request, sharding="phi_species", distributed_backend="jax",
                       jax_mode="distributed", phi_partitions=jax.device_count() // (2 * mu_parts * vp_parts),
                       species_partitions=2, mu_partitions=mu_parts, vp_partitions=vp_parts)
+if os.environ.get("GENEJAX_MEMORY_MODE") == "minimum":
+    distributed = replace(distributed, memory_mode="minimum", cache_endpoint_rhs=False)
 
 def prepare(req):
     ctx = runtime_context_for_request(req, model)
@@ -84,6 +86,8 @@ np.testing.assert_allclose(np.asarray(owned.plan.cached_collision_logarithm.addr
 for _ in range(4):
     local_state = local.step_function(local.plan, local_state).state
     owned_state = owned.step_function(owned.plan, owned_state).state
+    if distributed.memory_mode == "minimum":
+        assert owned.plan.stepper.endpoint_rhs is None
     pairs = [(owned_state.distribution, local_state.distribution)]
     pairs += [(getattr(owned_state.fields, key), getattr(local_state.fields, key))
               for key in ("phi", "apar", "bpar", "epar")]

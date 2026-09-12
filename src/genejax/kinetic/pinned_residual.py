@@ -1,0 +1,171 @@
+"""Reusable CUDA-owned host tiles, never external writes to JAX-owned buffers.
+
+Copies are synchronous by default; asynchronous stores retain the GPU source
+until explicit completion. A logical tile is consumed before its physical slot
+may be overwritten; slots persist between timesteps.
+This backend is deliberately restricted to a single-process GPU node.
+"""
+import ctypes as ct
+import os
+
+import jax
+import numpy as np
+
+
+class PinnedTile:
+    def __init__(self, pool, slot, shape, dtype, sharding, pending_source=None):
+        self.pool, self.slot = pool, slot
+        self.shape, self.dtype, self.sharding = shape, dtype, sharding
+        self._deleted = False
+        self._pending_source = pending_source
+
+    def _check(self):
+        if self._deleted or self.pool.closed:
+            raise RuntimeError("host residual tile has been consumed")
+
+    def block_until_ready(self):
+        self._check()
+        if self._pending_source is not None:
+            for device, _, _ in self.slot['buffers']:
+                self.pool._device(device)
+                self.pool._call('cudaStreamSynchronize', self.pool.streams[device])
+            self._pending_source.delete()
+            self._pending_source = None
+        return self
+
+    def is_deleted(self):
+        return self._deleted
+
+    def delete(self):
+        if not self._deleted:
+            self.block_until_ready()
+            self._deleted = True
+            self.slot['used'] = False
+
+    def __del__(self):
+        self.delete()
+
+    def to_device(self, sharding, wait=True):
+        self.block_until_ready()
+        if sharding != self.sharding:
+            raise ValueError("residual ownership sharding changed")
+        arrays = []
+        for device, pointer, shape in self.slot['buffers']:
+            size = int(np.prod(shape)) * self.dtype.itemsize
+            raw = (ct.c_ubyte * size).from_address(pointer.value)
+            view = np.ctypeslib.as_array(raw).view(self.dtype).reshape(shape)
+            view.flags.writeable = False
+            arrays.append(jax.device_put(view, device))
+        # A caller using wait=False must retain this live handle and wait on
+        # the returned array before releasing/reusing its physical host slot.
+        if wait:
+            jax.block_until_ready(arrays)
+        return jax.make_array_from_single_device_arrays(self.shape, sharding, arrays)
+
+
+class PinnedResidualPool:
+    def __init__(self):
+        if jax.process_count() != 1 or any(d.platform != 'gpu' for d in jax.local_devices()):
+            raise ValueError("reusable pinned residuals require a single-process GPU node")
+        self.cuda = ct.CDLL('libcudart.so')
+        signatures = {
+            'cudaSetDevice': [ct.c_int],
+            'cudaHostAlloc': [ct.POINTER(ct.c_void_p), ct.c_size_t, ct.c_uint],
+            'cudaFreeHost': [ct.c_void_p],
+            'cudaStreamCreateWithFlags': [ct.POINTER(ct.c_void_p), ct.c_uint],
+            'cudaStreamSynchronize': [ct.c_void_p],
+            'cudaStreamDestroy': [ct.c_void_p],
+            'cudaMemcpyAsync': [ct.c_void_p, ct.c_void_p, ct.c_size_t, ct.c_int, ct.c_void_p],
+        }
+        for name, signature in signatures.items():
+            fn = getattr(self.cuda, name)
+            fn.argtypes, fn.restype = signature, ct.c_int
+        self.streams, self.slots = {}, []
+        self.allocated_bytes = 0
+        self.limit_bytes = int(os.environ.get('XLA_PJRT_GPU_HOST_MEMORY_LIMIT_GB', '256')) * 2**30
+        self.closed = False
+
+    def _call(self, name, *args):
+        status = getattr(self.cuda, name)(*args)
+        if status:
+            raise RuntimeError(f'{name} failed with CUDA error {status}')
+
+    def _device(self, device):
+        self._call('cudaSetDevice', device.local_hardware_id)
+        if device not in self.streams:
+            stream = ct.c_void_p()
+            self._call('cudaStreamCreateWithFlags', ct.byref(stream), 1)
+            self.streams[device] = stream
+        return self.streams[device]
+
+    def store(self, tile, wait=True):
+        if self.closed:
+            raise RuntimeError('pinned residual pool is closed')
+        if not tile.is_fully_addressable:
+            raise ValueError('host residual pool cannot own remote GPU shards')
+        tile.block_until_ready()
+        shards = tile.addressable_shards
+        for shard in shards:
+            if tuple(shard.data.layout.device_local_layout.major_to_minor) != tuple(range(tile.ndim)):
+                raise ValueError('pinned residual copies require default row-major shard layout')
+        signature = tuple((s.device, s.data.shape, s.data.dtype) for s in shards)
+        slot = next((s for s in self.slots if not s['used'] and s['signature'] == signature), None)
+        if slot is None:
+            total = sum(s.data.nbytes for s in shards)
+            if self.allocated_bytes + total > self.limit_bytes:
+                raise MemoryError('reusable pinned residual pool exceeds configured host limit')
+            slot = dict(used=False, signature=signature, buffers=[])
+            try:
+                for shard in shards:
+                    self._device(shard.device)
+                    pointer = ct.c_void_p()
+                    self._call('cudaHostAlloc', ct.byref(pointer), shard.data.nbytes, 1)
+                    slot['buffers'].append((shard.device, pointer, shard.data.shape))
+            except Exception:
+                for _, pointer, _ in slot['buffers']:
+                    self._call('cudaFreeHost', pointer)
+                raise
+            self.slots.append(slot)
+            self.allocated_bytes += total
+        slot['used'] = True
+        # Source references stay alive until all explicitly owned streams finish.
+        try:
+            for shard, (device, pointer, _) in zip(shards, slot['buffers']):
+                stream = self._device(device)
+                self._call('cudaMemcpyAsync', pointer,
+                           ct.c_void_p(shard.data.unsafe_buffer_pointer()),
+                           shard.data.nbytes, 2, stream)
+        except Exception:
+            # Drain any successfully submitted copies before releasing ownership.
+            for device, _, _ in slot['buffers']:
+                self._device(device)
+                self._call('cudaStreamSynchronize', self.streams[device])
+            slot['used'] = False
+            raise
+        host = PinnedTile(self, slot, tile.shape, tile.dtype, tile.sharding,
+                          pending_source=tile)
+        if wait:
+            host.block_until_ready()
+        return host
+
+    def close(self):
+        if self.closed:
+            return
+        if any(s['used'] for s in self.slots):
+            raise RuntimeError('cannot free a pool with live residual handles')
+        for slot in self.slots:
+            for _, pointer, _ in slot['buffers']:
+                self._call('cudaFreeHost', pointer)
+        for device, stream in self.streams.items():
+            self._call('cudaSetDevice', device.local_hardware_id)
+            self._call('cudaStreamDestroy', stream)
+        self.slots.clear()
+        self.streams.clear()
+        self.allocated_bytes = 0
+        self.closed = True
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass  # Explicit close reports errors; interpreter shutdown cannot.

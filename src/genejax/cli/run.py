@@ -19,6 +19,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--equilibrium", type=Path, default=None)
     parser.add_argument("--output-dir", type=Path, default=None)
     parser.add_argument("--field-solver", choices=("direct", "gmg", "multigrid"), default="gmg")
+    parser.add_argument("--time-stepping-scheme", choices=("rk4", "ferk4", "fe-lsrk54"), default=None)
     parser.add_argument("--iterative-tol", type=float, default=1.0e-10)
     parser.add_argument("--iterative-atol", type=float, default=None)
     parser.add_argument("--iterative-maxiter", type=int, default=None)
@@ -43,7 +44,10 @@ def parse_args() -> argparse.Namespace:
                         help="Mu partitions within bounded phi_species execution.")
     parser.add_argument("--vp-partitions", type=int, default=1,
                         help="Parallel-velocity partitions within bounded phi_species execution.")
-    parser.add_argument("--memory-mode", choices=("auto", "bounded", "legacy"), default="auto")
+    parser.add_argument("--rz-partitions", type=int, default=1,
+                        help="Spatial RZ partitions with distributed GMG and unique field-plane owners.")
+    parser.add_argument("--memory-mode", choices=("auto", "bounded", "minimum", "legacy"), default="auto",
+                        help="minimum bounds local stencil scratch to two mu points and disables RHS caching.")
     parser.add_argument("--cache-endpoint-rhs", action="store_true",
                         help="Retain one full endpoint RHS in bounded FERK4; default recomputes it.")
     parser.add_argument("--jax-coordinator-address", default=None)
@@ -89,8 +93,10 @@ def main() -> int:
         species_partitions=args.species_partitions,
         mu_partitions=args.mu_partitions,
         vp_partitions=args.vp_partitions,
+        rz_partitions=args.rz_partitions,
         memory_mode=args.memory_mode,
         cache_endpoint_rhs=args.cache_endpoint_rhs,
+        time_stepping_scheme=args.time_stepping_scheme,
     )
     artifacts = run_case(request)
     print(json.dumps(serialize_runtime_report(artifacts.report), indent=2), flush=True)

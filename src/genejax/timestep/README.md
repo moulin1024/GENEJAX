@@ -50,3 +50,19 @@ also resets it; restart trajectories can differ from uninterrupted FERK4.
 FERK4 uses the same owned-slice kernels and halo exchange as distributed RK4.
 Benchmarks must warm up past the startup and first extrapolated step; five
 warmup steps are used by the GPU validation.
+
+## FE-LSRK54
+
+Select `time_stepping_scheme = 'fe-lsrk54'` with `memory_mode='minimum'`
+and no endpoint RHS cache. `FeLsrk54Runner` uses the Carpenter--Kennedy
+five-stage, fourth-order two-register recurrence, including its three startup
+steps. Intermediate fields are extrapolated at the CK54 stage times once
+four solved endpoints are available. This is a distinct integrator, not a
+storage-only transformation of FERK4.
+
+The runner consumes its input distribution through donation. Retaining past
+step results is rejected; synchronous snapshots can be written in the step
+callback. The optional `GENEJAX_LSRK_RESIDUAL_STORAGE=pinned_host` keeps only
+the residual register in Grace memory and streams bounded device tiles.
+See `docs/parallelism/fe_lsrk54.md` for ownership, stability, validation,
+memory measurements and launch instructions.

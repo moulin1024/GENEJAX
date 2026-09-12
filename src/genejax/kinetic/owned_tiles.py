@@ -35,7 +35,11 @@ def _species_arrays(arrays, keys, start, count):
 class OwnedTileKernels:
     """Local kernels lifted over the phi/species mesh and optional vp/mu axes."""
 
-    def __init__(self, model, *, layout=None, cached_collog=None):
+    def __init__(self, model, *, layout=None, cached_collog=None, minimum_memory=False):
+        self.minimum_memory = minimum_memory
+        self.minimum_rhs_mu_tile = int(os.environ.get("GENEJAX_MINIMUM_RHS_MU_TILE", "2"))
+        if self.minimum_rhs_mu_tile not in (2, 4, 8):
+            raise ValueError("GENEJAX_MINIMUM_RHS_MU_TILE must be 2, 4 or 8")
         self.layout = layout
         self.block = LocalBlock() if layout is None else LocalBlock(
             layout.mesh.shape["phi"], layout.mesh.shape["species"],
@@ -47,6 +51,11 @@ class OwnedTileKernels:
         self.overlap_allow_partial = os.environ.get("GENEJAX_OVERLAP_ALLOW_PARTIAL", "0") == "1"
         self.unroll_local_prefix = os.environ.get("GENEJAX_LOCAL_PREFIX_UNROLL", "0") == "1"
         self.tuple_stencil = os.environ.get("GENEJAX_TUPLE_STENCIL", "0") == "1" or self.block.vp_parts > 1
+        if minimum_memory:
+            self.overlap_planes = 0
+            self.overlap_allow_partial = False
+            self.unroll_local_prefix = False
+            self.tuple_stencil = True
         self.model = model
         self.cached = cached_collog is not None
         self.collog = cached_collog
@@ -63,13 +72,15 @@ class OwnedTileKernels:
                                "vp2_lambda_weights": adjoint_vp_weights(weights * a["vp"][:, None], a["vp"])}
         if model.prescribed_sources is not None or model.plans["collision"].include_relaxation:
             raise ValueError("bounded tiles currently require production BGK without prescribed sources or extra relaxation")
-        d, f = (P("phi", "species") if layout is None else layout.distribution_spec), P("phi")
+        d = P("phi", "species") if layout is None else layout.distribution_spec
+        f = P("phi") if layout is None else layout.field_spec
         self.coulomb_log = self._lift(self._coulomb_log, (d,), f)
         self.maxwell = self._lift(self._maxwell, (d,), (f, f, f, f))
         self.bpar = self._lift(self._bpar, (d,), f)
         self.ohm = self._lift(self._ohm, (d, f, f, f, f), (f, f))
         self.ohm_cached = self._lift(self._ohm_cached, (d, f, f, f, f), (f, f, d))
-        self.reuse_vp_halos = self.block.vp_parts > 1 and os.environ.get("GENEJAX_REUSE_VP_HALOS", "0") == "1"
+        self.reuse_vp_halos = (not minimum_memory and self.block.vp_parts > 1
+                               and os.environ.get("GENEJAX_REUSE_VP_HALOS", "0") == "1")
         if self.block.vp_parts > 1:
             # Boundary outputs use the same ownership spec as f, with a
             # global vp extent of 2 * vp_parts (two cells per owner).
@@ -82,6 +93,11 @@ class OwnedTileKernels:
                 (d, d, f, d, d), d, donate=(0,))
         self.finish_rhs = self._lift(self._finish_rhs, (d, d, f), d, donate=(0,))
         self.rhs = self._lift(self._rhs, (d, f, f, f, f, f), d)
+        self.lsrk_first = self._lift(self._lsrk_first, (d, f, f, f, f, f, P()), d)
+        self.lsrk_residual = self._lift(self._lsrk_residual,
+            (d, d, f, f, f, f, f, P(), P()), d, donate=(1,))
+        self.lsrk_update = self._lift(lambda current, residual, b: current + b * residual,
+                                      (d, d, P()), d, donate=(0,))
         self.first = self._lift(self._first,
             (d, f, f, f, f, f, P(), P()), (d, d))
         # The stage is overwritten only after saving the two backward planes.
@@ -96,6 +112,21 @@ class OwnedTileKernels:
             fn = shard_map(fn, mesh=self.layout.mesh, in_specs=inputs,
                            out_specs=outputs, check_rep=False)
         return jax.jit(fn, donate_argnums=donate)
+
+    def enable_lsrk_host_residual(self):
+        """Explicit pinned-host tile transfers, without XLA host-offload passes."""
+        from genejax.kinetic.host_residual import StreamedResidualKernels
+        if any(device.platform != "gpu" for device in jax.local_devices()):
+            raise ValueError("pinned-host residual storage requires GPUs")
+        self.host_residual = StreamedResidualKernels(self)
+        self.lsrk_prepare = self.host_residual.prepare
+        self.lsrk_first = self.host_residual.first
+        self.lsrk_residual = self.host_residual.advance
+        self.lsrk_update = self.host_residual.update
+        self.lsrk_rolling_first = self.host_residual.rolling_first
+        self.lsrk_rolling_advance = self.host_residual.rolling_advance
+        self.lsrk_rolling_rotate = self.host_residual.rotate_previous
+        self.lsrk_rolling_update = self.host_residual.update_tile
 
     def _coefficients(self, f):
         count = f.shape[1]
@@ -173,18 +204,47 @@ class OwnedTileKernels:
 
     def _static_part(self, distribution, fields, coeff, part, boundary=None):
         shape_source = distribution[2] if isinstance(distribution, tuple) else distribution
-        extra = {}
-        if self.block.vp_parts > 1 and part != "toroidal":
-            center = distribution[2] if isinstance(distribution, tuple) else distribution[0]
-            ps = self.static["static_psolvers"]
-            d, h = vp_terms_all(center, ps["prefac_cd_vp"], ps["prefac_hyp_vp"],
-                                with_hyp_vp=self.static["with_hyp_vp"], halos=boundary)
-            extra = dict(dfdvp_stack=(d,) * 5 if isinstance(distribution, tuple) else d[None],
-                         hyp_vp_stack=(h,) * 5 if isinstance(distribution, tuple) else h[None])
-        return self.static["static_toroidal_center_kernel"](
-            distribution, fields[..., 0], fields[..., 1], fields[..., 2],
-            coeff[1], self._mu_arrays(self.static["static_arrays"], shape_source), self.static["static_psolvers"],
-            local_start=2, local_size=1, sequential_species=True, rhs_part=part, **extra)[0]
+        return self._static_center(distribution, fields, coeff,
+            self._mu_arrays(self.static["static_arrays"], shape_source),
+            self.static["static_psolvers"], part=part, boundary=boundary)
+
+    def _static_center(self, distribution, fields, coeff, arrays, psolvers,
+                       *, part="full", boundary=None):
+        def evaluate(values, local_arrays, halos):
+            extra = {}
+            if self.block.vp_parts > 1 and part != "toroidal":
+                center = values[2] if isinstance(values, tuple) else values[0]
+                d, h = vp_terms_all(center, psolvers["prefac_cd_vp"], psolvers["prefac_hyp_vp"],
+                                    with_hyp_vp=self.static["with_hyp_vp"], halos=halos)
+                extra = dict(dfdvp_stack=(d,) * 5 if isinstance(values, tuple) else d[None],
+                             hyp_vp_stack=(h,) * 5 if isinstance(values, tuple) else h[None])
+            return self.static["static_toroidal_center_kernel"](
+                values, fields[..., 0], fields[..., 1], fields[..., 2],
+                coeff[1], local_arrays, psolvers, local_start=2, local_size=1,
+                sequential_species=True, rhs_part=part, **extra)[0]
+        if not self.minimum_memory:
+            return evaluate(distribution, arrays, boundary)
+        # Slice BEFORE interpolation and VP derivatives: putting only the
+        # final algebra in a mu loop would leave full-mu map temporaries live.
+        # Mu has no derivative coupling in this production kinetic operator.
+        # The existing stage-level moment/halo collectives stay outside this loop.
+        center = distribution[2]
+        def tile(start, count, out):
+            def one(value):
+                return jax.lax.dynamic_slice_in_dim(value, start, count, axis=value.ndim - 1)
+            local_arrays = {**arrays, "mu": one(arrays["mu"])}
+            values = tuple(one(value) for value in distribution)
+            halos = None if boundary is None else tuple(one(value) for value in boundary)
+            result = evaluate(values, local_arrays, halos)
+            return jax.lax.dynamic_update_slice(out, result, (0,) * (out.ndim - 1) + (start,))
+        # A two-point tile keeps CSR's dense columns contiguous in the native
+        # layout. Single-mu tiles triggered whole-distribution layout changes
+        # and transposes in GPU XLA. Handle odd tails without padding f.
+        width = min(self.minimum_rhs_mu_tile, center.shape[-1])
+        count, tail = divmod(center.shape[-1], width)
+        out = jax.lax.fori_loop(0, count, lambda i, out: tile(i * width, width, out),
+                                jnp.zeros_like(center))
+        return tile(count * width, tail, out) if tail else out
 
     def _collision_part(self, local, index, coeff, collog):
         start, _, ca, _, _, _ = coeff[:6]
@@ -247,14 +307,58 @@ class OwnedTileKernels:
                 phi_halos(field, self.block.phi_parts), (*coeff, None, vh))
 
     def _maxwell(self, f):
+        return self._sum_species(self._maxwell_local(f))
+
+    def _maxwell_local(self, f, *, bpar_only=False):
         coeff = self._coefficients(f)[4]
+        if self.minimum_memory:
+            return jax.lax.map(lambda i: self._minimum_maxwell_plane(f[i], coeff, bpar_only=bpar_only),
+                               jnp.arange(f.shape[0]))
         values = jax.lax.map(lambda plane: tuple(x[0] for x in
             maxwell_field_inputs_kernel(plane[None], coeff)), f)
-        return self._sum_species(values)
+        return values
+
+    @staticmethod
+    def _minimum_maxwell_plane(plane, arrays, *, bpar_only=False):
+        """Linear velocity moments, without a BLAS-induced full-f transpose."""
+        moment_count = 2 if bpar_only else 5
+        def tile(start, count, moments):
+            values = jax.lax.dynamic_slice_in_dim(plane, start, count, axis=3)
+            mu = jax.lax.dynamic_slice_in_dim(arrays["mu"], start, count)
+            muw = jax.lax.dynamic_slice_in_dim(arrays["mu_weights"], start, count)
+            vp = arrays["vp"][:, None]
+            w = jnp.pi * arrays["vp_weights"][:, None] * muw[None, :]
+            weights = (w * mu[None, :], w * vp * mu[None, :]) if bpar_only else (
+                w, w * vp, w * vp * vp, w * mu[None, :], w * vp * mu[None, :])
+            return moments + jnp.stack([jnp.sum(values * weight[None, None], axis=(-2, -1))
+                                        for weight in weights])
+        width = min(2, plane.shape[-1])
+        count, tail = divmod(plane.shape[-1], width)
+        moments = jax.lax.fori_loop(0, count, lambda i, m: tile(i * width, width, m),
+            jnp.zeros((moment_count, plane.shape[0], plane.shape[1]), plane.dtype))
+        if tail:
+            moments = tile(count * width, tail, moments)
+        def project(moment, key, *, bps=False):
+            weight = arrays[key] * (arrays["prefac_bps"] if bps else 1.)
+            return jnp.sum(weight[:, None] * moment, axis=0)
+        b, curl = arrays["abs_b"], arrays["curl_normb_y"]
+        magnetic = (b * project(moments[-2], "prefac_b_bpar")
+                    + curl * project(moments[-1], "prefac_b_bpar", bps=True))
+        if bpar_only:
+            return magnetic
+        co = arrays["jacobian"] / (b * b) * (
+            b * project(moments[0], "prefac_co_qn")
+            + curl * project(moments[1], "prefac_co_qn", bps=True))
+        qn = b * project(moments[0], "charge") + curl * project(moments[1], "charge", bps=True)
+        amp = b * project(moments[1], "prefac_b_amp") + curl * project(moments[2], "prefac_b_amp", bps=True)
+        mask = arrays["is_compute"] == 1
+        return co, jnp.where(mask, qn, 0.), jnp.where(mask, amp, 0.), magnetic
 
     def _bpar(self, f):
         # FERK4's predicted stages need only B_parallel. Do not form and
         # reduce the three discarded quasineutrality/Ampere sources.
+        if self.minimum_memory:
+            return self._sum_species(self._maxwell_local(f, bpar_only=True))
         coeff = self._coefficients(f)[4]
         values = jax.lax.map(lambda plane: maxwell_b_bpar_kernel(plane[None], coeff)[0], f)
         return self._sum_species(values)
@@ -314,6 +418,20 @@ class OwnedTileKernels:
             rhs = self._derivative(original, field, fh, eh, i, coeff, collog, epar)
             return original[i] + weight * rhs, original[i] + next_scale * rhs
         return jax.lax.map(plane, jnp.arange(original.shape[0]))
+
+    def _lsrk_first(self, f, phi, apar, bpar, epar, collog, dt):
+        # a_1=0: construct the residual directly, with no zero register or full RHS.
+        field, fh, eh, coeff = self._setup(f, phi, apar, bpar, collog)
+        return jax.lax.map(lambda i: dt * self._derivative(
+            f, field, fh, eh, i, coeff, collog, epar), jnp.arange(f.shape[0]))
+
+    def _lsrk_residual(self, f, residual, phi, apar, bpar, epar, collog, a, dt):
+        # All stencil reads see the same immutable stage. Only r is overwritten.
+        field, fh, eh, coeff = self._setup(f, phi, apar, bpar, collog)
+        def body(i, out):
+            rhs = self._derivative(f, field, fh, eh, i, coeff, collog, epar)
+            return jax.lax.dynamic_update_index_in_dim(out, a * out[i] + dt * rhs, i, axis=0)
+        return jax.lax.fori_loop(0, f.shape[0], body, residual)
 
     def _advance(self, original, accumulated, stage,
                  phi, apar, bpar, epar, collog, weight, next_scale):
