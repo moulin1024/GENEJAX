@@ -2,15 +2,19 @@
 
 The input distribution is donated: callers must not retain/use old states.
 Startup also uses CK54, with solved stage fields, never three-register RK4.
+Optional endpoint RHS reuse transfers its owned buffer into the next residual;
+the default does not retain a distribution-sized endpoint derivative.
 """
 from dataclasses import replace
+from functools import partial
 import time
 import os
 import jax
 
 from genejax.numerics.time_integration import StepResult
 from genejax.timestep.bounded_runner import BoundedRkRunner
-from genejax.timestep.ferk4_runner import predict_fields
+from genejax.timestep.ferk4_runner import predict_fields, _extrapolate
+from genejax.state import FieldState
 
 # Carpenter & Kennedy, NASA TM-109112 (1994), standard five-stage 2N scheme.
 A = (0., -567301805773/1357537059087, -2404267990393/2016746695238,
@@ -28,18 +32,46 @@ def field_weights(c):
             -c*(c+2)*(c+3)/2, (c+1)*(c+2)*(c+3)/6)
 
 
+@partial(jax.jit, static_argnames=("source_bpar",))
+def _predict_stage_arrays(history, *, source_bpar):
+    return tuple(tuple(values[-1] if source_bpar and index == 2 else
+                       _extrapolate(field_weights(c), *values)
+                       for index, values in enumerate(zip(*history)))
+                 for c in C[1:])
+
+
+def predict_stage_fields(history, *, source_bpar=False):
+    """Batch four field-only predictions; source Bpar is overwritten per stage."""
+    names = ("phi", "apar", "bpar", "epar")
+    arrays = tuple(tuple(getattr(fields, name) for name in names) for fields in history)
+    return tuple(FieldState(**dict(zip(names, values))) for values in
+                 _predict_stage_arrays(arrays, source_bpar=source_bpar))
+
+
 class FeLsrk54Runner(BoundedRkRunner):
     consumes_distribution = True
 
     def __init__(self, *args, extrapolate_fields=True, residual_storage=None, **kwargs):
+        storage = residual_storage or os.environ.get("GENEJAX_LSRK_RESIDUAL_STORAGE", "device")
+        if storage not in {"device", "hbm", "pinned_host"}:
+            raise ValueError("LSRK residual storage must be device, hbm or pinned_host")
+        if storage == "hbm" and (
+            os.environ.get("GENEJAX_MEMORY_ALLOCATOR") == "unified"
+            or os.environ.get("TF_FORCE_UNIFIED_MEMORY", "").lower() in {"1", "true"}
+        ):
+            raise ValueError("hbm residual storage requires a non-unified device allocator")
         if kwargs.get("cache_endpoint_rhs", False):
-            raise ValueError("fe-lsrk54 cannot cache an endpoint RHS")
+            raise ValueError("fe-lsrk54 rejects the generic RHS cache; use GENEJAX_LSRK_REUSE_ENDPOINT_RHS")
+        reuse_endpoint_rhs = os.environ.get("GENEJAX_LSRK_REUSE_ENDPOINT_RHS", "0") == "1"
+        if reuse_endpoint_rhs and storage == "pinned_host":
+            raise ValueError("LSRK endpoint reuse requires device/HBM residual storage")
         kwargs["minimum_memory"] = True
         super().__init__(*args, **kwargs)
         self.extrapolate_fields = extrapolate_fields
-        self.residual_storage = residual_storage or os.environ.get("GENEJAX_LSRK_RESIDUAL_STORAGE","device")
-        if self.residual_storage not in {"device","pinned_host"}:
-            raise ValueError("LSRK residual storage must be device or pinned_host")
+        # hbm explicitly forbids managed-memory spill; device is the legacy policy.
+        self.residual_storage = storage
+        self.reuse_endpoint_rhs = reuse_endpoint_rhs
+        self.batch_predict = os.environ.get("GENEJAX_LSRK_BATCH_PREDICT", "0") == "1"
         if self.residual_storage == "pinned_host":
             self.tiles.enable_lsrk_host_residual()
 
@@ -56,11 +88,16 @@ class FeLsrk54Runner(BoundedRkRunner):
         fields = self._place_fields(state.fields)
         if not valid:
             self.history = []
+            self.endpoint_rhs = None  # replaced state/dt invalidates derivative ownership
             # Re-establish consistent fields for initial/replaced states.
             fields, _ = self._timed("maxwell", self._maxwell, f, fields)
-            fields, _ = self._timed("ohm", self._ohm, f, fields, log)
+            fields, _ = self._timed("ohm", self._ohm, f, fields, log, self.reuse_endpoint_rhs)
             self.history.append(fields)
+        cached, self.endpoint_rhs = self.endpoint_rhs, None
         predicted = self.extrapolate_fields and len(self.history) == 4
+        predictions = (predict_stage_fields(self.history, source_bpar=
+            self.static_model.policies["field"]["policy"].bpar_mode == "source")
+            if predicted and self.batch_predict else None)
         diagnostics = []
         residual = None
         for i, (a, b, c) in enumerate(zip(A, B, C)):
@@ -68,7 +105,8 @@ class FeLsrk54Runner(BoundedRkRunner):
             if i == 0:
                 stage_fields = fields
             elif predicted:
-                stage_fields = self._source_bpar(f, predict_fields(self.history, field_weights(c)))
+                stage_fields = self._source_bpar(f, predictions[i-1] if predictions is not None
+                                                else predict_fields(self.history, field_weights(c)))
             else:
                 stage_fields, diag = self._timed("maxwell", self._maxwell, f, fields)
                 stage_fields, ohm = self._timed("ohm", self._ohm, f, stage_fields, log)
@@ -81,7 +119,12 @@ class FeLsrk54Runner(BoundedRkRunner):
                 for key, value in self.tiles.host_residual.last_stage_timing.items():
                     self.last_host_timing[key] = self.last_host_timing.get(key,0.) + value
             elif i == 0:
-                residual = self._timed("kinetic_fused", self.tiles.lsrk_first, f, *args, plan.dt)
+                if cached is not None:
+                    # Consume the endpoint derivative as the stage-1 register.
+                    residual = self._timed("kinetic_fused", self.tiles.lsrk_cached_first, cached, plan.dt)
+                    cached = None
+                else:
+                    residual = self._timed("kinetic_fused", self.tiles.lsrk_first, f, *args, plan.dt)
             else:
                 residual = self._timed("kinetic_fused", self.tiles.lsrk_residual,
                                       f, residual, *args, a, plan.dt)
@@ -91,12 +134,12 @@ class FeLsrk54Runner(BoundedRkRunner):
             diagnostics.append(diag)
         residual = None  # free before endpoint moment/Ohm work
         fields, diag = self._timed("maxwell", self._maxwell, f, fields)
-        fields, ohm = self._timed("ohm", self._ohm, f, fields, log)
+        fields, ohm = self._timed("ohm", self._ohm, f, fields, log, self.reuse_endpoint_rhs)
         diag = replace(diag, ohm=ohm)
         self.history = [*self.history[-3:], fields]
         next_state = replace(state, distribution=f, fields=fields,
                              time=float(state.time + plan.dt), step=state.step + 1)
-        jax.block_until_ready((f, fields.epar))
+        jax.block_until_ready((f, fields.epar, self.endpoint_rhs))
         if self.timing_enabled:
             self._timing["other"] = max(0., time.perf_counter() - begin - sum(self._timing.values()))
             self.last_timing = dict(self._timing)

@@ -1,4 +1,4 @@
-"""Subprocess numerical gate: global phi/species mesh versus local FERK4."""
+"""Subprocess numerical gate: global phi/species mesh versus a local RK reference."""
 import sys
 import os
 from dataclasses import replace
@@ -17,8 +17,10 @@ from genejax.workflows import RunRequest, build_static_model_from_request, build
 from genejax.workflows.initial_state import allocate_initial_state_from_request
 from genejax.workflows.execution import runtime_context_for_request, solve_initial_fields_for_runtime_state
 
+scheme = os.environ.get("GENEJAX_TIME_SCHEME", "ferk4")
 request = RunRequest.from_paths(sys.argv[1] if slurm else sys.argv[3], field_solver="gmg",
-    time_stepping_scheme="ferk4", memory_mode="bounded", cache_endpoint_rhs=True)
+    time_stepping_scheme=scheme, memory_mode="minimum" if scheme == "fe-lsrk54" else "bounded",
+    cache_endpoint_rhs=scheme != "fe-lsrk54")
 model = build_static_model_from_request(request)
 mu_parts = int(os.environ.get("GENEJAX_MU_PARTS", "1"))
 vp_parts = int(os.environ.get("GENEJAX_VP_PARTS", "1"))
@@ -34,8 +36,43 @@ def prepare(req):
     state = solve_initial_fields_for_runtime_state(req, model, state, runtime_context=ctx)
     return build_step_context(req, static_model=model, initial_state=state, runtime_context=ctx)
 
+storage = os.environ.get("GENEJAX_LSRK_RESIDUAL_STORAGE")
+reuse_endpoint = os.environ.get("GENEJAX_LSRK_REUSE_ENDPOINT_RHS", "0")
+batch_predict = os.environ.get("GENEJAX_LSRK_BATCH_PREDICT", "0")
+if scheme == "fe-lsrk54":
+    # Independent device-register reference for the streamed/native backend.
+    os.environ["GENEJAX_LSRK_RESIDUAL_STORAGE"] = "hbm"
+    os.environ["GENEJAX_LSRK_REUSE_ENDPOINT_RHS"] = "0"
+    os.environ["GENEJAX_LSRK_BATCH_PREDICT"] = "0"
 local = prepare(request)
+os.environ["GENEJAX_LSRK_REUSE_ENDPOINT_RHS"] = reuse_endpoint
+os.environ["GENEJAX_LSRK_BATCH_PREDICT"] = batch_predict
+if storage is None:
+    os.environ.pop("GENEJAX_LSRK_RESIDUAL_STORAGE", None)
+else:
+    os.environ["GENEJAX_LSRK_RESIDUAL_STORAGE"] = storage
 owned = prepare(distributed)
+if scheme == "fe-lsrk54" and storage == "pinned_host" and os.environ.get("GENEJAX_LSRK_PINNED_REUSE") == "1":
+    from genejax.kinetic.pinned_residual import PinnedResidualPool
+    import jax.numpy as jnp
+    audit = PinnedResidualPool()
+    source = owned.state.distribution
+    assert not source.is_fully_addressable
+    local_bytes = sum(s.data.nbytes for s in source.addressable_shards)
+    for wait in (True, False):
+        host = audit.store(jnp.copy(source), wait=wait)
+        assert audit.allocated_bytes == local_bytes
+        assert all(d.process_index == jax.process_index() for d, _, _ in host.slot['buffers'])
+        restored = host.to_device(source.sharding, wait=wait)
+        restored.block_until_ready()
+        host.delete()
+        for actual, expected in zip(restored.addressable_shards, source.addressable_shards):
+            assert actual.index == expected.index
+            np.testing.assert_array_equal(np.asarray(actual.data), np.asarray(expected.data))
+        restored.delete()
+    assert len(audit.slots) == 1
+    audit.close()
+    print("process-local pinned residual roundtrip/reuse verified", flush=True)
 owner_calls = []
 def counted(fn):
     def call(*args, **kwargs):
@@ -87,12 +124,18 @@ for _ in range(4):
     local_state = local.step_function(local.plan, local_state).state
     owned_state = owned.step_function(owned.plan, owned_state).state
     if distributed.memory_mode == "minimum":
-        assert owned.plan.stepper.endpoint_rhs is None
+        assert (owned.plan.stepper.endpoint_rhs is not None) == getattr(owned.plan.stepper,"reuse_endpoint_rhs",False)
     pairs = [(owned_state.distribution, local_state.distribution)]
     pairs += [(getattr(owned_state.fields, key), getattr(local_state.fields, key))
               for key in ("phi", "apar", "bpar", "epar")]
     if owned.plan.stepper.endpoint_rhs is not None:
-        pairs.append((owned.plan.stepper.endpoint_rhs, local.plan.stepper.endpoint_rhs))
+        expected_rhs = local.plan.stepper.endpoint_rhs
+        if getattr(owned.plan.stepper,"reuse_endpoint_rhs",False):
+            f = local_state.distribution
+            expected_rhs = local.plan.stepper.tiles.rhs(f,
+                *(getattr(local_state.fields,k) for k in ('phi','apar','bpar','epar')),
+                local.plan.stepper.tiles.log_for(f))
+        pairs.append((owned.plan.stepper.endpoint_rhs, expected_rhs))
     for global_value, expected in pairs:
         host = np.asarray(expected)
         for shard in global_value.addressable_shards:

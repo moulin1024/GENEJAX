@@ -37,7 +37,13 @@ parser.add_argument("--memory-mode", choices=("bounded", "minimum"), default="bo
 parser.add_argument("--scheme", choices=("ferk4", "fe-lsrk54"), default="ferk4")
 parser.add_argument("--maxiter", type=int, default=None,
                     help="explicit field-solver iteration cap; default uses the case file")
+parser.add_argument("--lsrk-residual-storage", choices=("device", "hbm", "pinned_host"),
+                    default=os.environ.get("GENEJAX_LSRK_RESIDUAL_STORAGE"))
 args = parser.parse_args()
+if args.lsrk_residual_storage is not None:
+    if args.scheme != "fe-lsrk54":
+        parser.error("--lsrk-residual-storage requires --scheme fe-lsrk54")
+    os.environ["GENEJAX_LSRK_RESIDUAL_STORAGE"] = args.lsrk_residual_storage
 if args.warmup < 5 or args.steps < 5:
     parser.error("use at least five warmup and five measured steps")
 requested_devices = args.phi_parts * args.rz_parts * args.vp_parts * args.mu_parts * args.species_parts
@@ -84,6 +90,8 @@ print(json.dumps({"phase": "start", "layout": [args.phi_parts, args.vp_parts, ar
         "GENEJAX_FUSED_INITIAL_BROADCAST", "GENEJAX_FIELD_MAXITER",
         "GENEJAX_LSRK_UPLOAD_PREFETCH",
         "GENEJAX_LSRK_DOWNLOAD_OVERLAP",
+        "GENEJAX_LSRK_REUSE_ENDPOINT_RHS",
+        "GENEJAX_LSRK_BATCH_PREDICT",
         "JAX_ENABLE_PGLE", "JAX_PGLE_PROFILING_RUNS",
         "XLA_FLAGS", "XLA_PYTHON_CLIENT_MEM_FRACTION", "XLA_PYTHON_CLIENT_ALLOCATOR",
         "XLA_PYTHON_CLIENT_PREALLOCATE", "TF_FORCE_UNIFIED_MEMORY",
@@ -102,7 +110,9 @@ state = allocate_initial_state_from_request(request, model)
 print(json.dumps({"phase": "distribution_ready",
     "distribution_shape": list(state.distribution.shape),
     "global_distribution_bytes": state.distribution.nbytes,
-    "local_shard_bytes": [s.data.nbytes for s in state.distribution.addressable_shards]}), flush=True)
+    "local_shard_bytes": [s.data.nbytes for s in state.distribution.addressable_shards],
+    "hbm_two_register_bytes_per_gpu": ([2*s.data.nbytes for s in state.distribution.addressable_shards]
+        if args.lsrk_residual_storage == "hbm" else None)}), flush=True)
 compile_only = os.environ.get("GENEJAX_COMPILE_STATS") == "1" and os.environ.get("GENEJAX_COMPILE_ONLY") == "1"
 if not compile_only:
     state = solve_initial_fields_for_runtime_state(request, model, state, runtime_context=context)
@@ -111,9 +121,13 @@ prepared = build_step_context(request, static_model=model, initial_state=state, 
 print(json.dumps({"phase": "stepper_ready", "effective_memory_policy": {
     "mode": prepared.plan.memory_mode, "endpoint_rhs_cache": prepared.plan.stepper.cache_endpoint_rhs,
     "residual_storage": getattr(prepared.plan.stepper,"residual_storage","device"),
+    "lsrk_endpoint_rhs_reuse": getattr(prepared.plan.stepper,"reuse_endpoint_rhs",False),
+    "lsrk_batch_predict": getattr(prepared.plan.stepper,"batch_predict",False),
     "pinned_reuse": getattr(getattr(prepared.plan.stepper.tiles,"host_residual",None),"pinned_pool",None) is not None,
     "upload_prefetch": getattr(getattr(prepared.plan.stepper.tiles,"host_residual",None),"upload_prefetch",False),
     "download_overlap": getattr(getattr(prepared.plan.stepper.tiles,"host_residual",None),"download_overlap",False),
+    "residual_pool_scope": "process_local" if getattr(
+        getattr(prepared.plan.stepper.tiles,"host_residual",None),"pinned_pool",None) is not None else None,
     "mu_stencil_tile": prepared.plan.stepper.tiles.minimum_rhs_mu_tile if prepared.plan.stepper.minimum_memory else None,
     "overlap_planes": prepared.plan.stepper.tiles.overlap_planes,
     "tuple_stencil": prepared.plan.stepper.tiles.tuple_stencil,
@@ -227,7 +241,15 @@ for i in range(args.warmup + args.steps):
         raise RuntimeError("cudaProfilerStop failed")
     if i >= args.warmup:
         samples.append(elapsed)
+    residual_pool = getattr(getattr(plan.stepper.tiles,"host_residual",None),"pinned_pool",None)
     print(json.dumps({"step": i + 1, "seconds": elapsed, "timed": i >= args.warmup,
+        "endpoint_rhs_local_shard_bytes": ([s.data.nbytes for s in plan.stepper.endpoint_rhs.addressable_shards]
+            if plan.stepper.endpoint_rhs is not None else []),
+        "local_residual_pool": None if residual_pool is None else {
+            "allocated_bytes": residual_pool.allocated_bytes,
+            "limit_bytes": residual_pool.limit_bytes,
+            "slots": len(residual_pool.slots),
+            "live_handles": sum(s["used"] for s in residual_pool.slots)},
         "timing": plan.stepper.last_timing or {},
         "detail": {**detail_times, **{"residual_"+k:v for k,v in
             getattr(plan.stepper,"last_host_timing",{}).items()}},

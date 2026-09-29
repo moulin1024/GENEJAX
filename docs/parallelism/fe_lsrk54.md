@@ -843,3 +843,340 @@ above. More aggressive resident caches would reduce the remaining HBM margin,
 while precision or integrator changes would require a separate accuracy study.
 The exact H2D-prefetch scheduling cause remains unresolved because all three
 profiler attempts failed; no profiling-derived performance claim is made.
+
+## Explicit HBM residual mode (two-node validation)
+
+Set `GENEJAX_LSRK_RESIDUAL_STORAGE=hbm` with `fe-lsrk54` and minimum
+memory mode. The benchmark also accepts `--lsrk-residual-storage hbm`.
+This uses the two device registers, donating the residual on later stages
+and the distribution on each pointwise update. It never creates a host
+residual pool or transfers residual tiles to Grace. Unified-memory allocation
+is rejected; there is no automatic fallback to CPU storage on OOM.
+The legacy `device` default and opt-in `pinned_host` mode remain unchanged.
+This policy concerns the RK residual, not ordinary host metadata or diagnostics.
+
+For rz=0.00136, phi32/vp80/mu20/species2, two nodes use
+phi×vp×mu×species = 4×1×1×2. Set `GENEJAX_MU_MESH_ORDER=phi_mu_species`
+so species pairs remain node-local. Each GPU owns 21,748,428,800 bytes
+of distribution; the f+r register floor is 43,496,857,600 bytes/GPU,
+excluding fields, halo and compiler workspace. Use the default BFC allocator
+with `GENEJAX_HBM_FRACTION=0.90`, mu tile width 4, fused initialization,
+field iteration cap 60, and no endpoint RHS cache.
+
+Two CPU coupled-reference tests passed; the two-host GPU numerical gate
+1765309 passed on both ranks (four steps, including the first extrapolated
+step). Full-size fit benchmark 1765311 uses five warmup and five timed steps.
+Artifacts: `/e/scratch/training2644/run_genex/hbm_lsrk54_2node.Hklbwl`.
+
+The CPU regression suite passed 43 tests, with four GPU-only skips. Job
+1765311 failed during its first RK step: BFC could not allocate a contiguous
+31,769,713,248-byte workspace. Distribution allocation and initial field solves
+had completed. The allocator map shows separated free regions, so this result
+alone does not establish that the total live footprint exceeds physical HBM.
+Job 1765330 repeats the same case with the non-unified `platform` allocator
+(no preallocation) to distinguish fragmentation from capacity.
+
+**Result: fits in HBM on two nodes.** Job 1765330 completed successfully
+in 6m40s, with no host residual storage or unified-memory spill. Median over
+five measured steps after five warmup steps was 9.514690 s (rank 0),
+9.513456 s (rank 1). All final arrays were finite. True relative residuals
+were 9.915338e-11 for Maxwell (40 iterations) and 4.841839e-11 for Ohm
+(6 iterations), below the requested 1e-10 tolerance.
+
+The maximum sampled physical HBM occupancy across all eight GPUs was
+79,636 MiB = 77.7695 GiB; individual GPU peaks ranged from 79,112 to
+79,636 MiB. The platform allocator returns no JAX memory statistics, so
+this is a sampled physical peak, not an exact allocator live-byte peak.
+Compiler rematerialization warnings were nonfatal. The successful retry
+shows the BFC failure is not a fundamental physical-capacity limit for this
+case; allocation layout and compiler memory choices differ between policies.
+
+Use `GENEJAX_MEMORY_ALLOCATOR=platform` for this validated HBM configuration,
+not the failed default/preallocated policy. Other settings are as above:
+`GENEJAX_TIME_SCHEME=fe-lsrk54`, `GENEJAX_MEMORY_MODE=minimum`,
+`GENEJAX_LSRK_RESIDUAL_STORAGE=hbm`, `GENEJAX_MINIMUM_RHS_MU_TILE=4`,
+`GENEJAX_FUSED_INITIAL_BROADCAST=1`, `GENEJAX_FIELD_MAXITER=60`,
+`GENEJAX_TIMING=0`, `GENEJAX_TUPLE_STENCIL=1`, `GENEJAX_BPAR_ONLY=1`,
+`GENEJAX_OVERLAP_PLANES=0`, `GENEJAX_BATCH_FIELD_DISPATCH=1`,
+`GENEJAX_GMG_SMOOTHER_UNROLL=10`,
+`GENEJAX_FIELD_OWNER_PLACEMENT=mu_round_robin`,
+`XLA_FLAGS=--xla_gpu_enable_command_buffer=+CONDITIONALS`,
+`OMP_NUM_THREADS=8`, `OPENBLAS_NUM_THREADS=8`.
+Launch `tools/run_csr_scaling.sh CASE_DIR 4 1 2 5 1 1` with two nodes,
+one task/node, four GPUs/node, 288 CPUs/task and `--mem=0`.
+Full effective environments are recorded in both rank logs.
+
+Compared with the previous one-node pinned-residual median of 13.861203 s,
+this is about 1.457x faster. This is a cross-policy comparison, not isolated
+strong scaling: node count, residual residency and allocator all changed.
+
+## Multi-process native Grace residuals
+
+`GENEJAX_LSRK_RESIDUAL_STORAGE=pinned_host` with
+`GENEJAX_LSRK_PINNED_REUSE=1` now supports multi-process JAX meshes.
+Each process allocates pinned buffers only for `addressable_shards` and uses
+their process-local CUDA hardware IDs. Remote devices are rejected by the
+native CUDA helper. Global shape/sharding metadata is retained so reload
+reconstructs a distributed JAX array from local single-device arrays, without
+gathering the residual. The existing phi/species physics collectives are
+unchanged; asynchronous stores still retain the local source buffers until
+their copy streams complete, before donation/deletion or slot reuse.
+
+`XLA_PJRT_GPU_HOST_MEMORY_LIMIT_GB` limits each process's native pool, not
+the global mesh or the entire node if multiple processes share a node. The
+validated launcher uses one process per node with four local GPUs. Benchmark
+step records expose local allocated bytes, physical slot count and live handle
+count; released physical slots remain cached across timesteps.
+
+Two-node GPU gate 1765366 passed on both hosts: synchronous and asynchronous
+distributed-array round trips, process-local byte accounting, slot reuse,
+and four coupled steps against an HBM-register reference (including field
+extrapolation). Full-size benchmark 1765368 uses the same 4×1×1×2 layout
+as the HBM test, but native Grace residuals, download overlap enabled,
+upload prefetch disabled, and default BFC 90% preallocation. Other settings
+are unchanged (mu tile 4, fused initialization, cap 60, timers off).
+Artifacts: `/e/scratch/training2644/run_genex/grace_lsrk54_2node.dIABjX`.
+
+Job 1765368 completed successfully in 6m41s. Five timed steps after five
+warmups gave medians 8.447345 s (rank 0) and 8.447505 s (rank 1), with
+individual samples spanning 8.436502–8.448694 s across ranks. All final
+arrays were finite. Maxwell true relative residual was 9.961895e-11
+(40 iterations), and Ohm 4.841869e-11 (6 iterations), both below 1e-10.
+The CPU regression suite passed 43 tests with four GPU-only skips; the
+separate multi-host GPU gate covers the native backend.
+
+Every completed step on each process reported exactly 86,993,715,200 bytes
+in eight reusable pinned slots, and zero live logical residual handles.
+This equals one local residual register, not a replicated global residual.
+Peak JAX live HBM was 65,659,596,544 bytes/GPU (61.1503 GiB); endpoint
+live occupancy was at most 22,466,846,976 bytes/GPU. Reserved BFC pool was
+91,804,923,392 bytes/GPU; maximum sampled physical occupancy was 89,522 MiB.
+Do not compare this reserved/sampled occupancy with live-byte counters.
+Whole-node Grace NUMA 0–3 sampled peaks were 250,713,997,312 and
+201,065,889,792 bytes, from baselines 140,127,567,872 and 90,501,152,768.
+These include other host allocations/cache and are not native pool sizes.
+
+| Configuration | Median s/step |
+| --- | ---: |
+| One node, native Grace residual, BFC90 (1764704) | 13.861203 |
+| Two nodes, HBM residual, platform allocator (1765330) | 9.514690 |
+| Two nodes, native Grace residual, BFC90 (1765368) | 8.447505 |
+
+Using the slower rank median, the same-mode one-to-two-node speedup is
+1.6409x (82.04% strong-scaling efficiency). The Grace/BFC two-node run
+takes 11.22% less time per step than HBM/platform; this comparison changes
+both residency and allocator and does not isolate transfer costs. The
+one-node baseline used 20 measured steps versus five here, so these are
+short-benchmark scaling results rather than a long-run stability claim.
+
+## Two-node 90% efficiency tuning
+
+The fixed one-node reference is 13.8612033095 s/step (1764704); exceeding
+90% two-node efficiency requires less than 7.7006685053 s/step. Numerical
+settings remain rz=0.00136, phi32/vp80/mu20/sp2, dt=0.0004, GMG4,
+FE-LSRK54, field cap60, no endpoint RHS cache. Artifacts are in
+`/e/scratch/training2644/run_genex/grace90.jD1mWO`.
+
+- Timed decomposition 1765417: median 8.573496 s. Step 10: kinetic RHS
+  4.0471 s, stage preparation 1.4480 s, upload 1.3006 s, update 0.3516 s,
+  download wait 0.1285 s; Ohm source 1.0932 s, Maxwell source 0.0437 s,
+  field solves/broadcasts 0.1309 s. Instrumentation adds synchronization;
+  do not substitute this timing for the uninstrumented baseline.
+- Upload prefetch 1765418: median 8.459348 s on rank 0; no useful gain
+  versus 8.447505 s baseline. It is not selected.
+- An experimental fused old-plane snapshot/f update passed the small GPU
+  numerical gate 1765430, but the CPU workspace audit found 152064 bytes
+  of temporary storage for a 147456-byte local f. The implementation was
+  removed and full-size trial 1765431 cancelled. Donation alone did not
+  prevent a full-distribution-sized temporary; retain separate kernels.
+- Mu topology gate 1765432 passed: layout 2×1×2×2 with
+  `GENEJAX_MU_MESH_ORDER=mu_phi_species` places each mu shard on one
+  node, keeping phi halos local. Full-size trial 1765434 tests this change
+  alone, retaining mu tile width 4.
+- Width 5 is now an explicit allowed `GENEJAX_MINIMUM_RHS_MU_TILE` value
+  (default unchanged), allowing exact division of local mu=10 or 20.
+  The existing loop slices odd tails separately, without padding f. CPU
+  width/ownership/workspace tests passed (9 tests), and GPU gate 1765467
+  passed using a mu20 fixture so width5 is exercised. The initially queued
+  mu4-fixture gate 1765461 was cancelled and replaced because it would have
+  clipped width5 to local mu2. Full-size jobs 1765469 (mu topology) and
+  1765470 (phi topology) isolate topology versus tiling effects.
+
+Fine tuning was stopped at the user's request. Width-five full-size trials
+1765469/1765470 were cancelled before a completed timestep measurement;
+width five is not a selected performance setting. The suggested hybrid HBM
+residual cache was not implemented. Keep the validated width-four pure-Grace
+configuration. The user accepts an 80% efficiency threshold.
+
+## Four-node Grace versus HBM comparison
+
+Jobs 1765507 (Grace first) and 1765508 (HBM, dependent on Grace success)
+use four nodes/16 GPUs with phi×vp×mu×species = 8×1×1×2,
+`GENEJAX_MU_MESH_ORDER=phi_mu_species`, five warmup and ten measured
+steps. Numerical parameters are unchanged. Both use the default BFC
+allocator at 90%, mu tile four, field cap60, fused initialization and no
+detailed timers. Grace uses native process-local pools and download overlap;
+HBM uses `GENEJAX_LSRK_RESIDUAL_STORAGE=hbm` with no residual offload.
+This controls the allocator difference that confounded the earlier two-node
+comparison. The HBM f+r register floor is now 21,748,428,800 bytes/GPU,
+before halos, fields and scratch; fit must still be verified by execution.
+Artifacts: `/e/scratch/training2644/run_genex/residual_4node.im15F4`.
+
+Both completed: Grace 1765507 in 6m40s on jpbo-019-[18-21], followed by
+HBM 1765508 in 5m30s on jpbo-013-[05,07-08,11]. Across all four ranks:
+
+| Four-node mode | Slowest rank median s/step | Efficiency vs fixed one-node baseline | Peak JAX live HBM GB/GPU |
+| --- | ---: | ---: | ---: |
+| Grace, BFC90 | 5.091730 | 68.06% | 54.5475 |
+| HBM, BFC90 | 4.270925 | 81.14% | 59.9625 |
+
+Efficiency is `13.8612033095 / (4 * median)`; the HBM comparison changes
+residual policy from the fixed one-node Grace baseline and is not same-mode
+HBM strong scaling. Both four-node jobs use the same allocator and numerical
+configuration, but ran on different nodes. Ten measured steps per rank ranged
+from 5.087012 to 5.101640 s for Grace and 4.260915 to 4.275489 s for HBM.
+HBM reduces step time by 16.12%, at about 5.415 GB/GPU higher peak live
+memory. Its first full-size two-register run with BFC succeeded at four nodes;
+no platform allocator or unified-memory spill was needed.
+
+All final arrays were finite on all four ranks. Grace Maxwell/Ohm true
+relative residuals were 9.771807e-11 / 8.632830e-11; HBM values were
+9.818134e-11 / 8.632836e-11. Both used 39 Maxwell and five Ohm iterations,
+meeting 1e-10 tolerance. Grace retained a fixed 43,496,857,600-byte native
+pool per process/node, four slots and no live handles at step boundaries;
+HBM instantiated no residual host pool. Both reserve 91,804,923,392 bytes
+of BFC HBM per GPU. Maximum sampled physical occupancies were 89,543 MiB
+(Grace) and 89,562 MiB (HBM), reflecting reserved memory rather than the
+live peaks in the table.
+
+Select HBM with BFC90 for this four-node configuration. The accepted 80%
+fixed-baseline threshold was met; no further fine-tuning was performed.
+
+## Eight-node HBM extension
+
+Requested layout phi×vp×mu×species = 8×1×2×2 (32 GPUs), job 1765610.
+Use `GENEJAX_MU_MESH_ORDER=mu_phi_species`: each mu partition occupies
+a four-node phi/species group, preserving the preceding four-node phi layout
+within each group. HBM-only residuals, BFC90, mu tile4, cap60, fused initial
+broadcast, five warmup and ten timed steps; rz=0.00136 and all numerical
+parameters remain unchanged. Each GPU owns 5,437,107,200 bytes of f;
+the f+r register floor is 10,874,214,400 bytes/GPU before workspace.
+Artifacts: `/e/scratch/training2644/run_genex/hbm_8node.XyfjsO`.
+Submission is not yet a fit or performance result. The 80% fixed one-node
+baseline threshold corresponds to 2.165813 s/step on eight nodes.
+
+The uncached eight-node job 1765610 subsequently completed in 10m35s.
+Slowest-rank median was 2.553294 s/step, peak JAX live HBM 29.832456 GB/GPU.
+All arrays were finite; Maxwell/Ohm relative residuals were 9.990427e-11 /
+8.632833e-11. Incremental efficiency versus four-node HBM was 83.64%,
+but efficiency versus the fixed one-node baseline was 67.86%. First-step
+time was about 438.55 s versus 124.08 s at four nodes; JIT/first-collective
+startup overhead is not steady-state timing, and its exact decomposition
+was not instrumented.
+
+## Eight-node endpoint RHS reuse experiment
+
+`GENEJAX_LSRK_REUSE_ENDPOINT_RHS=1` is a separate, explicit FE-LSRK54
+device/HBM-register opt-in; default remains zero. The generic
+`cache_endpoint_rhs` request flag remains disabled for minimum memory.
+The new mode retains the pre-induction RHS already computed for endpoint
+Ohm moments, completes induction with the solved epar, and donates that
+derivative into `dt * RHS` for stage one of the next step. This avoids
+recomputing the first kinetic RHS. It does not change RK coefficients,
+field extrapolation, field solve tolerances, or store distribution history.
+The expected-state identity/time/step/dt check invalidates both cache and
+field history on replacement. Startup may also reuse its initial Ohm RHS.
+
+The endpoint cache is one distribution, 5,437,107,200 bytes/GPU on
+8×1×2×2. It is consumed as the RK residual, not kept alongside it through
+subsequent stages; allocation/workspace peaks must still be measured.
+Grace residual mode rejects this opt-in rather than silently increasing
+one-node HBM pressure. The benchmark logs `lsrk_endpoint_rhs_reuse` in its
+effective policy and `endpoint_rhs_local_shard_bytes` at every step.
+
+GPU gate 1765743 passed on the exact eight-node layout, comparing cached
+coupled steps with an uncached local reference and cached endpoint values
+with fresh RHS evaluations. Full-size experiment 1765746 follows the same
+five-warmup/ten-measured protocol and settings as baseline 1765610.
+Artifacts: `/e/scratch/training2644/run_genex/hbm_cache_8node.1esm5r`.
+
+**Completed and selected for the eight-node HBM case.** Job 1765746
+completed in 8m35s on jpbo-018-[17-20,23-26]. Slowest-rank median over
+ten measured steps after five warmups was 2.182936927 s/step versus
+2.553293811 uncached: 14.505% less timestep time, 1.16966x speedup.
+Across ranks, timed samples ranged from 2.175276 to 2.290937 s. Runs used
+different nodes, so this is a short-benchmark comparison rather than a
+same-allocation paired measurement.
+
+| Eight-node HBM policy | Median s/step | Fixed-baseline efficiency | Peak live HBM GB/GPU |
+| --- | ---: | ---: | ---: |
+| Recompute endpoint RHS (1765610) | 2.553294 | 67.86% | 29.8325 |
+| Reuse endpoint RHS (1765746) | 2.182937 | 79.37% | 30.7075 |
+
+The 80% threshold is not met: it requires at most 2.165813 s/step.
+Endpoint derivative storage is exactly 5,437,107,200 bytes/GPU, but the
+maximum live footprint increased by only 875,028,736 bytes/GPU because
+the cache becomes the next residual rather than remaining a third register.
+Endpoint live occupancy is now at most 11,477,095,680 bytes/GPU. BFC still
+reserves 91,804,923,392 bytes/GPU; sampled physical peak was 89,574 MiB.
+These reserved/physical values are distinct from the live peaks above.
+
+All final arrays were finite on all eight ranks. Maxwell relative residual
+was 9.9904267263e-11 (39 iterations); Ohm 8.6328327523e-11 (five iterations),
+matching the uncached job's reported diagnostics. The independent coupled
+CPU tests passed with ownership/donation and replacement-state cache
+invalidation; full regression result was 49 passed, six skipped. The exact
+32-GPU gate additionally compared retained endpoint derivatives with fresh
+RHS evaluations. No generic cache flag, Grace storage, RK coefficients,
+resolution or solver tolerance was changed.
+
+Enable this selected mode with `GENEJAX_LSRK_REUSE_ENDPOINT_RHS=1`
+alongside `GENEJAX_LSRK_RESIDUAL_STORAGE=hbm`; keep the existing BFC90
+eight-node launch recipe. Default remains recomputation, preserving the
+previous one-node minimum-memory configuration. No commit/push was made.
+
+## Final low-risk field-prediction batching trial
+
+`GENEJAX_LSRK_BATCH_PREDICT=1` submits the four CK stage field predictions
+through one JIT call. It retains the existing cubic coefficients and arithmetic
+helper. For source-mode Bpar, it avoids extrapolation that would immediately
+be overwritten by the unchanged per-stage source calculation; other Bpar
+modes still extrapolate normally. Only field-sized arrays are involved;
+kinetic buffers, endpoint reuse, numerical settings and sharding are unchanged.
+Default is zero until performance validation selects the option.
+
+Exact-layout GPU gate 1765911 compares the optimized distributed integrator
+with an unbatched, uncached reference. Paired job 1765921 then uses
+`tools/run_lsrk_prediction_pair.sh` to run baseline and batch modes serially
+on the same eight-node allocation, starting both from the same case, with
+five warmup and 20 timed steps per mode. Separate `baseline/` and `batch/`
+directories preserve both sets of rank/memory logs. Artifacts:
+`/e/scratch/training2644/run_genex/lsrk_batch_pair.Ih3DBM`.
+The target remains strictly 2.165813017 s/step or less for 80% efficiency
+against the fixed 13.8612033095 s/step one-node baseline.
+
+## Sixteen-node HBM submission (2026-09-29)
+
+Submitted exact-layout numerical gate **2113648** and dependent benchmark
+**2113649** on 16 nodes/64 GPUs, with phi×vp×mu×species = 8×1×4×2 and
+RZ unpartitioned. Both were pending at submission verification; the benchmark
+requires successful gate completion and is cancelled if that dependency fails.
+No sixteen-node capacity, correctness or performance result is claimed yet.
+
+The benchmark extends the eight-node endpoint-reuse policy: HBM residuals,
+`GENEJAX_LSRK_REUSE_ENDPOINT_RHS=1`, BFC90, `mu_phi_species` placement,
+mu tile4 (local mu5, handled as 4+1), fused initialization, field cap60 and
+detailed timers off. Prediction batching remains disabled. Physics and the
+rz=0.00136 case are unchanged. Five warmup and 20 measured steps are requested,
+with a 30-minute benchmark limit. Each distribution register is
+2,718,553,600 bytes/GPU before workspace. The gate compares four coupled
+steps and retained endpoint derivatives against an uncached local reference.
+
+Artifacts, the exact `submit.sh`, a source snapshot and working-tree patch:
+`/e/scratch/training2644/run_genex/hbm_cache_16node.8pt8e8tw`.
+Both jobs execute that source snapshot. The existing mu20 numerical fixture
+exercises the exact ownership and odd tile tail on a smaller spatial mesh.
+
+The 80% efficiency targets are 1.364336 s/step relative to the eight-node
+cached result, or 1.082907 s/step relative to the fixed one-node reference.
+These are comparison thresholds, not predicted runtimes.

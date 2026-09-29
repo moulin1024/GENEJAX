@@ -38,8 +38,8 @@ class OwnedTileKernels:
     def __init__(self, model, *, layout=None, cached_collog=None, minimum_memory=False):
         self.minimum_memory = minimum_memory
         self.minimum_rhs_mu_tile = int(os.environ.get("GENEJAX_MINIMUM_RHS_MU_TILE", "2"))
-        if self.minimum_rhs_mu_tile not in (2, 4, 8):
-            raise ValueError("GENEJAX_MINIMUM_RHS_MU_TILE must be 2, 4 or 8")
+        if self.minimum_rhs_mu_tile not in (2, 4, 5, 8):
+            raise ValueError("GENEJAX_MINIMUM_RHS_MU_TILE must be 2, 4, 5 or 8")
         self.layout = layout
         self.block = LocalBlock() if layout is None else LocalBlock(
             layout.mesh.shape["phi"], layout.mesh.shape["species"],
@@ -98,6 +98,8 @@ class OwnedTileKernels:
             (d, d, f, f, f, f, f, P(), P()), d, donate=(1,))
         self.lsrk_update = self._lift(lambda current, residual, b: current + b * residual,
                                       (d, d, P()), d, donate=(0,))
+        self.lsrk_cached_first = self._lift(lambda rhs, dt: dt * rhs,
+                                           (d, P()), d, donate=(0,))
         self.first = self._lift(self._first,
             (d, f, f, f, f, f, P(), P()), (d, d))
         # The stage is overwritten only after saving the two backward planes.

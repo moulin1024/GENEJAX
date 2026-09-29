@@ -3,7 +3,8 @@
 Copies are synchronous by default; asynchronous stores retain the GPU source
 until explicit completion. A logical tile is consumed before its physical slot
 may be overwritten; slots persist between timesteps.
-This backend is deliberately restricted to a single-process GPU node.
+Each process owns only its addressable GPU shards and their local pinned slots.
+Global shapes/sharding are metadata; residual transfers never cross hosts.
 """
 import ctypes as ct
 import os
@@ -65,8 +66,9 @@ class PinnedTile:
 
 class PinnedResidualPool:
     def __init__(self):
-        if jax.process_count() != 1 or any(d.platform != 'gpu' for d in jax.local_devices()):
-            raise ValueError("reusable pinned residuals require a single-process GPU node")
+        self.local_devices = frozenset(jax.local_devices())
+        if not self.local_devices or any(d.platform != 'gpu' for d in self.local_devices):
+            raise ValueError("reusable pinned residuals require process-local GPUs")
         self.cuda = ct.CDLL('libcudart.so')
         signatures = {
             'cudaSetDevice': [ct.c_int],
@@ -91,6 +93,8 @@ class PinnedResidualPool:
             raise RuntimeError(f'{name} failed with CUDA error {status}')
 
     def _device(self, device):
+        if device not in self.local_devices:
+            raise ValueError('pinned residual pool cannot access a remote GPU')
         self._call('cudaSetDevice', device.local_hardware_id)
         if device not in self.streams:
             stream = ct.c_void_p()
@@ -101,10 +105,13 @@ class PinnedResidualPool:
     def store(self, tile, wait=True):
         if self.closed:
             raise RuntimeError('pinned residual pool is closed')
-        if not tile.is_fully_addressable:
-            raise ValueError('host residual pool cannot own remote GPU shards')
         tile.block_until_ready()
         shards = tile.addressable_shards
+        if not shards or any(s.device not in self.local_devices for s in shards):
+            raise ValueError('host residual pool requires process-local addressable shards')
+        # A distributed tile is intentionally not fully addressable. Allocate,
+        # copy and account only this process's shards; keep global metadata for
+        # make_array_from_single_device_arrays on reload, without any gather.
         for shard in shards:
             if tuple(shard.data.layout.device_local_layout.major_to_minor) != tuple(range(tile.ndim)):
                 raise ValueError('pinned residual copies require default row-major shard layout')

@@ -17,6 +17,10 @@ case "${GENEJAX_MEMORY_ALLOCATOR:-default}" in
         export XLA_PYTHON_CLIENT_ALLOCATOR=platform XLA_PYTHON_CLIENT_PREALLOCATE=false
         ;;
     unified)
+        if [[ "${GENEJAX_LSRK_RESIDUAL_STORAGE:-device}" == hbm ]]; then
+            echo 'hbm residual storage requires a non-unified device allocator' >&2
+            return 2
+        fi
         if [[ "${GENEJAX_MEMORY_MODE:-bounded}" != minimum ]]; then
             echo 'unified allocator requires GENEJAX_MEMORY_MODE=minimum' >&2
             return 2

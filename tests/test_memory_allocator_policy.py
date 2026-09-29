@@ -37,6 +37,17 @@ def test_invalid_unified_fraction(fraction):
 def test_unified_requires_minimum():
     assert configure(GENEJAX_MEMORY_ALLOCATOR="unified", GENEJAX_MEMORY_MODE="bounded").returncode != 0
 
+def test_hbm_residual_rejects_unified():
+    result = configure(GENEJAX_MEMORY_ALLOCATOR="unified", GENEJAX_LSRK_RESIDUAL_STORAGE="hbm")
+    assert result.returncode != 0
+    assert "non-unified" in result.stderr
+
+@pytest.mark.parametrize("mode", ["default", "platform"])
+def test_hbm_residual_accepts_device_allocators(mode):
+    result = configure(GENEJAX_MEMORY_ALLOCATOR=mode, GENEJAX_LSRK_RESIDUAL_STORAGE="hbm")
+    assert result.returncode == 0, result.stderr
+    assert "TF_FORCE_UNIFIED_MEMORY=" not in result.stdout
+
 def test_unknown_allocator():
     assert configure(GENEJAX_MEMORY_ALLOCATOR="typo").returncode != 0
 

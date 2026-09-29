@@ -16,6 +16,36 @@ from phi_distributed_case import write_phi_case
 from test_owned_tiles import model_state
 
 
+@pytest.mark.parametrize("setting", ["GENEJAX_MEMORY_ALLOCATOR", "TF_FORCE_UNIFIED_MEMORY"])
+def test_hbm_rejects_managed_memory(monkeypatch, setting):
+    from genejax.timestep.lsrk54_runner import FeLsrk54Runner
+    monkeypatch.setenv(setting, "unified" if setting == "GENEJAX_MEMORY_ALLOCATOR" else "true")
+    with pytest.raises(ValueError, match="non-unified"):
+        FeLsrk54Runner(residual_storage="hbm")
+
+
+def test_endpoint_reuse_rejects_grace_register(monkeypatch):
+    from genejax.timestep.lsrk54_runner import FeLsrk54Runner
+    monkeypatch.setenv("GENEJAX_LSRK_REUSE_ENDPOINT_RHS", "1")
+    with pytest.raises(ValueError, match="device/HBM"):
+        FeLsrk54Runner(residual_storage="pinned_host")
+
+
+@pytest.mark.parametrize("source_bpar", [False, True])
+def test_batched_stage_predictions(source_bpar):
+    from genejax.state import FieldState
+    from genejax.timestep.lsrk54_runner import predict_stage_fields
+    names = ('phi','apar','bpar','epar')
+    history = [FieldState(**{name: jnp.arange(24,dtype=jnp.float64).reshape(4,6)
+               * (i+1) + j for j,name in enumerate(names)}) for i in range(4)]
+    actual = predict_stage_fields(history,source_bpar=source_bpar)
+    for stage,c in zip(actual,C[1:]):
+        expected = predict_fields(history,field_weights(c))
+        for name in names:
+            target = history[-1].bpar if source_bpar and name == 'bpar' else getattr(expected,name)
+            np.testing.assert_allclose(getattr(stage,name),target,rtol=3e-13,atol=3e-13)
+
+
 def tableau():
     current, residual = np.zeros(5), np.zeros(5)
     rows = []
@@ -100,9 +130,15 @@ def test_lsrk_kernels(tmp_path, phi, rz, vp, mu, sp):
     np.testing.assert_allclose(out,old+.0012*rhs,rtol=3e-11,atol=3e-11)
 
 
-@pytest.mark.parametrize("storage", ["device", "pinned_host"])
+@pytest.mark.parametrize("storage", ["device", "hbm", "pinned_host"])
 @pytest.mark.parametrize("timing", ["0", "1"])
-def test_coupled_runner_against_full_storage(tmp_path, monkeypatch, storage, timing):
+@pytest.mark.parametrize("reuse", [False, True])
+@pytest.mark.parametrize("batch_predict", [False, True])
+def test_coupled_runner_against_full_storage(tmp_path, monkeypatch, storage, timing, reuse, batch_predict):
+    monkeypatch.setenv("GENEJAX_LSRK_BATCH_PREDICT", "1" if batch_predict else "0")
+    if reuse and storage == "pinned_host":
+        pytest.skip("endpoint reuse is device-register only")
+    monkeypatch.setenv("GENEJAX_LSRK_REUSE_ENDPOINT_RHS", "1" if reuse else "0")
     if storage == "pinned_host" and jax.local_devices()[0].platform != "gpu":
         pytest.skip("host offloading requires GPUs")
     monkeypatch.setenv("GENEJAX_LSRK_RESIDUAL_STORAGE",storage)
@@ -120,6 +156,18 @@ def test_coupled_runner_against_full_storage(tmp_path, monkeypatch, storage, tim
         state = solve_initial_fields_for_runtime_state(req,model,state,runtime_context=ctx)
         return build_step_context(req,static_model=model,initial_state=state,runtime_context=ctx)
     owned, reference = prepare(), prepare()
+    if storage == "hbm":
+        assert owned.plan.stepper.residual_storage == "hbm"
+        assert getattr(owned.plan.stepper.tiles, "host_residual", None) is None
+        for name in ("lsrk_first", "lsrk_residual"):
+            original = getattr(owned.plan.stepper.tiles, name)
+            def checked(*args, _original=original):
+                result = _original(*args)
+                assert result.sharding.memory_kind in {"device", "unpinned_host"}  # CPU emulation
+                if jax.local_devices()[0].platform == "gpu":
+                    assert result.sharding.memory_kind == "device"
+                return result
+            setattr(owned.plan.stepper.tiles, name, checked)
     actual, expected = owned.state, reference.state
     rr = reference.plan.stepper
     aa, bb = tableau()
@@ -131,7 +179,18 @@ def test_coupled_runner_against_full_storage(tmp_path, monkeypatch, storage, tim
         calls.append(1)
         return original_maxwell(*args)
     owned.plan.stepper._maxwell = counted
-    for step in range(5):
+    if reuse:
+        def unexpected_first(*args):
+            raise AssertionError("cached first stage recomputed the kinetic RHS")
+        owned.plan.stepper.tiles.lsrk_first = unexpected_first
+        rhs = actual.distribution
+        stats = owned.plan.stepper.tiles.lsrk_cached_first.lower(rhs,dt).compile().memory_analysis()
+        assert stats.alias_size_in_bytes == rhs.addressable_shards[0].data.nbytes
+    for step in range(6 if reuse else 5):
+        if step == 5:
+            # A replacement state must discard old history/cache before use.
+            actual = replace(actual, distribution=jnp.copy(actual.distribution))
+            history = []
         log = rr.tiles.log_for(expected.distribution)
         fields = expected.fields
         if not history:
@@ -157,13 +216,16 @@ def test_coupled_runner_against_full_storage(tmp_path, monkeypatch, storage, tim
         expected = replace(expected,distribution=f,fields=fields)
         history = [*history[-3:],fields]
         previous = actual.distribution
+        old_cached = owned.plan.stepper.endpoint_rhs
         calls.clear()
         actual = owned.step_function(owned.plan,actual).state
         assert (owned.plan.stepper.last_timing is not None) == (timing == "1")
         assert previous.is_deleted()
-        assert len(calls) == (6 if step == 0 else 5 if step < 3 else 1)
-        assert owned.plan.stepper.endpoint_rhs is None
-        assert len(owned.plan.stepper.history) == min(step+2,4)
+        assert len(calls) == (6 if step in (0,5) else 5 if step < 3 else 1)
+        assert (owned.plan.stepper.endpoint_rhs is not None) == reuse
+        if old_cached is not None and step != 5:
+            assert old_cached.is_deleted()
+        assert len(owned.plan.stepper.history) == (2 if step == 5 else min(step+2,4))
         np.testing.assert_allclose(actual.distribution,expected.distribution,rtol=3e-9,atol=3e-10)
         for key in ('phi','apar','bpar','epar'):
             np.testing.assert_allclose(getattr(actual.fields,key),getattr(expected.fields,key),rtol=3e-9,atol=3e-10)
@@ -365,7 +427,7 @@ def test_reusable_pinned_pool_ownership(wait):
     pool.close()
 
 
-@pytest.mark.parametrize('width',[4,8])
+@pytest.mark.parametrize('width',[4,5,8])
 def test_wider_minimum_rhs_mu_tiles(tmp_path,monkeypatch,width):
     if jax.device_count() < 4:
         pytest.skip('requires four devices')
