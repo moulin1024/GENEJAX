@@ -90,8 +90,8 @@ print(json.dumps({"phase": "start", "layout": [args.phi_parts, args.vp_parts, ar
         "GENEJAX_FUSED_INITIAL_BROADCAST", "GENEJAX_FIELD_MAXITER",
         "GENEJAX_LSRK_UPLOAD_PREFETCH",
         "GENEJAX_LSRK_DOWNLOAD_OVERLAP",
-        "GENEJAX_LSRK_REUSE_ENDPOINT_RHS",
-        "GENEJAX_LSRK_BATCH_PREDICT",
+        "GENEJAX_LSRK_REUSE_ENDPOINT_RHS", "GENEJAX_LSRK_REUSE_ENDPOINT_DFDVP",
+        "GENEJAX_LSRK_BATCH_PREDICT", "GENEJAX_LSRK_EXTRAPOLATE_ENDPOINT_GUESS",
         "JAX_ENABLE_PGLE", "JAX_PGLE_PROFILING_RUNS",
         "XLA_FLAGS", "XLA_PYTHON_CLIENT_MEM_FRACTION", "XLA_PYTHON_CLIENT_ALLOCATOR",
         "XLA_PYTHON_CLIENT_PREALLOCATE", "TF_FORCE_UNIFIED_MEMORY",
@@ -122,6 +122,9 @@ print(json.dumps({"phase": "stepper_ready", "effective_memory_policy": {
     "mode": prepared.plan.memory_mode, "endpoint_rhs_cache": prepared.plan.stepper.cache_endpoint_rhs,
     "residual_storage": getattr(prepared.plan.stepper,"residual_storage","device"),
     "lsrk_endpoint_rhs_reuse": getattr(prepared.plan.stepper,"reuse_endpoint_rhs",False),
+    "endpoint_vp_halo_reuse": prepared.plan.stepper.tiles.reuse_vp_halos,
+    "lsrk_endpoint_dfdvp_reuse": prepared.plan.stepper.tiles.reuse_endpoint_dfdvp,
+    "lsrk_extrapolate_endpoint_guess": getattr(prepared.plan.stepper,"extrapolate_endpoint_guess",False),
     "lsrk_batch_predict": getattr(prepared.plan.stepper,"batch_predict",False),
     "pinned_reuse": getattr(getattr(prepared.plan.stepper.tiles,"host_residual",None),"pinned_pool",None) is not None,
     "upload_prefetch": getattr(getattr(prepared.plan.stepper.tiles,"host_residual",None),"upload_prefetch",False),
@@ -250,6 +253,9 @@ for i in range(args.warmup + args.steps):
             "limit_bytes": residual_pool.limit_bytes,
             "slots": len(residual_pool.slots),
             "live_handles": sum(s["used"] for s in residual_pool.slots)},
+        "endpoint_diagnostics": {name: {key: float(getattr(getattr(final_diagnostics, name), key))
+            for key in ("max_relative_residual", "iterations")}
+            for name in ("quasineutrality", "ampere", "ohm")},
         "timing": plan.stepper.last_timing or {},
         "detail": {**detail_times, **{"residual_"+k:v for k,v in
             getattr(plan.stepper,"last_host_timing",{}).items()}},
@@ -265,5 +271,8 @@ print(json.dumps({"phase": "complete", "all_finite": all(finite),
     "memory": [d.memory_stats() for d in jax.local_devices()]}), flush=True)
 if not all(finite):
     raise RuntimeError("non-finite final state")
+if os.environ.get("GENEJAX_PROFILE_OWNED_COMPONENTS") == "1":
+    from profile_owned_components import profile_owned_components
+    profile_owned_components(plan.stepper.tiles, state)
 if jax.process_count() > 1:
     jax.distributed.shutdown()

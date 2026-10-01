@@ -52,9 +52,9 @@ class RunRequest:
 
     def __post_init__(self) -> None:
         if str(self.run.time_loop.time_stepping_scheme).lower() == "fe-lsrk54" and (
-            self.memory_mode != "minimum" or self.cache_endpoint_rhs or self.profile
+            self.memory_mode not in {"minimum", "bounded"} or self.cache_endpoint_rhs or self.profile
             or self.sharding not in {"single", "phi_species"}):
-            raise ValueError("fe-lsrk54 requires unprofiled minimum memory, single/phi_species, and no RHS cache")
+            raise ValueError("fe-lsrk54 requires unprofiled minimum memory or bounded memory, single/phi_species, and no generic RHS cache")
         if self.rz_partitions < 1 or self.rz_partitions & (self.rz_partitions - 1):
             raise ValueError("RZ partition count must be a positive power of two")
         if self.rz_partitions > 1 and (self.sharding != "phi_species" or self.memory_mode == "legacy"):

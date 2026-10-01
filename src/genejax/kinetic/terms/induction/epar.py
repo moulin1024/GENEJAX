@@ -41,8 +41,12 @@ def dynamic_induction_rhs_from_distribution(distribution, epar, arrays: Inductio
     return accumulate_dynamic_induction(jnp.zeros_like(distribution), distribution, epar, arrays)
 
 
-def accumulate_dynamic_induction(out, distribution, epar, arrays: InductionArrays, *, vp_halos=None):
-    """Add induction to an existing RHS buffer, preserving stencil order."""
+def accumulate_dynamic_induction(out, distribution, epar, arrays: InductionArrays, *, vp_halos=None, dfdvp=None):
+    """Add induction, optionally using a derivative of the unchanged endpoint f.
+
+    The default preserves stencil order. Reuse applies the field coefficient
+    after the derivative sum and can change floating-point rounding.
+    """
 
     charge = arrays["charge"]
     mass = arrays["mass"]
@@ -61,6 +65,10 @@ def accumulate_dynamic_induction(out, distribution, epar, arrays: InductionArray
         * epar[:, None, :, None, None]
         * is_compute[None, None, :, None, None]
     )
+    if dfdvp is not None:
+        if dfdvp.shape != distribution.shape:
+            raise ValueError("retained velocity derivative must match distribution shape")
+        return out + psolver * dfdvp
     inv_dv = arrays.get("inv_dv", 1.0 / (arrays["vp"][1] - arrays["vp"][0]))
     if vp_halos is not None:
         from genejax.math_ops.stencils import vp_shift_with_halos

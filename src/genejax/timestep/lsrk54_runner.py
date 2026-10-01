@@ -48,6 +48,18 @@ def predict_stage_fields(history, *, source_bpar=False):
                  _predict_stage_arrays(arrays, source_bpar=source_bpar))
 
 
+@jax.jit
+def _endpoint_guess_arrays(history):
+    return tuple(_extrapolate(field_weights(1.0), *values) for values in zip(*history))
+
+
+def predict_endpoint_guess(history, fields):
+    """Predict solver guesses only; B-par still comes from endpoint sources."""
+    names = ("phi", "apar", "epar")
+    arrays = tuple(tuple(getattr(endpoint, name) for name in names) for endpoint in history)
+    return replace(fields, **dict(zip(names, _endpoint_guess_arrays(arrays))))
+
+
 class FeLsrk54Runner(BoundedRkRunner):
     consumes_distribution = True
 
@@ -65,12 +77,32 @@ class FeLsrk54Runner(BoundedRkRunner):
         reuse_endpoint_rhs = os.environ.get("GENEJAX_LSRK_REUSE_ENDPOINT_RHS", "0") == "1"
         if reuse_endpoint_rhs and storage == "pinned_host":
             raise ValueError("LSRK endpoint reuse requires device/HBM residual storage")
-        kwargs["minimum_memory"] = True
+        reuse_dfdvp = os.environ.get("GENEJAX_LSRK_REUSE_ENDPOINT_DFDVP", "0") == "1"
+        if reuse_dfdvp and not reuse_endpoint_rhs:
+            raise ValueError("endpoint derivative retention requires endpoint RHS reuse")
+        layout = kwargs.get("layout")
+        if reuse_dfdvp and (layout is None or layout.mesh.shape.get("vp", 1) <= 1):
+            raise ValueError("endpoint derivative retention requires VP sharding")
+        reuse_vp_halos = os.environ.get("GENEJAX_REUSE_VP_HALOS", "0") == "1"
+        if reuse_vp_halos and not reuse_endpoint_rhs:
+            raise ValueError("endpoint VP halo retention requires endpoint RHS reuse")
+        if reuse_vp_halos and (layout is None or layout.mesh.shape.get("vp", 1) <= 1):
+            raise ValueError("endpoint VP halo retention requires VP sharding")
+        if reuse_vp_halos and reuse_dfdvp:
+            raise ValueError("select endpoint VP halos or derivative retention, not both")
+        kwargs.setdefault("minimum_memory", True)
+        if storage == "pinned_host" and not kwargs["minimum_memory"]:
+            raise ValueError("pinned_host LSRK residuals require minimum memory mode")
         super().__init__(*args, **kwargs)
+        self.tiles.reuse_endpoint_dfdvp = reuse_dfdvp
+        # LSRK explicitly opts into this bounded endpoint lifetime even though
+        # minimum-memory kinetic kernels otherwise disable halo retention.
+        self.tiles.reuse_vp_halos = reuse_vp_halos
         self.extrapolate_fields = extrapolate_fields
         # hbm explicitly forbids managed-memory spill; device is the legacy policy.
         self.residual_storage = storage
         self.reuse_endpoint_rhs = reuse_endpoint_rhs
+        self.extrapolate_endpoint_guess = os.environ.get("GENEJAX_LSRK_EXTRAPOLATE_ENDPOINT_GUESS", "0") == "1"
         self.batch_predict = os.environ.get("GENEJAX_LSRK_BATCH_PREDICT", "0") == "1"
         if self.residual_storage == "pinned_host":
             self.tiles.enable_lsrk_host_residual()
@@ -133,6 +165,8 @@ class FeLsrk54Runner(BoundedRkRunner):
                 f = self._timed("kinetic_update", self.tiles.lsrk_update, f, residual, b)
             diagnostics.append(diag)
         residual = None  # free before endpoint moment/Ohm work
+        if self.extrapolate_endpoint_guess and predicted:
+            fields = predict_endpoint_guess(self.history, fields)
         fields, diag = self._timed("maxwell", self._maxwell, f, fields)
         fields, ohm = self._timed("ohm", self._ohm, f, fields, log, self.reuse_endpoint_rhs)
         diag = replace(diag, ohm=ohm)

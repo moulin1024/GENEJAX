@@ -154,9 +154,12 @@ class BoundedRkRunner:
 
     def _ohm(self, f, fields, log, retain=False):
         kernel = self.tiles.ohm_cached if retain else self.tiles.ohm
-        reuse_halos = retain and self.tiles.reuse_vp_halos
+        reuse_dfdvp = retain and self.tiles.reuse_endpoint_dfdvp
+        reuse_halos = retain and self.tiles.reuse_vp_halos and not reuse_dfdvp
         if reuse_halos:
             kernel = self.tiles.ohm_cached_halos
+        if reuse_dfdvp:
+            kernel = self.tiles.ohm_cached_dfdvp
         values = kernel(f, fields.phi, fields.apar, fields.bpar, log)
         if self.phi_field_owner is not None:
             epar, ds = self.phi_field_owner.ohm(*values[:2], fields.epar)
@@ -178,8 +181,12 @@ class BoundedRkRunner:
         fields = self._place_fields(replace(fields, epar=epar))
         if retain:
             pre = values[2]
+            derivative = values[3] if reuse_dfdvp else None
             boundary = values[3:] if reuse_halos else ()
             del values
+            if reuse_dfdvp:
+                self.endpoint_rhs = self.tiles.finish_rhs_dfdvp(pre, derivative, fields.epar)
+                return fields, diag
             self.endpoint_rhs = (self.tiles.finish_rhs_halos(pre, f, fields.epar, *boundary)
                                  if reuse_halos else self.tiles.finish_rhs(pre, f, fields.epar))
         return fields, diag

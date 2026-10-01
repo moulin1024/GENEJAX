@@ -1180,3 +1180,396 @@ exercises the exact ownership and odd tile tail on a smaller spatial mesh.
 The 80% efficiency targets are 1.364336 s/step relative to the eight-node
 cached result, or 1.082907 s/step relative to the fixed one-node reference.
 These are comparison thresholds, not predicted runtimes.
+
+## Endpoint velocity-derivative retention (opt-in)
+
+`GENEJAX_LSRK_REUSE_ENDPOINT_DFDVP=1` enables derivative retention for
+VP-sharded FE-LSRK54 with `GENEJAX_LSRK_REUSE_ENDPOINT_RHS=1` and device/HBM
+residuals. Default is zero. Missing endpoint RHS reuse or VP sharding is an
+explicit error. Grace endpoint reuse remains unsupported.
+
+The endpoint Ohm source kernel evaluates the owned velocity derivative using
+its existing VP halos, uses it in the pre-induction kinetic RHS, and returns
+it alongside that RHS. Hyperdiffusion remains plane-local scratch. The
+unchanged adjoint-weight Ohm moments and field solve determine epar. A donated
+finish kernel then adds induction using the retained derivative, without
+reading f, evaluating a velocity stencil or exchanging halos again. The
+derivative is released after that finish; it is not retained across RK stages
+or timesteps. The finished endpoint RHS still becomes the next RK residual.
+
+This adds one distribution-sized live derivative across the endpoint solve:
+1,359,276,800 bytes/GPU on the 32-node 8×2×4×2 layout. This is storage
+arithmetic, not a measured increase in peak allocation. Multiplying the field
+coefficient after the derivative sum changes floating-point association;
+reference comparisons use tolerances rather than bitwise equality. The
+feature preserves RK coefficients, solver tolerances and field equations.
+
+The benchmark records the requested switch and effective
+`lsrk_endpoint_dfdvp_reuse` policy. The multi-host gate disables the switch
+for its uncached local reference. Dedicated tests cover random VP boundaries,
+mu widths four/five with local mu five, donated output, no finish collectives,
+and six coupled steps including startup, field extrapolation and replacement
+state invalidation. CPU validation passed seven tests using 16 virtual devices.
+Four-node GPU gate **2121202** passed on all four ranks (16 GPUs) with
+phi×vp×mu×species = 1×2×4×2 and mu tile5. It checked four coupled steps
+against an uncached local reference, including fresh endpoint RHS comparisons.
+Artifacts: `/e/scratch/training2644/run_genex/lsrk_dfdvp_gate.flfqflce`.
+This validates the distributed VP/mu storage path, not its full-size performance.
+Nine existing LSRK kernel/option tests and 33 induction, minimum-memory,
+VP and RZ regression tests also passed on CPU (49 CPU tests in total).
+The already-submitted 32-node baseline uses its earlier source snapshot and
+has this feature disabled.
+
+## Sixty-four-node endpoint VP-halo reuse submission (2026-09-30)
+
+FE-LSRK54 now honors `GENEJAX_REUSE_VP_HALOS=1` as an explicit endpoint
+retention policy when VP is partitioned and endpoint RHS reuse is enabled.
+The minimum-memory stencil/moment policy remains active. Endpoint Ohm sources
+return their existing two two-cell VP boundary buffers, retain them through
+the field solve, then finish induction without a second halo exchange. The
+finish still computes the velocity stencil; this is distinct from derivative
+retention. Selecting both policies is rejected. Defaults remain unchanged.
+
+Sixteen CPU tests passed using virtual devices, covering both retention
+policies, VP=2/4, local mu5 with tile4/5, donated finish buffers, absence of
+finish collectives, six coupled steps and replacement-state invalidation.
+The independent multi-host reference disables both retention switches.
+The benchmark reports the effective `endpoint_vp_halo_reuse` policy.
+
+Submitted exact-layout gate **2121305** and dependent benchmark **2121306**
+on 64 nodes/256 GPUs with phi×vp×mu×species = 8×4×4×2, RZ unpartitioned,
+`mu_vp_phi_species` placement, HBM residuals, endpoint RHS reuse and VP-halo
+retention enabled, derivative retention disabled, mu tile5, BFC90, fused
+initialization, field cap60 and detailed timers off. The physical case remains
+rz=0.00136, phi32/vp80/mu20/species2, FP64, dt0.0004 and GMG4. Five warmup
+plus 20 measured steps are requested with a 30-minute benchmark limit.
+The benchmark requires successful numerical validation before starting.
+
+Each GPU owns 679,638,400 bytes per distribution register. The retained pair
+of VP halo buffers is 135,927,680 bytes/GPU (four boundary cells versus 20
+owned VP cells); this is buffer arithmetic, not a measured peak increase.
+The 80% incremental-efficiency threshold against the completed 32-node
+0.5422226445-second result is 0.3388891528 s/step. Against the fixed one-node
+reference, the 80% threshold is 0.2707266271 s/step. Changing both VP
+partition count and retention policy makes this a combined-policy comparison.
+
+Artifacts and the exact submission script/source snapshot:
+`/e/scratch/training2644/run_genex/hbm_halos_64node_mu5.8cmz1hsz`.
+Submission alone does not establish correctness, capacity or performance.
+
+## Extrapolated endpoint field initial guesses (2026-09-30)
+
+`GENEJAX_LSRK_EXTRAPOLATE_ENDPOINT_GUESS=1` predicts phi, apar and epar
+at c=1 from four solved endpoint fields, using cubic weights (-1,4,-6,4).
+It supplies only the endpoint Maxwell/Ohm initial guesses. Endpoint B-par
+is still constructed from the distribution sources; all fields are solved
+with unchanged tolerances, iteration caps and equations. No distribution
+history is introduced. The flag defaults to zero. It applies only when
+field-extrapolation history is valid; startup, replaced state and changed
+dt use the existing solved-stage behavior until history is rebuilt.
+
+Three CPU tests passed: exact cubic prediction with B-par preservation,
+and six coupled steps for each of replacement-state and dt invalidation.
+Tests inspect actual Maxwell/Ohm initial guesses, compare against the
+previous-guess run, and require endpoint relative residuals at most 1e-10.
+The multi-host gate disables the new option in its independent local
+reference. Benchmark step records now include iteration counts and relative
+residuals, emitted outside the timed step interval for both policies.
+
+Exact 64-node layout gate **2122375** precedes paired job **2122376**.
+The pair runs baseline then extrapolated guesses on the same 256-GPU
+allocation, each with five warmup and 20 measured steps from the same case.
+Both use 8×4×4×2 ownership, mu tile5, mu_vp_phi_species placement, HBM
+residuals, endpoint RHS and VP-halo reuse, BFC90, fused initialization,
+field cap60 and no detailed timers. Derivative caching and stage prediction
+batching remain disabled. The paired job has a 45-minute limit.
+
+Artifacts, source snapshot and exact launch script:
+`/e/scratch/training2644/run_genex/lsrk_endpoint_guess_pair.zhxw9eme`.
+`baseline/` and `extrapolated/` keep separate timing and memory logs.
+The intended target is approximately 0.27 s/step; submission is not evidence
+of a speedup or reduced iteration counts. Compare medians of per-step
+slowest-rank times, convergence and peak live memory after completion.
+
+
+## Six-level GMG comparison submitted (2026-09-30)
+
+Four levels leave 2,917 interior unknowns on the coarsest grid, where the
+current V-cycle applies ten weighted-Jacobi sweeps. Additional levels may
+improve the coarse correction; this is a hypothesis, not an established
+cause of the high outer iteration count.
+
+Mesh job **2122991** rebuilds a separate case with `n_levels=6` using the
+same NumPy geometry settings. Its final check requires every pre-existing
+mesh variable to match the four-level mesh exactly, verifies six levels,
+and checks the additional restriction/prolongation groups. Paired benchmark
+**2122992** depends on successful mesh generation and this comparison.
+It runs four levels then six on the same 64-node allocation, each with five
+warmup and 20 measured steps. Both enable extrapolated endpoint guesses,
+endpoint RHS and VP-halo reuse, use 8x4x4x2 ownership and mu tile5, and retain
+the previous solver tolerances, iteration cap60, smoother and coarse sweeps.
+The source is frozen from the working tree; no solver implementation change
+is part of this experiment. Compare slowest-rank step times, endpoint
+Maxwell/Ohm iterations and residuals before attributing any improvement.
+
+Artifacts and exact scripts:
+`/e/scratch/training2644/run_genex/gmg6_64node_mu5.j9s0fsy_`.
+`case6/` contains the rebuilt case; `level4/` and `level6/` receive separate
+benchmark logs. At submission, the mesh job was pending priority and the
+benchmark was pending its dependency; no six-level result is available yet.
+
+
+Job **2122992 completed successfully** in 18m15s. Both configurations
+finished all 20 measured steps on all 64 ranks with finite final states.
+Medians below use the slowest rank for each measured step:
+
+| GMG levels | Median seconds/step | Maxwell iterations median (range) | Ohm iterations median (range) | Peak live bytes/GPU |
+| --- | ---: | ---: | ---: | ---: |
+| 4 | 0.337517864 | 29 (25–35) | 4 (4–5) | 22,300,397,312 |
+| 6 | 0.311063555 | 11 (10–13) | 4 (4–5) | 22,300,417,536 |
+
+Six levels reduced median step time by 7.84% and median Maxwell outer
+iterations by 62.1%. All measured endpoint relative residuals were at most
+1e-10 (six-level maximum 9.992164177262084e-11). Maxwell diagnostics report
+the maximum over the batched quasineutrality/Ampere solve; these are not
+independent equation counts. The mesh check found all 225 pre-existing
+variables exactly equal. The new coarse levels have 663 and 137 interior
+unknowns, versus 2,917 on level four. This supports insufficient hierarchy
+depth as a major contributor to the high iteration count, but six levels
+still require 10–13 iterations and do not yet reach the 0.27 s/step target.
+These are sequential runs on one allocation, not repeated statistical trials.
+
+
+## Six-level stage profiling submitted (2026-09-30)
+
+Job **2123139** runs an uninstrumented control followed by synchronized
+stage/detail profiling on one 64-node allocation. It reuses the exact
+frozen source and validated six-level case of job2122992. Both modes use
+five warmup and20 measured steps; only `GENEJAX_TIMING` and
+`GENEJAX_SOLVER_DETAIL` change from0 to1. Solver parameters, physics,
+8x4x4x2 ownership, mu5, endpoint extrapolation and endpoint RHS/VP-halo
+reuse stay unchanged. No parameter tuning is part of this job.
+
+The summary compares slowest-rank step medians, reports component timings
+from each step's slowest-total-time rank, and checks all64 final states,
+all20 measured steps and endpoint residuals<=1e-10. Coarse timing categories
+and detailed subcategories overlap and must not be added together. The
+synchronized profile perturbs scheduling; the paired control measures its
+net overhead. Compiled-stage timings include internal communication, so
+this does not isolate NCCL time or measure GPU idle time. Nsight is not
+retried after the previously documented command-buffer profiler failures.
+
+Scripts, logs and eventual `summary.json`:
+`/e/scratch/training2644/run_genex/gmg6_profile_64node.kujmin8m`.
+The summary script was checked against the completed six-level logs and
+reproduced the0.3110635555-second median. Submission is not a profile result.
+
+
+Profiling job **2123139 completed successfully** in17m59s. Both modes
+finished20 measured steps on all64 ranks with finite final states and
+endpoint relative residuals<=1e-10. Uninstrumented median slowest-rank
+step time was **0.306030053s** (range0.302990–0.308921); instrumented median
+was0.324254613s, a5.96% increase. Maxwell iterations stayed11 (10–13),
+Ohm4 (4–5); peak live allocation was22,300,417,536bytes/GPU.
+
+Instrumented component medians on each step's slowest-total-time rank:
+
+| Component | ms/step |
+| --- | ---: |
+| Kinetic RHS/residual work (`kinetic_fused`) | 210.30 |
+| Distribution updates | 3.95 |
+| Maxwell total | 30.65 |
+| Ohm total | 70.13 |
+| Other | 9.04 |
+
+Detailed subcomponents (already included above): Maxwell source4.51ms,
+Maxwell solve/broadcast25.92ms, cached Ohm source57.21ms, Ohm
+solve/broadcast10.31ms, endpoint induction1.46ms. These synchronized wall
+times include communication and waiting; they do not prove a compute,
+bandwidth or network bottleneck. Independent component medians need not
+sum exactly to median total.
+
+The dominant measured work is kinetic RHS/residual evaluation plus the
+cached endpoint Ohm source (~267.5ms, ~82.5% of instrumented step time).
+The next investigation should break down these compiled paths, including
+halo exchange, stencil/map application and source moments, before changing
+solver parameters. The separately measured distribution updates cost only
+~4ms, limiting the direct savings from merely removing those passes.
+The control needs another36.03ms (11.77%) reduction to reach0.27s/step;
+these measurements do not establish a specific optimization's speedup.
+
+
+## Kinetic/Ohm component probes (2026-10-01)
+
+Job **2127839** runs the unchanged six-level64-node configuration, with
+five warmup and20 measured production steps, then profiles its frozen
+final state through `tools/profile_owned_components.py`. The opt-in
+`GENEJAX_PROFILE_OWNED_COMPONENTS=1` hook runs after the normal benchmark;
+it does not replace production stepping or tune parameters.
+
+The probe times phi distribution halos, phi field halos, VP distribution
+halos, collision local moments, collision reduction/normalization/species
+gather, full static stencil/maps, local static terms, toroidal static terms,
+BGK algebra, Ohm local moments, Ohm source allreduce and induction addition.
+Combined moment kernels and fused RHS/cached-Ohm kernels provide controls.
+Unreduced moment buffers explicitly carry singleton mu/VP/species ownership
+axes so rank-local partials are not incorrectly marked replicated. Each
+component excludes two warm calls, then measures ten GPU-completed calls,
+with a cross-rank barrier outside each timed interval. The summary takes
+the slowest rank per sample.
+
+Ten numerical checks compare split and fused results, including local plus
+toroidal terms, collision moments, Ohm reductions, complete RHS, cached
+pre-RHS and retained VP halos (rtol3e-9, atol3e-10, finite). The16-device
+CPU test `tests/test_owned_component_profile.py` passed, covering phi/VP/
+mu/species2x2x2x2 and mu tile5. The full-case job repeats these checks on
+the GPUs. A production completion record precedes the probe; profiling is
+complete only when all64 `component_profile_complete` records are present.
+
+Isolated kernels change fusion, temporary materialization and overlap;
+these are diagnostic component costs, not an additive production timeline.
+Local/toroidal static kernels group maps and stencils by operator region;
+they do not separate every individual interpolation or stencil kernel.
+Artifacts, frozen source, launch script and all-rank summarizer:
+`/e/scratch/training2644/run_genex/gmg6_components_64node.4hs4h6ie`.
+
+
+User-requested replacement **2128373** was submitted on2026-10-01 after
+original2127839 was cancelled following three node-configuration requeues.
+No application logs or component results were produced by the original.
+The replacement uses identical resources, frozen source, six-level case
+and profiling settings, with separate outputs:
+`/e/scratch/training2644/run_genex/gmg6_components_retry_64node.t3rtro0f`.
+
+
+Component job **2128373 completed successfully** in14m06s. All64 ranks
+finished the probes and all640 numerical checks passed. Production median
+slowest-rank step time was0.326757185s in this allocation. Isolated timings
+are milliseconds per kernel call on the frozen final state, not per step.
+
+| Probe | Median slowest-rank ms | Min–max ms |
+| --- | ---: | ---: |
+| phi_distribution_halos | 82.048 | 54.460–419.488 |
+| phi_field_halos | 13.010 | 1.124–142.529 |
+| vp_distribution_halos | 44.097 | 6.523–472.747 |
+| collision_moments_and_collectives | 3.805 | 3.718–3.860 |
+| collision_local_moments | 1.027 | 1.013–1.073 |
+| collision_reduce_normalize_gather | 3.059 | 2.984–3.332 |
+| static_stencils_maps_full | 20.273 | 20.168–20.871 |
+| static_local_stencils | 9.610 | 9.587–10.039 |
+| static_toroidal_maps_stencils | 13.029 | 12.953–15.022 |
+| bgk_collision_algebra | 2.161 | 2.150–2.189 |
+| ohm_moments_and_collectives | 3.225 | 3.177–3.486 |
+| ohm_local_moments | 1.763 | 1.751–1.788 |
+| ohm_source_allreduce | 1.743 | 1.724–1.773 |
+| induction_addition | 1.307 | 1.293–1.333 |
+| fused_rhs_control | 49.822 | 49.638–50.563 |
+| fused_ohm_cached_halos_control | 132.891 | 65.350–879.820 |
+
+
+Local numerical probes were stable: full static stencil/maps20.27ms,
+local9.61ms, toroidal13.03ms, collision local moments1.03ms, BGK2.16ms,
+Ohm local moments1.76ms, induction1.31ms. Combined collision moments3.81ms
+and Ohm moments3.23ms were also stable. Halo probes were highly variable:
+phi distribution54–419ms, field1–143ms, VP6.5–473ms. Fused RHS was stable
+at49.82ms, while fused cached Ohm varied65–880ms (median132.89ms), much
+higher than the prior production stage profile. Thus isolated halo/Ohm
+medians cannot be treated as reliable production communication costs;
+barrier release, scheduling, kernel splitting and network behavior remain
+confounded. This establishes numerical validity and local-work costs, but
+not a clean compute-versus-communication attribution. Before choosing an
+optimization, investigate timing skew and communication variability with
+an in-path or less perturbing measurement. Summary artifact: `summary.json`
+in the retry directory. No numerical or solver tuning was performed.
+
+
+## Deeper overlap feasibility audit (2026-10-01)
+
+The initial9.6ms x5 overlap estimate omitted split overhead. Isolated local
+and toroidal static kernels cost9.6097+13.0288ms versus20.2735ms fused,
+a2.3650ms penalty per evaluation. Perfectly hiding the entire local
+static kernel therefore gives only7.2447ms net per evaluation, or36.2235ms
+across four fresh stage RHS evaluations and endpoint preparation. Applied
+to the clean0.306030s control this optimistic arithmetic gives0.269807s,
+with essentially no margin; it is a model, not a runtime prediction. It
+would not reach the target from the latest0.326757s allocation. Hiding
+collision work and avoiding duplicated field preparation may be necessary.
+
+Rank-level probe analysis shows most ranks at approximately17.6ms for
+phi distribution halos and6.24ms for VP halos, despite maxima54–419ms
+and6.5–473ms. Field-halo rank medians are usually~0.9–1.0ms. These are
+rank-distribution diagnostics, not substitutes for the slowest-rank
+performance metric. The fused Ohm control also suffered large outliers.
+A host/device barrier before each probe does not eliminate host return,
+dispatch or completion skew. The observations do not distinguish those
+causes from network variability; isolated maxima must not be interpreted
+as intrinsic transfer costs.
+
+Current per-GPU ownership is4 phi x1 species x212387 RZ x20 VP x5 mu.
+A two-plane phi message is339,819,200bytes; a two-cell VP message is
+67,963,840bytes; a full four-plane local RHS buffer is679,638,400bytes.
+A four-plane prefix is thus~0.680GB/GPU before compiler temporaries.
+Local static work is independent of distribution phi halos, but still
+needs VP halos and field phi halos through the full field derivatives.
+Collision work needs its velocity reductions and species gather.
+
+The old prefix accepts at most two planes, is forced off by minimum mode,
+and defaults to zero for four-plane ownership. A16-device CPU diagnostic
+confirmed that forcing partial overlap in minimum mode raises IndexError:
+the old local call supplies a one-plane array while minimum mu tiling
+expects the five-plane tuple representation. Current supported execution
+is unaffected. Re-enabling an environment variable is insufficient.
+Historical bounded-memory device traces also showed only~1.4ms overlap
+within~143ms of halo activity despite the independent local prefix.
+
+A candidate design should prepare small field/VP dependencies, expose
+large phi exchange concurrently with moments/local/BGK work, and perform
+toroidal work after the transfer completes. It needs a four-plane-aware,
+mu-tiled implementation and evidence that the compiled schedule actually
+permits asynchronous overlap; source ordering or multiple JIT calls alone
+do not prove it. Include both LSRK residual and cached Ohm paths and reuse
+field-derived quantities where possible. Validate against the current
+fused path, inspect workspace/scheduling, then run a matched uninstrumented
+comparison. No optimization or additional job was launched by this audit.
+
+
+## Bounded-memory LSRK with four-plane local caching (2026-10-01)
+
+The64-node allocation has enough observed headroom to test a throughput
+policy instead of forcing minimum-memory kernels. LSRK now accepts explicit
+`memory_mode='bounded'` as well as minimum; request validation, prepared-run
+validation and runner construction agree on this policy. The runner honors
+the requested minimum flag. Generic RHS caching remains distinct from the
+existing LSRK endpoint reuse flag. Native pinned-host residuals still require
+minimum mode. Bounded mode uses the existing full-local-mu static kernels
+and ordinary moment path; current local mu extent is five.
+
+The owned-tile local prefix now accepts up to four planes. With bounded
+mode, `GENEJAX_OVERLAP_PLANES=4` and partial-prefix/unrolling off, each
+four-plane owned block caches its local static+BGK contribution until the
+toroidal completion consumes it. Prefix output storage is679,638,400bytes
+per GPU at the full case, in addition to workspace. The prefix is computed
+one plane at a time with mu sharding. Minimum mode still forces it off.
+This exposes independent work; actual GPU overlap and speedup are pending.
+
+Two new16-device coupled CPU cases compare bounded prefix0 and prefix4
+against minimum execution over six steps, including bootstrap, field
+extrapolation and replacement-state cache invalidation. They check state,
+fields, retained endpoint RHS and residual<=1e-10. Both cases passed; the
+existing minimum/LSRK regression suite is also being run.
+
+The64-node gate uses a minimum-mode unsharded reference and bounded prefix4
+distributed candidate. Its dependent same-allocation benchmark compares
+minimum prefix0, bounded prefix0 and bounded prefix4, each with five warmup
+and20 measured steps. All modes use the same six-level case,8x4x4x2 layout,
+endpoint guesses and RHS/VP-halo reuse, unchanged field tolerances and
+iteration caps. This distinguishes memory-policy effects from local-prefix
+caching. Compare peak live memory, finite states, convergence and slowest-rank
+step medians; no performance benefit is yet established.
+Artifacts and frozen source:
+`/e/scratch/training2644/run_genex/gmg6_bounded_cache_64node.tdjvatkt`.
+
+Submitted gate **2128996** and dependent comparison **2128997**.
+At submission the gate was waiting for nodes reserved for maintenance.
+The artifact summarizer validates all64 rank completions, effective modes,
+prefix settings, finite states and endpoint residuals before reporting times.

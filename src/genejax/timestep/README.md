@@ -54,6 +54,7 @@ warmup steps are used by the GPU validation.
 ## FE-LSRK54
 
 Select `time_stepping_scheme = 'fe-lsrk54'` with `memory_mode='minimum'`
+or explicit `memory_mode='bounded'`
 and no endpoint RHS cache. `FeLsrk54Runner` uses the Carpenter--Kennedy
 five-stage, fourth-order two-register recurrence, including its three startup
 steps. Intermediate fields are extrapolated at the CK54 stage times once

@@ -30,6 +30,9 @@ distributed = replace(request, sharding="phi_species", distributed_backend="jax"
 if os.environ.get("GENEJAX_MEMORY_MODE") == "minimum":
     distributed = replace(distributed, memory_mode="minimum", cache_endpoint_rhs=False)
 
+if scheme == "fe-lsrk54" and os.environ.get("GENEJAX_MEMORY_MODE") == "bounded":
+    distributed = replace(distributed, memory_mode="bounded", cache_endpoint_rhs=False)
+
 def prepare(req):
     ctx = runtime_context_for_request(req, model)
     state = allocate_initial_state_from_request(req, model)
@@ -37,16 +40,25 @@ def prepare(req):
     return build_step_context(req, static_model=model, initial_state=state, runtime_context=ctx)
 
 storage = os.environ.get("GENEJAX_LSRK_RESIDUAL_STORAGE")
+reuse_vp_halos = os.environ.get("GENEJAX_REUSE_VP_HALOS", "0")
+reuse_dfdvp = os.environ.get("GENEJAX_LSRK_REUSE_ENDPOINT_DFDVP", "0")
 reuse_endpoint = os.environ.get("GENEJAX_LSRK_REUSE_ENDPOINT_RHS", "0")
+endpoint_guess = os.environ.get("GENEJAX_LSRK_EXTRAPOLATE_ENDPOINT_GUESS", "0")
 batch_predict = os.environ.get("GENEJAX_LSRK_BATCH_PREDICT", "0")
 if scheme == "fe-lsrk54":
     # Independent device-register reference for the streamed/native backend.
     os.environ["GENEJAX_LSRK_RESIDUAL_STORAGE"] = "hbm"
     os.environ["GENEJAX_LSRK_REUSE_ENDPOINT_RHS"] = "0"
+    os.environ["GENEJAX_LSRK_REUSE_ENDPOINT_DFDVP"] = "0"
+    os.environ["GENEJAX_REUSE_VP_HALOS"] = "0"
     os.environ["GENEJAX_LSRK_BATCH_PREDICT"] = "0"
+    os.environ["GENEJAX_LSRK_EXTRAPOLATE_ENDPOINT_GUESS"] = "0"
 local = prepare(request)
 os.environ["GENEJAX_LSRK_REUSE_ENDPOINT_RHS"] = reuse_endpoint
+os.environ["GENEJAX_LSRK_REUSE_ENDPOINT_DFDVP"] = reuse_dfdvp
+os.environ["GENEJAX_REUSE_VP_HALOS"] = reuse_vp_halos
 os.environ["GENEJAX_LSRK_BATCH_PREDICT"] = batch_predict
+os.environ["GENEJAX_LSRK_EXTRAPOLATE_ENDPOINT_GUESS"] = endpoint_guess
 if storage is None:
     os.environ.pop("GENEJAX_LSRK_RESIDUAL_STORAGE", None)
 else:

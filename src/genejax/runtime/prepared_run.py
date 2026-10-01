@@ -56,8 +56,8 @@ def prepare_run(plan: RuntimePlan, state: DynamicState, step_function, *, profil
     from genejax.timestep.bounded_runner import supports_bounded
     bounded_supported = supports_bounded(model, plan.execution.axis, profile=profile)
     if plan.time_stepping_scheme == "fe-lsrk54" and (
-        not bounded_supported or plan.memory_mode != "minimum" or plan.cache_endpoint_rhs):
-        raise ValueError("fe-lsrk54 requires minimum bounded execution without RHS caching")
+        not bounded_supported or plan.memory_mode not in {"minimum", "bounded"} or plan.cache_endpoint_rhs):
+        raise ValueError("fe-lsrk54 requires minimum or bounded execution without generic RHS caching")
     if plan.memory_mode in {"bounded", "minimum"} and not bounded_supported:
         raise ValueError("bounded memory requires unprofiled production GMG/BGK, single or phi_species, without prescribed sources")
     if bounded_supported and plan.memory_mode in {"auto", "bounded", "minimum"}:
