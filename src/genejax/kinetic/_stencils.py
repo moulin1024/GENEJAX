@@ -16,6 +16,7 @@ if not 1 <= _MAP_BATCH_ROWS <= 4096:
     raise ValueError("GENEJAX_MAP_BATCH_ROWS must be between 1 and 4096")
 _FUSE_Y_MAPS = os.environ.get("GENEJAX_FUSE_Y_MAPS", "0") == "1"
 _MAP_BACKEND = os.environ.get("GENEJAX_MAP_BACKEND", "tile")
+_PARALLEL_STENCIL = os.environ.get("GENEJAX_PARALLEL_STENCIL", "native")
 if _MAP_BACKEND not in {"tile", "csr"}:
     raise ValueError("GENEJAX_MAP_BACKEND must be tile or csr")
 
@@ -298,6 +299,8 @@ def _csr_map_apply(values, data, indices, indptr):
 
 
 def y_first_hyper(center, maps, prefac, *, with_hyp_y: bool):
+    if _PARALLEL_STENCIL == "skew":
+        raise NotImplementedError("the skew parallel stencil needs the toroidal stencil path")
 
     p = y_prefac_for(center, prefac)
     if center.ndim == 1:
@@ -322,10 +325,45 @@ def y_first_hyper(center, maps, prefac, *, with_hyp_y: bool):
 def y_first_hyper_toroidal(center, values, maps, prefac, phi_index, *, with_hyp_y: bool):
 
     if _FUSE_Y_MAPS and _MAP_BACKEND == "tile" and center.ndim > 1 and not isinstance(values, tuple):
+        if _PARALLEL_STENCIL == "skew":
+            raise NotImplementedError("the skew parallel stencil is not available with GENEJAX_FUSE_Y_MAPS=1")
         return _tiled_y_first_hyper(center, values, maps, prefac, phi_index,
                                     with_hyp_y=with_hyp_y)
     p = y_prefac_for(center, prefac)
     n_phi = len(values) if isinstance(values, tuple) else values.shape[0]
+    if _PARALLEL_STENCIL == "skew":
+        dfdy, hyp_y = _y_first_hyper_toroidal_native(center, values, maps, p, phi_index, n_phi,
+                                                     with_hyp_y=with_hyp_y)
+        return _skew_parallel_derivative(center, values, maps, p, phi_index, n_phi, dfdy), hyp_y
+    return _y_first_hyper_toroidal_native(center, values, maps, p, phi_index, n_phi,
+                                          with_hyp_y=with_hyp_y)
+
+
+def _plane(values, phi_index, n_phi, offset):
+    return values[2 + offset] if isinstance(values, tuple) else values[(phi_index + offset) % n_phi]
+
+
+def _skew_parallel_derivative(center, values, maps, p, phi_index, n_phi, dfdy):
+    """D_s f = (D f - W^{-1} D^T W f)/2 for the field-line stencil D.
+
+    The transpose of the block D_{q,q+o} = diag(c_o) M_o couples plane p to plane q = p - o
+    through M_o^T diag(c_o W); the centre coefficient cancels.
+    """
+    transposed = jnp.zeros_like(center)
+    for offset, name in ((-2, "mm"), (-1, "m"), (1, "p"), (2, "pp")):
+        source = _plane(values, phi_index, n_phi, -offset) * p["skw_pre_" + name]
+        transposed = transposed + padded_map_apply(source, maps[name + "T"])
+    return 0.5 * (dfdy - p["cd_o"] * center - p["skw_post"] * transposed)
+
+
+def skew_parallel_derivative(center, values, maps, prefac, phi_index, dfdy):
+    """Skew-symmetrize a native field-line derivative ``dfdy`` of ``center`` (plane ``phi_index``)."""
+    n_phi = len(values) if isinstance(values, tuple) else values.shape[0]
+    return _skew_parallel_derivative(center, values, maps, y_prefac_for(center, prefac),
+                                     phi_index, n_phi, dfdy)
+
+
+def _y_first_hyper_toroidal_native(center, values, maps, p, phi_index, n_phi, *, with_hyp_y):
     dfdy = p["cd_o"] * center
     if not with_hyp_y:
         for offset, map_name, cd_key in (

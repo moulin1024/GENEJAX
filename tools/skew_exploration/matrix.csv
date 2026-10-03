@@ -1,0 +1,13 @@
+id,scheme,n_ref,dt,hyp_y,steps,prediction
+01_sanity_rk4,rk4,4.0,6.0e-4,0.0,1000,no growth
+02_hard_ferk4_dt1.6,ferk4,0.05,1.6e-4,0.02,1000,unstable (limit 1.49e-4)
+03_hard_ferk4_dt1.35,ferk4,0.05,1.35e-4,0.02,800,stable
+04_hard_rk4_dt4.7,rk4,0.05,4.7e-4,0.02,1000,unstable (limit 4.45e-4)
+05_hard_rk4_dt4.2,rk4,0.05,4.2e-4,0.02,800,stable
+06_weak_ferk4_hy0,ferk4,4.0,6.0e-4,0.0,1200,growth 3.9e-3/step
+07_weak_ferk4_hy5e-5,ferk4,4.0,6.0e-4,5.0e-5,1200,growth 2.5e-3/step
+08_weak_ferk4_hy5.4e-4,ferk4,4.0,6.0e-4,5.4e-4,1000,stable
+09_dt6_ferk4_dt5,ferk4,4.0,5.0e-4,0.0,1200,growth 1.5e-3/step
+10_shared_ferk4_dt6.2,ferk4,4.0,6.2e-4,0.02,800,stable
+11_shared_ferk4_dt6.9,ferk4,4.0,6.9e-4,0.02,800,unstable
+12_shared_rk4_dt6.9,rk4,4.0,6.9e-4,0.02,800,unstable

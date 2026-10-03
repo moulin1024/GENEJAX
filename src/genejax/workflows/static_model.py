@@ -500,6 +500,7 @@ def _dynamic_arrays(run: RunConfig, mesh: dict[str, Any], velocity: VelocityGrid
 def _static_operator_context(run: RunConfig, mesh: dict[str, Any], velocity: VelocityGrid) -> SimpleNamespace:
     fields = {
         "absB": np.asarray(mesh["abs_b"][0], dtype=np.float64),
+        "jacobian": np.asarray(mesh["jacobian"][0], dtype=np.float64),
         "normb_R": np.asarray(mesh["normb_R"][0], dtype=np.float64),
         "normb_Z": np.asarray(mesh["normb_Z"][0], dtype=np.float64),
     }

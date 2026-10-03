@@ -22,9 +22,14 @@ from ._stencils import (
     y_first,
     y_first_hyper,
     y_first_hyper_toroidal,
+    skew_parallel_derivative,
     y_stencils,
     y_stencils_toroidal,
 )
+
+PARALLEL_STENCIL = os.environ.get("GENEJAX_PARALLEL_STENCIL", "native")
+if PARALLEL_STENCIL not in {"native", "skew"}:
+    raise ValueError("GENEJAX_PARALLEL_STENCIL must be native or skew")
 
 
 @custom_vmap
@@ -414,12 +419,16 @@ def static_operator_cache(
 
 
 def _map_operators(context: Any, n_mesh: int) -> dict[str, sparse.csr_matrix]:
-    return {
+    maps = {
         "mm": _csr_matrix(context.equilibrium.map_matrices["map_negative2_plane001"], n_mesh),
         "m": _csr_matrix(context.equilibrium.map_matrices["map_negative1_plane001"], n_mesh),
         "p": _csr_matrix(context.equilibrium.map_matrices["map_positive1_plane001"], n_mesh),
         "pp": _csr_matrix(context.equilibrium.map_matrices["map_positive2_plane001"], n_mesh),
     }
+    if PARALLEL_STENCIL == "skew":
+        # Transposed field-line maps for the skew-symmetrized parallel derivative.
+        maps.update({name + "T": maps[name].T.tocsr() for name in ("mm", "m", "p", "pp")})
+    return maps
 
 
 def _csr_matrix(csr: dict[str, np.ndarray], n_mesh: int) -> sparse.csr_matrix:
@@ -470,6 +479,8 @@ def prepare_field_terms(
     with_bpar: bool,
     with_nlin_polarization: bool,
 ):
+    if PARALLEL_STENCIL == "skew":
+        raise NotImplementedError("the skew parallel stencil needs the toroidal field-term path")
 
     dphidx, dphidz = xz_first_derivatives(phi, arrays["neighbor"], psolvers["prefac_cd_xz"])
     dadx, dadz = xz_first_derivatives(apar, arrays["neighbor"], psolvers["prefac_cd_xz"])
@@ -562,6 +573,14 @@ def prepare_field_terms_toroidal(
         bpar_y = y_stencils_toroidal(bpar_all, arrays["maps"], phi_index)
     if with_nlin_polarization:
         h2_y = y_stencils_toroidal(h2_all, arrays["maps"], phi_index)
+
+    def parallel(center, center_all, mapped):
+        native = y_first(center, mapped, arrays["y_prefac"])
+        if PARALLEL_STENCIL != "skew":
+            return native
+        return skew_parallel_derivative(center, center_all, arrays["maps"], arrays["y_prefac"],
+                                        phi_index, native)
+
     return {
         "dphidx": dphidx,
         "dphidz": dphidz,
@@ -572,10 +591,10 @@ def prepare_field_terms_toroidal(
         "h2": h2,
         "dh2dx": dh2dx,
         "dh2dz": dh2dz,
-        "dphidy": y_first(phi, phi_y, arrays["y_prefac"]),
-        "dady": y_first(apar, apar_y, arrays["y_prefac"]),
-        "dbpdy": y_first(bpar, bpar_y, arrays["y_prefac"]) if with_bpar else jnp.zeros_like(phi),
-        "dh2dy": y_first(h2, h2_y, arrays["y_prefac"]) if with_nlin_polarization else jnp.zeros_like(phi),
+        "dphidy": parallel(phi, phi_all, phi_y),
+        "dady": parallel(apar, apar_all, apar_y),
+        "dbpdy": parallel(bpar, bpar_all, bpar_y) if with_bpar else jnp.zeros_like(phi),
+        "dh2dy": parallel(h2, h2_all, h2_y) if with_nlin_polarization else jnp.zeros_like(phi),
     }
 
 
@@ -1059,7 +1078,7 @@ def _parallel_psolvers(context: Any) -> dict[str, np.ndarray]:
         coeffs_first[i] = _finite_difference_weights(nodes, 1)
         coeffs_fourth[i] = _finite_difference_weights(nodes, 4)
     hyp_y = float(context.run.numerical_scheme.hyp_y)
-    return {
+    prefac = {
         "cd_mm": coeffs_first[:, 0],
         "cd_m": coeffs_first[:, 1],
         "cd_o": coeffs_first[:, 2],
@@ -1071,6 +1090,17 @@ def _parallel_psolvers(context: Any) -> dict[str, np.ndarray]:
         "hyp_p": hyp_y * coeffs_fourth[:, 3],
         "hyp_pp": hyp_y * coeffs_fourth[:, 4],
     }
+    if PARALLEL_STENCIL == "skew":
+        # D_s = (D - W^{-1} D^T W)/2 with the phase-space weight W = J |B|, for which the
+        # continuous b.grad is skew-adjoint (div B = 0). D^T W f is applied as transposed
+        # maps acting on c_k W f; rows outside the computational domain stay zero.
+        weight = np.asarray(context.equilibrium.fields["jacobian"], dtype=np.float64) * np.asarray(
+            context.equilibrium.fields["absB"], dtype=np.float64)
+        weight = np.where(is_compute == 1.0, weight, 1.0)
+        for k, name in ((0, "mm"), (1, "m"), (3, "p"), (4, "pp")):
+            prefac["skw_pre_" + name] = coeffs_first[:, k] * weight
+        prefac["skw_post"] = is_compute / weight
+    return prefac
 
 
 @lru_cache(maxsize=4096)
