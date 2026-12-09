@@ -55,6 +55,11 @@ from genejax.backend.lowering import (
 )
 from genejax.backend.placement import BackendPlacement, single_host_backend_placement
 from genejax.backend.scheduler import schedule_communication_actions
+from genejax.backend.stage_bundle import (
+    FieldBridge,
+    LoweredStageBundle,
+    ResidualRegister,
+)
 from genejax.backend.types import (
     BackendCapabilities,
     CommunicationSchedule,
@@ -79,6 +84,7 @@ __all__ = [
     "ExecutableStage",
     "FakeCommunicationAdapter",
     "FakeCommunicationExecutor",
+    "FieldBridge",
     "JaxCommunicationAdapter",
     "JaxCommunicationRunResult",
     "LocalCommunicationAdapter",
@@ -88,7 +94,9 @@ __all__ = [
     "LoweredArray",
     "LoweredCommunicationAction",
     "LoweredRuntimePlan",
+    "LoweredStageBundle",
     "LoweredState",
+    "ResidualRegister",
     "build_executable_stage",
     "apply_communication_results",
     "apply_jax_communication_actions",

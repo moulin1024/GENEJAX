@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+from genejax.backend.jax.field_bridge import (
+    JaxFieldBridge,
+    unpack_maxwell_diagnostics,
+    unpack_ohm_diagnostics,
+)
 from genejax.backend.jax.field_owner import FieldOwner
 from genejax.backend.jax.host_residual import StreamedResidualKernels
 from genejax.backend.jax.owned_tiles import OwnedTileKernels
@@ -15,16 +20,30 @@ from genejax.backend.jax.phi_species import (
 )
 from genejax.backend.jax.phi_species_kernels import mesh_local_static_kernel
 from genejax.backend.jax.pinned_residual import PinnedResidualPool, PinnedTile
+from genejax.backend.jax.residual_register import (
+    DeviceResidualRegister,
+    PinnedHostResidualRegister,
+    build_residual_register,
+)
 from genejax.backend.jax.rz import RZModelPlan, RZSharding, balanced_csr_tables, model_plan
 from genejax.backend.jax.rz_field_owner import RZFieldOwner
 from genejax.backend.jax.rz_tiles import RZTileKernels
+from genejax.backend.jax.stage_bundle import (
+    JaxLoweredStageBundle,
+    cached_rk4_update,
+    lower_gyrokinetic_stage_bundle,
+)
 
 __all__ = [
+    "DeviceResidualRegister",
     "FieldOwner",
+    "JaxFieldBridge",
+    "JaxLoweredStageBundle",
     "LocalBlock",
     "OwnedTileKernels",
     "PhiFieldOwner",
     "PhiSpeciesSharding",
+    "PinnedHostResidualRegister",
     "PinnedResidualPool",
     "PinnedTile",
     "RZFieldOwner",
@@ -33,9 +52,14 @@ __all__ = [
     "RZTileKernels",
     "StreamedResidualKernels",
     "balanced_csr_tables",
+    "build_residual_register",
+    "cached_rk4_update",
+    "lower_gyrokinetic_stage_bundle",
     "mesh_local_static_kernel",
     "model_plan",
     "phi_halos",
     "stencil_tile",
+    "unpack_maxwell_diagnostics",
+    "unpack_ohm_diagnostics",
     "vp_halos",
 ]

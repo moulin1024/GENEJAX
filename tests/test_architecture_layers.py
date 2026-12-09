@@ -319,6 +319,50 @@ def test_operator_public_names_have_no_execution_variants() -> None:
                 validate_operator_name(node.name)
 
 
+def test_observers_layer_boundaries() -> None:
+    allowed = (
+        "genejax.observers",
+        "genejax.runtime",
+        "genejax.model",
+    )
+    forbidden = (
+        "jax",
+        "genejax.backend",
+        "genejax.cli",
+        "genejax.field_solver",
+        "genejax.kinetic",
+        "genejax.mesh",
+        "genejax.operators",
+        "genejax.timestep",
+        "genejax.workflows",
+    )
+    root = SOURCE_ROOT / "observers"
+    paths = list(root.rglob("*.py"))
+    assert paths, f"Expected observer modules under {root}"
+    for path in paths:
+        for module in _imported_modules(path):
+            if module.startswith("genejax."):
+                assert module.startswith(allowed), f"{path} imports forbidden module {module}"
+            assert not module.startswith(forbidden), f"{path} imports forbidden module {module}"
+
+
+def test_integrators_are_backend_neutral() -> None:
+    forbidden = (
+        "jax",
+        "genejax.backend.jax",
+        "genejax.field_solver",
+        "genejax.kinetic",
+        "genejax.cli",
+        "genejax.workflows",
+        "genejax.mesh",
+    )
+    for filename in ("extrapolation.py", "integrators.py"):
+        path = SOURCE_ROOT / "timestep" / filename
+        assert path.exists(), f"Expected backend-neutral module at {path}"
+        for module in _imported_modules(path):
+            assert not module.startswith(forbidden), f"{path} imports forbidden module {module}"
+
+
 def test_no_direct_env_reads_in_physics_or_kernel_layers() -> None:
     allowed_env_files = {
         SOURCE_ROOT / "model" / "policies.py",
