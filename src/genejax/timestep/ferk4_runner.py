@@ -33,7 +33,7 @@ def predict_fields(history, weights):
 
 @jax.jit
 def _predict_pair_arrays(history):
-    return tuple(tuple(_extrapolate(weights, *values) for values in zip(*history))
+    return tuple(tuple(_extrapolate(weights, *values) for values in zip(*history, strict=True))
                  for weights in (HALF_STEP_WEIGHTS, ENDPOINT_WEIGHTS))
 
 
@@ -41,7 +41,7 @@ def predict_field_pair(history):
     """Submit both field-only predictions together, without packing copies."""
     names = ("phi", "apar", "bpar", "epar")
     arrays = tuple(tuple(getattr(fields, name) for name in names) for fields in history)
-    return tuple(FieldState(**dict(zip(names, values))) for values in _predict_pair_arrays(arrays))
+    return tuple(FieldState(**dict(zip(names, values, strict=True))) for values in _predict_pair_arrays(arrays))
 
 
 class Ferk4Runner(SectionedRk4Runner):

@@ -5,16 +5,17 @@ Startup also uses CK54, with solved stage fields, never three-register RK4.
 Optional endpoint RHS reuse transfers its owned buffer into the next residual;
 the default does not retain a distribution-sized endpoint derivative.
 """
+import os
+import time
 from dataclasses import replace
 from functools import partial
-import time
-import os
+
 import jax
 
 from genejax.numerics.time_integration import StepResult
-from genejax.timestep.bounded_runner import BoundedRkRunner
-from genejax.timestep.ferk4_runner import predict_fields, _extrapolate
 from genejax.state import FieldState
+from genejax.timestep.bounded_runner import BoundedRkRunner
+from genejax.timestep.ferk4_runner import _extrapolate, predict_fields
 
 # Carpenter & Kennedy, NASA TM-109112 (1994), standard five-stage 2N scheme.
 A = (0., -567301805773/1357537059087, -2404267990393/2016746695238,
@@ -36,7 +37,7 @@ def field_weights(c):
 def _predict_stage_arrays(history, *, source_bpar):
     return tuple(tuple(values[-1] if source_bpar and index == 2 else
                        _extrapolate(field_weights(c), *values)
-                       for index, values in enumerate(zip(*history)))
+                       for index, values in enumerate(zip(*history, strict=True)))
                  for c in C[1:])
 
 
@@ -44,20 +45,20 @@ def predict_stage_fields(history, *, source_bpar=False):
     """Batch four field-only predictions; source Bpar is overwritten per stage."""
     names = ("phi", "apar", "bpar", "epar")
     arrays = tuple(tuple(getattr(fields, name) for name in names) for fields in history)
-    return tuple(FieldState(**dict(zip(names, values))) for values in
+    return tuple(FieldState(**dict(zip(names, values, strict=True))) for values in
                  _predict_stage_arrays(arrays, source_bpar=source_bpar))
 
 
 @jax.jit
 def _endpoint_guess_arrays(history):
-    return tuple(_extrapolate(field_weights(1.0), *values) for values in zip(*history))
+    return tuple(_extrapolate(field_weights(1.0), *values) for values in zip(*history, strict=True))
 
 
 def predict_endpoint_guess(history, fields):
     """Predict solver guesses only; B-par still comes from endpoint sources."""
     names = ("phi", "apar", "epar")
     arrays = tuple(tuple(getattr(endpoint, name) for name in names) for endpoint in history)
-    return replace(fields, **dict(zip(names, _endpoint_guess_arrays(arrays))))
+    return replace(fields, **dict(zip(names, _endpoint_guess_arrays(arrays), strict=True)))
 
 
 class FeLsrk54Runner(BoundedRkRunner):
@@ -132,7 +133,7 @@ class FeLsrk54Runner(BoundedRkRunner):
             if predicted and self.batch_predict else None)
         diagnostics = []
         residual = None
-        for i, (a, b, c) in enumerate(zip(A, B, C)):
+        for i, (a, b, c) in enumerate(zip(A, B, C, strict=True)):
             diag = None
             if i == 0:
                 stage_fields = fields

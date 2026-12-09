@@ -2,10 +2,11 @@
 
 from functools import partial
 
-import jax
 import jax.numpy as jnp
 from jax.sharding import PartitionSpec as P
+
 from genejax.backend.phi_species import phi_halos
+
 try:
     from jax import shard_map
 except ImportError:

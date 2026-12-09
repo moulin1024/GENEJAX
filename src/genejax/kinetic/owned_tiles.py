@@ -7,24 +7,32 @@ all interior distribution cells remain owned.
 """
 
 import os
+
 import jax
 import jax.numpy as jnp
 from jax.sharding import PartitionSpec as P
+
 try:
     from jax import shard_map
 except ImportError:  # JAX 0.4.34
     from jax.experimental.shard_map import shard_map
 
+from genejax.backend.phi_species import LocalBlock, phi_halos, stencil_tile, vp_halos
+from genejax.field_solver.inputs.builders import maxwell_b_bpar_kernel, maxwell_field_inputs_kernel
+from genejax.field_solver.ohm.builders import (
+    adjoint_vp_weights,
+    ohm_inputs_from_distribution_kernel,
+    ohm_velocity_weights,
+)
+from genejax.kinetic._stencils import vp_terms_all
 from genejax.kinetic.collision_operator import (
-    _jax_collision_moments, _jax_bgk_collision_kernel_from_moments,
-    _jax_collision_raw_moments, _jax_normalize_collision_moments,
+    _jax_bgk_collision_kernel_from_moments,
+    _jax_collision_moments,
+    _jax_collision_raw_moments,
     _jax_coulomb_logarithm,
+    _jax_normalize_collision_moments,
 )
 from genejax.kinetic.terms.induction.epar import accumulate_dynamic_induction
-from genejax.field_solver.inputs.builders import maxwell_field_inputs_kernel, maxwell_b_bpar_kernel
-from genejax.field_solver.ohm.builders import ohm_inputs_from_distribution_kernel, adjoint_vp_weights, ohm_velocity_weights
-from genejax.backend.phi_species import LocalBlock, phi_halos, vp_halos, stencil_tile
-from genejax.kinetic._stencils import vp_terms_all
 
 
 def _species_arrays(arrays, keys, start, count):

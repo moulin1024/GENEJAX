@@ -1,8 +1,10 @@
 """Device-resident field solves: one GPU per owned phi block, never split RZ."""
 import os
+
 import jax
 import jax.numpy as jnp
 from jax.sharding import PartitionSpec as P
+
 try:
     from jax import shard_map
 except ImportError:

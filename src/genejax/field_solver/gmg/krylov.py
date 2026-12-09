@@ -11,7 +11,9 @@ def bicgstab_batched(matvec, rhs, *, x0, tol: float, atol: float, maxiter: int, 
     """Batched BiCGSTAB with per-row convergence."""
 
     dot = batched_vdot if dot is None else dot
-    norm = lambda value: jnp.sqrt(jnp.maximum(jnp.real(dot(value, value)), 0.0))
+
+    def norm(value):
+        return jnp.sqrt(jnp.maximum(jnp.real(dot(value, value)), 0.0))
     x = x0
     r = rhs - matvec(x)
     r_hat = r

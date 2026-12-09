@@ -7,6 +7,7 @@ plane-mapping y-stencils, the Arakawa Poisson bracket, and hyperdiffusion terms.
 from __future__ import annotations
 
 import os
+
 import jax
 import jax.numpy as jnp
 from jax.custom_batching import sequential_vmap
@@ -406,7 +407,7 @@ def _tiled_y_first_hyper(center, values, maps, prefac, phi_index, *, with_hyp_y)
         center_row, coefficients, entries = item
         derivative = coefficients["cd_o"] * center_row
         hyper = coefficients["hyp_o"] * center_row if with_hyp_y else jnp.zeros_like(center_row)
-        for name, plane, (indices, weights) in zip(names, planes, entries):
+        for name, plane, (indices, weights) in zip(names, planes, entries, strict=True):
             mapped = jnp.sum(weights.reshape((-1,) + (1,) * (center.ndim - 1))
                              * plane[indices], axis=0)
             derivative = derivative + coefficients["cd_" + name] * mapped

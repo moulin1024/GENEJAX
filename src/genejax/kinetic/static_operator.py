@@ -13,8 +13,8 @@ import numpy as np
 from jax.custom_batching import custom_vmap
 from scipy import sparse
 
-
 from ._stencils import (
+    skew_parallel_derivative,
     vp_terms_all,
     xz_distribution_stencils_and_arakawa,
     xz_first_derivatives,
@@ -22,7 +22,6 @@ from ._stencils import (
     y_first,
     y_first_hyper,
     y_first_hyper_toroidal,
-    skew_parallel_derivative,
     y_stencils,
     y_stencils_toroidal,
 )

@@ -4,10 +4,10 @@ All iterative vectors have owned-row capacity, never global RZ capacity.
 Only the host setup sees global connectivity. Fine-grid dot products reduce
 over the RZ team; independent plane/velocity lanes never share a Krylov norm.
 """
-import numpy as np
-from scipy import sparse
 import jax
 import jax.numpy as jnp
+import numpy as np
+from scipy import sparse
 
 from genejax.backend.rz_partition import RZRows, balanced_graph_partition
 from genejax.field_solver.gmg.krylov import bicgstab_batched
@@ -68,7 +68,8 @@ def hierarchy_transfers(fine, coarse):
         if int(fine["boundary_types"][i]) == 2:
             a, b = int(fine["boundary_upstream0"][i]), int(fine["boundary_upstream1"][i])
             if bool(fine["boundary_has_upstream1"][i]):
-                projection[row, a] += .5; projection[row, b] += .5
+                projection[row, a] += .5
+                projection[row, b] += .5
             else:
                 projection[row, a] = 1.
     return restriction, (projection.tocsr() @ prolongation).tocsr()
@@ -82,11 +83,13 @@ class DistributedLevel:
         inner = np.asarray(level["inner0"])
         row_to_inner = np.zeros(n, np.int32)
         row_to_inner[inner] = np.arange(len(inner))
-        mask = np.zeros(n, bool); mask[inner] = True
+        mask = np.zeros(n, bool)
+        mask[inner] = True
         cols = np.repeat(np.arange(n)[:, None], 5, axis=1)
         cols[inner] = np.asarray(level["fes"]) - 1
         if ghost_targets is not None:
-            remap = np.arange(n); remap[np.asarray(level["ghost0"])] = ghost_targets
+            remap = np.arange(n)
+            remap[np.asarray(level["ghost0"])] = ghost_targets
             cols = remap[cols]
         required = [np.unique(cols[ids]) for ids in groups]
         self.rows = RZRows.build(groups, required, n, bucket_by_capacity=False)
@@ -164,12 +167,12 @@ class DistributedGMG:
             graph = sparse.csr_matrix((np.ones(fes.size), (np.repeat(interior, 5), fes.ravel())), shape=(n, n))
             owned = balanced_graph_partition(coords, graph, active)
             groups.append((*owned, *(np.empty(0, np.int32) for _ in range(parts - active))))
-        self.levels = tuple(DistributedLevel(level, owned) for level, owned in zip(levels, groups))
+        self.levels = tuple(DistributedLevel(level, owned) for level, owned in zip(levels, groups, strict=True))
         arrays = static.field_solver_arrays
         targets = np.asarray(arrays["indices"])[np.asarray(arrays["ghost_positions"])]
         self.finest = DistributedLevel(levels[0], groups[0], ghost_targets=targets)
         fill = sparse.eye(int(levels[0]["n_points"]), format="lil")
-        for row, target in zip(np.asarray(levels[0]["ghost0"]), targets):
+        for row, target in zip(np.asarray(levels[0]["ghost0"]), targets, strict=True):
             fill.rows[row], fill.data[row] = [int(target)], [1.]
         self.fill_ghosts = DistributedMap(fill.tocsr(), groups[0], groups[0])
         restrictions, prolongations = [], []
@@ -193,7 +196,7 @@ class DistributedGMG:
         x0 = jnp.where(inner, guess, 0.)
         level_data = []
         dtype = jnp.float32 if policy.preconditioner_precision == "fp32" else jnp.float64
-        for level, entry in zip(self.levels, batch["level_operators"]):
+        for level, entry in zip(self.levels, batch["level_operators"], strict=True):
             source = entry.get("coeffs", entry)
             coeff = jax.tree.map(lambda c: c.astype(dtype), level.coefficients(source))
             diag = level.rows.take(entry["diag"], axis=1).astype(dtype)
@@ -221,7 +224,8 @@ class DistributedGMG:
         def dot(a, b):
             local = jnp.sum(jnp.conj(a) * b, axis=1)
             return jax.lax.psum(local, "rz")
-        matvec = lambda x: fine.matvec(coefficients, x, inner_only=True)
+        def matvec(x):
+            return fine.matvec(coefficients, x, inner_only=True)
         solution, iterations = bicgstab_batched(matvec, effective_rhs, x0=x0, tol=policy.tol,
             atol=policy.atol, maxiter=policy.maxiter, preconditioner=preconditioner, dot=dot,
             initialize_collectives=True)

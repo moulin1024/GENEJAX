@@ -137,7 +137,7 @@ class PinnedResidualPool:
         slot['used'] = True
         # Source references stay alive until all explicitly owned streams finish.
         try:
-            for shard, (device, pointer, _) in zip(shards, slot['buffers']):
+            for shard, (device, pointer, _) in zip(shards, slot['buffers'], strict=True):
                 stream = self._device(device)
                 self._call('cudaMemcpyAsync', pointer,
                            ct.c_void_p(shard.data.unsafe_buffer_pointer()),

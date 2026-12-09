@@ -1,19 +1,27 @@
 """Memory-first RK4/FERK4 with owned tiles and one-device field solves."""
-from dataclasses import replace
 import os
 import time
-import numpy as np
+from dataclasses import replace
 
 import jax
+import numpy as np
 from jax.sharding import SingleDeviceSharding
 
 from genejax.field_solver.inputs import MaxwellFieldInputs, OhmInputs
-from genejax.field_solver.stage import FieldInitialGuess
-from genejax.field_solver.stage import EquationSolveDiagnostics, FieldSolveDiagnostics
+from genejax.field_solver.stage import (
+    EquationSolveDiagnostics,
+    FieldInitialGuess,
+    FieldSolveDiagnostics,
+)
 from genejax.kinetic.owned_tiles import OwnedTileKernels
 from genejax.numerics.time_integration import StepResult
 from genejax.state import FieldState
-from genejax.timestep.ferk4_runner import predict_fields, predict_field_pair, HALF_STEP_WEIGHTS, ENDPOINT_WEIGHTS
+from genejax.timestep.ferk4_runner import (
+    ENDPOINT_WEIGHTS,
+    HALF_STEP_WEIGHTS,
+    predict_field_pair,
+    predict_fields,
+)
 
 
 @jax.jit

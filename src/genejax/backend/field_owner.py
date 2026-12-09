@@ -1,5 +1,6 @@
 """Field-sized host bridge to one global owner GPU; never transfers f."""
 import os
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -58,7 +59,7 @@ class FieldOwner:
                 with jax.default_device(self.device):
                     values = tuple(np.asarray(x) for x in fn())
                 if len(values) != len(templates) or any(
-                    x.shape != t.shape or x.dtype != t.dtype for x, t in zip(values, templates)):
+                    x.shape != t.shape or x.dtype != t.dtype for x, t in zip(values, templates, strict=True)):
                     raise ValueError("owner field result does not match templates")
                 offset = 8
                 for value in values:

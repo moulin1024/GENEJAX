@@ -1,12 +1,15 @@
 """Unique plane owners with distributed RZ solves and field-sized bridges."""
 import jax
 import jax.numpy as jnp
-from jax.sharding import PartitionSpec as P
 from jax.experimental.shard_map import shard_map
+from jax.sharding import PartitionSpec as P
 
-from genejax.field_solver.gmg.rz import DistributedGMG
 from genejax.field_solver.equations import (
-    assemble_quasineutrality_request, assemble_ampere_request, assemble_ohm_request)
+    assemble_ampere_request,
+    assemble_ohm_request,
+    assemble_quasineutrality_request,
+)
+from genejax.field_solver.gmg.rz import DistributedGMG
 from genejax.field_solver.stage.solve import _stack_requests
 
 

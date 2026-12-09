@@ -4,10 +4,11 @@ Global row IDs remain the numerical identity. Packed rows are only a storage
 layout; padding and partition boundaries never become physical boundaries.
 """
 from dataclasses import dataclass
-import numpy as np
-from scipy import sparse
+
 import jax
 import jax.numpy as jnp
+import numpy as np
+from scipy import sparse
 
 
 def balanced_graph_partition(coordinates, graph, parts):
@@ -181,7 +182,8 @@ class RZRows:
 def dependency_graph(neighbors, maps, n):
     rows, cols = [], []
     for ids in neighbors.values():
-        rows.append(np.arange(n)); cols.append(np.asarray(ids))
+        rows.append(np.arange(n))
+        cols.append(np.asarray(ids))
     for matrix in maps.values():
         rows.append(np.repeat(np.arange(n), np.diff(matrix.indptr)))
         cols.append(matrix.indices)

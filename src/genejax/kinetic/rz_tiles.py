@@ -1,9 +1,10 @@
 """Bounded owned-RZ kinetic tiles; distribution halos contain ghosts only."""
 import jax
 import jax.numpy as jnp
+
 from genejax.backend.phi_species import phi_halos, stencil_tile
-from genejax.kinetic.owned_tiles import OwnedTileKernels
 from genejax.field_solver.ohm.builders import ohm_inputs_from_distribution_kernel
+from genejax.kinetic.owned_tiles import OwnedTileKernels
 
 
 class RZTileKernels(OwnedTileKernels):
@@ -47,7 +48,7 @@ class RZTileKernels(OwnedTileKernels):
     def _pre(self, f, field, f_halos, field_halos, index, coeff, collog, previous=None):
         owned = stencil_tile(f, f_halos, index, previous, stack=False)
         ghosts = stencil_tile(coeff[9], coeff[10], index, stack=False)
-        tile = tuple(self._extended_plane(a, b) for a, b in zip(owned, ghosts))
+        tile = tuple(self._extended_plane(a, b) for a, b in zip(owned, ghosts, strict=True))
         fields = stencil_tile(field, field_halos, index)
         arrays = OwnedTileKernels._mu_arrays(self, self.static["static_arrays"], f)
         arrays = self.rz.spatial_arrays(arrays, extended=True)

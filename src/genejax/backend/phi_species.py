@@ -1,8 +1,8 @@
 """Global phi × vp × mu × species placement with owned velocity tiles."""
 
+import os
 from dataclasses import dataclass, replace
 from functools import cache
-import os
 
 import jax
 import jax.numpy as jnp
@@ -178,7 +178,7 @@ class PhiSpeciesSharding:
             raise ValueError(f"JAX exposes {len(devices)} devices, but {count} are required")
         if vp_parts > 1:
             axes = ("phi", "vp", "mu", "species")
-            sizes = dict(zip(axes, (phi_parts, vp_parts, mu_parts, species_parts)))
+            sizes = dict(zip(axes, (phi_parts, vp_parts, mu_parts, species_parts), strict=True))
             placement = os.environ.get("GENEJAX_VP_MESH_ORDER", "species_mu_vp_phi")
             if placement == "phi_vp_2x2":
                 if phi_parts % 2 or vp_parts % 2:

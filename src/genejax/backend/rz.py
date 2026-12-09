@@ -1,11 +1,12 @@
 """Kinetic RZ ownership and the independent field-plane ownership contract."""
-from dataclasses import dataclass
 import weakref
-import numpy as np
-from scipy import sparse
+from dataclasses import dataclass
+
 import jax
-import jax.numpy as jnp
-from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+import numpy as np
+from jax.sharding import Mesh, NamedSharding
+from jax.sharding import PartitionSpec as P
+from scipy import sparse
 
 from genejax.backend.phi_species import PhiSpeciesSharding
 from genejax.backend.rz_partition import balanced_graph_partition, dependency_graph, rows_for_graph
@@ -95,7 +96,9 @@ class RZModelPlan:
                     target, values = target[good], matrix.data[begin:end][good]
                     indices[rank, local_row, :len(target)] = target
                     weights[rank, local_row, :len(target)] = values
-                    rows.extend([local_row] * len(target)); cols.extend(target); data.extend(values)
+                    rows.extend([local_row] * len(target))
+                    cols.extend(target)
+                    data.extend(values)
                 local_matrices.append(sparse.csr_matrix((data, (rows, cols)), shape=(width, width)))
             self.maps[name] = dict(indices=indices, data=weights, **balanced_csr_tables(local_matrices))
 
@@ -120,7 +123,8 @@ class RZModelPlan:
     def pack(self, value, axis):
         ids = self.distribution.owned_ids.ravel()
         valid = self.distribution.owned_valid.ravel()
-        shape = [1] * value.ndim; shape[axis] = len(ids)
+        shape = [1] * value.ndim
+        shape[axis] = len(ids)
         return np.take(value, ids, axis=axis) * valid.reshape(shape)
 
 

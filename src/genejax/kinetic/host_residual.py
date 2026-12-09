@@ -1,7 +1,8 @@
 """Explicit, bounded residual transfers; no experimental XLA host offloader."""
-from dataclasses import dataclass
 import os
 import time
+from dataclasses import dataclass
+
 import jax
 import jax.numpy as jnp
 from jax.sharding import PartitionSpec as P
