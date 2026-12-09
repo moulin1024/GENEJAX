@@ -8,8 +8,8 @@ import pytest
 from genejax.workflows import RunRequest, build_static_model_from_request, build_step_context
 from genejax.workflows.initial_state import allocate_initial_state_from_request
 from genejax.workflows.execution import runtime_context_for_request, solve_initial_fields_for_runtime_state
-from genejax.kinetic.owned_tiles import OwnedTileKernels
-from genejax.kinetic.rz_tiles import RZTileKernels
+from genejax.backend.jax.owned_tiles import OwnedTileKernels
+from genejax.backend.jax.rz_tiles import RZTileKernels
 from phi_distributed_case import write_phi_case
 
 

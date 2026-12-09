@@ -63,7 +63,7 @@ def allocate_initial_state_from_request(
         velocity=velocity,
     )
     if request.sharding == "phi_species" and process_context is None:
-        from genejax.backend.phi_species import PhiSpeciesSharding
+        from genejax.backend.jax.phi_species import PhiSpeciesSharding
 
         placement = PhiSpeciesSharding.build(
             phi_parts=request.phi_partitions, species_parts=request.species_partitions,
@@ -71,7 +71,7 @@ def allocate_initial_state_from_request(
             mu_parts=request.mu_partitions, n_mu=int(velocity.mu.size),
             vp_parts=request.vp_partitions, n_vp=int(velocity.vp.size)) if request.rz_partitions == 1 else None
         if request.rz_partitions > 1:
-            from genejax.backend.rz import RZSharding
+            from genejax.backend.jax.rz import RZSharding
             placement = RZSharding.from_request(request, static_model)
         packed_mesh_size = (placement.rz_plan.packed_size if request.rz_partitions > 1 else int(mesh["n_mesh"]))
         shape = (int(mesh["n_phi"]), len(request.run.species), packed_mesh_size,

@@ -2,8 +2,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from genejax.backend.field_owner import FieldOwner
-from genejax.backend import field_owner
+from genejax.backend.jax.field_owner import FieldOwner
+from genejax.backend.jax import field_owner
 
 
 def bridge(monkeypatch):

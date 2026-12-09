@@ -65,7 +65,7 @@ else:
     os.environ["GENEJAX_LSRK_RESIDUAL_STORAGE"] = storage
 owned = prepare(distributed)
 if scheme == "fe-lsrk54" and storage == "pinned_host" and os.environ.get("GENEJAX_LSRK_PINNED_REUSE") == "1":
-    from genejax.kinetic.pinned_residual import PinnedResidualPool
+    from genejax.backend.jax.pinned_residual import PinnedResidualPool
     import jax.numpy as jnp
     audit = PinnedResidualPool()
     source = owned.state.distribution

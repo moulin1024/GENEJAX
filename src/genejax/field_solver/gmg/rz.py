@@ -9,10 +9,10 @@ import jax.numpy as jnp
 import numpy as np
 from scipy import sparse
 
-from genejax.backend.rz_partition import RZRows, balanced_graph_partition
 from genejax.field_solver.gmg.krylov import bicgstab_batched
 from genejax.field_solver.gmg.smoother import _SMOOTHER_UNROLL
 from genejax.field_solver.operators import is_base_lambda_operator
+from genejax.sharding.rz_partition import RZRows, balanced_graph_partition
 
 
 class DistributedMap:

@@ -292,7 +292,7 @@ def runtime_context_for_request(request: RunRequest, static_model: StaticModel) 
     if request.sharding == "phi_species":
         if (request.jax_mode == "distributed" or request.mu_partitions > 1 or request.vp_partitions > 1 or request.rz_partitions > 1) and not _uses_bounded_execution(request, static_model):
             raise ValueError("multi-host phi_species currently requires supported bounded physics")
-        from genejax.backend.phi_species import PhiSpeciesSharding
+        from genejax.backend.jax.phi_species import PhiSpeciesSharding
 
         device_sharding = PhiSpeciesSharding.build(
             phi_parts=request.phi_partitions, species_parts=request.species_partitions,
@@ -301,7 +301,7 @@ def runtime_context_for_request(request: RunRequest, static_model: StaticModel) 
             vp_parts=request.vp_partitions, n_vp=int(static_model.velocity_grid.vp.size),
         ) if request.rz_partitions == 1 else None
         if request.rz_partitions > 1:
-            from genejax.backend.rz import RZSharding
+            from genejax.backend.jax.rz import RZSharding
             device_sharding = RZSharding.from_request(request, static_model)
     jax_context = _jax_process_context_for_request(request)
     sharding_parts = _effective_sharding_parts(request, jax_context=jax_context)
@@ -420,10 +420,10 @@ def _cached_collision_logarithm(static_model: StaticModel, state: DynamicState, 
     if not collision.get("production_collision_rhs"):
         return None
     if layout is not None and "rz" in layout.mesh.shape:
-        from genejax.kinetic.rz_tiles import RZTileKernels
+        from genejax.backend.jax.rz_tiles import RZTileKernels
         return RZTileKernels(static_model, layout=layout).coulomb_log(state.distribution)
     if layout is not None and any(layout.mesh.shape.get(axis, 1) > 1 for axis in ("mu", "vp")):
-        from genejax.kinetic.owned_tiles import OwnedTileKernels
+        from genejax.backend.jax.owned_tiles import OwnedTileKernels
         return OwnedTileKernels(static_model, layout=layout).coulomb_log(state.distribution)
     distribution = (
         state.distribution
@@ -441,7 +441,7 @@ def _runtime_static_model_for_request(
     static_model: StaticModel, request: RunRequest, *, device_sharding=None,
 ) -> StaticModel:
     if request.sharding == "phi_species" and device_sharding is not None and not _uses_bounded_execution(request, static_model):
-        from genejax.kinetic.phi_species import mesh_local_static_kernel
+        from genejax.backend.jax.phi_species_kernels import mesh_local_static_kernel
 
         static = static_model.kinetic_static_arrays["static"]
         if static.get("production_static_rhs"):

@@ -12,7 +12,7 @@ from phi_distributed_case import write_phi_case
 from genejax.workflows import RunRequest, build_static_model_from_request
 from genejax.workflows.execution import runtime_context_for_request
 from genejax.workflows.initial_state import allocate_initial_state_from_request
-from genejax.kinetic.owned_tiles import OwnedTileKernels
+from genejax.backend.jax.owned_tiles import OwnedTileKernels
 
 
 def test_owned_component_probe(tmp_path, monkeypatch):

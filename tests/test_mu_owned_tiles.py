@@ -7,8 +7,8 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from genejax.backend.phi_species import PhiSpeciesSharding
-from genejax.kinetic.owned_tiles import OwnedTileKernels
+from genejax.backend.jax.phi_species import PhiSpeciesSharding
+from genejax.backend.jax.owned_tiles import OwnedTileKernels
 from genejax.kinetic.collision_operator import collision_coulomb_logarithm
 from genejax.workflows import RunRequest, build_step_context
 from genejax.workflows.execution import runtime_context_for_request, solve_initial_fields_for_runtime_state

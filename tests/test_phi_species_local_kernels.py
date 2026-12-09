@@ -7,8 +7,8 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from genejax.backend.phi_species import PhiSpeciesSharding
-from genejax.kinetic.phi_species import mesh_local_static_kernel
+from genejax.backend.jax.phi_species import PhiSpeciesSharding
+from genejax.backend.jax.phi_species_kernels import mesh_local_static_kernel
 from genejax.kinetic.terms.collision import build_collision_rhs
 from genejax.kinetic.types import KineticTermInputs
 from genejax.workflows import RunRequest, build_static_model_from_request

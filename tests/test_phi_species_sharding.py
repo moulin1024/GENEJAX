@@ -5,7 +5,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from genejax.backend.phi_species import PhiSpeciesSharding
+from genejax.backend.jax.phi_species import PhiSpeciesSharding
 from genejax.sharding import AxisShardingSpec
 from genejax.workflows import RunRequest
 

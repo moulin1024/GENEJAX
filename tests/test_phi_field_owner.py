@@ -7,8 +7,8 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from genejax.backend.phi_field_owner import PhiFieldOwner
-from genejax.backend.phi_species import PhiSpeciesSharding
+from genejax.backend.jax.phi_field_owner import PhiFieldOwner
+from genejax.backend.jax.phi_species import PhiSpeciesSharding
 from genejax.field_solver.stage import EquationSolveDiagnostics, FieldSolveDiagnostics, FieldSolveOutputs
 
 

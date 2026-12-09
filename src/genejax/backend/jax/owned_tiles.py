@@ -17,7 +17,7 @@ try:
 except ImportError:  # JAX 0.4.34
     from jax.experimental.shard_map import shard_map
 
-from genejax.backend.phi_species import LocalBlock, phi_halos, stencil_tile, vp_halos
+from genejax.backend.jax.phi_species import LocalBlock, phi_halos, stencil_tile, vp_halos
 from genejax.field_solver.inputs.builders import maxwell_b_bpar_kernel, maxwell_field_inputs_kernel
 from genejax.field_solver.ohm.builders import (
     adjoint_vp_weights,
@@ -131,7 +131,7 @@ class OwnedTileKernels:
 
     def enable_lsrk_host_residual(self):
         """Explicit pinned-host tile transfers, without XLA host-offload passes."""
-        from genejax.kinetic.host_residual import StreamedResidualKernels
+        from genejax.backend.jax.host_residual import StreamedResidualKernels
         if any(device.platform != "gpu" for device in jax.local_devices()):
             raise ValueError("pinned-host residual storage requires GPUs")
         self.host_residual = StreamedResidualKernels(self)

@@ -7,7 +7,7 @@ try:
     from jax import shard_map
 except ImportError:
     from jax.experimental.shard_map import shard_map
-from genejax.backend.phi_species import phi_halos
+from genejax.backend.jax.phi_species import phi_halos
 
 
 @pytest.mark.parametrize("parts,local_phi", [(1, 1), (2, 1), (2, 2), (2, 5),

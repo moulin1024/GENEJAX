@@ -15,7 +15,7 @@ from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 jax.distributed.initialize(coordinator_address=os.environ["GENEJAX_COORDINATOR"],
     num_processes=int(os.environ["SLURM_NTASKS"]), process_id=int(os.environ["SLURM_PROCID"]),
     local_device_ids=tuple(range(4)))
-from genejax.backend.rz_partition import balanced_graph_partition
+from genejax.sharding.rz_partition import balanced_graph_partition
 from genejax.field_solver.gmg.rz import DistributedGMG
 from genejax.field_solver.hierarchy import jaxify_hierarchy, make_static_from_levels
 from genejax.field_solver.operators import field_matvec_batched

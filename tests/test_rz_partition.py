@@ -5,7 +5,7 @@ import pytest
 from scipy import sparse
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 from jax.experimental.shard_map import shard_map
-from genejax.backend.rz_partition import balanced_graph_partition, rows_for_graph
+from genejax.sharding.rz_partition import balanced_graph_partition, rows_for_graph
 
 
 @pytest.mark.parametrize("parts", [1, 2, 4, 8, 16])
@@ -21,7 +21,7 @@ def test_rz_sparse_halo_and_padding(parts, bucketed):
     groups = balanced_graph_partition(coordinates, graph, parts)
     plan = rows_for_graph(groups, graph)
     if not bucketed:
-        from genejax.backend.rz_partition import RZRows
+        from genejax.sharding.rz_partition import RZRows
         plan = RZRows.build(groups, [np.unique(graph[ids].indices) for ids in groups], n,
                             bucket_by_capacity=False)
     np.testing.assert_array_equal(np.sort(np.concatenate(groups)), np.arange(n))
@@ -48,7 +48,7 @@ def test_rz_invalid_partition_counts():
 
 
 def test_balanced_csr_padding_preserves_operator_and_bounds_row_work():
-    from genejax.backend.rz import balanced_csr_tables
+    from genejax.backend.jax.rz import balanced_csr_tables
     rng = np.random.default_rng(417)
     matrices = [sparse.random(17, 17, density=density, random_state=rng, format="csr")
                 for density in (0., .03, .2, .8)]

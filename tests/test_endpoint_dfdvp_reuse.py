@@ -7,7 +7,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from genejax.kinetic.owned_tiles import OwnedTileKernels
+from genejax.backend.jax.owned_tiles import OwnedTileKernels
 from genejax.math_ops.stencils import centered_vp_derivative_4th
 from genejax.timestep.lsrk54_runner import FeLsrk54Runner
 from genejax.workflows import RunRequest, build_static_model_from_request, build_step_context

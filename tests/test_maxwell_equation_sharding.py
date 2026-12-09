@@ -7,7 +7,7 @@ import pytest
 from jax.sharding import NamedSharding
 from jax.sharding import PartitionSpec as P
 
-from genejax.backend.phi_species import PhiSpeciesSharding
+from genejax.backend.jax.phi_species import PhiSpeciesSharding
 from genejax.field_solver.inputs import MaxwellFieldInputs, OhmInputs
 from genejax.field_solver.inputs.builders import maxwell_field_inputs_kernel
 from genejax.field_solver.stage import build_jitted_gmg_field_stage_runner

@@ -8,9 +8,9 @@ import pytest
 from jax.sharding import PartitionSpec as P
 from jax.experimental.shard_map import shard_map
 
-from genejax.backend.phi_species import PhiSpeciesSharding, vp_halos
+from genejax.backend.jax.phi_species import PhiSpeciesSharding, vp_halos
 from genejax.kinetic._stencils import vp_terms_all
-from genejax.kinetic.owned_tiles import OwnedTileKernels
+from genejax.backend.jax.owned_tiles import OwnedTileKernels
 from genejax.workflows import RunRequest, build_static_model_from_request, build_step_context
 from genejax.workflows.initial_state import allocate_initial_state_from_request
 from genejax.workflows.execution import runtime_context_for_request, solve_initial_fields_for_runtime_state

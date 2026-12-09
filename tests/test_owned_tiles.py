@@ -8,10 +8,10 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from genejax.backend.phi_species import PhiSpeciesSharding
+from genejax.backend.jax.phi_species import PhiSpeciesSharding
 from genejax.field_solver.inputs.builders import maxwell_field_inputs_kernel
 from genejax.field_solver.ohm.builders import ohm_inputs_from_distribution_kernel
-from genejax.kinetic.owned_tiles import OwnedTileKernels
+from genejax.backend.jax.owned_tiles import OwnedTileKernels
 from genejax.state import DynamicState, FieldState
 from genejax.timestep.bounded_runner import BoundedRkRunner
 from genejax.timestep.ferk4_runner import Ferk4Runner

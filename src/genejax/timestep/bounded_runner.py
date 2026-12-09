@@ -7,13 +7,13 @@ import jax
 import numpy as np
 from jax.sharding import SingleDeviceSharding
 
+from genejax.backend.jax.owned_tiles import OwnedTileKernels
 from genejax.field_solver.inputs import MaxwellFieldInputs, OhmInputs
 from genejax.field_solver.stage import (
     EquationSolveDiagnostics,
     FieldInitialGuess,
     FieldSolveDiagnostics,
 )
-from genejax.kinetic.owned_tiles import OwnedTileKernels
 from genejax.numerics.time_integration import StepResult
 from genejax.state import FieldState
 from genejax.timestep.ferk4_runner import (
@@ -75,7 +75,7 @@ class BoundedRkRunner:
         self.layout = layout
         rz_sharded = layout is not None and "rz" in layout.mesh.shape
         if rz_sharded:
-            from genejax.kinetic.rz_tiles import RZTileKernels
+            from genejax.backend.jax.rz_tiles import RZTileKernels
             self.tiles = RZTileKernels(model, layout=layout, cached_collog=cached_collog,
                                       minimum_memory=minimum_memory)
         else:
@@ -90,13 +90,13 @@ class BoundedRkRunner:
         if field_layout not in {"global", "phi"}:
             raise ValueError("GENEJAX_FIELD_OWNERS must be global or phi")
         if rz_sharded:
-            from genejax.backend.rz_field_owner import RZFieldOwner
+            from genejax.backend.jax.rz_field_owner import RZFieldOwner
             self.phi_field_owner = RZFieldOwner(model, layout)
         elif layout is not None and field_layout == "phi":
-            from genejax.backend.phi_field_owner import PhiFieldOwner
+            from genejax.backend.jax.phi_field_owner import PhiFieldOwner
             self.phi_field_owner = PhiFieldOwner(model, resources, layout)
         elif layout is not None and jax.process_count() > 1:
-            from genejax.backend.field_owner import FieldOwner
+            from genejax.backend.jax.field_owner import FieldOwner
             self.field_owner = FieldOwner(device)
         self.history = []
         self.endpoint_rhs = None

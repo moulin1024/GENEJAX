@@ -10,8 +10,8 @@ from genejax.timestep.ferk4_runner import predict_fields
 from genejax.workflows import RunRequest, build_static_model_from_request, build_step_context
 from genejax.workflows.execution import runtime_context_for_request, solve_initial_fields_for_runtime_state
 from genejax.workflows.initial_state import allocate_initial_state_from_request
-from genejax.kinetic.owned_tiles import OwnedTileKernels
-from genejax.kinetic.rz_tiles import RZTileKernels
+from genejax.backend.jax.owned_tiles import OwnedTileKernels
+from genejax.backend.jax.rz_tiles import RZTileKernels
 from phi_distributed_case import write_phi_case
 from test_owned_tiles import model_state
 
@@ -251,7 +251,7 @@ def test_host_residual_workspace_and_numerics(tmp_path, monkeypatch):
     monkeypatch.setenv('GENEJAX_LSRK_PINNED_REUSE','0')
     if jax.device_count() < 4:
         pytest.skip('requires four devices')
-    from genejax.kinetic.host_residual import StreamedResidualKernels
+    from genejax.backend.jax.host_residual import StreamedResidualKernels
     model,state = model_state(tmp_path,n_phi=128,n_mu=4)
     req = RunRequest.from_paths(tmp_path/'params_in.txt',memory_mode='minimum',
         sharding='phi_species',distributed_backend='jax',phi_partitions=2,species_partitions=2)
@@ -300,7 +300,7 @@ def test_fused_host_stage_ownership_and_transfers(tmp_path, n_phi, phi, rz, vp, 
     parts = phi*rz*vp*mu*sp
     if jax.device_count() < parts:
         pytest.skip('requires up to eight devices')
-    from genejax.kinetic.host_residual import StreamedResidualKernels
+    from genejax.backend.jax.host_residual import StreamedResidualKernels
     model,state = model_state(tmp_path,n_phi=n_phi,n_mu=4)
     req = RunRequest.from_paths(tmp_path/'params_in.txt',memory_mode='minimum',
         sharding='phi_species',distributed_backend='jax',phi_partitions=phi,
@@ -388,7 +388,7 @@ def test_fused_host_stage_ownership_and_transfers(tmp_path, n_phi, phi, rz, vp, 
 def test_reusable_pinned_pool_ownership(wait):
     if jax.local_devices()[0].platform != 'gpu':
         pytest.skip('CUDA pinned pool requires GPUs')
-    from genejax.kinetic.pinned_residual import PinnedResidualPool
+    from genejax.backend.jax.pinned_residual import PinnedResidualPool
     from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
     pool = PinnedResidualPool()
     n = len(jax.local_devices())

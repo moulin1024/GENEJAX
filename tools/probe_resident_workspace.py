@@ -8,8 +8,8 @@ import jax
 import jax.numpy as jnp
 from genejax.workflows import RunRequest, build_static_model_from_request
 from genejax.workflows.execution import runtime_context_for_request
-from genejax.kinetic.owned_tiles import OwnedTileKernels
-from genejax.kinetic.host_residual import StreamedResidualKernels
+from genejax.backend.jax.owned_tiles import OwnedTileKernels
+from genejax.backend.jax.host_residual import StreamedResidualKernels
 from genejax.timestep.lsrk54_runner import A
 
 

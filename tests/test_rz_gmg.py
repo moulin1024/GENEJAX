@@ -6,7 +6,7 @@ from scipy import sparse
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 from jax.experimental.shard_map import shard_map
 
-from genejax.backend.rz_partition import balanced_graph_partition
+from genejax.sharding.rz_partition import balanced_graph_partition
 from genejax.field_solver.gmg.rz import DistributedGMG
 from genejax.field_solver.gmg import solve_field_operator_gmg_batched
 from genejax.field_solver.hierarchy import jaxify_hierarchy, make_static_from_levels

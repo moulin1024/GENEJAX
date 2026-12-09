@@ -6,7 +6,7 @@ import jax
 import jax.numpy as jnp
 from jax.sharding import PartitionSpec as P
 
-from genejax.backend.phi_species import phi_halos, vp_halos, stencil_tile
+from genejax.backend.jax.phi_species import phi_halos, vp_halos, stencil_tile
 from genejax.field_solver.ohm.builders import ohm_inputs_from_distribution_kernel
 from genejax.kinetic.collision_operator import _jax_collision_raw_moments, _jax_normalize_collision_moments
 from genejax.kinetic.terms.induction.epar import accumulate_dynamic_induction

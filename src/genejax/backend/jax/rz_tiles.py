@@ -2,9 +2,9 @@
 import jax
 import jax.numpy as jnp
 
-from genejax.backend.phi_species import phi_halos, stencil_tile
+from genejax.backend.jax.owned_tiles import OwnedTileKernels
+from genejax.backend.jax.phi_species import phi_halos, stencil_tile
 from genejax.field_solver.ohm.builders import ohm_inputs_from_distribution_kernel
-from genejax.kinetic.owned_tiles import OwnedTileKernels
 
 
 class RZTileKernels(OwnedTileKernels):

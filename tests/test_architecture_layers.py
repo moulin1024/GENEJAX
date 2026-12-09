@@ -170,13 +170,13 @@ def test_sharding_layer_has_no_domain_imports() -> None:
 
 
 def test_backend_lowering_boundaries() -> None:
-    allowed = (
+    contract_allowed = (
         "genejax.backend",
         "genejax.runtime",
         "genejax.sharding",
         "genejax.state",
     )
-    forbidden = (
+    contract_forbidden = (
         "genejax.kinetic",
         "genejax.field_solver",
         "genejax.timestep",
@@ -185,20 +185,53 @@ def test_backend_lowering_boundaries() -> None:
         "genejax.cli",
         "jax",
     )
+    jax_lowering_allowed = (
+        "genejax.backend",
+        "genejax.field_solver",
+        "genejax.kinetic",
+        "genejax.model",
+        "genejax.operators",
+        "genejax.runtime",
+        "genejax.sharding",
+        "genejax.state",
+    )
+    jax_lowering_forbidden = (
+        "genejax.timestep",
+        "genejax.mesh",
+        "genejax.io",
+        "genejax.cli",
+        "genejax.workflows",
+    )
     root = SOURCE_ROOT / "backend"
+    jax_root = root / "jax"
+    assert list(jax_root.rglob("*.py")), f"Expected concrete JAX lowering modules under {jax_root}"
     for path in root.rglob("*.py"):
+        in_jax_subpkg = jax_root in path.parents
         for module in _imported_modules(path):
-            if module.startswith("genejax."):
-                assert module.startswith(allowed), f"{path} imports forbidden module {module}"
-            if path.name not in (
-                "jax_backend.py",
-                "jax_collective_shapes.py",
-                "jax_collectives.py",
-                "jax_data.py",
-                "jax_process.py",
-                "jax_sharding.py",
-            ):
-                assert not module.startswith(forbidden), f"{path} imports forbidden module {module}"
+            if in_jax_subpkg:
+                if module.startswith("genejax."):
+                    assert module.startswith(jax_lowering_allowed), (
+                        f"{path} imports forbidden module {module}"
+                    )
+                assert not module.startswith(jax_lowering_forbidden), (
+                    f"{path} imports forbidden module {module}"
+                )
+            else:
+                if module.startswith("genejax."):
+                    assert module.startswith(contract_allowed), (
+                        f"{path} imports forbidden module {module}"
+                    )
+                if path.name not in (
+                    "jax_backend.py",
+                    "jax_collective_shapes.py",
+                    "jax_collectives.py",
+                    "jax_data.py",
+                    "jax_process.py",
+                    "jax_sharding.py",
+                ):
+                    assert not module.startswith(contract_forbidden), (
+                        f"{path} imports forbidden module {module}"
+                    )
 
 
 def test_exec_layers_do_not_import_workflows() -> None:

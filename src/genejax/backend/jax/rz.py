@@ -8,8 +8,8 @@ from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 from scipy import sparse
 
-from genejax.backend.phi_species import PhiSpeciesSharding
-from genejax.backend.rz_partition import balanced_graph_partition, dependency_graph, rows_for_graph
+from genejax.backend.jax.phi_species import PhiSpeciesSharding
+from genejax.sharding.rz_partition import balanced_graph_partition, dependency_graph, rows_for_graph
 
 _PLANS = {}
 

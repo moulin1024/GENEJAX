@@ -10,9 +10,9 @@ from genejax.workflows import RunRequest, build_static_model_from_request
 from genejax.workflows.request import field_policy_for_request
 from genejax.workflows.execution import runtime_context_for_request
 from genejax.workflows.initial_state import allocate_initial_state_from_request
-from genejax.kinetic.owned_tiles import OwnedTileKernels
+from genejax.backend.jax.owned_tiles import OwnedTileKernels
 from genejax.timestep.preparation import prepare_solver_resources
-from genejax.backend.phi_field_owner import PhiFieldOwner
+from genejax.backend.jax.phi_field_owner import PhiFieldOwner
 
 
 def main():

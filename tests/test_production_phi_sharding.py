@@ -19,7 +19,7 @@ from phi_distributed_case import write_phi_case
 
 
 def test_production_species_batch_stays_local(tmp_path):
-    from genejax.backend.phi_species import PhiSpeciesSharding
+    from genejax.backend.jax.phi_species import PhiSpeciesSharding
     from genejax.kinetic.types import KineticTermInputs
 
     if jax.local_device_count() < 2:

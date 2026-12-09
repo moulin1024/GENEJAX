@@ -5,8 +5,6 @@ layout; padding and partition boundaries never become physical boundaries.
 """
 from dataclasses import dataclass
 
-import jax
-import jax.numpy as jnp
 import numpy as np
 from scipy import sparse
 
@@ -136,14 +134,21 @@ class RZRows:
         return cls(owned, own_valid, extended, ext_valid, tuple(rounds), n_global)
 
     def rank_array(self, values):
+        import jax
+        import jax.numpy as jnp
+
         rank = jax.lax.axis_index("rz")
         return jnp.asarray(values)[rank]
 
     def take(self, values, *, axis=0, extended=False):
+        import jax.numpy as jnp
+
         ids = self.rank_array(self.extended_ids if extended else self.owned_ids)
         return jnp.take(values, ids, axis=axis)
 
     def mask(self, values, *, axis=0, extended=False):
+        import jax.numpy as jnp
+
         valid = self.rank_array(self.extended_valid if extended else self.owned_valid)
         shape = [1] * values.ndim
         shape[axis] = len(valid)
@@ -151,6 +156,9 @@ class RZRows:
 
     def exchange(self, values, *, axis, include_owned=True):
         """Populate owned + unique ghost rows without gathering an RZ domain."""
+        import jax
+        import jax.numpy as jnp
+
         x = jnp.moveaxis(values, axis, 0)
         x = self.mask(x)
         capacity = self.extended_width if include_owned else self.extended_width - self.width
