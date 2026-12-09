@@ -275,6 +275,50 @@ def test_kinetic_terms_may_depend_on_math_ops_and_kinetic_only() -> None:
                 assert module.startswith(allowed), f"{path} imports forbidden module {module}"
 
 
+def test_operators_layer_boundaries() -> None:
+    allowed = (
+        "genejax.operators",
+        "genejax.kinetic",
+        "genejax.model",
+        "genejax.sharding",
+    )
+    forbidden = (
+        "jax",
+        "genejax.backend",
+        "genejax.cli",
+        "genejax.field_solver",
+        "genejax.io",
+        "genejax.mesh",
+        "genejax.observers",
+        "genejax.runtime",
+        "genejax.timestep",
+        "genejax.workflows",
+    )
+    root = SOURCE_ROOT / "operators"
+    paths = list(root.rglob("*.py"))
+    assert paths, f"Expected operator modules under {root}"
+    for path in paths:
+        for module in _imported_modules(path):
+            if module.startswith("genejax."):
+                assert module.startswith(allowed), f"{path} imports forbidden module {module}"
+            assert not module.startswith(forbidden), f"{path} imports forbidden module {module}"
+
+
+def test_operator_public_names_have_no_execution_variants() -> None:
+    from genejax.operators.contracts import validate_operator_name
+
+    root = SOURCE_ROOT / "operators"
+    paths = list(root.rglob("*.py"))
+    assert paths, f"Expected operator modules under {root}"
+    for path in paths:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in tree.body:
+            if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                if node.name.startswith("_"):
+                    continue
+                validate_operator_name(node.name)
+
+
 def test_no_direct_env_reads_in_physics_or_kernel_layers() -> None:
     allowed_env_files = {
         SOURCE_ROOT / "model" / "policies.py",
