@@ -2,16 +2,17 @@
 
 from __future__ import annotations
 
-import os
-
 import jax
 import jax.numpy as jnp
 
 from genejax.field_solver.operators import is_base_lambda_operator
+from genejax.model.policies import KernelTuningPolicy
 
-_SMOOTHER_UNROLL = int(os.environ.get("GENEJAX_GMG_SMOOTHER_UNROLL", "1"))
-if not 1 <= _SMOOTHER_UNROLL <= 10:
-    raise ValueError("GENEJAX_GMG_SMOOTHER_UNROLL must be between 1 and 10")
+
+def resolve_smoother_unroll(unroll: int | None = None) -> int:
+    if unroll is not None:
+        return KernelTuningPolicy(gmg_smoother_unroll=int(unroll)).gmg_smoother_unroll
+    return KernelTuningPolicy.from_env().gmg_smoother_unroll
 
 
 def level_inner_weighted_jacobi_batched(
@@ -24,6 +25,7 @@ def level_inner_weighted_jacobi_batched(
     *,
     n_sweeps: int,
     omega=2.0 / 3.0,
+    unroll: int | None = None,
 ):
     """Batched Jacobi smoother specialized to hierarchy inner-row updates."""
 
@@ -72,7 +74,7 @@ def level_inner_weighted_jacobi_batched(
     # The sweep count and formulas are unchanged; only fixed-loop lowering
     # changes. Bound the unroll factor to the configured small GMG sweeps.
     x, _ = jax.lax.scan(sweep, update_boundary_and_ghost(x), None,
-                        length=int(n_sweeps), unroll=_SMOOTHER_UNROLL)
+                        length=int(n_sweeps), unroll=resolve_smoother_unroll(unroll))
     return x
 
 

@@ -8,10 +8,10 @@ from genejax.field_solver.ohm.builders import ohm_inputs_from_distribution_kerne
 
 
 class RZTileKernels(OwnedTileKernels):
-    def __init__(self, model, *, layout, cached_collog=None, minimum_memory=False):
+    def __init__(self, model, *, layout, cached_collog=None, minimum_memory=False, policies=None):
         self.rz = layout.rz_plan
         super().__init__(model, layout=layout, cached_collog=cached_collog,
-                         minimum_memory=minimum_memory)
+                         minimum_memory=minimum_memory, policies=policies)
         self.tuple_stencil = True
         self.overlap_planes = 0
         d, f, u = layout.distribution_spec, layout.field_spec, layout.unique_field_spec

@@ -1,6 +1,4 @@
 """Device-resident field solves: one GPU per owned phi block, never split RZ."""
-import os
-
 import jax
 import jax.numpy as jnp
 from jax.sharding import PartitionSpec as P
@@ -12,6 +10,7 @@ except ImportError:
 
 from genejax.field_solver.inputs import MaxwellFieldInputs, OhmInputs
 from genejax.field_solver.stage import FieldInitialGuess
+from genejax.model.policies import FieldDispatchPolicy
 
 
 class PhiFieldOwner:
@@ -23,11 +22,10 @@ class PhiFieldOwner:
     global phi gather is needed. Every spatial system stays on one GPU.
     """
 
-    def __init__(self, model, resources, layout):
+    def __init__(self, model, resources, layout, *, dispatch_policy: FieldDispatchPolicy | None = None):
+        resolved = FieldDispatchPolicy.from_env() if dispatch_policy is None else dispatch_policy
         self.model, self.resources, self.layout = model, resources, layout
-        self.owner_placement = os.environ.get("GENEJAX_FIELD_OWNER_PLACEMENT", "mu_zero")
-        if self.owner_placement not in {"mu_zero", "mu_round_robin", "redundant"}:
-            raise ValueError("GENEJAX_FIELD_OWNER_PLACEMENT must be mu_zero, mu_round_robin or redundant")
+        self.owner_placement = resolved.owner_placement
         self.axes = tuple(name for name in ("species", "mu", "vp") if name in layout.mesh.shape)
         fields = P("phi")
         self.maxwell = self._lift(self._maxwell, (fields,) * 6, (fields, fields, fields, P()))

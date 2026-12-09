@@ -67,12 +67,15 @@ def prepare_run(plan: RuntimePlan, state: DynamicState, step_function, *, profil
         if plan.time_stepping_scheme == "fe-lsrk54":
             from genejax.timestep.lsrk54_runner import FeLsrk54Runner
             runner_type = FeLsrk54Runner
+        from genejax.model.policies import resolve_execution_policies
+
         runner = runner_type(
             model, resources=resources,
             layout=plan.device_sharding,
             cached_collog=plan.cached_collision_logarithm,
             cache_endpoint_rhs=plan.cache_endpoint_rhs,
             minimum_memory=plan.memory_mode == "minimum",
+            policies=resolve_execution_policies(model=model),
         )
         mode = "minimum" if plan.memory_mode == "minimum" else "bounded"
         plan = replace(plan, stepper=runner, memory_mode=mode,

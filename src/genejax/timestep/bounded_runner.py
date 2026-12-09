@@ -1,5 +1,4 @@
 """Memory-first RK4/FERK4 with owned tiles and one-device field solves."""
-import os
 import time
 from dataclasses import replace
 
@@ -14,6 +13,7 @@ from genejax.field_solver.stage import (
     FieldInitialGuess,
     FieldSolveDiagnostics,
 )
+from genejax.model.policies import ExecutionPolicies, resolve_execution_policies
 from genejax.numerics.time_integration import StepResult
 from genejax.state import FieldState
 from genejax.timestep.ferk4_runner import (
@@ -65,9 +65,12 @@ class BoundedRkRunner:
     by recomputation after the field solve.
     """
     def __init__(self, model, *, resources, layout=None, cached_collog=None,
-                 cache_endpoint_rhs=False, minimum_memory=False):
+                 cache_endpoint_rhs=False, minimum_memory=False,
+                 policies: ExecutionPolicies | None = None):
         if minimum_memory and cache_endpoint_rhs:
             raise ValueError("minimum memory mode cannot retain endpoint RHS")
+        resolved = resolve_execution_policies(policies, model=model)
+        self.policies = resolved
         self.minimum_memory = minimum_memory
         self.static_model = model
         self.cached_collog = cached_collog
@@ -77,34 +80,34 @@ class BoundedRkRunner:
         if rz_sharded:
             from genejax.backend.jax.rz_tiles import RZTileKernels
             self.tiles = RZTileKernels(model, layout=layout, cached_collog=cached_collog,
-                                      minimum_memory=minimum_memory)
+                                      minimum_memory=minimum_memory, policies=resolved)
         else:
             self.tiles = OwnedTileKernels(model, layout=layout, cached_collog=cached_collog,
-                                         minimum_memory=minimum_memory)
+                                         minimum_memory=minimum_memory, policies=resolved)
         self.cache_endpoint_rhs = cache_endpoint_rhs
         device = layout.mesh.devices.flat[0] if layout is not None else jax.local_devices()[0]
         self.owner = SingleDeviceSharding(device)
         self.field_owner = None
         self.phi_field_owner = None
-        field_layout = os.environ.get("GENEJAX_FIELD_OWNERS", "global")
-        if field_layout not in {"global", "phi"}:
-            raise ValueError("GENEJAX_FIELD_OWNERS must be global or phi")
+        field_layout = resolved.field_dispatch.field_owners
         if rz_sharded:
             from genejax.backend.jax.rz_field_owner import RZFieldOwner
             self.phi_field_owner = RZFieldOwner(model, layout)
         elif layout is not None and field_layout == "phi":
             from genejax.backend.jax.phi_field_owner import PhiFieldOwner
-            self.phi_field_owner = PhiFieldOwner(model, resources, layout)
+            self.phi_field_owner = PhiFieldOwner(
+                model, resources, layout, dispatch_policy=resolved.field_dispatch
+            )
         elif layout is not None and jax.process_count() > 1:
             from genejax.backend.jax.field_owner import FieldOwner
-            self.field_owner = FieldOwner(device)
+            self.field_owner = FieldOwner(device, dispatch_policy=resolved.field_dispatch)
         self.history = []
         self.endpoint_rhs = None
         self.expected = None
-        self.timing_enabled = os.environ.get("GENEJAX_TIMING", "0") == "1"
+        self.timing_enabled = resolved.observability.timing_enabled
         self.last_timing = None
-        self.batch_field_dispatch = os.environ.get("GENEJAX_BATCH_FIELD_DISPATCH", "0") == "1"
-        self.bpar_only = minimum_memory or rz_sharded or os.environ.get("GENEJAX_BPAR_ONLY", "0") == "1"
+        self.batch_field_dispatch = resolved.field_dispatch.batch_field_dispatch
+        self.bpar_only = minimum_memory or rz_sharded or resolved.physics.bpar_only
 
     def _timed(self, name, fn, *args):
         start = time.perf_counter() if self.timing_enabled else None

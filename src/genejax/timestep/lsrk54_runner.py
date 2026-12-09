@@ -5,13 +5,13 @@ Startup also uses CK54, with solved stage fields, never three-register RK4.
 Optional endpoint RHS reuse transfers its owned buffer into the next residual;
 the default does not retain a distribution-sized endpoint derivative.
 """
-import os
 import time
 from dataclasses import replace
 from functools import partial
 
 import jax
 
+from genejax.model.policies import ExecutionPolicies, resolve_execution_policies
 from genejax.numerics.time_integration import StepResult
 from genejax.state import FieldState
 from genejax.timestep.bounded_runner import BoundedRkRunner
@@ -64,47 +64,35 @@ def predict_endpoint_guess(history, fields):
 class FeLsrk54Runner(BoundedRkRunner):
     consumes_distribution = True
 
-    def __init__(self, *args, extrapolate_fields=True, residual_storage=None, **kwargs):
-        storage = residual_storage or os.environ.get("GENEJAX_LSRK_RESIDUAL_STORAGE", "device")
-        if storage not in {"device", "hbm", "pinned_host"}:
-            raise ValueError("LSRK residual storage must be device, hbm or pinned_host")
-        if storage == "hbm" and (
-            os.environ.get("GENEJAX_MEMORY_ALLOCATOR") == "unified"
-            or os.environ.get("TF_FORCE_UNIFIED_MEMORY", "").lower() in {"1", "true"}
-        ):
-            raise ValueError("hbm residual storage requires a non-unified device allocator")
-        if kwargs.get("cache_endpoint_rhs", False):
-            raise ValueError("fe-lsrk54 rejects the generic RHS cache; use GENEJAX_LSRK_REUSE_ENDPOINT_RHS")
-        reuse_endpoint_rhs = os.environ.get("GENEJAX_LSRK_REUSE_ENDPOINT_RHS", "0") == "1"
-        if reuse_endpoint_rhs and storage == "pinned_host":
-            raise ValueError("LSRK endpoint reuse requires device/HBM residual storage")
-        reuse_dfdvp = os.environ.get("GENEJAX_LSRK_REUSE_ENDPOINT_DFDVP", "0") == "1"
-        if reuse_dfdvp and not reuse_endpoint_rhs:
-            raise ValueError("endpoint derivative retention requires endpoint RHS reuse")
-        layout = kwargs.get("layout")
-        if reuse_dfdvp and (layout is None or layout.mesh.shape.get("vp", 1) <= 1):
-            raise ValueError("endpoint derivative retention requires VP sharding")
-        reuse_vp_halos = os.environ.get("GENEJAX_REUSE_VP_HALOS", "0") == "1"
-        if reuse_vp_halos and not reuse_endpoint_rhs:
-            raise ValueError("endpoint VP halo retention requires endpoint RHS reuse")
-        if reuse_vp_halos and (layout is None or layout.mesh.shape.get("vp", 1) <= 1):
-            raise ValueError("endpoint VP halo retention requires VP sharding")
-        if reuse_vp_halos and reuse_dfdvp:
-            raise ValueError("select endpoint VP halos or derivative retention, not both")
+    def __init__(
+        self,
+        *args,
+        extrapolate_fields=True,
+        residual_storage=None,
+        policies: ExecutionPolicies | None = None,
+        **kwargs,
+    ):
+        model = args[0] if args else kwargs.get("model")
+        resolved = resolve_execution_policies(policies, model=model)
         kwargs.setdefault("minimum_memory", True)
-        if storage == "pinned_host" and not kwargs["minimum_memory"]:
-            raise ValueError("pinned_host LSRK residuals require minimum memory mode")
-        super().__init__(*args, **kwargs)
-        self.tiles.reuse_endpoint_dfdvp = reuse_dfdvp
+        validated_mem = resolved.memory.validate_for_lsrk(
+            residual_storage=residual_storage,
+            layout=kwargs.get("layout"),
+            minimum_memory=bool(kwargs["minimum_memory"]),
+            cache_endpoint_rhs=bool(kwargs.get("cache_endpoint_rhs", False)),
+        )
+        resolved = replace(resolved, memory=validated_mem)
+        super().__init__(*args, policies=resolved, **kwargs)
+        self.tiles.reuse_endpoint_dfdvp = validated_mem.reuse_endpoint_dfdvp
         # LSRK explicitly opts into this bounded endpoint lifetime even though
         # minimum-memory kinetic kernels otherwise disable halo retention.
-        self.tiles.reuse_vp_halos = reuse_vp_halos
+        self.tiles.reuse_vp_halos = validated_mem.reuse_vp_halos
         self.extrapolate_fields = extrapolate_fields
         # hbm explicitly forbids managed-memory spill; device is the legacy policy.
-        self.residual_storage = storage
-        self.reuse_endpoint_rhs = reuse_endpoint_rhs
-        self.extrapolate_endpoint_guess = os.environ.get("GENEJAX_LSRK_EXTRAPOLATE_ENDPOINT_GUESS", "0") == "1"
-        self.batch_predict = os.environ.get("GENEJAX_LSRK_BATCH_PREDICT", "0") == "1"
+        self.residual_storage = validated_mem.residual_storage
+        self.reuse_endpoint_rhs = validated_mem.reuse_endpoint_rhs
+        self.extrapolate_endpoint_guess = resolved.field_dispatch.extrapolate_endpoint_guess
+        self.batch_predict = resolved.field_dispatch.batch_predict
         if self.residual_storage == "pinned_host":
             self.tiles.enable_lsrk_host_residual()
 

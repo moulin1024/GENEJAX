@@ -22,7 +22,7 @@ from genejax.kinetic.static_operator import static_operator_cache
 from genejax.kinetic.terms.collision import CollisionPlan
 from genejax.kinetic.terms.induction import InductionPlan
 from genejax.kinetic.terms.static_vlasov import StaticVlasovPlan
-from genejax.model import StaticModel
+from genejax.model import ExecutionPolicies, StaticModel, resolve_execution_policies
 from genejax.numerics.velocity_grid import build_velocity_grid
 from genejax.workflows.request import RunRequest, field_policy_for_request
 
@@ -43,12 +43,27 @@ def build_static_model_from_request(request: RunRequest) -> StaticModel:
         solver_static,
         rho_over_l=float(request.run.normalization.rho_ref / request.run.normalization.l_ref),
     )
-    kinetic_arrays = _kinetic_static_arrays(request.run, mesh, velocity)
+    exec_policies = resolve_execution_policies(request.policies)
+    kinetic_arrays = _kinetic_static_arrays(
+        request.run,
+        mesh,
+        velocity,
+        execution_policies=exec_policies,
+    )
     collision_has_production_kernel = bool(
         kinetic_arrays.get("collision", {}).get("production_collision_rhs")
     )
     ohm_arrays = _ohm_arrays(request.run, mesh, velocity)
-    field_policy = field_policy_for_request(request)
+    field_policy = field_policy_for_request(
+        request,
+        smoother_unroll=exec_policies.kernel.gmg_smoother_unroll,
+    )
+    model_policies: dict[str, Any] = {
+        "field": field_policy,
+        "execution": exec_policies,
+    }
+    if request.policies is not None:
+        model_policies["execution_explicit"] = request.policies
     return StaticModel(
         case=request,
         mesh=mesh,
@@ -64,11 +79,12 @@ def build_static_model_from_request(request: RunRequest) -> StaticModel:
             "collision": CollisionPlan(include_relaxation=not collision_has_production_kernel),
             "induction": InductionPlan(include_epar=True),
         },
-        policies={"field": field_policy},
+        policies=model_policies,
         metadata=(
             ("schema", "genejax.static_model.run.v1"),
             ("params", str(request.paths.params)),
             ("mesh", str(request.paths.mesh)),
+            ("parallel_stencil", exec_policies.physics.parallel_stencil),
         ),
     )
 
@@ -383,7 +399,14 @@ def _species_psolvers(run: RunConfig) -> dict[str, np.ndarray]:
     return {name: np.asarray(items, dtype=np.float64) for name, items in values.items()}
 
 
-def _kinetic_static_arrays(run: RunConfig, mesh: dict[str, Any], velocity: VelocityGrid) -> dict[str, Any]:
+def _kinetic_static_arrays(
+    run: RunConfig,
+    mesh: dict[str, Any],
+    velocity: VelocityGrid,
+    *,
+    execution_policies: ExecutionPolicies | None = None,
+) -> dict[str, Any]:
+    resolved = resolve_execution_policies(execution_policies)
     fallback = {
         "static": {
             "vp": velocity.vp,
@@ -403,7 +426,14 @@ def _kinetic_static_arrays(run: RunConfig, mesh: dict[str, Any], velocity: Veloc
         return fallback
 
     context = _static_operator_context(run, mesh, velocity)
-    static_cache = static_operator_cache(context, int(mesh["n_mesh"]), jnp, None)
+    static_cache = static_operator_cache(
+        context,
+        int(mesh["n_mesh"]),
+        jnp,
+        None,
+        physics_policy=resolved.physics,
+        kernel_policy=resolved.kernel,
+    )
     bgk_cache = collision_cache(context, jnp) if run.collisions.coll_type == "bgk" else None
     static_arrays = dict(fallback["static"])
     static_arrays.update(

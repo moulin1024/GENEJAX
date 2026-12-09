@@ -1,11 +1,12 @@
 """Explicit, bounded residual transfers; no experimental XLA host offloader."""
-import os
 import time
 from dataclasses import dataclass
 
 import jax
 import jax.numpy as jnp
 from jax.sharding import PartitionSpec as P
+
+from genejax.model.policies import MemoryPolicy, ObservabilityPolicy
 
 
 @dataclass
@@ -26,17 +27,24 @@ class StreamedResidualKernels:
     All rank-local transfers are outside compiled kernels.
     memory_kind='unpinned_host' is used only by CPU tests of the orchestration.
     """
-    def __init__(self, tiles, *, memory_kind="pinned_host"):
+    def __init__(
+        self,
+        tiles,
+        *,
+        memory_kind="pinned_host",
+        memory_policy: MemoryPolicy | None = None,
+        observability_policy: ObservabilityPolicy | None = None,
+    ):
+        resolved_mem = MemoryPolicy.from_env() if memory_policy is None else memory_policy
+        self._observability_policy = observability_policy
         self.tiles = tiles
         self.memory_kind = memory_kind
         self.pinned_pool = None
-        if os.environ.get("GENEJAX_LSRK_PINNED_REUSE") == "1" and memory_kind == "pinned_host":
+        if resolved_mem.pinned_reuse and memory_kind == "pinned_host":
             from .pinned_residual import PinnedResidualPool
-            self.pinned_pool = PinnedResidualPool()
-        self.upload_prefetch = (self.pinned_pool is not None
-                                and os.environ.get('GENEJAX_LSRK_UPLOAD_PREFETCH') == '1')
-        self.download_overlap = (self.pinned_pool is not None
-                                 and os.environ.get('GENEJAX_LSRK_DOWNLOAD_OVERLAP') == '1')
+            self.pinned_pool = PinnedResidualPool(limit_gb=resolved_mem.pinned_host_limit_gb)
+        self.upload_prefetch = self.pinned_pool is not None and resolved_mem.upload_prefetch
+        self.download_overlap = self.pinned_pool is not None and resolved_mem.download_overlap
         self.phi_parts = tiles.block.phi_parts
         d = P() if tiles.layout is None else tiles.layout.distribution_spec
         f = P() if tiles.layout is None else tiles.layout.field_spec
@@ -125,7 +133,11 @@ class StreamedResidualKernels:
         if final and residual is None:
             raise ValueError("final fused stage requires the previous residual")
         self.last_stage_timing = {}
-        timed = os.environ.get("GENEJAX_TIMING") == "1"
+        timed = (
+            ObservabilityPolicy.from_env().timing_enabled
+            if self._observability_policy is None
+            else self._observability_policy.timing_enabled
+        )
         def call(name, fn, *args, synchronize=True):
             begin = time.perf_counter() if timed else None
             result = fn(*args)

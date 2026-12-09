@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 from collections.abc import Callable
 from functools import partial
 from pathlib import Path
@@ -14,7 +13,7 @@ import numpy as np
 from netCDF4 import Dataset
 
 from genejax.io.state import RunConfig, SpeciesConfig, VelocityGrid
-from genejax.model import StaticModel
+from genejax.model import ShardingTransportPolicy, StaticModel
 from genejax.runtime.materialization import (
     assert_process_local_distribution,
     local_rank_layouts,
@@ -234,7 +233,7 @@ def _initial_distribution(
     local_n_phi = int(phi_end) - int(phi_start)
     if local_n_phi <= 0:
         raise ValueError("local phi slice must contain at least one plane")
-    fused_initial = (os.environ.get('GENEJAX_FUSED_INITIAL_BROADCAST') == '1'
+    fused_initial = (ShardingTransportPolicy.from_env().fused_initial_broadcast
                      and _uses_deterministic_initial_noise(run))
     f = f_plane if fused_initial else jnp.broadcast_to(f_plane[None, ...], (local_n_phi,) + f_plane.shape)
     if _uses_deterministic_initial_noise(run):

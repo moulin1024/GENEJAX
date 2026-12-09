@@ -275,6 +275,26 @@ def test_kinetic_terms_may_depend_on_math_ops_and_kinetic_only() -> None:
                 assert module.startswith(allowed), f"{path} imports forbidden module {module}"
 
 
+def test_no_direct_env_reads_in_physics_or_kernel_layers() -> None:
+    allowed_env_files = {
+        SOURCE_ROOT / "model" / "policies.py",
+        SOURCE_ROOT / "backend" / "jax_process.py",
+        SOURCE_ROOT / "cli" / "run.py",
+        SOURCE_ROOT / "mesh" / "domain_grid.py",
+    }
+    for path in SOURCE_ROOT.rglob("*.py"):
+        if path in allowed_env_files:
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+                if node.value.id == "os" and node.attr in {"environ", "getenv"}:
+                    raise AssertionError(
+                        f"{path}:{node.lineno} accesses os.{node.attr} directly; "
+                        "route switches through genejax.model.policies"
+                    )
+
+
 def _assert_no_import_prefixes(root: Path, forbidden_prefixes: tuple[str, ...]) -> None:
     paths = [root] if root.is_file() else list(root.rglob("*.py"))
     assert paths, f"Architecture check inspected no files: {root}"

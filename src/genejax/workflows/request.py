@@ -8,7 +8,7 @@ from pathlib import Path
 from genejax.field_solver.stage import GMGPolicy
 from genejax.io.params import read_run_config
 from genejax.io.state import RunConfig
-from genejax.model.policies import FieldPolicy
+from genejax.model.policies import ExecutionPolicies, FieldPolicy, resolve_execution_policies
 
 
 @dataclass(frozen=True)
@@ -49,6 +49,7 @@ class RunRequest:
     rz_partitions: int = 1
     memory_mode: str = "auto"
     cache_endpoint_rhs: bool = False
+    policies: ExecutionPolicies | None = None
 
     def __post_init__(self) -> None:
         if str(self.run.time_loop.time_stepping_scheme).lower() == "fe-lsrk54" and (
@@ -141,6 +142,7 @@ class RunRequest:
         time_stepping_scheme: str | None = None,
         memory_mode: str = "auto",
         cache_endpoint_rhs: bool = False,
+        policies: ExecutionPolicies | None = None,
     ) -> RunRequest:
         params = Path(params)
         run = read_run_config(params)
@@ -196,6 +198,7 @@ class RunRequest:
             rz_partitions=rz_partitions,
             memory_mode=memory_mode,
             cache_endpoint_rhs=cache_endpoint_rhs,
+            policies=policies,
         )
 
 
@@ -205,13 +208,22 @@ def is_axis_sharded_request(request: RunRequest) -> bool:
     return request.sharding in {"phi", "v_parallel", "mu", "species"}
 
 
-def field_policy_for_request(request: RunRequest) -> FieldPolicy:
+def field_policy_for_request(
+    request: RunRequest,
+    *,
+    smoother_unroll: int | None = None,
+) -> FieldPolicy:
     """Return the immutable field-solver policy for a run request."""
 
     solver = request.field_solver
     maxiter = request.iterative_maxiter
     if maxiter is None:
         maxiter = effective_gmg_maxiter(request)
+    resolved_unroll = (
+        resolve_execution_policies(request.policies).kernel.gmg_smoother_unroll
+        if smoother_unroll is None
+        else int(smoother_unroll)
+    )
     policy = GMGPolicy(
         tol=float(request.iterative_tol),
         maxiter=int(maxiter),
@@ -222,6 +234,7 @@ def field_policy_for_request(request: RunRequest) -> FieldPolicy:
         ),
         bpar_mode="source" if bool(request.run.gyrokinetic_system.with_bpar) else "zero",
         preconditioner_precision=request.gmg_preconditioner_precision,
+        smoother_unroll=resolved_unroll,
     )
     return FieldPolicy(
         solver=solver, policy=policy, levels=int(request.run.mesh.n_levels),

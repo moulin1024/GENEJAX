@@ -10,7 +10,7 @@ import numpy as np
 from scipy import sparse
 
 from genejax.field_solver.gmg.krylov import bicgstab_batched
-from genejax.field_solver.gmg.smoother import _SMOOTHER_UNROLL
+from genejax.field_solver.gmg.smoother import resolve_smoother_unroll
 from genejax.field_solver.operators import is_base_lambda_operator
 from genejax.sharding.rz_partition import RZRows, balanced_graph_partition
 
@@ -132,7 +132,7 @@ class DistributedLevel:
         # Coarse nonowners neither exchange edges nor evaluate stencil work.
         return jax.lax.cond(jax.lax.axis_index("rz") < self.active, work, lambda: jnp.zeros_like(values))
 
-    def smooth(self, coeffs, rhs, diag, values, sweeps, *, finest):
+    def smooth(self, coeffs, rhs, diag, values, sweeps, *, finest, unroll=None):
         # Match the existing weighted-Jacobi arithmetic (fp32 smoother),
         # including the distinct finest-level boundary/ghost update.
         mask = self.rows.rank_array(self.inner)[None]
@@ -146,7 +146,7 @@ class DistributedLevel:
             ax = self.matvec(jax.tree.map(lambda c: c.astype(jnp.float32), coeffs), x.astype(jnp.float32))
             correction = (2. / 3.) * (rhs.astype(jnp.float32) - ax) / diag.astype(jnp.float32)
             return boundary(jnp.where(mask, x + correction.astype(x.dtype), x))
-        return jax.lax.fori_loop(0, sweeps, body, boundary(values), unroll=_SMOOTHER_UNROLL)
+        return jax.lax.fori_loop(0, sweeps, body, boundary(values), unroll=resolve_smoother_unroll(unroll))
 
 
 class DistributedGMG:
@@ -211,13 +211,15 @@ class DistributedGMG:
             c, diagonal = level_data[index]
             x = jnp.zeros_like(b)
             last = index == len(self.levels) - 1
-            x = level.smooth(c, b, diagonal, x, coarse if last else pre, finest=index == 0)
+            x = level.smooth(c, b, diagonal, x, coarse if last else pre, finest=index == 0,
+                             unroll=getattr(policy, "smoother_unroll", None))
             if last:
                 return x
             residual = b - level.matvec(c, x)
             correction = vcycle(index + 1, self.restrictions[index](residual))
             x = x + self.prolongations[index](correction)
-            return level.smooth(c, b, diagonal, x, post, finest=index == 0)
+            return level.smooth(c, b, diagonal, x, post, finest=index == 0,
+                                unroll=getattr(policy, "smoother_unroll", None))
         def preconditioner(x):
             full_rhs = self.fill_ghosts(x)
             return jnp.where(inner, vcycle(0, full_rhs.astype(dtype)).astype(x.dtype), 0.)

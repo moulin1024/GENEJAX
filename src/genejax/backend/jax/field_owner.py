@@ -1,17 +1,18 @@
 """Field-sized host bridge to one global owner GPU; never transfers f."""
-import os
-
 import jax
 import jax.numpy as jnp
 import numpy as np
 from jax.experimental import multihost_utils
 
+from genejax.model.policies import FieldDispatchPolicy
+
 
 class FieldOwner:
-    def __init__(self, device):
+    def __init__(self, device, *, dispatch_policy: FieldDispatchPolicy | None = None):
+        resolved = FieldDispatchPolicy.from_env() if dispatch_policy is None else dispatch_policy
         self.device = device
         self.primary = jax.process_index() == device.process_index
-        self.packed = os.environ.get("GENEJAX_PACK_FIELD_BRIDGE", "0") == "1"
+        self.packed = resolved.pack_field_bridge
 
     def gather_many(self, values):
         values = tuple(values)

@@ -202,6 +202,7 @@ def solve_field_request(
         gmg_presweeps=policy.presweeps,
         gmg_postsweeps=policy.postsweeps,
         gmg_coarsest_sweeps=policy.coarsest_sweeps,
+        smoother_unroll=policy.smoother_unroll,
     )
     return solution[0], info
 
@@ -272,6 +273,7 @@ def _solve_batched_field_system(
         gmg_presweeps=policy.presweeps,
         gmg_postsweeps=policy.postsweeps,
         gmg_coarsest_sweeps=policy.coarsest_sweeps,
+        smoother_unroll=policy.smoother_unroll,
     )
     return _unflatten_batch(solution, batch_shape), info
 

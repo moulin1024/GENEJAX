@@ -1,6 +1,5 @@
 """Global phi × vp × mu × species placement with owned velocity tiles."""
 
-import os
 from dataclasses import dataclass, replace
 from functools import cache
 
@@ -9,12 +8,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax.sharding import Mesh, NamedSharding, PartitionSpec
 
-_PHI_HALO_SCHEDULE = os.environ.get("GENEJAX_PHI_HALO_SCHEDULE", "ring")
-if _PHI_HALO_SCHEDULE not in {"ring", "paired", "striped"}:
-    raise ValueError("GENEJAX_PHI_HALO_SCHEDULE must be ring, paired or striped")
-_PHI_HALO_SELECT = os.environ.get("GENEJAX_PHI_HALO_SELECT", "conditional")
-if _PHI_HALO_SELECT not in {"conditional", "dataflow"}:
-    raise ValueError("GENEJAX_PHI_HALO_SELECT must be conditional or dataflow")
+from genejax.model.policies import ShardingTransportPolicy
 
 
 @cache
@@ -80,15 +74,17 @@ def _striped_odd_exchange(value, parts):
     return jnp.concatenate((recv_first, recv_second), axis=0)
 
 
-def phi_halos(value, parts, *, schedule=None, selection=None):
+def phi_halos(value, parts, *, schedule=None, selection=None, transport_policy: ShardingTransportPolicy | None = None):
     """Return boundary buffers only, never concatenate a copy of the interior."""
-    selection = _PHI_HALO_SELECT if selection is None else selection
+    if selection is None or schedule is None:
+        resolved = ShardingTransportPolicy.from_env() if transport_policy is None else transport_policy
+        selection = resolved.phi_halo_select if selection is None else selection
+        schedule = resolved.phi_halo_schedule if schedule is None else schedule
     if selection not in {"conditional", "dataflow"}:
         raise ValueError("halo selection must be conditional or dataflow")
     if parts == 1:
         indices = jnp.arange(2)
         return value[(value.shape[0] - 2 + indices) % value.shape[0]], value[indices % value.shape[0]]
-    schedule = _PHI_HALO_SCHEDULE if schedule is None else schedule
     if schedule not in {"ring", "paired", "striped"}:
         raise ValueError("halo schedule must be ring, paired or striped")
     striped = schedule == "striped" and parts >= 8 and parts % 4 == 0 and value.ndim >= 5
@@ -155,7 +151,8 @@ class PhiSpeciesSharding:
     @classmethod
     def build(cls, *, phi_parts: int, species_parts: int, species_count: int, n_phi: int,
               mu_parts: int = 1, n_mu: int | None = None,
-              vp_parts: int = 1, n_vp: int | None = None):
+              vp_parts: int = 1, n_vp: int | None = None,
+              transport_policy: ShardingTransportPolicy | None = None):
         if vp_parts < 1:
             raise ValueError("vp partition count must be positive")
         if vp_parts > 1 and (n_vp is None or n_vp % vp_parts or n_vp // vp_parts < 2):
@@ -176,10 +173,13 @@ class PhiSpeciesSharding:
             raise ValueError("distributed phi_species must use all initialized devices")
         if len(devices) < count:
             raise ValueError(f"JAX exposes {len(devices)} devices, but {count} are required")
+        resolved_transport = (
+            ShardingTransportPolicy.from_env() if transport_policy is None else transport_policy
+        )
         if vp_parts > 1:
             axes = ("phi", "vp", "mu", "species")
             sizes = dict(zip(axes, (phi_parts, vp_parts, mu_parts, species_parts), strict=True))
-            placement = os.environ.get("GENEJAX_VP_MESH_ORDER", "species_mu_vp_phi")
+            placement = resolved_transport.vp_mesh_order
             if placement == "phi_vp_2x2":
                 if phi_parts % 2 or vp_parts % 2:
                     raise ValueError("phi_vp_2x2 placement requires even phi and vp partitions")
@@ -196,7 +196,7 @@ class PhiSpeciesSharding:
                 raise ValueError("GENEJAX_VP_MESH_ORDER must permute phi, vp, mu, species or be phi_vp_2x2")
             grid = np.asarray(devices[:count]).reshape(*(sizes[a] for a in order))
             return cls(Mesh(grid.transpose(*(order.index(a) for a in axes)), axes))
-        order = os.environ.get("GENEJAX_MU_MESH_ORDER", "phi_mu_species")
+        order = resolved_transport.mu_mesh_order
         if order == "phi_mu_species":
             device_grid = np.asarray(devices[:count]).reshape(phi_parts, mu_parts, species_parts)
         elif order == "mu_phi_species":

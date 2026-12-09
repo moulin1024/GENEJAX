@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 from functools import lru_cache
 from math import factorial
 from typing import Any
@@ -12,6 +11,8 @@ import jax.numpy as jnp
 import numpy as np
 from jax.custom_batching import custom_vmap
 from scipy import sparse
+
+from genejax.model.policies import KernelTuningPolicy, PhysicsPolicy
 
 from ._stencils import (
     skew_parallel_derivative,
@@ -26,9 +27,11 @@ from ._stencils import (
     y_stencils_toroidal,
 )
 
-PARALLEL_STENCIL = os.environ.get("GENEJAX_PARALLEL_STENCIL", "native")
-if PARALLEL_STENCIL not in {"native", "skew"}:
-    raise ValueError("GENEJAX_PARALLEL_STENCIL must be native or skew")
+
+def _resolve_parallel_stencil(parallel_stencil: str | None = None) -> str:
+    if parallel_stencil is not None:
+        return PhysicsPolicy(parallel_stencil=parallel_stencil).parallel_stencil  # type: ignore[arg-type]
+    return PhysicsPolicy.from_env().parallel_stencil
 
 
 @custom_vmap
@@ -97,16 +100,22 @@ def _neighbor_accessor(context: Any) -> dict[tuple[int, int], np.ndarray]:
     return out
 
 
-def _static_operator_cache(context: Any, n_mesh: int) -> dict[str, object]:
-    cache = context.metadata.setdefault("_vlasov_static_operator_cache", {})
-    if not cache:
-        cache.update(
-            {
-                "maps": _map_operators(context, n_mesh),
-                "y_prefac": _parallel_psolvers(context),
-                "neighbor": _neighbor_accessor(context),
-            }
-        )
+def _static_operator_cache(
+    context: Any,
+    n_mesh: int,
+    *,
+    parallel_stencil: str | None = None,
+) -> dict[str, object]:
+    stencil = _resolve_parallel_stencil(parallel_stencil)
+    by_stencil = context.metadata.setdefault("_vlasov_static_operator_cache", {})
+    cache = by_stencil.get(stencil)
+    if cache is None:
+        cache = {
+            "maps": _map_operators(context, n_mesh, parallel_stencil=stencil),
+            "y_prefac": _parallel_psolvers(context, parallel_stencil=stencil),
+            "neighbor": _neighbor_accessor(context),
+        }
+        by_stencil[stencil] = cache
     return cache
 
 
@@ -115,13 +124,29 @@ def static_operator_cache(
     n_mesh: int,
     jnp: Any,
     jsparse: Any,
+    *,
+    physics_policy: PhysicsPolicy | None = None,
+    kernel_policy: KernelTuningPolicy | None = None,
 ) -> dict[str, object]:
+    physics = PhysicsPolicy.from_env() if physics_policy is None else physics_policy
+    kernel = KernelTuningPolicy.from_env() if kernel_policy is None else kernel_policy
+    parallel_stencil = physics.parallel_stencil
+    map_backend = kernel.map_backend
+    map_batch_rows = kernel.map_batch_rows
+    fuse_y_maps = kernel.fuse_y_maps
+    lax_map_axes = frozenset(kernel.static_lax_map_axes)
+    cache_key = (
+        parallel_stencil,
+        map_backend,
+        map_batch_rows,
+        fuse_y_maps,
+        tuple(sorted(lax_map_axes)),
+    )
+    all_caches = context.metadata.setdefault("_vlasov_static_operator_jax_cache", {})
+    if cache_key in all_caches:
+        return all_caches[cache_key]
 
-    cache = context.metadata.setdefault("_vlasov_static_operator_jax_cache", {})
-    if cache:
-        return cache
-
-    numpy_cache = _static_operator_cache(context, n_mesh)
+    numpy_cache = _static_operator_cache(context, n_mesh, parallel_stencil=parallel_stencil)
     neighbor_np = numpy_cache["neighbor"]
     y_prefac_np = numpy_cache["y_prefac"]
     maps_np = numpy_cache["maps"]
@@ -137,7 +162,7 @@ def static_operator_cache(
     geom = context.equilibrium.derived_geometry
     arrays = {
         "neighbor": {key: jnp.asarray(value, dtype=jnp.int32) for key, value in neighbor_np.items()},
-        "maps": _jax_padded_maps(maps_np, n_mesh, jnp),
+        "maps": _jax_padded_maps(maps_np, n_mesh, jnp, map_backend=map_backend),
         "y_prefac": {key: jnp.asarray(value, dtype=jnp.float64) for key, value in y_prefac_np.items()},
         "is_compute": jnp.asarray(is_compute_np, dtype=jnp.float64),
         "abs_b": jnp.asarray(fields["absB"], dtype=jnp.float64),
@@ -203,10 +228,15 @@ def static_operator_cache(
     with_hyp_xz = float(scheme.hyp_xz) != 0.0
     with_hyp_vp = float(scheme.hyp_vp) != 0.0
     with_buffer_diffusion = bool(np.any(prefac_buffer != 0.0))
-    lax_map_axes = _static_lax_map_axes()
     use_lax_phi_map = "phi" in lax_map_axes
     use_lax_species_map = "species" in lax_map_axes
     use_lax_mu_map = "mu" in lax_map_axes
+    stencil_kwargs = {
+        "parallel_stencil": parallel_stencil,
+        "map_backend": map_backend,
+        "map_batch_rows": map_batch_rows,
+        "fuse_y_maps": fuse_y_maps,
+    }
 
     def stack_kernel(f_stack, phi, apar, bpar, species_params_stack, arrays, psolvers):
         return static_stack_kernel(
@@ -226,6 +256,7 @@ def static_operator_cache(
             with_buffer_diffusion=with_buffer_diffusion,
             use_lax_species_map=use_lax_species_map,
             use_lax_mu_map=use_lax_mu_map,
+            **stencil_kwargs,
         )
 
     def stack_kernel_with_vp_terms(
@@ -258,6 +289,7 @@ def static_operator_cache(
             with_buffer_diffusion=with_buffer_diffusion,
             use_lax_species_map=use_lax_species_map,
             use_lax_mu_map=use_lax_mu_map,
+            **stencil_kwargs,
         )
 
     def toroidal_kernel(f, phi, apar, bpar, species_params_stack, arrays, psolvers):
@@ -279,6 +311,7 @@ def static_operator_cache(
             use_lax_phi_map=use_lax_phi_map,
             use_lax_species_map=use_lax_species_map,
             use_lax_mu_map=use_lax_mu_map,
+            **stencil_kwargs,
         )
 
     def toroidal_kernel_with_vp_terms(
@@ -312,6 +345,7 @@ def static_operator_cache(
             use_lax_phi_map=use_lax_phi_map,
             use_lax_species_map=use_lax_species_map,
             use_lax_mu_map=use_lax_mu_map,
+            **stencil_kwargs,
         )
 
     def toroidal_center_kernel(
@@ -353,6 +387,7 @@ def static_operator_cache(
             use_lax_phi_map=use_lax_phi_map,
             use_lax_species_map=use_lax_species_map or sequential_species,
             use_lax_mu_map=use_lax_mu_map,
+            **stencil_kwargs,
         )
 
     def toroidal_center_kernel_with_vp_terms(
@@ -391,40 +426,46 @@ def static_operator_cache(
             use_lax_phi_map=use_lax_phi_map,
             use_lax_species_map=use_lax_species_map,
             use_lax_mu_map=use_lax_mu_map,
+            **stencil_kwargs,
         )
 
-    cache.update(
-        {
-            "arrays": arrays,
-            "psolvers": psolvers,
-            "species_params_by_name": species_params_by_name,
-            "stack_kernel": jax.jit(stack_kernel),
-            "stack_kernel_with_vp_terms": jax.jit(stack_kernel_with_vp_terms),
-            "toroidal_kernel": jax.jit(toroidal_kernel),
-            "toroidal_kernel_with_vp_terms": jax.jit(toroidal_kernel_with_vp_terms),
-            "toroidal_center_kernel": jax.jit(
-                toroidal_center_kernel,
-                static_argnames=("local_size", "sequential_species", "rhs_part"),
-            ),
-            "toroidal_center_kernel_with_vp_terms": jax.jit(
-                toroidal_center_kernel_with_vp_terms,
-                static_argnames=("local_size",),
-            ),
-        }
-    )
+    cache = {
+        "arrays": arrays,
+        "psolvers": psolvers,
+        "species_params_by_name": species_params_by_name,
+        "parallel_stencil": parallel_stencil,
+        "stack_kernel": jax.jit(stack_kernel),
+        "stack_kernel_with_vp_terms": jax.jit(stack_kernel_with_vp_terms),
+        "toroidal_kernel": jax.jit(toroidal_kernel),
+        "toroidal_kernel_with_vp_terms": jax.jit(toroidal_kernel_with_vp_terms),
+        "toroidal_center_kernel": jax.jit(
+            toroidal_center_kernel,
+            static_argnames=("local_size", "sequential_species", "rhs_part"),
+        ),
+        "toroidal_center_kernel_with_vp_terms": jax.jit(
+            toroidal_center_kernel_with_vp_terms,
+            static_argnames=("local_size",),
+        ),
+    }
+    all_caches[cache_key] = cache
     return cache
 
 
 
 
-def _map_operators(context: Any, n_mesh: int) -> dict[str, sparse.csr_matrix]:
+def _map_operators(
+    context: Any,
+    n_mesh: int,
+    *,
+    parallel_stencil: str | None = None,
+) -> dict[str, sparse.csr_matrix]:
     maps = {
         "mm": _csr_matrix(context.equilibrium.map_matrices["map_negative2_plane001"], n_mesh),
         "m": _csr_matrix(context.equilibrium.map_matrices["map_negative1_plane001"], n_mesh),
         "p": _csr_matrix(context.equilibrium.map_matrices["map_positive1_plane001"], n_mesh),
         "pp": _csr_matrix(context.equilibrium.map_matrices["map_positive2_plane001"], n_mesh),
     }
-    if PARALLEL_STENCIL == "skew":
+    if _resolve_parallel_stencil(parallel_stencil) == "skew":
         # Transposed field-line maps for the skew-symmetrized parallel derivative.
         maps.update({name + "T": maps[name].T.tocsr() for name in ("mm", "m", "p", "pp")})
     return maps
@@ -437,9 +478,16 @@ def _csr_matrix(csr: dict[str, np.ndarray], n_mesh: int) -> sparse.csr_matrix:
     return sparse.csr_matrix((data, indices, indptr), shape=(n_mesh, n_mesh))
 
 
-def _jax_padded_maps(maps: dict[str, sparse.csr_matrix], n_mesh: int, jnp: Any) -> dict[str, dict[str, Any]]:
+def _jax_padded_maps(
+    maps: dict[str, sparse.csr_matrix],
+    n_mesh: int,
+    jnp: Any,
+    *,
+    map_backend: str | None = None,
+) -> dict[str, dict[str, Any]]:
     """Convert fixed PARALLAX map matrices to padded row gathers for JAX."""
 
+    backend = KernelTuningPolicy.from_env().map_backend if map_backend is None else map_backend
     max_nnz = max(int(np.diff(matrix.indptr).max(initial=0)) for matrix in maps.values())
     result = {}
     for name, matrix in maps.items():
@@ -458,7 +506,7 @@ def _jax_padded_maps(maps: dict[str, sparse.csr_matrix], n_mesh: int, jnp: Any) 
             "indices": jnp.asarray(indices, dtype=jnp.int32),
             "data": jnp.asarray(data, dtype=jnp.float64),
         }
-        if os.environ.get("GENEJAX_MAP_BACKEND", "tile") == "csr":
+        if backend == "csr":
             # Keep the original sparse row ordering and coefficients. Fields
             # retain their small padded gathers; distribution maps use SpMM.
             result[name].update(
@@ -477,8 +525,11 @@ def prepare_field_terms(
     *,
     with_bpar: bool,
     with_nlin_polarization: bool,
+    parallel_stencil: str | None = None,
+    map_backend: str | None = None,
+    map_batch_rows: int | None = None,
 ):
-    if PARALLEL_STENCIL == "skew":
+    if _resolve_parallel_stencil(parallel_stencil) == "skew":
         raise NotImplementedError("the skew parallel stencil needs the toroidal field-term path")
 
     dphidx, dphidz = xz_first_derivatives(phi, arrays["neighbor"], psolvers["prefac_cd_xz"])
@@ -502,12 +553,12 @@ def prepare_field_terms(
         h2 = jnp.zeros_like(phi)
         dh2dx = jnp.zeros_like(phi)
         dh2dz = jnp.zeros_like(phi)
-    phi_y = y_stencils(phi, arrays["maps"])
-    apar_y = y_stencils(apar, arrays["maps"])
+    phi_y = y_stencils(phi, arrays["maps"], map_backend=map_backend, map_batch_rows=map_batch_rows)
+    apar_y = y_stencils(apar, arrays["maps"], map_backend=map_backend, map_batch_rows=map_batch_rows)
     if with_bpar:
-        bpar_y = y_stencils(bpar, arrays["maps"])
+        bpar_y = y_stencils(bpar, arrays["maps"], map_backend=map_backend, map_batch_rows=map_batch_rows)
     if with_nlin_polarization:
-        h2_y = y_stencils(h2, arrays["maps"])
+        h2_y = y_stencils(h2, arrays["maps"], map_backend=map_backend, map_batch_rows=map_batch_rows)
     return {
         "dphidx": dphidx,
         "dphidz": dphidz,
@@ -535,8 +586,11 @@ def prepare_field_terms_toroidal(
     *,
     with_bpar: bool,
     with_nlin_polarization: bool,
+    parallel_stencil: str | None = None,
+    map_backend: str | None = None,
+    map_batch_rows: int | None = None,
 ):
-
+    stencil = _resolve_parallel_stencil(parallel_stencil)
     phi = phi_all[phi_index]
     apar = apar_all[phi_index]
     bpar = bpar_all[phi_index]
@@ -566,19 +620,27 @@ def prepare_field_terms_toroidal(
         h2 = jnp.zeros_like(phi)
         dh2dx = jnp.zeros_like(phi)
         dh2dz = jnp.zeros_like(phi)
-    phi_y = y_stencils_toroidal(phi_all, arrays["maps"], phi_index)
-    apar_y = y_stencils_toroidal(apar_all, arrays["maps"], phi_index)
+    phi_y = y_stencils_toroidal(phi_all, arrays["maps"], phi_index, map_backend=map_backend, map_batch_rows=map_batch_rows)
+    apar_y = y_stencils_toroidal(apar_all, arrays["maps"], phi_index, map_backend=map_backend, map_batch_rows=map_batch_rows)
     if with_bpar:
-        bpar_y = y_stencils_toroidal(bpar_all, arrays["maps"], phi_index)
+        bpar_y = y_stencils_toroidal(bpar_all, arrays["maps"], phi_index, map_backend=map_backend, map_batch_rows=map_batch_rows)
     if with_nlin_polarization:
-        h2_y = y_stencils_toroidal(h2_all, arrays["maps"], phi_index)
+        h2_y = y_stencils_toroidal(h2_all, arrays["maps"], phi_index, map_backend=map_backend, map_batch_rows=map_batch_rows)
 
     def parallel(center, center_all, mapped):
         native = y_first(center, mapped, arrays["y_prefac"])
-        if PARALLEL_STENCIL != "skew":
+        if stencil != "skew":
             return native
-        return skew_parallel_derivative(center, center_all, arrays["maps"], arrays["y_prefac"],
-                                        phi_index, native)
+        return skew_parallel_derivative(
+            center,
+            center_all,
+            arrays["maps"],
+            arrays["y_prefac"],
+            phi_index,
+            native,
+            map_backend=map_backend,
+            map_batch_rows=map_batch_rows,
+        )
 
     return {
         "dphidx": dphidx,
@@ -617,6 +679,10 @@ def static_stack_kernel(
     with_buffer_diffusion: bool,
     use_lax_species_map: bool = False,
     use_lax_mu_map: bool = False,
+    parallel_stencil: str | None = None,
+    map_backend: str | None = None,
+    map_batch_rows: int | None = None,
+    fuse_y_maps: bool | None = None,
 ):
 
     field_terms = prepare_field_terms(
@@ -627,6 +693,9 @@ def static_stack_kernel(
         psolvers,
         with_bpar=with_bpar,
         with_nlin_polarization=with_nlin_polarization,
+        parallel_stencil=parallel_stencil,
+        map_backend=map_backend,
+        map_batch_rows=map_batch_rows,
     )
 
     use_external_vp_terms = dfdvp_stack is not None and hyp_vp_stack is not None
@@ -651,6 +720,10 @@ def static_stack_kernel(
             with_hyp_vp=with_hyp_vp,
             with_buffer_diffusion=with_buffer_diffusion,
             use_lax_mu_map=use_lax_mu_map,
+            parallel_stencil=parallel_stencil,
+            map_backend=map_backend,
+            map_batch_rows=map_batch_rows,
+            fuse_y_maps=fuse_y_maps,
         )
 
     if not use_external_vp_terms:
@@ -688,6 +761,10 @@ def static_toroidal_kernel(
     use_lax_phi_map: bool = False,
     use_lax_species_map: bool = False,
     use_lax_mu_map: bool = False,
+    parallel_stencil: str | None = None,
+    map_backend: str | None = None,
+    map_batch_rows: int | None = None,
+    fuse_y_maps: bool | None = None,
 ):
 
     use_external_vp_terms = dfdvp_stack is not None and hyp_vp_stack is not None
@@ -705,6 +782,9 @@ def static_toroidal_kernel(
             psolvers,
             with_bpar=with_bpar,
             with_nlin_polarization=with_nlin_polarization,
+            parallel_stencil=parallel_stencil,
+            map_backend=map_backend,
+            map_batch_rows=map_batch_rows,
         )
 
         def species_body(species_f, species_params, species_dfdvp, species_hyp_vp):
@@ -729,6 +809,10 @@ def static_toroidal_kernel(
                 f_toroidal=species_f,
                 phi_index=phi_index,
                 use_lax_mu_map=use_lax_mu_map,
+                parallel_stencil=parallel_stencil,
+                map_backend=map_backend,
+                map_batch_rows=map_batch_rows,
+                fuse_y_maps=fuse_y_maps,
             )
 
         if use_lax_species_map:
@@ -772,6 +856,10 @@ def static_toroidal_center_kernel(
     use_lax_species_map: bool = False,
     use_lax_mu_map: bool = False,
     rhs_part: str = "full",
+    parallel_stencil: str | None = None,
+    map_backend: str | None = None,
+    map_batch_rows: int | None = None,
+    fuse_y_maps: bool | None = None,
 ):
 
     start = jnp.asarray(local_start, dtype=jnp.int32)
@@ -798,6 +886,9 @@ def static_toroidal_center_kernel(
             psolvers,
             with_bpar=with_bpar,
             with_nlin_polarization=with_nlin_polarization,
+            parallel_stencil=parallel_stencil,
+            map_backend=map_backend,
+            map_batch_rows=map_batch_rows,
         )
 
         def species_body(species_f, species_params, species_dfdvp, species_hyp_vp):
@@ -824,6 +915,10 @@ def static_toroidal_center_kernel(
                 phi_index=phi_index,
                 use_lax_mu_map=use_lax_mu_map,
                 rhs_part=rhs_part,
+                parallel_stencil=parallel_stencil,
+                map_backend=map_backend,
+                map_batch_rows=map_batch_rows,
+                fuse_y_maps=fuse_y_maps,
             )
 
         if use_lax_species_map:
@@ -871,6 +966,10 @@ def static_species_kernel(
     phi_index=None,
     use_lax_mu_map: bool = False,
     rhs_part: str = "full",
+    parallel_stencil: str | None = None,
+    map_backend: str | None = None,
+    map_batch_rows: int | None = None,
+    fuse_y_maps: bool | None = None,
 ):
 
     mass, charge, temp_scaling, prefac_bpar, with_em_flutter_param = species_params
@@ -912,6 +1011,9 @@ def static_species_kernel(
             arrays["maps"],
             arrays["y_prefac"],
             with_hyp_y=with_hyp_y,
+            parallel_stencil=parallel_stencil,
+            map_backend=map_backend,
+            map_batch_rows=map_batch_rows,
         )
     else:
         dfdy_all, hyp_y_all = y_first_hyper_toroidal(
@@ -921,6 +1023,10 @@ def static_species_kernel(
             arrays["y_prefac"],
             phi_index,
             with_hyp_y=with_hyp_y,
+            parallel_stencil=parallel_stencil,
+            map_backend=map_backend,
+            map_batch_rows=map_batch_rows,
+            fuse_y_maps=fuse_y_maps,
         )
     if rhs_part == "toroidal":
         dfdvp_stage_all, hyp_vp_stage_all = jnp.zeros_like(f), jnp.zeros_like(f)
@@ -1037,27 +1143,14 @@ def static_species_kernel(
 
 
 def _static_lax_map_axes() -> frozenset[str]:
-    # Keep phi sequential by default to preserve the future phi-sharded execution
-    # shape, but batch species and mu locally for GPU throughput.
-    raw = os.environ.get("GENEJAX_STATIC_LAX_MAP_AXES", "")
-    if not raw.strip():
-        return frozenset({"phi"})
-    values = {item.strip().lower() for item in raw.replace(";", ",").split(",") if item.strip()}
-    if "all" in values:
-        return frozenset({"phi", "species", "mu"})
-    if "none" in values:
-        return frozenset()
-    allowed = {"phi", "species", "mu"}
-    unknown = values - allowed
-    if unknown:
-        raise ValueError(
-            "GENEJAX_STATIC_LAX_MAP_AXES contains unsupported axes "
-            f"{sorted(unknown)!r}; supported axes are phi,species,mu,all,none."
-        )
-    return frozenset(values)
+    return frozenset(KernelTuningPolicy.from_env().static_lax_map_axes)
 
 
-def _parallel_psolvers(context: Any) -> dict[str, np.ndarray]:
+def _parallel_psolvers(
+    context: Any,
+    *,
+    parallel_stencil: str | None = None,
+) -> dict[str, np.ndarray]:
     fll = context.equilibrium.fieldline_lengths
     y_mm = np.asarray(fll["fll_negative2"], dtype=np.float64)
     y_m = np.asarray(fll["fll_negative1"], dtype=np.float64)
@@ -1089,7 +1182,7 @@ def _parallel_psolvers(context: Any) -> dict[str, np.ndarray]:
         "hyp_p": hyp_y * coeffs_fourth[:, 3],
         "hyp_pp": hyp_y * coeffs_fourth[:, 4],
     }
-    if PARALLEL_STENCIL == "skew":
+    if _resolve_parallel_stencil(parallel_stencil) == "skew":
         # D_s = (D - W^{-1} D^T W)/2 with the phase-space weight W = J |B|, for which the
         # continuous b.grad is skew-adjoint (div B = 0). D^T W f is applied as transposed
         # maps acting on c_k W f; rows outside the computational domain stay zero.

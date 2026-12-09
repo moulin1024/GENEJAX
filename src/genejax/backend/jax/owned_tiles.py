@@ -6,8 +6,6 @@ field sources. Vp exchanges two boundary cells for fourth-order stencils;
 all interior distribution cells remain owned.
 """
 
-import os
-
 import jax
 import jax.numpy as jnp
 from jax.sharding import PartitionSpec as P
@@ -33,6 +31,7 @@ from genejax.kinetic.collision_operator import (
     _jax_normalize_collision_moments,
 )
 from genejax.kinetic.terms.induction.epar import accumulate_dynamic_induction
+from genejax.model.policies import ExecutionPolicies, resolve_execution_policies
 
 
 def _species_arrays(arrays, keys, start, count):
@@ -43,22 +42,28 @@ def _species_arrays(arrays, keys, start, count):
 class OwnedTileKernels:
     """Local kernels lifted over the phi/species mesh and optional vp/mu axes."""
 
-    def __init__(self, model, *, layout=None, cached_collog=None, minimum_memory=False):
+    def __init__(
+        self,
+        model,
+        *,
+        layout=None,
+        cached_collog=None,
+        minimum_memory=False,
+        policies: ExecutionPolicies | None = None,
+    ):
+        resolved = resolve_execution_policies(policies, model=model)
+        self.policies = resolved
         self.minimum_memory = minimum_memory
-        self.minimum_rhs_mu_tile = int(os.environ.get("GENEJAX_MINIMUM_RHS_MU_TILE", "2"))
-        if self.minimum_rhs_mu_tile not in (2, 4, 5, 8):
-            raise ValueError("GENEJAX_MINIMUM_RHS_MU_TILE must be 2, 4, 5 or 8")
+        self.minimum_rhs_mu_tile = resolved.memory.minimum_rhs_mu_tile
         self.layout = layout
         self.block = LocalBlock() if layout is None else LocalBlock(
             layout.mesh.shape["phi"], layout.mesh.shape["species"],
             mu_parts=layout.mesh.shape.get("mu", 1), vp_parts=layout.mesh.shape.get("vp", 1))
-        overlap = int(os.environ.get("GENEJAX_OVERLAP_PLANES", "0"))
-        if not 0 <= overlap <= 4:
-            raise ValueError("GENEJAX_OVERLAP_PLANES must be between 0 and 4")
+        overlap = resolved.kernel.overlap_planes
         self.overlap_planes = overlap if self.block.phi_parts > 1 else 0
-        self.overlap_allow_partial = os.environ.get("GENEJAX_OVERLAP_ALLOW_PARTIAL", "0") == "1"
-        self.unroll_local_prefix = os.environ.get("GENEJAX_LOCAL_PREFIX_UNROLL", "0") == "1"
-        self.tuple_stencil = os.environ.get("GENEJAX_TUPLE_STENCIL", "0") == "1" or self.block.vp_parts > 1
+        self.overlap_allow_partial = resolved.kernel.overlap_allow_partial
+        self.unroll_local_prefix = resolved.kernel.local_prefix_unroll
+        self.tuple_stencil = resolved.kernel.tuple_stencil or self.block.vp_parts > 1
         if minimum_memory:
             self.overlap_planes = 0
             self.overlap_allow_partial = False
@@ -89,7 +94,7 @@ class OwnedTileKernels:
         self.ohm_cached = self._lift(self._ohm_cached, (d, f, f, f, f), (f, f, d))
         self.reuse_endpoint_dfdvp = False  # Enabled explicitly by the LSRK runner.
         self.reuse_vp_halos = (not minimum_memory and self.block.vp_parts > 1
-                               and os.environ.get("GENEJAX_REUSE_VP_HALOS", "0") == "1")
+                               and resolved.memory.reuse_vp_halos)
         if self.block.vp_parts > 1:
             # Boundary outputs use the same ownership spec as f, with a
             # global vp extent of 2 * vp_parts (two cells per owner).
@@ -134,7 +139,11 @@ class OwnedTileKernels:
         from genejax.backend.jax.host_residual import StreamedResidualKernels
         if any(device.platform != "gpu" for device in jax.local_devices()):
             raise ValueError("pinned-host residual storage requires GPUs")
-        self.host_residual = StreamedResidualKernels(self)
+        self.host_residual = StreamedResidualKernels(
+            self,
+            memory_policy=self.policies.memory,
+            observability_policy=self.policies.observability,
+        )
         self.lsrk_prepare = self.host_residual.prepare
         self.lsrk_first = self.host_residual.first
         self.lsrk_residual = self.host_residual.advance

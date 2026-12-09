@@ -7,10 +7,11 @@ Each process owns only its addressable GPU shards and their local pinned slots.
 Global shapes/sharding are metadata; residual transfers never cross hosts.
 """
 import ctypes as ct
-import os
 
 import jax
 import numpy as np
+
+from genejax.model.policies import MemoryPolicy
 
 
 class PinnedTile:
@@ -65,7 +66,7 @@ class PinnedTile:
 
 
 class PinnedResidualPool:
-    def __init__(self):
+    def __init__(self, *, limit_gb: int | None = None):
         self.local_devices = frozenset(jax.local_devices())
         if not self.local_devices or any(d.platform != 'gpu' for d in self.local_devices):
             raise ValueError("reusable pinned residuals require process-local GPUs")
@@ -84,7 +85,10 @@ class PinnedResidualPool:
             fn.argtypes, fn.restype = signature, ct.c_int
         self.streams, self.slots = {}, []
         self.allocated_bytes = 0
-        self.limit_bytes = int(os.environ.get('XLA_PJRT_GPU_HOST_MEMORY_LIMIT_GB', '256')) * 2**30
+        resolved_limit_gb = (
+            MemoryPolicy.from_env().pinned_host_limit_gb if limit_gb is None else int(limit_gb)
+        )
+        self.limit_bytes = resolved_limit_gb * 2**30
         self.closed = False
 
     def _call(self, name, *args):

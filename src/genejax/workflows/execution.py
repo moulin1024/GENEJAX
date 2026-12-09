@@ -21,7 +21,7 @@ from genejax.field_solver.runtime import (
 from genejax.io.event_stream import JsonEventStream
 from genejax.io.state import VelocityGrid
 from genejax.kinetic.collision_operator import collision_coulomb_logarithm
-from genejax.model import StaticModel
+from genejax.model import StaticModel, resolve_execution_policies
 from genejax.runtime import (
     EventCounter,
     RunRetention,
@@ -108,6 +108,7 @@ def build_step_context(
     if runtime_context.process_context is not None:
         assert_process_local_distribution(initial_state, context=runtime_context.process_context)
     sharding_parts = runtime_context.sharding_parts
+    active_policies = resolve_execution_policies(request.policies, model=static_model)
     plan = RuntimePlan(
         static_model=_runtime_static_model_for_request(
             static_model, request, device_sharding=runtime_context.device_sharding,
@@ -142,6 +143,7 @@ def build_step_context(
                 "process_local" if runtime_context.process_context is not None else
                 ("phi_species_sharded" if runtime_context.device_sharding is not None else "global"),
             ),
+            ("execution_policies", active_policies.to_dict()),
             *(() if runtime_context.process_context is None else runtime_context.process_context.metadata()),
         ),
     )
@@ -294,11 +296,13 @@ def runtime_context_for_request(request: RunRequest, static_model: StaticModel) 
             raise ValueError("multi-host phi_species currently requires supported bounded physics")
         from genejax.backend.jax.phi_species import PhiSpeciesSharding
 
+        active_policies = resolve_execution_policies(request.policies, model=static_model)
         device_sharding = PhiSpeciesSharding.build(
             phi_parts=request.phi_partitions, species_parts=request.species_partitions,
             species_count=len(static_model.species), n_phi=int(static_model.mesh["n_phi"]),
             mu_parts=request.mu_partitions, n_mu=int(static_model.velocity_grid.mu.size),
             vp_parts=request.vp_partitions, n_vp=int(static_model.velocity_grid.vp.size),
+            transport_policy=active_policies.sharding,
         ) if request.rz_partitions == 1 else None
         if request.rz_partitions > 1:
             from genejax.backend.jax.rz import RZSharding
@@ -352,7 +356,8 @@ def solve_initial_fields_for_runtime_state(
         initial_runner = BoundedRkRunner(
             static_model, resources=runtime_context.resources,
             layout=runtime_context.device_sharding,
-            minimum_memory=request.memory_mode == "minimum")
+            minimum_memory=request.memory_mode == "minimum",
+            policies=resolve_execution_policies(request.policies, model=static_model))
         if runtime_context.device_sharding is None:
             state = replace(state, distribution=jax.device_put(state.distribution, initial_runner.owner))
         fields, _ = initial_runner._maxwell(state.distribution, state.fields)

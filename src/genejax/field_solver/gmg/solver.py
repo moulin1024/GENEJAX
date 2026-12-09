@@ -32,6 +32,7 @@ def solve_field_operator_gmg_batched(
     gmg_presweeps: int | None = None,
     gmg_postsweeps: int | None = None,
     gmg_coarsest_sweeps: int | None = None,
+    smoother_unroll: int | None = None,
 ):
     """Solve batched field systems with BiCGSTAB preconditioned by GMG."""
 
@@ -80,6 +81,7 @@ def solve_field_operator_gmg_batched(
             presweeps_override=gmg_presweeps,
             postsweeps_override=gmg_postsweeps,
             coarsest_sweeps_override=gmg_coarsest_sweeps,
+            smoother_unroll=smoother_unroll,
         )[:, inner0]
         return preconditioned.astype(x.dtype) if preconditioner_precision == "fp32" else preconditioned
 
@@ -115,6 +117,7 @@ def _gmg_vcycle_preconditioner_batched(
     presweeps_override: int | None = None,
     postsweeps_override: int | None = None,
     coarsest_sweeps_override: int | None = None,
+    smoother_unroll: int | None = None,
 ):
     levels = static.field_solver_arrays["gmg_hierarchy"]
     n_levels = int(static.field_solver_arrays.get("gmg_n_levels", len(levels)))
@@ -147,6 +150,7 @@ def _gmg_vcycle_preconditioner_batched(
                 static,
                 int(level_index),
                 n_sweeps=coarse_sweeps,
+                unroll=smoother_unroll,
             )
 
         x = level_inner_weighted_jacobi_batched(
@@ -157,6 +161,7 @@ def _gmg_vcycle_preconditioner_batched(
             static,
             int(level_index),
             n_sweeps=presweeps,
+            unroll=smoother_unroll,
         )
         residual = rhs_values - _hierarchy_matvec_batched(static, int(level_index), x, level_operators=level_operators)
         coarse_rhs = restrict_residual_to_coarse_batched(
@@ -178,6 +183,7 @@ def _gmg_vcycle_preconditioner_batched(
             static,
             int(level_index),
             n_sweeps=postsweeps,
+            unroll=smoother_unroll,
         )
 
     return vcycle(0, rhs, diag)

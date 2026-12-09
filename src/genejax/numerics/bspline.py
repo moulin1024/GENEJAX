@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import atexit
-import os
 from dataclasses import dataclass
 
 import numpy as np
@@ -561,13 +560,15 @@ __global__ void psi_grad_kernel(
 
 
 def _cupy_profile_enabled() -> bool:
-    enabled = os.environ.get("GENEJAX_BSPLINE_PROFILE", "").strip().lower()
-    return enabled in {"1", "true", "yes", "on"}
+    from genejax.model.policies import KernelTuningPolicy
+
+    return KernelTuningPolicy.from_env().bspline_profile
 
 
 def _cupy_raw_kernel_enabled() -> bool:
-    disabled = os.environ.get("GENEJAX_BSPLINE_DISABLE_RAW_KERNEL", "").strip().lower()
-    return disabled not in {"1", "true", "yes", "on"}
+    from genejax.model.policies import KernelTuningPolicy
+
+    return KernelTuningPolicy.from_env().bspline_raw_kernel
 
 
 def _register_cupy_profile_report() -> None:

@@ -18,3 +18,4 @@ class GMGPolicy:
     coarsest_sweeps: int = 10
     bpar_mode: Literal["source", "zero"] = "source"
     preconditioner_precision: Literal["fp32", "fp64"] = "fp32"
+    smoother_unroll: int | None = None
