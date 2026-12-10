@@ -3,10 +3,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from jax.sharding import Mesh, PartitionSpec as P
-try:
-    from jax import shard_map
-except ImportError:
-    from jax.experimental.shard_map import shard_map
+from genejax.backend.jax.compat import shard_map
 from genejax.backend.jax.phi_species import phi_halos
 
 

@@ -150,8 +150,10 @@ def _neighbor_exchange(process_count):
         right = jax.lax.ppermute(first, "halo_rank", [(r, (r - 1) % process_count) for r in range(process_count)])
         return _jnp().stack((left, right))[None, ...]
 
-    return sharding, jax.jit(jax.shard_map(
-        exchange, mesh=mesh, in_specs=P("halo_rank"), out_specs=P("halo_rank"),
+    from genejax.backend.jax.compat import shard_map
+
+    return sharding, jax.jit(shard_map(
+        exchange, mesh=mesh, in_specs=P("halo_rank"), out_specs=P("halo_rank"), check_rep=True,
     ))
 
 

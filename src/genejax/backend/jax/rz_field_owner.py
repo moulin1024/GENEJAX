@@ -1,9 +1,9 @@
 """Unique plane owners with distributed RZ solves and field-sized bridges."""
 import jax
 import jax.numpy as jnp
-from jax.experimental.shard_map import shard_map
 from jax.sharding import PartitionSpec as P
 
+from genejax.backend.jax.compat import shard_map
 from genejax.field_solver.equations import (
     assemble_ampere_request,
     assemble_ohm_request,

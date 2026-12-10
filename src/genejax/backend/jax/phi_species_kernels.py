@@ -5,12 +5,8 @@ from functools import partial
 import jax.numpy as jnp
 from jax.sharding import PartitionSpec as P
 
+from genejax.backend.jax.compat import shard_map
 from genejax.backend.jax.phi_species import phi_halos
-
-try:
-    from jax import shard_map
-except ImportError:
-    from jax.experimental.shard_map import shard_map
 
 
 def mesh_local_static_kernel(static, layout):

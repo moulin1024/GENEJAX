@@ -3,11 +3,7 @@ import jax
 import jax.numpy as jnp
 from jax.sharding import PartitionSpec as P
 
-try:
-    from jax import shard_map
-except ImportError:
-    from jax.experimental.shard_map import shard_map
-
+from genejax.backend.jax.compat import shard_map
 from genejax.field_solver.inputs import MaxwellFieldInputs, OhmInputs
 from genejax.field_solver.stage import FieldInitialGuess
 from genejax.model.policies import FieldDispatchPolicy

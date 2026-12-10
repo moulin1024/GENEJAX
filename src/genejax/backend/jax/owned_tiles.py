@@ -10,11 +10,7 @@ import jax
 import jax.numpy as jnp
 from jax.sharding import PartitionSpec as P
 
-try:
-    from jax import shard_map
-except ImportError:  # JAX 0.4.34
-    from jax.experimental.shard_map import shard_map
-
+from genejax.backend.jax.compat import shard_map
 from genejax.backend.jax.phi_species import LocalBlock, phi_halos, stencil_tile, vp_halos
 from genejax.field_solver.inputs.builders import maxwell_b_bpar_kernel, maxwell_field_inputs_kernel
 from genejax.field_solver.ohm.builders import (

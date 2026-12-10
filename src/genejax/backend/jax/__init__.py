@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from genejax.backend.jax.compat import shard_map
 from genejax.backend.jax.field_bridge import (
     JaxFieldBridge,
     unpack_maxwell_diagnostics,
@@ -58,6 +59,7 @@ __all__ = [
     "mesh_local_static_kernel",
     "model_plan",
     "phi_halos",
+    "shard_map",
     "stencil_tile",
     "unpack_maxwell_diagnostics",
     "unpack_ohm_diagnostics",

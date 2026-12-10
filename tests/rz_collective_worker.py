@@ -9,8 +9,8 @@ import numpy as np
 import jax
 import jax.numpy as jnp
 from scipy import sparse
-from jax.experimental.shard_map import shard_map
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+from genejax.backend.jax.compat import shard_map
 
 jax.distributed.initialize(coordinator_address=os.environ["GENEJAX_COORDINATOR"],
     num_processes=int(os.environ["SLURM_NTASKS"]), process_id=int(os.environ["SLURM_PROCID"]),

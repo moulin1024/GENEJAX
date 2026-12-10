@@ -6,7 +6,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from jax.sharding import PartitionSpec as P
-from jax.experimental.shard_map import shard_map
+from genejax.backend.jax.compat import shard_map
 
 from genejax.backend.jax.phi_species import PhiSpeciesSharding, vp_halos
 from genejax.kinetic._stencils import vp_terms_all

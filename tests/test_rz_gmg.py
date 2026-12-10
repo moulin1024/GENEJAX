@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 from scipy import sparse
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
-from jax.experimental.shard_map import shard_map
+from genejax.backend.jax.compat import shard_map
 
 from genejax.sharding.rz_partition import balanced_graph_partition
 from genejax.field_solver.gmg.rz import DistributedGMG
