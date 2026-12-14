@@ -69,6 +69,9 @@ def level_inner_weighted_jacobi_batched(
         residual_inner = rhs_inner - _stencil_inner_values(level_coeffs, values_for_stencil[:, inner_cols])
         correction_inner = omega_value * residual_inner / safe_diag_inner
         values = values.at[:, level["inner0"]].add(correction_inner.astype(values.dtype), unique_indices=True)
+        # Level 0 fixes boundary0 and ghost0 directly to rhs once on entry; inner0 is disjoint.
+        if int(level_index) == 0:
+            return values, None
         return update_boundary_and_ghost(values), None
 
     # The sweep count and formulas are unchanged; only fixed-loop lowering

@@ -58,14 +58,30 @@ class JaxFieldBridge:
             from genejax.backend.jax.rz_field_owner import RZFieldOwner
 
             self.phi_field_owner = RZFieldOwner(model, layout)
-        elif layout is not None and field_layout == "phi":
+        elif layout is not None and (
+            field_layout == "phi"
+            or (
+                jax.process_count() == 1
+                and all(d.platform == "gpu" for d in jax.local_devices())
+                and model.policies.get("field", {}).get("solver") == "gmg"
+            )
+        ):
             from genejax.backend.jax.phi_field_owner import PhiFieldOwner
 
+            auto_split = (
+                policies.field_dispatch.split_field_planes
+                or (
+                    jax.process_count() == 1
+                    and all(d.platform == "gpu" for d in jax.local_devices())
+                    and policies.field_dispatch.owner_placement == "mu_zero"
+                )
+            )
             self.phi_field_owner = PhiFieldOwner(
                 model,
                 resources,
                 layout,
                 dispatch_policy=policies.field_dispatch,
+                split_planes=auto_split,
             )
         elif layout is not None and jax.process_count() > 1:
             from genejax.backend.jax.field_owner import FieldOwner
@@ -73,7 +89,8 @@ class JaxFieldBridge:
             self.field_owner = FieldOwner(device, dispatch_policy=policies.field_dispatch)
 
         self.batch_field_dispatch = policies.field_dispatch.batch_field_dispatch
-        self.bpar_only = minimum_memory or rz_sharded or policies.physics.bpar_only
+        on_gpu = all(d.platform == "gpu" for d in jax.local_devices())
+        self.bpar_only = minimum_memory or rz_sharded or on_gpu or policies.physics.bpar_only
 
     def _to_owner(self, value: Any) -> Any:
         return None if value is None else jax.device_put(value, self.owner)
@@ -97,12 +114,8 @@ class JaxFieldBridge:
                 fields.phi,
                 fields.apar,
             )
-            if self.batch_field_dispatch:
-                return replace(fields, phi=phi, apar=apar, bpar=bpar), FieldSolveDiagnostics(
-                    *[EquationSolveDiagnostics(*row) for row in unpack_maxwell_diagnostics(ds)]
-                )
             return replace(fields, phi=phi, apar=apar, bpar=bpar), FieldSolveDiagnostics(
-                *[EquationSolveDiagnostics(row[0], row[1], row[2]) for row in ds]
+                *[EquationSolveDiagnostics(*row) for row in unpack_maxwell_diagnostics(ds)]
             )
         if self.field_owner is not None:
             bridge = self.field_owner
@@ -171,17 +184,15 @@ class JaxFieldBridge:
         values = kernel(distribution, fields.phi, fields.apar, fields.bpar, log)
         if self.phi_field_owner is not None:
             epar, ds = self.phi_field_owner.ohm(*values[:2], fields.epar)
-            diag = (
-                EquationSolveDiagnostics(*unpack_ohm_diagnostics(ds))
-                if self.batch_field_dispatch
-                else EquationSolveDiagnostics(ds[0], ds[1], ds[2])
-            )
+            diag = EquationSolveDiagnostics(*unpack_ohm_diagnostics(ds))
+            fields = replace(fields, epar=epar)
         elif self.field_owner is None:
             source = OhmInputs(*map(self._to_owner, values[:2]))
             epar, diag = self.resources.ohm_solver(
                 source,
                 initial_guess=self._to_owner(fields.epar),
             )
+            fields = self.place_fields(replace(fields, epar=epar))
         else:
             bridge = self.field_owner
             gathered = bridge.gather_many((*values[:2], fields.epar))
@@ -199,7 +210,7 @@ class JaxFieldBridge:
 
             epar, ds = bridge.call(solve, (np.zeros_like(guess), np.zeros(3)))
             diag = EquationSolveDiagnostics(ds[0], ds[1], int(ds[2]))
-        fields = self.place_fields(replace(fields, epar=epar))
+            fields = self.place_fields(replace(fields, epar=epar))
         endpoint_rhs = None
         if retain_endpoint_rhs:
             pre = values[2]

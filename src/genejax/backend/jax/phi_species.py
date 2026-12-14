@@ -87,6 +87,16 @@ def phi_halos(value, parts, *, schedule=None, selection=None, transport_policy: 
         return value[(value.shape[0] - 2 + indices) % value.shape[0]], value[indices % value.shape[0]]
     if schedule not in {"ring", "paired", "striped"}:
         raise ValueError("halo schedule must be ring, paired or striped")
+    if parts == 2 and value.shape[0] >= 2:
+        # Both periodic neighbors of each rank are the same peer. Pack both
+        # directions into one bidirectional ppermute instead of two serial hops.
+        edges = [(0, 1), (1, 0)]
+        if value.shape[0] == 2:
+            recv = jax.lax.ppermute(value, "phi", edges)
+            return recv, recv
+        packed = jnp.concatenate((value[-2:], value[:2]), axis=0)
+        recv = jax.lax.ppermute(packed, "phi", edges)
+        return recv[:2], recv[2:]
     striped = schedule == "striped" and parts >= 8 and parts % 4 == 0 and value.ndim >= 5
     if schedule in {"paired", "striped"} and parts % 2 == 0 and value.shape[0] >= 2:
         # Two matchings of the periodic ring. Each matching exchanges BOTH

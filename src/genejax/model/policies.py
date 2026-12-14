@@ -208,6 +208,7 @@ class FieldDispatchPolicy:
     batch_field_dispatch: bool = False
     extrapolate_endpoint_guess: bool = False
     batch_predict: bool = False
+    split_field_planes: bool = False
 
     def __post_init__(self) -> None:
         if self.field_owners not in {"global", "phi"}:
@@ -227,6 +228,7 @@ class FieldDispatchPolicy:
             batch_field_dispatch=_parse_flag(source, "GENEJAX_BATCH_FIELD_DISPATCH"),
             extrapolate_endpoint_guess=_parse_flag(source, "GENEJAX_LSRK_EXTRAPOLATE_ENDPOINT_GUESS"),
             batch_predict=_parse_flag(source, "GENEJAX_LSRK_BATCH_PREDICT"),
+            split_field_planes=_parse_flag(source, "GENEJAX_SPLIT_FIELD_PLANES"),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -237,6 +239,7 @@ class FieldDispatchPolicy:
             "batch_field_dispatch": self.batch_field_dispatch,
             "extrapolate_endpoint_guess": self.extrapolate_endpoint_guess,
             "batch_predict": self.batch_predict,
+            "split_field_planes": self.split_field_planes,
         }
 
 
@@ -289,9 +292,10 @@ class KernelTuningPolicy:
     overlap_allow_partial: bool = False
     local_prefix_unroll: bool = False
     tuple_stencil: bool = False
-    gmg_smoother_unroll: int = 1
+    gmg_smoother_unroll: int = 10
     bspline_raw_kernel: bool = True
     bspline_profile: bool = False
+    fused_cuda_kinetic: bool = True
 
     def __post_init__(self) -> None:
         if self.map_backend not in {"tile", "csr"}:
@@ -323,9 +327,10 @@ class KernelTuningPolicy:
             overlap_allow_partial=_parse_flag(source, "GENEJAX_OVERLAP_ALLOW_PARTIAL"),
             local_prefix_unroll=_parse_flag(source, "GENEJAX_LOCAL_PREFIX_UNROLL"),
             tuple_stencil=_parse_flag(source, "GENEJAX_TUPLE_STENCIL"),
-            gmg_smoother_unroll=int(source.get("GENEJAX_GMG_SMOOTHER_UNROLL", "1")),
+            gmg_smoother_unroll=int(source.get("GENEJAX_GMG_SMOOTHER_UNROLL", "10")),
             bspline_raw_kernel=not _parse_bool_word(source, "GENEJAX_BSPLINE_DISABLE_RAW_KERNEL"),
             bspline_profile=_parse_bool_word(source, "GENEJAX_BSPLINE_PROFILE"),
+            fused_cuda_kinetic=not _parse_bool_word(source, "GENEJAX_DISABLE_CUDA_KINETIC"),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -341,6 +346,7 @@ class KernelTuningPolicy:
             "gmg_smoother_unroll": self.gmg_smoother_unroll,
             "bspline_raw_kernel": self.bspline_raw_kernel,
             "bspline_profile": self.bspline_profile,
+            "fused_cuda_kinetic": self.fused_cuda_kinetic,
         }
 
 

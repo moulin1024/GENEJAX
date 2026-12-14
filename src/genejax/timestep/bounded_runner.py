@@ -91,7 +91,7 @@ class BoundedRkRunner:
             self.bundle,
             observer=self.observer,
             cache_endpoint_rhs=cache_endpoint_rhs,
-            batch_predict=self.batch_field_dispatch,
+            batch_predict=self.batch_field_dispatch or (self.phi_field_owner is not None),
             predict_fields_fn=predict_fields,
             predict_pair_fn=predict_field_pair,
         )

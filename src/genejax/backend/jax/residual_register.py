@@ -43,6 +43,39 @@ class DeviceResidualRegister:
         cached_rhs: Any | None = None,
         observer: Any | None = None,
     ) -> tuple[Any, Any]:
+        if getattr(self.tiles, "use_cuda_kinetic", False):
+            if stage_index == 0:
+                if cached_rhs is not None:
+                    return _observe(
+                        observer,
+                        "kinetic_fused",
+                        self.tiles.lsrk_cached_first_fused,
+                        distribution,
+                        cached_rhs,
+                        b,
+                        dt,
+                    )
+                return _observe(
+                    observer,
+                    "kinetic_fused",
+                    self.tiles.lsrk_first_fused,
+                    distribution,
+                    *stage_args,
+                    b,
+                    dt,
+                )
+            fn = self.tiles.lsrk_stage_fused_last if is_last else self.tiles.lsrk_stage_fused
+            return _observe(
+                observer,
+                "kinetic_fused",
+                fn,
+                distribution,
+                residual,
+                *stage_args,
+                a,
+                b,
+                dt,
+            )
         del is_last
         if stage_index == 0:
             if cached_rhs is not None:

@@ -8,9 +8,33 @@ all interior distribution cells remain owned.
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax.sharding import PartitionSpec as P
 
 from genejax.backend.jax.compat import shard_map
+from genejax.backend.jax.cuda_kinetic import (
+    MODE_FERK4_ADVANCE,
+    MODE_FERK4_FINAL,
+    MODE_FERK4_FIRST,
+    MODE_LSRK_FIRST,
+    MODE_LSRK_FIRST_FUSED,
+    MODE_LSRK_HOST_STAGE,
+    MODE_LSRK_RESIDUAL,
+    MODE_LSRK_STAGE_FUSED,
+    MODE_OHM,
+    MODE_OHM_CACHED,
+    MODE_RHS,
+    allocate_host_residual_handle,
+    build_scalars,
+    call_finish_rhs_ffi,
+    call_kinetic_stage_ffi,
+    call_velocity_moments_ffi,
+    cuda_kinetic_available,
+    free_host_residual_handle,
+    pack_static_cuda_arrays,
+    prepare_coll_params_2d,
+    prepare_fields_packed_toroidal,
+)
 from genejax.backend.jax.phi_species import LocalBlock, phi_halos, stencil_tile, vp_halos
 from genejax.field_solver.inputs.builders import maxwell_b_bpar_kernel, maxwell_field_inputs_kernel
 from genejax.field_solver.ohm.builders import (
@@ -81,6 +105,33 @@ class OwnedTileKernels:
                                "vp2_lambda_weights": adjoint_vp_weights(weights * a["vp"][:, None], a["vp"])}
         if model.prescribed_sources is not None or model.plans["collision"].include_relaxation:
             raise ValueError("bounded tiles currently require production BGK without prescribed sources or extra relaxation")
+        n_vp_local = int(self.static["static_arrays"]["vp"].shape[0]) // self.block.vp_parts
+        n_mu_local = int(self.static["static_arrays"]["mu"].shape[0]) // self.block.mu_parts
+        global_n_sp = int(self.collision["collision_arrays"]["mass"].shape[0])
+        self.use_cuda_kinetic = (
+            resolved.kernel.fused_cuda_kinetic
+            and resolved.physics.parallel_stencil == "native"
+            and cuda_kinetic_available()
+            and n_vp_local >= 2
+            and ((n_vp_local + 4) * n_mu_local + 2 * n_vp_local * n_mu_local) <= 5600
+            and global_n_sp <= 8
+        )
+        if self.use_cuda_kinetic:
+            self._cuda_static = pack_static_cuda_arrays(self.static["static_arrays"])
+            vp_host = np.asarray(self.static["static_arrays"]["vp"], dtype=np.float64)
+            self._cuda_inv_dv = float(1.0 / (vp_host[1] - vp_host[0]))
+            self._cuda_flags = {
+                key: bool(self.static.get(key, False))
+                for key in (
+                    "with_bpar",
+                    "with_em_flutter",
+                    "with_hyp_y",
+                    "with_hyp_xz",
+                    "with_hyp_vp",
+                    "with_buffer_diffusion",
+                )
+            }
+            self._with_nlin_polarization = bool(self.static.get("with_nlin_polarization", True))
         d = P("phi", "species") if layout is None else layout.distribution_spec
         f = P("phi") if layout is None else layout.field_spec
         self.coulomb_log = self._lift(self._coulomb_log, (d,), f)
@@ -123,6 +174,15 @@ class OwnedTileKernels:
             (d, d, d, f, f, f, f, f, P(), P()), (d, d), donate=(1, 2))
         self.final = self._lift(self._final,
             (d, d, f, f, f, f, f, P()), d, donate=(1,))
+        if self.use_cuda_kinetic:
+            self.lsrk_first_fused = self._lift(
+                self._lsrk_first_fused, (d, f, f, f, f, f, P(), P()), (d, d), donate=(0,))
+            self.lsrk_stage_fused = self._lift(
+                self._lsrk_stage_fused, (d, d, f, f, f, f, f, P(), P(), P()), (d, d), donate=(0, 1))
+            self.lsrk_stage_fused_last = self._lift(
+                self._lsrk_stage_fused_last, (d, d, f, f, f, f, f, P(), P(), P()), (d, d), donate=(0, 1))
+            self.lsrk_cached_first_fused = self._lift(
+                self._lsrk_cached_first_fused, (d, d, P(), P()), (d, d), donate=(0, 1))
 
     def _lift(self, fn, inputs, outputs, donate=()):
         if self.layout is not None:
@@ -132,9 +192,12 @@ class OwnedTileKernels:
 
     def enable_lsrk_host_residual(self):
         """Explicit pinned-host tile transfers, without XLA host-offload passes."""
-        from genejax.backend.jax.host_residual import StreamedResidualKernels
         if any(device.platform != "gpu" for device in jax.local_devices()):
             raise ValueError("pinned-host residual storage requires GPUs")
+        if self.use_cuda_kinetic:
+            self.host_residual = CudaHostResidualStage(self)
+            return
+        from genejax.backend.jax.host_residual import StreamedResidualKernels
         self.host_residual = StreamedResidualKernels(
             self,
             memory_policy=self.policies.memory,
@@ -187,6 +250,34 @@ class OwnedTileKernels:
 
     def _collision_moment_stack(self, f, arrays):
         params = self.collision["collision_params"]
+        if self.use_cuda_kinetic:
+            vp = arrays["vp"][:, None]
+            mu = arrays["mu"][None, :]
+            w = jnp.pi * arrays["vp_weights"][:, None] * arrays["mu_weights"][None, :]
+            vp2 = vp * vp
+            weights = jnp.stack((w, w * vp, w * vp2, w * vp2 * vp, w * mu, w * vp * mu), axis=0)
+            m = call_velocity_moments_ffi(f, weights)  # (n_phi, n_sp, n_mesh, 6)
+            prefac_bps = arrays.get(
+                "prefac_bps",
+                jnp.sqrt(2.0 * arrays["mass"] * arrays["temp_scaling"]) * params["rho_over_l"] / arrays["charge"],
+            )
+            abs_f = arrays["abs_b"][None, None, :]
+            curl_f = prefac_bps[None, :, None] * arrays["curl_normb_y"][None, None, :]
+            density = abs_f * m[..., 0] + curl_f * m[..., 1]
+            flow = abs_f * m[..., 1] + curl_f * m[..., 2]
+            energy = (
+                abs_f * m[..., 2]
+                + curl_f * m[..., 3]
+                + abs_f * (abs_f * m[..., 4] + curl_f * m[..., 5])
+            )
+            # raw shape: (n_phi, n_mesh, 3, n_sp)
+            raw = jnp.moveaxis(jnp.stack((density, flow, energy), axis=-1), 1, -1)
+            if self.velocity_axes:
+                raw = jax.lax.psum(raw, self.velocity_axes)
+            moments = _jax_normalize_collision_moments(raw, params)
+            if self.block.species_parts > 1:
+                moments = jax.lax.all_gather(moments, "species", axis=moments.ndim - 1, tiled=True)
+            return moments
         if self.velocity_axes:
             raw = jax.lax.map(lambda plane: _jax_collision_raw_moments(plane, arrays, params), f)
             raw = jax.lax.psum(raw, self.velocity_axes)
@@ -334,6 +425,36 @@ class OwnedTileKernels:
 
     def _maxwell_local(self, f, *, bpar_only=False):
         coeff = self._coefficients(f)[4]
+        if self.use_cuda_kinetic:
+            vp = coeff["vp"][:, None]
+            mu = coeff["mu"][None, :]
+            w = jnp.pi * coeff["vp_weights"][:, None] * coeff["mu_weights"][None, :]
+            weights = (
+                jnp.stack((w * mu, w * vp * mu), axis=0)
+                if bpar_only
+                else jnp.stack((w, w * vp, w * vp * vp, w * mu, w * vp * mu), axis=0)
+            )
+            m = call_velocity_moments_ffi(f, weights)  # (n_phi, n_sp, n_mesh, K)
+
+            def project(idx, key, *, bps=False):
+                weight = coeff[key] * (coeff["prefac_bps"] if bps else 1.0)
+                return jnp.sum(weight[None, :, None] * m[..., idx], axis=1)
+
+            b, curl = coeff["abs_b"][None, :], coeff["curl_normb_y"][None, :]
+            magnetic = (
+                b * project(-2, "prefac_b_bpar")
+                + curl * project(-1, "prefac_b_bpar", bps=True)
+            )
+            if bpar_only:
+                return magnetic
+            co = (coeff["jacobian"] / (coeff["abs_b"] * coeff["abs_b"]))[None, :] * (
+                b * project(0, "prefac_co_qn")
+                + curl * project(1, "prefac_co_qn", bps=True)
+            )
+            qn = b * project(0, "charge") + curl * project(1, "charge", bps=True)
+            amp = b * project(1, "prefac_b_amp") + curl * project(2, "prefac_b_amp", bps=True)
+            mask = coeff["is_compute"][None, :] == 1
+            return co, jnp.where(mask, qn, 0.0), jnp.where(mask, amp, 0.0), magnetic
         if self.minimum_memory:
             return jax.lax.map(lambda i: self._minimum_maxwell_plane(f[i], coeff, bpar_only=bpar_only),
                                jnp.arange(f.shape[0]))
@@ -344,23 +465,13 @@ class OwnedTileKernels:
     @staticmethod
     def _minimum_maxwell_plane(plane, arrays, *, bpar_only=False):
         """Linear velocity moments, without a BLAS-induced full-f transpose."""
-        moment_count = 2 if bpar_only else 5
-        def tile(start, count, moments):
-            values = jax.lax.dynamic_slice_in_dim(plane, start, count, axis=3)
-            mu = jax.lax.dynamic_slice_in_dim(arrays["mu"], start, count)
-            muw = jax.lax.dynamic_slice_in_dim(arrays["mu_weights"], start, count)
-            vp = arrays["vp"][:, None]
-            w = jnp.pi * arrays["vp_weights"][:, None] * muw[None, :]
-            weights = (w * mu[None, :], w * vp * mu[None, :]) if bpar_only else (
-                w, w * vp, w * vp * vp, w * mu[None, :], w * vp * mu[None, :])
-            return moments + jnp.stack([jnp.sum(values * weight[None, None], axis=(-2, -1))
-                                        for weight in weights])
-        width = min(2, plane.shape[-1])
-        count, tail = divmod(plane.shape[-1], width)
-        moments = jax.lax.fori_loop(0, count, lambda i, m: tile(i * width, width, m),
-            jnp.zeros((moment_count, plane.shape[0], plane.shape[1]), plane.dtype))
-        if tail:
-            moments = tile(count * width, tail, moments)
+        vp = arrays["vp"][:, None]
+        mu = arrays["mu"][None, :]
+        w = jnp.pi * arrays["vp_weights"][:, None] * arrays["mu_weights"][None, :]
+        weights = (w * mu, w * vp * mu) if bpar_only else (
+            w, w * vp, w * vp * vp, w * mu, w * vp * mu)
+        moments = jnp.stack([jnp.sum(plane * weight[None, None], axis=(-2, -1))
+                             for weight in weights])
         def project(moment, key, *, bps=False):
             weight = arrays[key] * (arrays["prefac_bps"] if bps else 1.)
             return jnp.sum(weight[:, None] * moment, axis=0)
@@ -380,7 +491,7 @@ class OwnedTileKernels:
     def _bpar(self, f):
         # FERK4's predicted stages need only B_parallel. Do not form and
         # reduce the three discarded quasineutrality/Ampere sources.
-        if self.minimum_memory:
+        if self.use_cuda_kinetic or self.minimum_memory:
             return self._sum_species(self._maxwell_local(f, bpar_only=True))
         coeff = self._coefficients(f)[4]
         values = jax.lax.map(lambda plane: maxwell_b_bpar_kernel(plane[None], coeff)[0], f)
@@ -392,10 +503,94 @@ class OwnedTileKernels:
     def _ohm_cached(self, f, phi, apar, bpar, collog):
         return self._ohm_impl(f, phi, apar, bpar, collog, retain=True)
 
+    def _cuda_prep(self, f, phi, apar, bpar, epar, collog):
+        field = jnp.stack((phi, apar, bpar), axis=-1)
+        coeff = self._coefficients(f)
+        moments = self._collision_moment_stack(f, coeff[2])
+        fh = phi_halos(f, self.block.phi_parts)
+        eh = phi_halos(field, self.block.phi_parts)
+        vh = vp_halos(f, self.block.vp_parts) if self.block.vp_parts > 1 else None
+        fields_packed = prepare_fields_packed_toroidal(
+            field,
+            eh,
+            epar,
+            self.static["static_arrays"],
+            self.static["static_psolvers"],
+            with_bpar=self._cuda_flags["with_bpar"],
+            with_nlin_polarization=self._with_nlin_polarization,
+        )
+        coll_params = prepare_coll_params_2d(
+            moments,
+            collog if self.cached else None,
+            self.collision["collision_arrays"],
+            self.collision["collision_params"],
+            species_offset=coeff[0],
+            n_sp_local=f.shape[1],
+        )
+        local_static = self._mu_arrays(self.static["static_arrays"], f)
+        return fh, vh, fields_packed, coll_params, coeff, local_static["vp"], local_static["mu"]
+
     def _ohm_impl(self, f, phi, apar, bpar, collog, *, retain, return_halos=False, return_dfdvp=False):
-        field, fh, eh, coeff = self._setup(f, phi, apar, bpar, collog)
         if return_dfdvp and (not retain or self.block.vp_parts <= 1 or return_halos):
             raise ValueError("derivative retention requires cached VP-sharded Ohm without halo retention")
+        if self.use_cuda_kinetic and not return_dfdvp:
+            fh, vh, fields_packed, coll_params, coeff, vp_loc, mu_loc = self._cuda_prep(
+                f, phi, apar, bpar, None, collog
+            )
+            ohm_c = coeff[5]
+            ohm_vw = ohm_velocity_weights(ohm_c["vp"], ohm_c["vp_weights"], ohm_c["mu_weights"])
+            ohm_sp = jnp.stack(
+                (ohm_c["lambda_psolvers"], ohm_c["b_psolvers"], ohm_c["prefac_bps"]),
+                axis=-1,
+            )
+            scalars = build_scalars(self.static["static_psolvers"])
+            mom_t = jax.ShapeDtypeStruct((f.shape[0], f.shape[1], f.shape[2]), f.dtype)
+            if retain:
+                res_t = (mom_t, mom_t, jax.ShapeDtypeStruct(f.shape, f.dtype))
+                lam_sp, b_sp, pre = call_kinetic_stage_ffi(
+                    mode=MODE_OHM_CACHED,
+                    f=f,
+                    f_halos=fh,
+                    vp_halos=vh,
+                    packed_static=self._cuda_static,
+                    fields_packed=fields_packed,
+                    coll_params=coll_params,
+                    species_params=coeff[1],
+                    vp=vp_loc,
+                    mu=mu_loc,
+                    scalars=scalars,
+                    flags=self._cuda_flags,
+                    extra_args=(ohm_vw, ohm_sp),
+                    result_types=res_t,
+                    include_induction=False,
+                )
+            else:
+                res_t = (mom_t, mom_t)
+                lam_sp, b_sp = call_kinetic_stage_ffi(
+                    mode=MODE_OHM,
+                    f=f,
+                    f_halos=fh,
+                    vp_halos=vh,
+                    packed_static=self._cuda_static,
+                    fields_packed=fields_packed,
+                    coll_params=coll_params,
+                    species_params=coeff[1],
+                    vp=vp_loc,
+                    mu=mu_loc,
+                    scalars=scalars,
+                    flags=self._cuda_flags,
+                    extra_args=(ohm_vw, ohm_sp),
+                    result_types=res_t,
+                    include_induction=False,
+                )
+            lam, rhs = self._sum_species((jnp.sum(lam_sp, axis=1), jnp.sum(b_sp, axis=1)))
+            arrays = self.model.ohm_arrays
+            boundary = (arrays["is_compute"] != 1) & (arrays["not_in_target"] == 0)
+            moments = (jnp.where(boundary[None], 1.0, lam), rhs)
+            if return_halos:
+                return (*moments, pre, *vh)
+            return (*moments, pre) if retain else moments
+        field, fh, eh, coeff = self._setup(f, phi, apar, bpar, collog)
         def plane(index):
             terms = None
             if return_dfdvp:
@@ -434,10 +629,21 @@ class OwnedTileKernels:
 
     def _finish_rhs(self, pre, f, epar, *, boundary=None):
         """Donate the retained pre-dynamic RHS; induction scratch is one plane."""
-        coeff = self._coefficients(f)[3]
+        coeff_all = self._coefficients(f)
+        coeff = coeff_all[3]
         vh = boundary
         if vh is None and self.block.vp_parts > 1:
             vh = vp_halos(f, self.block.vp_parts)
+        if self.use_cuda_kinetic:
+            return call_finish_rhs_ffi(
+                pre,
+                f,
+                epar,
+                vh,
+                self.static["static_arrays"]["is_compute"],
+                coeff_all[1],
+                self._cuda_inv_dv,
+            )
         def body(i, out):
             rhs = accumulate_dynamic_induction(out[i][None], f[i][None],
                                                 epar[i][None], coeff,
@@ -452,12 +658,53 @@ class OwnedTileKernels:
                                             vp_halos=self._vp_boundary(coeff, index, with_phi=True))[0]
 
     def _rhs(self, f, phi, apar, bpar, epar, collog):
+        if self.use_cuda_kinetic:
+            fh, vh, fields_packed, coll_params, coeff, vp_loc, mu_loc = self._cuda_prep(
+                f, phi, apar, bpar, epar, collog
+            )
+            scalars = build_scalars(self.static["static_psolvers"])
+            return call_kinetic_stage_ffi(
+                mode=MODE_RHS,
+                f=f,
+                f_halos=fh,
+                vp_halos=vh,
+                packed_static=self._cuda_static,
+                fields_packed=fields_packed,
+                coll_params=coll_params,
+                species_params=coeff[1],
+                vp=vp_loc,
+                mu=mu_loc,
+                scalars=scalars,
+                flags=self._cuda_flags,
+                result_types=jax.ShapeDtypeStruct(f.shape, f.dtype),
+            )
         field, fh, eh, coeff = self._setup(f, phi, apar, bpar, collog)
         return jax.lax.map(lambda i: self._derivative(
             f, field, fh, eh, i, coeff, collog, epar), jnp.arange(f.shape[0]))
 
     def _first(self, original, phi, apar, bpar, epar, collog, weight, next_scale):
         """Produce both stage-1 outputs directly; original stays read-only."""
+        if self.use_cuda_kinetic:
+            fh, vh, fields_packed, coll_params, coeff, vp_loc, mu_loc = self._cuda_prep(
+                original, phi, apar, bpar, epar, collog
+            )
+            scalars = build_scalars(self.static["static_psolvers"], a=weight, b=next_scale)
+            out_t = jax.ShapeDtypeStruct(original.shape, original.dtype)
+            return call_kinetic_stage_ffi(
+                mode=MODE_FERK4_FIRST,
+                f=original,
+                f_halos=fh,
+                vp_halos=vh,
+                packed_static=self._cuda_static,
+                fields_packed=fields_packed,
+                coll_params=coll_params,
+                species_params=coeff[1],
+                vp=vp_loc,
+                mu=mu_loc,
+                scalars=scalars,
+                flags=self._cuda_flags,
+                result_types=(out_t, out_t),
+            )
         field, fh, eh, coeff = self._setup(original, phi, apar, bpar, collog)
         def plane(i):
             rhs = self._derivative(original, field, fh, eh, i, coeff, collog, epar)
@@ -466,22 +713,152 @@ class OwnedTileKernels:
 
     def _lsrk_first(self, f, phi, apar, bpar, epar, collog, dt):
         # a_1=0: construct the residual directly, with no zero register or full RHS.
+        if self.use_cuda_kinetic:
+            fh, vh, fields_packed, coll_params, coeff, vp_loc, mu_loc = self._cuda_prep(
+                f, phi, apar, bpar, epar, collog
+            )
+            scalars = build_scalars(self.static["static_psolvers"], dt=dt)
+            return call_kinetic_stage_ffi(
+                mode=MODE_LSRK_FIRST,
+                f=f,
+                f_halos=fh,
+                vp_halos=vh,
+                packed_static=self._cuda_static,
+                fields_packed=fields_packed,
+                coll_params=coll_params,
+                species_params=coeff[1],
+                vp=vp_loc,
+                mu=mu_loc,
+                scalars=scalars,
+                flags=self._cuda_flags,
+                result_types=jax.ShapeDtypeStruct(f.shape, f.dtype),
+            )
         field, fh, eh, coeff = self._setup(f, phi, apar, bpar, collog)
         return jax.lax.map(lambda i: dt * self._derivative(
             f, field, fh, eh, i, coeff, collog, epar), jnp.arange(f.shape[0]))
 
     def _lsrk_residual(self, f, residual, phi, apar, bpar, epar, collog, a, dt):
         # All stencil reads see the same immutable stage. Only r is overwritten.
+        if self.use_cuda_kinetic:
+            fh, vh, fields_packed, coll_params, coeff, vp_loc, mu_loc = self._cuda_prep(
+                f, phi, apar, bpar, epar, collog
+            )
+            scalars = build_scalars(self.static["static_psolvers"], a=a, dt=dt)
+            return call_kinetic_stage_ffi(
+                mode=MODE_LSRK_RESIDUAL,
+                f=f,
+                f_halos=fh,
+                vp_halos=vh,
+                packed_static=self._cuda_static,
+                fields_packed=fields_packed,
+                coll_params=coll_params,
+                species_params=coeff[1],
+                vp=vp_loc,
+                mu=mu_loc,
+                scalars=scalars,
+                flags=self._cuda_flags,
+                extra_args=(residual,),
+                result_types=jax.ShapeDtypeStruct(residual.shape, residual.dtype),
+                input_output_aliases={16: 0},
+            )
         field, fh, eh, coeff = self._setup(f, phi, apar, bpar, collog)
         def body(i, out):
             rhs = self._derivative(f, field, fh, eh, i, coeff, collog, epar)
             return jax.lax.dynamic_update_index_in_dim(out, a * out[i] + dt * rhs, i, axis=0)
         return jax.lax.fori_loop(0, f.shape[0], body, residual)
 
+    @staticmethod
+    def _lsrk_cached_first_fused(f, cached_rhs, b, dt):
+        residual = dt * cached_rhs
+        return f + b * residual, residual
+
+    def _lsrk_first_fused(self, f, phi, apar, bpar, epar, collog, b, dt):
+        fh, vh, fields_packed, coll_params, coeff, vp_loc, mu_loc = self._cuda_prep(
+            f, phi, apar, bpar, epar, collog
+        )
+        scalars = build_scalars(self.static["static_psolvers"], b=b, dt=dt)
+        f_t = jax.ShapeDtypeStruct(f.shape, f.dtype)
+        ring_t = jax.ShapeDtypeStruct((3, *f.shape[1:]), f.dtype)
+        f_out, res_out, _ = call_kinetic_stage_ffi(
+            mode=MODE_LSRK_FIRST_FUSED,
+            f=f,
+            f_halos=fh,
+            vp_halos=vh,
+            packed_static=self._cuda_static,
+            fields_packed=fields_packed,
+            coll_params=coll_params,
+            species_params=coeff[1],
+            vp=vp_loc,
+            mu=mu_loc,
+            scalars=scalars,
+            flags=self._cuda_flags,
+            result_types=(f_t, f_t, ring_t),
+            input_output_aliases={0: 0},
+        )
+        return f_out, res_out
+
+    def _lsrk_stage_fused_impl(self, f, residual, phi, apar, bpar, epar, collog, a, b, dt, *, is_last):
+        fh, vh, fields_packed, coll_params, coeff, vp_loc, mu_loc = self._cuda_prep(
+            f, phi, apar, bpar, epar, collog
+        )
+        scalars = build_scalars(self.static["static_psolvers"], a=a, b=b, dt=dt)
+        f_t = jax.ShapeDtypeStruct(f.shape, f.dtype)
+        ring_t = jax.ShapeDtypeStruct((3, *f.shape[1:]), f.dtype)
+        f_out, res_out, _ = call_kinetic_stage_ffi(
+            mode=MODE_LSRK_STAGE_FUSED,
+            f=f,
+            f_halos=fh,
+            vp_halos=vh,
+            packed_static=self._cuda_static,
+            fields_packed=fields_packed,
+            coll_params=coll_params,
+            species_params=coeff[1],
+            vp=vp_loc,
+            mu=mu_loc,
+            scalars=scalars,
+            flags=self._cuda_flags,
+            extra_args=(residual,),
+            result_types=(f_t, f_t, ring_t),
+            input_output_aliases={0: 0, 16: 1},
+            is_last=is_last,
+        )
+        return f_out, res_out
+
+    def _lsrk_stage_fused(self, f, residual, phi, apar, bpar, epar, collog, a, b, dt):
+        return self._lsrk_stage_fused_impl(f, residual, phi, apar, bpar, epar, collog, a, b, dt, is_last=False)
+
+    def _lsrk_stage_fused_last(self, f, residual, phi, apar, bpar, epar, collog, a, b, dt):
+        return self._lsrk_stage_fused_impl(f, residual, phi, apar, bpar, epar, collog, a, b, dt, is_last=True)
+
     def _advance(self, original, accumulated, stage,
                  phi, apar, bpar, epar, collog, weight, next_scale):
         # Donation matches inputs and outputs in order. Matching accumulator
         # then stage avoids two full-size copies around the loop on XLA GPU.
+        if self.use_cuda_kinetic:
+            fh, vh, fields_packed, coll_params, coeff, vp_loc, mu_loc = self._cuda_prep(
+                stage, phi, apar, bpar, epar, collog
+            )
+            scalars = build_scalars(self.static["static_psolvers"], a=weight, b=next_scale)
+            f_t = jax.ShapeDtypeStruct(stage.shape, stage.dtype)
+            ring_t = jax.ShapeDtypeStruct((3, *stage.shape[1:]), stage.dtype)
+            acc, nxt, _ = call_kinetic_stage_ffi(
+                mode=MODE_FERK4_ADVANCE,
+                f=stage,
+                f_halos=fh,
+                vp_halos=vh,
+                packed_static=self._cuda_static,
+                fields_packed=fields_packed,
+                coll_params=coll_params,
+                species_params=coeff[1],
+                vp=vp_loc,
+                mu=mu_loc,
+                scalars=scalars,
+                flags=self._cuda_flags,
+                extra_args=(original, accumulated),
+                result_types=(f_t, f_t, ring_t),
+                input_output_aliases={17: 0, 0: 1},
+            )
+            return acc, nxt
         field, fh, eh, coeff = self._setup(stage, phi, apar, bpar, collog)
         def body(i, buffers):
             acc, current, previous = buffers
@@ -494,6 +871,28 @@ class OwnedTileKernels:
         return acc, nxt
 
     def _final(self, stage, accumulated, phi, apar, bpar, epar, collog, weight):
+        if self.use_cuda_kinetic:
+            fh, vh, fields_packed, coll_params, coeff, vp_loc, mu_loc = self._cuda_prep(
+                stage, phi, apar, bpar, epar, collog
+            )
+            scalars = build_scalars(self.static["static_psolvers"], a=weight)
+            return call_kinetic_stage_ffi(
+                mode=MODE_FERK4_FINAL,
+                f=stage,
+                f_halos=fh,
+                vp_halos=vh,
+                packed_static=self._cuda_static,
+                fields_packed=fields_packed,
+                coll_params=coll_params,
+                species_params=coeff[1],
+                vp=vp_loc,
+                mu=mu_loc,
+                scalars=scalars,
+                flags=self._cuda_flags,
+                extra_args=(accumulated,),
+                result_types=jax.ShapeDtypeStruct(accumulated.shape, accumulated.dtype),
+                input_output_aliases={16: 0},
+            )
         field, fh, eh, coeff = self._setup(stage, phi, apar, bpar, collog)
         def body(i, acc):
             rhs = self._derivative(stage, field, fh, eh, i, coeff, collog, epar)
@@ -505,3 +904,87 @@ class OwnedTileKernels:
             return self.collog
         # Placeholder has field shape; it is never consumed without a cache.
         return jnp.zeros((f.shape[0], f.shape[2]), dtype=f.dtype)
+
+
+class CudaHostResidualStage:
+    """Single-FFI-call 3-way overlapped H2D + compute + D2H host residual stage."""
+
+    def __init__(self, tiles: OwnedTileKernels):
+        self.tiles = tiles
+        self.handle_id = allocate_host_residual_handle()
+        self.last_stage_timing: dict[str, float] = {}
+        d = P("phi", "species") if tiles.layout is None else tiles.layout.distribution_spec
+        f = P("phi") if tiles.layout is None else tiles.layout.field_spec
+        self._stage_first = tiles._lift(
+            lambda cur, phi, apar, bpar, epar, log, a, b, dt: self._run(
+                cur, phi, apar, bpar, epar, log, a, b, dt, is_first=True, is_last=False
+            ),
+            (d, f, f, f, f, f, P(), P(), P()),
+            d,
+            donate=(0,),
+        )
+        self._stage_mid = tiles._lift(
+            lambda cur, phi, apar, bpar, epar, log, a, b, dt: self._run(
+                cur, phi, apar, bpar, epar, log, a, b, dt, is_first=False, is_last=False
+            ),
+            (d, f, f, f, f, f, P(), P(), P()),
+            d,
+            donate=(0,),
+        )
+        self._stage_last = tiles._lift(
+            lambda cur, phi, apar, bpar, epar, log, a, b, dt: self._run(
+                cur, phi, apar, bpar, epar, log, a, b, dt, is_first=False, is_last=True
+            ),
+            (d, f, f, f, f, f, P(), P(), P()),
+            d,
+            donate=(0,),
+        )
+
+    def _run(self, cur, phi, apar, bpar, epar, log, a, b, dt, *, is_first: bool, is_last: bool):
+        fh, vh, fields_packed, coll_params, coeff, vp_loc, mu_loc = self.tiles._cuda_prep(
+            cur, phi, apar, bpar, epar, log
+        )
+        scalars = build_scalars(self.tiles.static["static_psolvers"], a=a, b=b, dt=dt)
+        f_t = jax.ShapeDtypeStruct(cur.shape, cur.dtype)
+        scratch_t = jax.ShapeDtypeStruct((6, *cur.shape[1:]), cur.dtype)
+        f_out, _ = call_kinetic_stage_ffi(
+            mode=MODE_LSRK_HOST_STAGE,
+            f=cur,
+            f_halos=fh,
+            vp_halos=vh,
+            packed_static=self.tiles._cuda_static,
+            fields_packed=fields_packed,
+            coll_params=coll_params,
+            species_params=coeff[1],
+            vp=vp_loc,
+            mu=mu_loc,
+            scalars=scalars,
+            flags=self.tiles._cuda_flags,
+            result_types=(f_t, scratch_t),
+            input_output_aliases={0: 0},
+            has_side_effect=True,
+            host_handle=self.handle_id,
+            is_first=is_first,
+            is_last=is_last,
+            include_induction=True,
+        )
+        return f_out
+
+    def stage(self, current, residual, phi, apar, bpar, epar, log, a, b, dt, final=False):
+        if final and residual is None:
+            raise ValueError("final fused stage requires the previous residual")
+        is_first = residual is None
+        fn = self._stage_first if is_first else (self._stage_last if final else self._stage_mid)
+        nxt = fn(current, phi, apar, bpar, epar, log, a, b, dt)
+        return nxt, None if final else self.handle_id
+
+    def close(self):
+        if self.handle_id:
+            free_host_residual_handle(self.handle_id)
+            self.handle_id = 0
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass

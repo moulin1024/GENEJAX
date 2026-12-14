@@ -427,7 +427,11 @@ def _cached_collision_logarithm(static_model: StaticModel, state: DynamicState, 
     if layout is not None and "rz" in layout.mesh.shape:
         from genejax.backend.jax.rz_tiles import RZTileKernels
         return RZTileKernels(static_model, layout=layout).coulomb_log(state.distribution)
-    if layout is not None and any(layout.mesh.shape.get(axis, 1) > 1 for axis in ("mu", "vp")):
+    if (
+        layout is not None
+        and static_model.prescribed_sources is None
+        and not static_model.plans["collision"].include_relaxation
+    ):
         from genejax.backend.jax.owned_tiles import OwnedTileKernels
         return OwnedTileKernels(static_model, layout=layout).coulomb_log(state.distribution)
     distribution = (

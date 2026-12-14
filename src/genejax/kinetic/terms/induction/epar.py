@@ -70,10 +70,14 @@ def accumulate_dynamic_induction(out, distribution, epar, arrays: InductionArray
             raise ValueError("retained velocity derivative must match distribution shape")
         return out + psolver * dfdvp
     inv_dv = arrays.get("inv_dv", 1.0 / (arrays["vp"][1] - arrays["vp"][0]))
-    if vp_halos is not None:
+    if vp_halos is not None or distribution.shape[-2] >= 2:
         from genejax.math_ops.stencils import vp_shift_with_halos
+        halos = vp_halos
+        if halos is None:
+            zero = jnp.zeros_like(distribution[..., :2, :])
+            halos = (zero, zero)
         for offset, coefficient in CENTERED_4TH_OFFSETS:
-            out = out + coefficient * inv_dv * psolver * vp_shift_with_halos(distribution, vp_halos, offset)
+            out = out + coefficient * inv_dv * psolver * vp_shift_with_halos(distribution, halos, offset)
         return out
     for offset, coefficient in CENTERED_4TH_OFFSETS:
         target_v, source_v = vp_shift_slices(offset)

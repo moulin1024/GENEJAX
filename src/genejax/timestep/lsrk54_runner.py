@@ -108,7 +108,7 @@ class FeLsrk54Runner(BoundedRkRunner):
         self.residual_storage = validated_mem.residual_storage
         self.reuse_endpoint_rhs = validated_mem.reuse_endpoint_rhs
         self.extrapolate_endpoint_guess = resolved.field_dispatch.extrapolate_endpoint_guess
-        self.batch_predict = resolved.field_dispatch.batch_predict
+        self.batch_predict = resolved.field_dispatch.batch_predict or (self.phi_field_owner is not None)
 
         self._lsrk_integrator = FeLsrk54Integrator(
             self.bundle,
