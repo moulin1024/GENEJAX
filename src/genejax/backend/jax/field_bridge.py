@@ -166,12 +166,6 @@ class JaxFieldBridge:
         retain_endpoint_rhs: bool = False,
     ) -> tuple[FieldState, Any, Any | None]:
         kernel = self.tiles.ohm_cached if retain_endpoint_rhs else self.tiles.ohm
-        reuse_dfdvp = retain_endpoint_rhs and self.tiles.reuse_endpoint_dfdvp
-        reuse_halos = retain_endpoint_rhs and self.tiles.reuse_vp_halos and not reuse_dfdvp
-        if reuse_halos:
-            kernel = self.tiles.ohm_cached_halos
-        if reuse_dfdvp:
-            kernel = self.tiles.ohm_cached_dfdvp
         values = kernel(distribution, fields.phi, fields.apar, fields.bpar, log)
         if self.phi_field_owner is not None:
             epar, ds = self.phi_field_owner.ohm(*values[:2], fields.epar)
@@ -205,15 +199,8 @@ class JaxFieldBridge:
         endpoint_rhs = None
         if retain_endpoint_rhs:
             pre = values[2]
-            derivative = values[3] if reuse_dfdvp else None
-            boundary = values[3:] if reuse_halos else ()
             del values
-            if reuse_dfdvp:
-                endpoint_rhs = self.tiles.finish_rhs_dfdvp(pre, derivative, fields.epar)
-            elif reuse_halos:
-                endpoint_rhs = self.tiles.finish_rhs_halos(pre, distribution, fields.epar, *boundary)
-            else:
-                endpoint_rhs = self.tiles.finish_rhs(pre, distribution, fields.epar)
+            endpoint_rhs = self.tiles.finish_rhs(pre, distribution, fields.epar)
         return fields, diag, endpoint_rhs
 
     def source_bpar(self, distribution: Any, fields: FieldState) -> FieldState:

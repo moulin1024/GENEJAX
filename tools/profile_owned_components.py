@@ -13,8 +13,8 @@ from genejax.kinetic.terms.induction.epar import accumulate_dynamic_induction
 
 
 def profile_owned_components(tiles, state, *, repeats=10):
-    if tiles.layout is None or tiles.block.vp_parts <= 1 or tiles.overlap_planes:
-        raise ValueError('probe requires VP-sharded owned tiles without overlap')
+    if tiles.layout is None or tiles.block.vp_parts <= 1:
+        raise ValueError('probe requires VP-sharded owned tiles')
     d, fs = tiles.layout.distribution_spec, tiles.layout.field_spec
     lift = tiles._lift
     f = state.distribution
@@ -75,22 +75,20 @@ def profile_owned_components(tiles, state, *, repeats=10):
     check('collision_moment_split',reduced,moments)
     del raw,reduced
 
-    def static(x, fields, lower, upper, elower, eupper, vlower, vupper, *, part):
+    def static(x, fields, lower, upper, elower, eupper, vlower, vupper):
         coeff = tiles._coefficients(x)
-        return jax.lax.map(lambda i: tiles._static_part(
-            stencil_tile(x, (lower,upper), i, stack=False),
-            stencil_tile(fields, (elower,eupper), i), coeff, part,
-            (vlower[i],vupper[i])), jnp.arange(x.shape[0]))
+        return jax.lax.map(lambda i: tiles._static_center(
+            stencil_tile(x, (lower, upper), i, stack=False),
+            stencil_tile(fields, (elower, eupper), i), coeff,
+            tiles._mu_arrays(tiles.static['static_arrays'], x[i]),
+            tiles.static['static_psolvers'],
+            boundary=(vlower[i], vupper[i])), jnp.arange(x.shape[0]))
     static_args = (f, field, *fh, *eh, *vh)
     static_specs = (d,fs,d,d,fs,fs,d,d)
-    full = measure('static_stencils_maps_full', lift(lambda *a: static(*a,part='full'), static_specs,d), *static_args)
-    local = measure('static_local_stencils', lift(lambda *a: static(*a,part='local'), static_specs,d), *static_args)
-    toroidal = measure('static_toroidal_maps_stencils', lift(lambda *a: static(*a,part='toroidal'), static_specs,d), *static_args)
-    check('local_plus_toroidal', local+toroidal, full)
-    del local,toroidal
+    full = measure('static_stencils_maps_full', lift(static, static_specs, d), *static_args)
 
     def collisions(x, m, logs):
-        coeff = (*tiles._coefficients(x),m,None,None)
+        coeff = (*tiles._coefficients(x), m, None)
         return jax.lax.map(lambda i: tiles._collision_part(x[i],i,coeff,logs), jnp.arange(x.shape[0]))
     coll = measure('bgk_collision_algebra',lift(collisions,(d,fs,fs),d),f,moments,log)
     pre = jax.block_until_ready(full+coll)
@@ -132,8 +130,8 @@ def profile_owned_components(tiles, state, *, repeats=10):
     reference_rhs = measure('fused_rhs_control',tiles.rhs,f,phi,apar,bpar,epar,log)
     check('split_rhs_vs_fused',rhs,reference_rhs)
     del rhs,reference_rhs
-    reference = measure('fused_ohm_cached_halos_control',tiles.ohm_cached_halos,f,phi,apar,bpar,log)
-    for name,a,b in zip(('ohm_lambda','ohm_rhs','pre_rhs','vp_lower','vp_upper'),(*sources,pre,*vh),reference):
+    reference = measure('fused_ohm_cached_control',tiles.ohm_cached,f,phi,apar,bpar,log)
+    for name,a,b in zip(('ohm_lambda','ohm_rhs','pre_rhs'),(*sources,pre),reference):
         check(name,a,b)
     print(json.dumps({'phase':'component_profile_complete','rank':jax.process_index(),
                       'repeats':repeats,'components':list(samples),

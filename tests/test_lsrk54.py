@@ -139,8 +139,6 @@ def test_coupled_runner_against_full_storage(tmp_path, monkeypatch, storage, tim
     if reuse and storage == "pinned_host":
         pytest.skip("endpoint reuse is device-register only")
     monkeypatch.setenv("GENEJAX_LSRK_REUSE_ENDPOINT_RHS", "1" if reuse else "0")
-    if storage == "pinned_host" and jax.local_devices()[0].platform != "gpu":
-        pytest.skip("host offloading requires GPUs")
     monkeypatch.setenv("GENEJAX_LSRK_RESIDUAL_STORAGE",storage)
     monkeypatch.setenv("GENEJAX_TIMING",timing)
     if jax.device_count() < 4:
@@ -159,13 +157,16 @@ def test_coupled_runner_against_full_storage(tmp_path, monkeypatch, storage, tim
     if storage == "hbm":
         assert owned.plan.stepper.residual_storage == "hbm"
         assert getattr(owned.plan.stepper.tiles, "host_residual", None) is None
-        for name in ("lsrk_first", "lsrk_residual"):
+        names = ("lsrk_first_fused", "lsrk_stage_fused") if owned.plan.stepper.tiles.use_kinetic_ffi else ("lsrk_first", "lsrk_residual")
+        for name in names:
             original = getattr(owned.plan.stepper.tiles, name)
             def checked(*args, _original=original):
                 result = _original(*args)
-                assert result.sharding.memory_kind in {"device", "unpinned_host"}  # CPU emulation
-                if jax.local_devices()[0].platform == "gpu":
-                    assert result.sharding.memory_kind == "device"
+                arrays = result if isinstance(result, tuple) else (result,)
+                for arr in arrays:
+                    assert arr.sharding.memory_kind in {"device", "unpinned_host"}
+                    if jax.local_devices()[0].platform == "gpu":
+                        assert arr.sharding.memory_kind == "device"
                 return result
             setattr(owned.plan.stepper.tiles, name, checked)
     actual, expected = owned.state, reference.state
@@ -183,6 +184,8 @@ def test_coupled_runner_against_full_storage(tmp_path, monkeypatch, storage, tim
         def unexpected_first(*args):
             raise AssertionError("cached first stage recomputed the kinetic RHS")
         owned.plan.stepper.tiles.lsrk_first = unexpected_first
+        if hasattr(owned.plan.stepper.tiles, "lsrk_first_fused"):
+            owned.plan.stepper.tiles.lsrk_first_fused = unexpected_first
         rhs = actual.distribution
         stats = owned.plan.stepper.tiles.lsrk_cached_first.lower(rhs,dt).compile().memory_analysis()
         assert stats.alias_size_in_bytes == rhs.addressable_shards[0].data.nbytes
@@ -246,203 +249,65 @@ def test_retention_rejected_before_consuming_state():
                       None, num_steps=1, step_function=None, retention=RunRetention(step_results=True))
 
 
-def test_host_residual_workspace_and_numerics(tmp_path, monkeypatch):
-    # Keep the original split JAX-pinned path as an independent reference.
-    monkeypatch.setenv('GENEJAX_LSRK_PINNED_REUSE','0')
-    if jax.device_count() < 4:
-        pytest.skip('requires four devices')
-    from genejax.backend.jax.host_residual import StreamedResidualKernels
-    model,state = model_state(tmp_path,n_phi=128,n_mu=4)
-    req = RunRequest.from_paths(tmp_path/'params_in.txt',memory_mode='minimum',
-        sharding='phi_species',distributed_backend='jax',phi_partitions=2,species_partitions=2)
-    layout = runtime_context_for_request(req,model).device_sharding
-    state = layout.place_state(state)
-    tiles = OwnedTileKernels(model,layout=layout,minimum_memory=True)
-    kind = 'pinned_host' if jax.local_devices()[0].platform == 'gpu' else 'unpinned_host'
-    streamed = StreamedResidualKernels(tiles,memory_kind=kind)
-    f = state.distribution
-    args = tuple(getattr(state.fields,k) for k in ('phi','apar','bpar','epar'))+(tiles.log_for(f),)
-    expected = np.asarray(tiles.rhs(f,*args))
-    original = np.asarray(f).copy()
-    size = f.nbytes//4
-    compiled = streamed.first.lower(f,*args,.01).compile()
-    import re
-    assert not re.search(r'(all-reduce|all-gather|collective-permute|reduce-scatter)(-start)?[(]',compiled.as_text())
-    first = compiled.memory_analysis()
-    assert first.output_size_in_bytes == size//64
-    assert first.temp_size_in_bytes < size  # no full HBM residual hidden in scratch
-    r = streamed.first(f,*args,.01)
-    assert all(t.sharding.memory_kind == kind for t in r.blocks)
-    def unpack(r):
-        return np.stack([np.asarray(t) for t in r.blocks],axis=1).reshape(r.shape)
-    np.testing.assert_allclose(unpack(r),.01*expected,rtol=3e-11,atol=3e-11)
-    stats = streamed.advance.lower(f,r,*args,-.4,.01).compile().memory_analysis()
-    assert stats.alias_size_in_bytes == size//64
-    assert stats.temp_size_in_bytes < size
-    old = list(r.blocks)
-    r = streamed.advance(f,r,*args,-.4,.01)
-    r.block_until_ready()
-    assert all(t.is_deleted() for t in old)
-    np.testing.assert_allclose(unpack(r),.006*expected,rtol=3e-11,atol=3e-11)
-    stats = streamed.update.lower(f,r,.2).compile().memory_analysis()
-    assert stats.alias_size_in_bytes == size
-    assert stats.temp_size_in_bytes < size
-    out = streamed.update(f,r,.2)
-    out.block_until_ready()
-    assert f.is_deleted()
-    np.testing.assert_allclose(out,original+.0012*expected,rtol=3e-11,atol=3e-11)
-
-
 @pytest.mark.parametrize("n_phi,phi,rz,vp,mu,sp", [
-    (2,2,1,1,1,2), (8,2,1,1,1,2), (8,1,1,1,2,2),
-    (8,1,1,2,2,2), (8,2,2,1,1,2), (128,2,1,1,1,2)])
-def test_fused_host_stage_ownership_and_transfers(tmp_path, n_phi, phi, rz, vp, mu, sp):
-    parts = phi*rz*vp*mu*sp
+    (2, 2, 1, 1, 1, 2),
+    (8, 2, 1, 1, 1, 2),
+    (8, 1, 1, 1, 2, 2),
+    (8, 1, 1, 2, 2, 2),
+    (8, 2, 2, 1, 1, 2),
+    (32, 2, 1, 1, 1, 2),
+])
+def test_ffi_host_stage_ownership_and_numerics(tmp_path, n_phi, phi, rz, vp, mu, sp):
+    parts = phi * rz * vp * mu * sp
     if jax.device_count() < parts:
-        pytest.skip('requires up to eight devices')
-    from genejax.backend.jax.host_residual import StreamedResidualKernels
-    model,state = model_state(tmp_path,n_phi=n_phi,n_mu=4)
-    req = RunRequest.from_paths(tmp_path/'params_in.txt',memory_mode='minimum',
-        sharding='phi_species',distributed_backend='jax',phi_partitions=phi,
-        rz_partitions=rz,vp_partitions=vp,mu_partitions=mu,species_partitions=sp)
-    layout = runtime_context_for_request(req,model).device_sharding
+        pytest.skip("requires up to eight devices")
+    model, state = model_state(tmp_path, n_phi=n_phi, n_mu=4)
+    req = RunRequest.from_paths(
+        tmp_path / "params_in.txt",
+        memory_mode="minimum",
+        sharding="phi_species",
+        distributed_backend="jax",
+        phi_partitions=phi,
+        rz_partitions=rz,
+        vp_partitions=vp,
+        mu_partitions=mu,
+        species_partitions=sp,
+    )
+    layout = runtime_context_for_request(req, model).device_sharding
     if rz > 1:
-        state = replace(state,distribution=layout.rz_plan.pack(np.asarray(state.distribution),2),
-            fields=replace(state.fields,**{k:layout.rz_plan.pack(np.asarray(getattr(state.fields,k)),1)
-                                          for k in ('phi','apar','bpar','epar')}))
+        state = replace(
+            state,
+            distribution=layout.rz_plan.pack(np.asarray(state.distribution), 2),
+            fields=replace(
+                state.fields,
+                **{k: layout.rz_plan.pack(np.asarray(getattr(state.fields, k)), 1)
+                   for k in ("phi", "apar", "bpar", "epar")},
+            ),
+        )
     state = layout.place_state(state)
     cls = RZTileKernels if rz > 1 else OwnedTileKernels
-    tiles = cls(model,layout=layout,minimum_memory=True)
-    kind = 'pinned_host' if jax.local_devices()[0].platform == 'gpu' else 'unpinned_host'
-    host = StreamedResidualKernels(tiles,memory_kind=kind)
-    counts = dict(load=0,store=0,async_load=0,async_store=0)
-    stored_handles = []
-    load,store = host._load,host._store
-    def counted_load(*args):
-        counts['load'] += 1
-        counts['async_load'] += int(len(args) > 2 and args[2] is False)
-        return load(*args)
-    def counted_store(*args):
-        counts['store'] += 1
-        counts['async_store'] += int(len(args) > 1 and args[1] is False)
-        result = store(*args)
-        stored_handles.append(result)
-        assert sum(getattr(x,'_pending_source',None) is not None
-                   for x in stored_handles) <= 1
-        return result
-    host._load,host._store = counted_load,counted_store
+    tiles = cls(model, layout=layout, minimum_memory=True)
+    assert tiles.use_kinetic_ffi
+    tiles.enable_lsrk_host_residual()
+    host = tiles.host_residual
+
     current = state.distribution
-    args = tuple(getattr(state.fields,k) for k in ('phi','apar','bpar','epar'))+(tiles.log_for(current),)
-    context = host.prepare(current,*args[:3],args[4])
-    previous = jnp.copy(host.previous_from_context(context))
-    rtile = jax.ShapeDtypeStruct((phi,*current.shape[1:]),current.dtype)
-    prefix = (current,context,args[3],args[4],0,previous)
-    fsize = current.nbytes//parts
-    ring_size = previous.nbytes//parts
-    for kernel,values,expected_alias in (
-        (host.rolling_first,(*prefix,.0001),0),
-        (host.rolling_advance,(*prefix,rtile,A[1],.0001),rtile.size*current.dtype.itemsize//parts),
-        (host.rotate_previous,(current,previous,0),ring_size),
-        (host.update_tile,(current,rtile,B[-1],0),fsize)):
-        compiled = kernel.lower(*values).compile()
-        assert compiled.memory_analysis().alias_size_in_bytes == expected_alias
-        if n_phi >= 128:
-            # Donation alone did not catch the monolithic full-f copy.
-            assert compiled.memory_analysis().temp_size_in_bytes < fsize
-        import re
-        assert not re.search(r'(all-reduce|all-gather|collective-permute|reduce-scatter)(-start)?[(]',compiled.as_text())
-    previous.delete()
-    del context,prefix,values,compiled
+    args = tuple(getattr(state.fields, k) for k in ("phi", "apar", "bpar", "epar")) + (tiles.log_for(current),)
     reference = jnp.copy(current)
     reference_r = None
     residual = None
-    for stage,(a,b) in enumerate(zip(A,B)):
-        # Immutable full-stage RHS is the independent stencil-read reference.
-        rhs = tiles.rhs(reference,*args)
-        reference_r = .0001*rhs if stage == 0 else a*reference_r+.0001*rhs
-        reference = reference+b*reference_r
+    for stage, (a, b) in enumerate(zip(A, B)):
+        rhs = tiles.rhs(reference, *args)
+        reference_r = 0.0001 * rhs if stage == 0 else a * reference_r + 0.0001 * rhs
+        reference = reference + b * reference_r
         old_f = current
-        old_blocks = [] if residual is None else list(residual.blocks)
-        current,residual = host.stage(current,residual,*args,a,b,.0001,stage == 4)
-        assert all(getattr(x,'_pending_source',None) is None for x in stored_handles)
+        current, residual = host.stage(current, residual, *args, a, b, 0.0001, stage == 4)
+        current.block_until_ready()
         assert old_f.is_deleted()
-        assert all(x.is_deleted() for x in old_blocks)
-        np.testing.assert_allclose(current,reference,rtol=3e-10,atol=3e-11)
+        np.testing.assert_allclose(current, reference, rtol=3e-10, atol=3e-11)
         if stage == 4:
             assert residual is None
         else:
-            unpacked = np.stack([np.asarray(t.to_device(current.sharding) if hasattr(t,'to_device') else t)
-                                 for t in residual.blocks],axis=1).reshape(current.shape)
-            np.testing.assert_allclose(unpacked,reference_r,rtol=3e-10,atol=3e-11)
-    ntiles = n_phi//phi
-    assert counts == dict(load=4*ntiles,store=4*ntiles,
-                         async_load=4*(ntiles-1) if host.upload_prefetch else 0,
-                         async_store=4*ntiles if host.download_overlap else 0)
-    if host.pinned_pool is not None:
-        assert len(host.pinned_pool.slots) == ntiles
-        assert not any(s['used'] for s in host.pinned_pool.slots)
-        host.pinned_pool.close()
-
-
-@pytest.mark.parametrize('wait',[True,False])
-def test_reusable_pinned_pool_ownership(wait):
-    if jax.local_devices()[0].platform != 'gpu':
-        pytest.skip('CUDA pinned pool requires GPUs')
-    from genejax.backend.jax.pinned_residual import PinnedResidualPool
-    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
-    pool = PinnedResidualPool()
-    n = len(jax.local_devices())
-    sharding = NamedSharding(Mesh(np.array(jax.local_devices()),('gpu',)),P('gpu',None))
-    reference = np.arange(n*32,dtype=np.float64).reshape(n,32)
-    previous = None
-    for iteration in range(3):
-        tile = jax.device_put(reference+iteration,sharding)
-        handle = pool.store(tile,wait=wait)
-        assert tile.is_deleted() == wait
-        assert (handle._pending_source is None) == wait
-        assert len(pool.slots) == 1
-        assert pool.allocated_bytes == reference.nbytes
-        if previous is not None:
-            assert handle.slot is previous.slot
-            with pytest.raises(RuntimeError,match='consumed'):
-                previous.to_device(sharding)
-        with pytest.raises(RuntimeError,match='live residual'):
-            pool.close()
-        out = handle.to_device(sharding)
-        assert tile.is_deleted()
-        assert handle._pending_source is None
-        np.testing.assert_array_equal(out,reference+iteration)
-        handle.delete()
-        handle.delete()  # Idempotent release must not free another generation.
-        previous = handle
-        out.delete()
-    # Releasing an unfinished store must drain the copy before freeing its slot.
-    tile = jax.device_put(reference,sharding)
-    pending = pool.store(tile,wait=False)
-    assert not tile.is_deleted()
-    pending.delete()
-    assert tile.is_deleted() and not pending.slot['used']
-    pool.close()
-    assert pool.allocated_bytes == 0
-    pool.close()
-
-
-@pytest.mark.parametrize('width',[4,5,8])
-def test_wider_minimum_rhs_mu_tiles(tmp_path,monkeypatch,width):
-    if jax.device_count() < 4:
-        pytest.skip('requires four devices')
-    model,state = model_state(tmp_path,n_phi=4,n_mu=9)
-    req = RunRequest.from_paths(tmp_path/'params_in.txt',memory_mode='minimum',
-        sharding='phi_species',distributed_backend='jax',phi_partitions=2,species_partitions=2)
-    layout = runtime_context_for_request(req,model).device_sharding
-    state = layout.place_state(state)
-    monkeypatch.setenv('GENEJAX_MINIMUM_RHS_MU_TILE','2')
-    reference = OwnedTileKernels(model,layout=layout,minimum_memory=True)
-    monkeypatch.setenv('GENEJAX_MINIMUM_RHS_MU_TILE',str(width))
-    candidate = OwnedTileKernels(model,layout=layout,minimum_memory=True)
-    assert candidate.minimum_rhs_mu_tile == width
-    args = tuple(getattr(state.fields,k) for k in ('phi','apar','bpar','epar'))+(reference.log_for(state.distribution),)
-    expected = reference.rhs(state.distribution,*args)
-    np.testing.assert_allclose(candidate.rhs(state.distribution,*args),expected,rtol=3e-11,atol=3e-11)
-    np.testing.assert_allclose(candidate.lsrk_first(state.distribution,*args,.0004),
-                               .0004*expected,rtol=3e-11,atol=3e-11)
+            assert residual == host.handle_id
+    host.close()
+    host.close()  # Idempotent close.

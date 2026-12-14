@@ -67,30 +67,22 @@ print(json.dumps({"phase": "start", "layout": [args.phi_parts, args.vp_parts, ar
     "params": str(args.params), "jax_version": jax.__version__,
     "environment": {k: os.environ.get(k) for k in (
         "GENEJAX_TIMING",
-        "GENEJAX_MAP_BATCH_ROWS", "GENEJAX_PHI_HALO_SCHEDULE", "GENEJAX_OVERLAP_PLANES",
+        "GENEJAX_PHI_HALO_SCHEDULE",
         "GENEJAX_PACK_FIELD_BRIDGE", "NCCL_NCHANNELS_PER_NET_PEER", "NCCL_P2P_NET_CHUNKSIZE",
         "NCCL_PROTO", "NCCL_ALGO",
         "GENEJAX_MU_MESH_ORDER",
         "GENEJAX_VP_MESH_ORDER",
-        "GENEJAX_REUSE_VP_HALOS",
         "GENEJAX_BPAR_ONLY",
         "GENEJAX_FIELD_OWNERS",
         "GENEJAX_FIELD_OWNER_PLACEMENT",
         "GENEJAX_BATCH_FIELD_DISPATCH",
         "GENEJAX_PHI_HALO_SELECT",
-        "GENEJAX_FUSE_Y_MAPS",
-        "GENEJAX_LOCAL_PREFIX_UNROLL",
-        "GENEJAX_MAP_BACKEND",
-        "GENEJAX_TUPLE_STENCIL",
-        "GENEJAX_OVERLAP_ALLOW_PARTIAL",
         "GENEJAX_SOLVER_DETAIL", "GENEJAX_TRACE_WRAPPER", "GENEJAX_LSRK_RESIDUAL_STORAGE",
-        "XLA_PJRT_GPU_HOST_MEMORY_LIMIT_GB", "GENEJAX_HBM_FRACTION",
-        "GENEJAX_LSRK_PINNED_REUSE", "GENEJAX_MINIMUM_RHS_MU_TILE",
+        "GENEJAX_HBM_FRACTION",
         "GENEJAX_FUSED_INITIAL_BROADCAST", "GENEJAX_FIELD_MAXITER",
-        "GENEJAX_LSRK_UPLOAD_PREFETCH",
-        "GENEJAX_LSRK_DOWNLOAD_OVERLAP",
-        "GENEJAX_LSRK_REUSE_ENDPOINT_RHS", "GENEJAX_LSRK_REUSE_ENDPOINT_DFDVP",
+        "GENEJAX_LSRK_REUSE_ENDPOINT_RHS",
         "GENEJAX_LSRK_BATCH_PREDICT", "GENEJAX_LSRK_EXTRAPOLATE_ENDPOINT_GUESS",
+        "GENEJAX_DISABLE_KINETIC_FFI", "GENEJAX_PARALLEL_STENCIL",
         "JAX_ENABLE_PGLE", "JAX_PGLE_PROFILING_RUNS",
         "XLA_FLAGS", "XLA_PYTHON_CLIENT_MEM_FRACTION", "XLA_PYTHON_CLIENT_ALLOCATOR",
         "XLA_PYTHON_CLIENT_PREALLOCATE", "TF_FORCE_UNIFIED_MEMORY",
@@ -120,18 +112,9 @@ print(json.dumps({"phase": "stepper_ready", "effective_memory_policy": {
     "mode": prepared.plan.memory_mode, "endpoint_rhs_cache": prepared.plan.stepper.cache_endpoint_rhs,
     "residual_storage": getattr(prepared.plan.stepper,"residual_storage","device"),
     "lsrk_endpoint_rhs_reuse": getattr(prepared.plan.stepper,"reuse_endpoint_rhs",False),
-    "endpoint_vp_halo_reuse": prepared.plan.stepper.tiles.reuse_vp_halos,
-    "lsrk_endpoint_dfdvp_reuse": prepared.plan.stepper.tiles.reuse_endpoint_dfdvp,
     "lsrk_extrapolate_endpoint_guess": getattr(prepared.plan.stepper,"extrapolate_endpoint_guess",False),
     "lsrk_batch_predict": getattr(prepared.plan.stepper,"batch_predict",False),
-    "pinned_reuse": getattr(getattr(prepared.plan.stepper.tiles,"host_residual",None),"pinned_pool",None) is not None,
-    "upload_prefetch": getattr(getattr(prepared.plan.stepper.tiles,"host_residual",None),"upload_prefetch",False),
-    "download_overlap": getattr(getattr(prepared.plan.stepper.tiles,"host_residual",None),"download_overlap",False),
-    "residual_pool_scope": "process_local" if getattr(
-        getattr(prepared.plan.stepper.tiles,"host_residual",None),"pinned_pool",None) is not None else None,
-    "mu_stencil_tile": prepared.plan.stepper.tiles.minimum_rhs_mu_tile if prepared.plan.stepper.minimum_memory else None,
-    "overlap_planes": prepared.plan.stepper.tiles.overlap_planes,
-    "tuple_stencil": prepared.plan.stepper.tiles.tuple_stencil,
+    "use_kinetic_ffi": getattr(prepared.plan.stepper.tiles, "use_kinetic_ffi", False),
     "bpar_only": prepared.plan.stepper.bpar_only}}), flush=True)
 if args.rz_parts > 1:
     print(json.dumps({"phase": "rz_hypre_ready", "rz_parts": args.rz_parts}), flush=True)
@@ -154,33 +137,28 @@ if os.environ.get("GENEJAX_COMPILE_STATS") == "1":
     )
     if args.scheme == "fe-lsrk54":
         from genejax.timestep.lsrk54_runner import A, B
-        r = (jax.ShapeDtypeStruct(f.shape, f.dtype,
-             sharding=f.sharding.with_memory_kind("pinned_host"))
-             if runner.residual_storage == "pinned_host" else f)
-        kernels = (("maxwell", (f,)), ("lsrk_first", (f, *inputs, plan.dt)),
-                   ("lsrk_residual", (f, r, *inputs, A[1], plan.dt)),
-                   ("lsrk_update", (f, r, B[1])), ("ohm", (f, *inputs[:3], log)))
         if runner.residual_storage == "pinned_host":
             host = runner.tiles.host_residual
-            ctx = jax.eval_shape(host.prepare, f, *inputs[:3], log)
-            tile = jax.ShapeDtypeStruct((args.phi_parts,*f.shape[1:]),f.dtype)
-            previous = jax.ShapeDtypeStruct((2*args.phi_parts,*f.shape[1:]),f.dtype)
-            prefix = (f,ctx,inputs[3],log,0,previous)
-            kernels = (("lsrk_prepare", (f,*inputs[:3],log)), ("maxwell", (f,)),
-                ("lsrk_rolling_first", (*prefix,plan.dt)),
-                ("lsrk_rolling_advance", (*prefix,tile,A[1],plan.dt)),
-                ("lsrk_rolling_rotate", (f,previous,0)),
-                ("lsrk_rolling_update", (f,tile,B[1],0)),
-                ("ohm", (f,*inputs[:3],log)))
-            del host, ctx, tile, previous, prefix
-        del r
+            kernels = (
+                ("maxwell", (f,)),
+                ("ohm", (f, *inputs[:3], log)),
+                ("host_stage_first", (host._stage_first, (f, *inputs, A[0], B[0], plan.dt))),
+                ("host_stage_mid", (host._stage_mid, (f, *inputs, A[1], B[1], plan.dt))),
+            )
+            del host
+        else:
+            kernels = (("maxwell", (f,)), ("lsrk_first", (f, *inputs, plan.dt)),
+                       ("lsrk_residual", (f, f, *inputs, A[1], plan.dt)),
+                       ("lsrk_update", (f, f, B[1])), ("ohm", (f, *inputs[:3], log)))
     for name, values in kernels:
-        compiled = getattr(runner.tiles, name).lower(*values).compile()
+        if isinstance(values, tuple) and len(values) == 2 and callable(values[0]):
+            fn, fn_args = values
+        else:
+            fn, fn_args = getattr(runner.tiles, name), values
+        compiled = fn.lower(*fn_args).compile()
         if jax.process_index() == 0:
             stats = compiled.memory_analysis()
             print(json.dumps({"phase": "compile", "kernel": name,
-                "tile_kernel_only": (args.scheme == "fe-lsrk54" and runner.residual_storage == "pinned_host"
-                                     and name.startswith("lsrk_rolling_")),
                 **{k: getattr(stats, k) for k in ("argument_size_in_bytes", "output_size_in_bytes",
                     "alias_size_in_bytes", "temp_size_in_bytes",
                     "host_argument_size_in_bytes", "host_output_size_in_bytes",
@@ -209,9 +187,6 @@ if os.environ.get("GENEJAX_SOLVER_DETAIL") == "1":
     runner.tiles.ohm_cached = measured("ohm_source_cached", runner.tiles.ohm_cached)
     runner.tiles.ohm = measured("ohm_source", runner.tiles.ohm)
     runner.tiles.finish_rhs = measured("endpoint_induction", runner.tiles.finish_rhs)
-    if runner.tiles.reuse_vp_halos:
-        runner.tiles.ohm_cached_halos = measured("ohm_source_cached", runner.tiles.ohm_cached_halos)
-        runner.tiles.finish_rhs_halos = measured("endpoint_induction", runner.tiles.finish_rhs_halos)
     runner.resources = replace(runner.resources,
         field_solver=measured("maxwell_solve", runner.resources.field_solver, fields=True),
         ohm_solver=measured("ohm_solve", runner.resources.ohm_solver))
@@ -240,15 +215,9 @@ for i in range(args.warmup + args.steps):
         raise RuntimeError("cudaProfilerStop failed")
     if i >= args.warmup:
         samples.append(elapsed)
-    residual_pool = getattr(getattr(plan.stepper.tiles,"host_residual",None),"pinned_pool",None)
     print(json.dumps({"step": i + 1, "seconds": elapsed, "timed": i >= args.warmup,
         "endpoint_rhs_local_shard_bytes": ([s.data.nbytes for s in plan.stepper.endpoint_rhs.addressable_shards]
             if plan.stepper.endpoint_rhs is not None else []),
-        "local_residual_pool": None if residual_pool is None else {
-            "allocated_bytes": residual_pool.allocated_bytes,
-            "limit_bytes": residual_pool.limit_bytes,
-            "slots": len(residual_pool.slots),
-            "live_handles": sum(s["used"] for s in residual_pool.slots)},
         "endpoint_diagnostics": {name: {key: float(getattr(getattr(final_diagnostics, name), key))
             for key in ("max_relative_residual", "iterations")}
             for name in ("quasineutrality", "ampere", "ohm")},

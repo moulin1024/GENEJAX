@@ -99,10 +99,6 @@ class FeLsrk54Runner(BoundedRkRunner):
             residual_storage=validated_mem.residual_storage,
             **kwargs,
         )
-        self.tiles.reuse_endpoint_dfdvp = validated_mem.reuse_endpoint_dfdvp
-        # LSRK explicitly opts into this bounded endpoint lifetime even though
-        # minimum-memory kinetic kernels otherwise disable halo retention.
-        self.tiles.reuse_vp_halos = validated_mem.reuse_vp_halos
         self.extrapolate_fields = extrapolate_fields
         # hbm explicitly forbids managed-memory spill; device is the legacy policy.
         self.residual_storage = validated_mem.residual_storage

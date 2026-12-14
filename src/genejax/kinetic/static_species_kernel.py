@@ -47,11 +47,7 @@ def static_species_kernel(
     f_toroidal=None,
     phi_index=None,
     use_lax_mu_map: bool = False,
-    rhs_part: str = "full",
     parallel_stencil: str | None = None,
-    map_backend: str | None = None,
-    map_batch_rows: int | None = None,
-    fuse_y_maps: bool | None = None,
 ):
 
     mass, charge, temp_scaling, prefac_bpar, with_em_flutter_param = species_params
@@ -85,17 +81,13 @@ def static_species_kernel(
         - prefac_flutter_xyz * apar[..., None] * vp_row
         + mass * field_terms["h2"][..., None]
     )
-    if rhs_part == "local":
-        dfdy_all, hyp_y_all = jnp.zeros_like(f), jnp.zeros_like(f)
-    elif f_toroidal is None:
+    if f_toroidal is None:
         dfdy_all, hyp_y_all = y_first_hyper(
             f,
             arrays["maps"],
             arrays["y_prefac"],
             with_hyp_y=with_hyp_y,
             parallel_stencil=parallel_stencil,
-            map_backend=map_backend,
-            map_batch_rows=map_batch_rows,
         )
     else:
         dfdy_all, hyp_y_all = y_first_hyper_toroidal(
@@ -106,13 +98,8 @@ def static_species_kernel(
             phi_index,
             with_hyp_y=with_hyp_y,
             parallel_stencil=parallel_stencil,
-            map_backend=map_backend,
-            map_batch_rows=map_batch_rows,
-            fuse_y_maps=fuse_y_maps,
         )
-    if rhs_part == "toroidal":
-        dfdvp_stage_all, hyp_vp_stage_all = jnp.zeros_like(f), jnp.zeros_like(f)
-    elif use_external_vp_terms:
+    if use_external_vp_terms:
         dfdvp_stage_all = dfdvp_all
         hyp_vp_stage_all = hyp_vp_all
     else:
@@ -139,22 +126,6 @@ def static_species_kernel(
         f_mu = f[:, :, m_index]
         dfdy = dfdy_all[:, :, m_index]
         hyp_y = hyp_y_all[:, :, m_index]
-        if rhs_part == "toroidal":
-            # Exactly the distribution-y terms of the full operator. Field
-            # derivatives remain complete, including nonlinear polarization.
-            pb_y = -dfdy * (
-                -arrays["gyx"][:, None]
-                * (grad_h_z[..., None] - prefac_flutter_xyz * field_terms["dadz"][..., None] * vp_row)
-                + arrays["gyz"][:, None]
-                * (grad_h_x[..., None] - prefac_flutter_xyz * field_terms["dadx"][..., None] * vp_row)
-            )
-            bx_y = pb_y * arrays["inv_g"][:, None] * prefac_orth
-            bs_y = -2.0 * prefac_par * arrays["abs_b"][:, None] * dfdy * vp_row
-            bs_y = bs_y + 2.0 * prefac_orth * vp_row * vp_row * (
-                (arrays["dgyzdx_over_g"] - arrays["dgyxdz_over_g"])[:, None] * dfdy
-            )
-            bs_y = bs_y * temp_scaling
-            return ((bs_y + bx_y) / bps + hyp_y) * arrays["is_compute"][:, None]
         zeta_base = zeta_base_no_mu
         if with_bpar:
             zeta_base = zeta_base + prefac_bpar * mu_value * bpar[..., None]

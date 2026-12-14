@@ -1,60 +1,29 @@
-// Fused CUDA kinetic RHS + BGK collision + dynamic induction + RK/LSRK + velocity
-// moment kernels exposed via XLA FFI (JAX 0.10+) for GeneJAX.
+#pragma once
+
+// Fused CUDA kinetic RHS + BGK collision + dynamic induction + RK/LSRK +
+// velocity moment kernels supporting native & skew parallel stencils and
+// optional RZ ghost rows (n_ghost > 0).
 //
 // Design:
 // - 1 thread block (256 threads) per (mesh_row, species, phi_plane).
-// - All row-invariant metadata (neighbors, geometry, fields, CSR maps, BGK params)
-//   is loaded once into shared memory and broadcast uniformly across warps.
+// - All row-invariant metadata (neighbors, geometry, fields, CSR maps, BGK
+//   params) is loaded once into shared memory and broadcast uniformly across
+//   warps.
 // - Center velocity row + vp halos stay in dynamic shared memory (`s_f`).
 // - Three back-to-back per-thread sub-loops (CSR y-maps -> RZ/Arakawa/drifts ->
 //   BGK exp + induction + fused output / Ohm reduction) pass per-cell
 //   intermediates through shared memory (`s_a`, `s_b`) to keep peak register
 //   pressure at <= 80 regs/thread with 0-byte spills and 3-4 blocks/SM occupancy.
 
+#ifdef GENEJAX_KINETIC_CUDA
+
 #include <cuda_runtime.h>
 #include <cmath>
 #include <cstdint>
-#include <cstdio>
-#include <cstring>
-#include <mutex>
-#include <unordered_map>
 
-#include "xla/ffi/api/ffi.h"
+#include "kinetic_common.hpp"
 
-namespace ffi = xla::ffi;
-
-namespace {
-
-constexpr int kBlockSize = 256;
-constexpr int kMaxMapCache = 32;
-constexpr int kMaxSpecies = 8;
-
-enum KernelMode : int64_t {
-    MODE_RHS = 0,
-    MODE_OHM = 1,
-    MODE_OHM_CACHED = 2,
-    MODE_FERK4_FIRST = 3,
-    MODE_FERK4_ADVANCE = 4,
-    MODE_FERK4_FINAL = 5,
-    MODE_LSRK_FIRST = 6,
-    MODE_LSRK_RESIDUAL = 7,
-    MODE_LSRK_FIRST_FUSED = 8,
-    MODE_LSRK_STAGE_FUSED = 9,
-    MODE_LSRK_HOST_STAGE = 10,
-};
-
-struct KernelFlags {
-    int with_bpar;
-    int with_em_flutter;
-    int with_hyp_y;
-    int with_hyp_xz;
-    int with_hyp_vp;
-    int with_buffer_diffusion;
-    int has_vp_halos;
-    int include_induction;
-    int is_first;
-    int is_last;
-};
+namespace genejax_kinetic {
 
 __device__ __forceinline__ double warp_reduce_sum(double val) {
     for (int offset = 16; offset > 0; offset >>= 1) {
@@ -63,7 +32,25 @@ __device__ __forceinline__ double warp_reduce_sum(double val) {
     return val;
 }
 
-template <int MODE>
+template <bool EXTENDED>
+__device__ __forceinline__ const double* fetch_row_ptr(
+    const double* owned_plane,
+    const double* ghost_plane,
+    int col,
+    int n_mesh,
+    int V,
+    int n_ghost) {
+    if constexpr (!EXTENDED) {
+        return owned_plane + (int64_t)col * V;
+    } else {
+        if (n_ghost == 0 || col < n_mesh) {
+            return owned_plane + (int64_t)col * V;
+        }
+        return ghost_plane + (int64_t)(col - n_mesh) * V;
+    }
+}
+
+template <int MODE, bool EXTENDED = false>
 __global__ __launch_bounds__(kBlockSize, 3) void fused_kinetic_plane_kernel(
     const double* __restrict__ f_mm_all,
     const double* __restrict__ f_m_all,
@@ -73,6 +60,9 @@ __global__ __launch_bounds__(kBlockSize, 3) void fused_kinetic_plane_kernel(
     const double* __restrict__ f_base,
     const double* __restrict__ f_lower,
     const double* __restrict__ f_upper,
+    const double* __restrict__ f_ghost,
+    const double* __restrict__ f_ghost_lower,
+    const double* __restrict__ f_ghost_upper,
     const double* __restrict__ vp_lo,
     const double* __restrict__ vp_hi,
     const int32_t* __restrict__ csr_indptr,
@@ -97,6 +87,8 @@ __global__ __launch_bounds__(kBlockSize, 3) void fused_kinetic_plane_kernel(
     int n_sp,
     int global_n_sp,
     int n_mesh,
+    int n_mesh_fields,
+    int n_ghost,
     int n_vp,
     int n_mu,
     int fixed_k,
@@ -114,7 +106,7 @@ __global__ __launch_bounds__(kBlockSize, 3) void fused_kinetic_plane_kernel(
     const int64_t row_offset = (int64_t)i * V;
     const int64_t ksp_row = (int64_t)k * phi_plane_elems + sp_offset + row_offset;
 
-    // Fast path for non-compute rows: RHS is identically zero.
+    // Fast path for non-compute / padded rows: RHS is identically zero.
     if (geom[(int64_t)i * 24 + 0] == 0.0) {
         const double* f_c_fast = (fixed_k >= 0)
             ? (f_c_all + sp_offset)
@@ -187,6 +179,7 @@ __global__ __launch_bounds__(kBlockSize, 3) void fused_kinetic_plane_kernel(
     double* s_exp_mu = s_exp_vp + global_n_sp * n_vp;
 
     __shared__ const double* s_planes[5];
+    __shared__ const double* s_gplanes[5];
     __shared__ int32_t s_nb[12];
     __shared__ double s_geom[24];
     __shared__ double s_fld[17];
@@ -222,10 +215,32 @@ __global__ __launch_bounds__(kBlockSize, 3) void fused_kinetic_plane_kernel(
             s_planes[3] = resolve_plane(k + 1);
             s_planes[4] = resolve_plane(k + 2);
         }
+        if constexpr (EXTENDED) {
+            if (n_ghost > 0) {
+                const int64_t g_sp_plane = (int64_t)n_ghost * V;
+                const int64_t g_phi_plane = (int64_t)n_sp * g_sp_plane;
+                const int64_t g_sp_off = (int64_t)sp * g_sp_plane;
+                auto resolve_gplane = [&](int tk) -> const double* {
+                    if (tk < 0) return f_ghost_lower + (int64_t)(tk + 2) * g_phi_plane + g_sp_off;
+                    if (tk >= n_phi) return f_ghost_upper + (int64_t)(tk - n_phi) * g_phi_plane + g_sp_off;
+                    return f_ghost + (int64_t)tk * g_phi_plane + g_sp_off;
+                };
+                s_gplanes[0] = resolve_gplane(k - 2);
+                s_gplanes[1] = resolve_gplane(k - 1);
+                s_gplanes[2] = f_ghost + (int64_t)k * g_phi_plane + g_sp_off;
+                s_gplanes[3] = resolve_gplane(k + 1);
+                s_gplanes[4] = resolve_gplane(k + 2);
+            } else {
+                for (int p = 0; p < 5; ++p) s_gplanes[p] = nullptr;
+            }
+        }
     }
     if (tid < 12) s_nb[tid] = neighbors[(int64_t)i * 12 + tid];
     if (tid < 24) s_geom[tid] = geom[(int64_t)i * 24 + tid];
-    if (tid < 17) s_fld[tid] = fields_packed[((int64_t)k * n_mesh + i) * 17 + tid];
+    if (tid < 17) {
+        const int f_stride = EXTENDED ? n_mesh_fields : n_mesh;
+        s_fld[tid] = fields_packed[((int64_t)k * f_stride + i) * 17 + tid];
+    }
     if (tid < 5) s_sp[tid] = species_params[(int64_t)sp * 5 + tid];
     if (tid < 9) s_sc[tid] = scalars[tid];
     if (tid < global_n_sp * 4) {
@@ -243,6 +258,7 @@ __global__ __launch_bounds__(kBlockSize, 3) void fused_kinetic_plane_kernel(
     __syncthreads();
 
     const double* f_c_ptr = s_planes[2];
+    const double* g_c_ptr = EXTENDED ? s_gplanes[2] : nullptr;
     if (flags.has_vp_halos) {
         int64_t h_base = (((int64_t)k * n_sp + sp) * n_mesh + i) * (2 * n_mu);
         for (int idx = tid; idx < halo_elems; idx += kBlockSize) {
@@ -259,7 +275,7 @@ __global__ __launch_bounds__(kBlockSize, 3) void fused_kinetic_plane_kernel(
         s_f[halo_elems + v] = __ldg(f_c_ptr + row_offset + v);
     }
 
-    // Load 4 CSR map rows in parallel across 4 warps (threads 0..127).
+    // Load 4 forward CSR map rows in parallel across 4 warps (threads 0..127).
     if (tid < 128) {
         int d = tid >> 5;
         int q = tid & 31;
@@ -304,7 +320,8 @@ __global__ __launch_bounds__(kBlockSize, 3) void fused_kinetic_plane_kernel(
         constexpr int kArakMap[8] = {1, 2, 5, 6, 8, 9, 10, 11};
         int slot = tid - 160;
         int nb_i = s_nb[kArakMap[slot]];
-        const double* f_nb = fields_packed + ((int64_t)k * n_mesh + nb_i) * 17;
+        const int f_stride = EXTENDED ? n_mesh_fields : n_mesh;
+        const double* f_nb = fields_packed + ((int64_t)k * f_stride + nb_i) * 17;
         const double mass = s_sp[0];
         const double charge = s_sp[1];
         const double temp_scaling = s_sp[2];
@@ -316,8 +333,6 @@ __global__ __launch_bounds__(kBlockSize, 3) void fused_kinetic_plane_kernel(
     }
 
     // Separable BGK Maxwellian exponentials: exp(-(dv^2 + B*mu)*c2) = exp(-dv^2*c2) * exp(-B*mu*c2).
-    // Replaces n_vp * n_mu * global_n_sp exp() evaluations with (n_vp + n_mu) * global_n_sp
-    // computed in parallel across the block (8x fewer FP64 exp() calls).
     {
         const int n_exp_vp = global_n_sp * n_vp;
         const int n_exp_mu = global_n_sp * n_mu;
@@ -337,9 +352,7 @@ __global__ __launch_bounds__(kBlockSize, 3) void fused_kinetic_plane_kernel(
     __syncthreads();
 
     // -------------------------------------------------------------------------
-    // SUB-LOOP 1: 4 parallel CSR maps -> s_a[v] = dfdy, s_b[v] = hyp_y
-    // Fast 2-way ILP path for V <= 512 (e.g. 40x10 = 400): streams each neighbor
-    // row in one single pass so CSR index/weight is loaded once per row.
+    // SUB-LOOP 1: 4 forward parallel CSR maps -> s_a[v] = dfdy, s_b[v] = hyp_y
     // -------------------------------------------------------------------------
     {
         constexpr int kCdIdx[4] = {13, 14, 16, 17};
@@ -358,12 +371,13 @@ __global__ __launch_bounds__(kBlockSize, 3) void fused_kinetic_plane_kernel(
 
             for (int d = 0; d < 4; ++d) {
                 const double* fp = s_planes[kPlaneIdx[d]];
+                const double* gp = EXTENDED ? s_gplanes[kPlaneIdx[d]] : nullptr;
                 const int len = s_map_len[d];
                 const int lim = (len <= kMaxMapCache) ? len : kMaxMapCache;
                 double m0 = 0.0, m1 = 0.0;
                 for (int q = 0; q < lim; ++q) {
                     const double w = s_map_w[d][q];
-                    const double* row_p = fp + (int64_t)s_map_col[d][q] * V;
+                    const double* row_p = fetch_row_ptr<EXTENDED>(fp, gp, s_map_col[d][q], n_mesh, V, n_ghost);
                     if (has_v0) m0 += w * __ldg(row_p + v0);
                     if (has_v1) m1 += w * __ldg(row_p + v1);
                 }
@@ -371,7 +385,7 @@ __global__ __launch_bounds__(kBlockSize, 3) void fused_kinetic_plane_kernel(
                     const int st = s_map_start[d];
                     for (int q = kMaxMapCache; q < len; ++q) {
                         const double w = csr_data[st + q];
-                        const double* row_p = fp + (int64_t)csr_indices[st + q] * V;
+                        const double* row_p = fetch_row_ptr<EXTENDED>(fp, gp, csr_indices[st + q], n_mesh, V, n_ghost);
                         if (has_v0) m0 += w * __ldg(row_p + v0);
                         if (has_v1) m1 += w * __ldg(row_p + v1);
                     }
@@ -395,6 +409,7 @@ __global__ __launch_bounds__(kBlockSize, 3) void fused_kinetic_plane_kernel(
             }
             for (int d = 0; d < 4; ++d) {
                 const double* fp = s_planes[kPlaneIdx[d]];
+                const double* gp = EXTENDED ? s_gplanes[kPlaneIdx[d]] : nullptr;
                 const int len = s_map_len[d];
                 const int lim = (len <= kMaxMapCache) ? len : kMaxMapCache;
                 const double cd_d = s_geom[kCdIdx[d]];
@@ -402,12 +417,14 @@ __global__ __launch_bounds__(kBlockSize, 3) void fused_kinetic_plane_kernel(
                 for (int v = tid; v < V; v += kBlockSize) {
                     double m_val = 0.0;
                     for (int q = 0; q < lim; ++q) {
-                        m_val += s_map_w[d][q] * __ldg(fp + (int64_t)s_map_col[d][q] * V + v);
+                        const double* row_p = fetch_row_ptr<EXTENDED>(fp, gp, s_map_col[d][q], n_mesh, V, n_ghost);
+                        m_val += s_map_w[d][q] * __ldg(row_p + v);
                     }
                     if (len > kMaxMapCache) {
                         const int st = s_map_start[d];
                         for (int q = kMaxMapCache; q < len; ++q) {
-                            m_val += csr_data[st + q] * __ldg(fp + (int64_t)csr_indices[st + q] * V + v);
+                            const double* row_p = fetch_row_ptr<EXTENDED>(fp, gp, csr_indices[st + q], n_mesh, V, n_ghost);
+                            m_val += csr_data[st + q] * __ldg(row_p + v);
                         }
                     }
                     s_a[v] += cd_d * m_val;
@@ -415,6 +432,57 @@ __global__ __launch_bounds__(kBlockSize, 3) void fused_kinetic_plane_kernel(
                 }
             }
         }
+    }
+
+    // Optional skew-symmetrized parallel derivative:
+    // D_s f = 0.5 * (dfdy - cd_o * f0 - skw_post * sum_d (M_{d,T} * diag(skw_pre_d)) @ plane(k - offset_d))
+    // Reuses s_map_* shared arrays so native hot path pays zero smem/reg overhead.
+    if constexpr (EXTENDED) {
+      if (flags.use_skew) {
+        __syncthreads();
+        if (tid < 4) {
+            int64_t ptr_idx = (int64_t)(tid + 4) * (n_mesh + 1) + i;
+            int32_t st = csr_indptr[ptr_idx];
+            int32_t en = csr_indptr[ptr_idx + 1];
+            s_map_start[tid] = st;
+            s_map_len[tid] = en - st;
+        }
+        __syncthreads();
+        if (tid < 128) {
+            int d = tid >> 5;
+            int q = tid & 31;
+            if (q < s_map_len[d]) {
+                int idx = s_map_start[d] + q;
+                s_map_col[d][q] = csr_indices[idx];
+                s_map_w[d][q] = csr_data[idx];
+            }
+        }
+        __syncthreads();
+
+        constexpr int kSkewPlaneIdx[4] = {4, 3, 1, 0};
+        for (int v = tid; v < V; v += kBlockSize) {
+            double tr = 0.0;
+            for (int d = 0; d < 4; ++d) {
+                const double* fp = s_planes[kSkewPlaneIdx[d]];
+                const double* gp = s_gplanes[kSkewPlaneIdx[d]];
+                const int len = s_map_len[d];
+                const int lim = (len <= kMaxMapCache) ? len : kMaxMapCache;
+                for (int q = 0; q < lim; ++q) {
+                    const double* row_p = fetch_row_ptr<true>(fp, gp, s_map_col[d][q], n_mesh, V, n_ghost);
+                    tr += s_map_w[d][q] * __ldg(row_p + v);
+                }
+                if (len > kMaxMapCache) {
+                    const int st = s_map_start[d];
+                    for (int q = kMaxMapCache; q < len; ++q) {
+                        const double* row_p = fetch_row_ptr<true>(fp, gp, csr_indices[st + q], n_mesh, V, n_ghost);
+                        tr += csr_data[st + q] * __ldg(row_p + v);
+                    }
+                }
+            }
+            const double f0 = s_f[halo_elems + v];
+            s_a[v] = 0.5 * (s_a[v] - s_geom[15] * f0 - s_geom[23] * tr);
+        }
+      }
     }
 
     // -------------------------------------------------------------------------
@@ -443,23 +511,23 @@ __global__ __launch_bounds__(kBlockSize, 3) void fused_kinetic_plane_kernel(
 
         double dfdx, dfdz, hyp_xz = 0.0, dif_xz = 0.0, arak;
         {
-            const double f_xm2 = __ldg(f_c_ptr + (int64_t)s_nb[0] * V + v);
-            const double f_xp2 = __ldg(f_c_ptr + (int64_t)s_nb[3] * V + v);
-            const double f_zm2 = __ldg(f_c_ptr + (int64_t)s_nb[4] * V + v);
-            const double f_zp2 = __ldg(f_c_ptr + (int64_t)s_nb[7] * V + v);
+            const double f_xm2 = __ldg(fetch_row_ptr<EXTENDED>(f_c_ptr, g_c_ptr, s_nb[0], n_mesh, V, n_ghost) + v);
+            const double f_xp2 = __ldg(fetch_row_ptr<EXTENDED>(f_c_ptr, g_c_ptr, s_nb[3], n_mesh, V, n_ghost) + v);
+            const double f_zm2 = __ldg(fetch_row_ptr<EXTENDED>(f_c_ptr, g_c_ptr, s_nb[4], n_mesh, V, n_ghost) + v);
+            const double f_zp2 = __ldg(fetch_row_ptr<EXTENDED>(f_c_ptr, g_c_ptr, s_nb[7], n_mesh, V, n_ghost) + v);
             dfdx = (-f_xp2 + f_xm2) * (1.0 / 12.0);
             dfdz = (-f_zp2 + f_zm2) * (1.0 / 12.0);
             if (flags.with_hyp_xz) hyp_xz = f_xm2 + f_xp2 + f_zm2 + f_zp2 + 20.0 * f0;
         }
         {
-            const double f_xm1 = __ldg(f_c_ptr + (int64_t)s_nb[1] * V + v);
-            const double f_xp1 = __ldg(f_c_ptr + (int64_t)s_nb[2] * V + v);
-            const double f_zm1 = __ldg(f_c_ptr + (int64_t)s_nb[5] * V + v);
-            const double f_zp1 = __ldg(f_c_ptr + (int64_t)s_nb[6] * V + v);
-            const double f_m1m1 = __ldg(f_c_ptr + (int64_t)s_nb[8] * V + v);
-            const double f_m1p1 = __ldg(f_c_ptr + (int64_t)s_nb[9] * V + v);
-            const double f_p1m1 = __ldg(f_c_ptr + (int64_t)s_nb[10] * V + v);
-            const double f_p1p1 = __ldg(f_c_ptr + (int64_t)s_nb[11] * V + v);
+            const double f_xm1 = __ldg(fetch_row_ptr<EXTENDED>(f_c_ptr, g_c_ptr, s_nb[1], n_mesh, V, n_ghost) + v);
+            const double f_xp1 = __ldg(fetch_row_ptr<EXTENDED>(f_c_ptr, g_c_ptr, s_nb[2], n_mesh, V, n_ghost) + v);
+            const double f_zm1 = __ldg(fetch_row_ptr<EXTENDED>(f_c_ptr, g_c_ptr, s_nb[5], n_mesh, V, n_ghost) + v);
+            const double f_zp1 = __ldg(fetch_row_ptr<EXTENDED>(f_c_ptr, g_c_ptr, s_nb[6], n_mesh, V, n_ghost) + v);
+            const double f_m1m1 = __ldg(fetch_row_ptr<EXTENDED>(f_c_ptr, g_c_ptr, s_nb[8], n_mesh, V, n_ghost) + v);
+            const double f_m1p1 = __ldg(fetch_row_ptr<EXTENDED>(f_c_ptr, g_c_ptr, s_nb[9], n_mesh, V, n_ghost) + v);
+            const double f_p1m1 = __ldg(fetch_row_ptr<EXTENDED>(f_c_ptr, g_c_ptr, s_nb[10], n_mesh, V, n_ghost) + v);
+            const double f_p1p1 = __ldg(fetch_row_ptr<EXTENDED>(f_c_ptr, g_c_ptr, s_nb[11], n_mesh, V, n_ghost) + v);
 
             dfdx = s_sc[1] * (dfdx + (f_xp1 - f_xm1) * (2.0 / 3.0));
             dfdz = s_sc[1] * (dfdz + (f_zp1 - f_zm1) * (2.0 / 3.0));
@@ -630,9 +698,6 @@ __global__ __launch_bounds__(kBlockSize, 3) void fused_kinetic_plane_kernel(
     }
 }
 
-// Fast single-pass velocity-moment reduction kernel:
-// Computes out[k, sp, i, m] = sum_{v} f[k, sp, i, v] * weights[m, v]
-// reading `f` exactly once at full HBM bandwidth.
 template <int K>
 __global__ __launch_bounds__(kBlockSize, 4) void velocity_moments_kernel(
     const double* __restrict__ f,
@@ -682,7 +747,6 @@ __global__ __launch_bounds__(kBlockSize, 4) void velocity_moments_kernel(
     }
 }
 
-// Fast in-place finish_rhs kernel: pre_rhs += prefac_ind * epar * is_compute * dfdvp
 __global__ __launch_bounds__(kBlockSize, 4) void finish_rhs_kernel(
     double* __restrict__ pre_rhs,
     const double* __restrict__ f,
@@ -749,511 +813,15 @@ __global__ __launch_bounds__(kBlockSize, 4) void finish_rhs_kernel(
     }
 }
 
-struct DeviceCopyContext {
-    cudaStream_t h2d_stream = nullptr;
-    cudaStream_t d2h_stream = nullptr;
-    cudaEvent_t h2d_done[3] = {nullptr, nullptr, nullptr};
-    cudaEvent_t comp_done[3] = {nullptr, nullptr, nullptr};
-    cudaEvent_t d2h_done[3] = {nullptr, nullptr, nullptr};
-    cudaEvent_t stage_start = nullptr;
-    cudaEvent_t stage_end = nullptr;
-};
-
-struct HostResidualEntry {
-    int device_id = -1;
-    void* host_ptr = nullptr;
-    size_t total_bytes = 0;
-};
-
-std::mutex g_host_mutex;
-std::unordered_map<int, DeviceCopyContext> g_device_ctx;
-std::unordered_map<int64_t, HostResidualEntry> g_host_buffers;
-
-DeviceCopyContext* get_device_copy_ctx(int device_id) {
-    std::lock_guard<std::mutex> lock(g_host_mutex);
-    auto it = g_device_ctx.find(device_id);
-    if (it != g_device_ctx.end()) return &it->second;
-    DeviceCopyContext ctx;
-    cudaStreamCreateWithFlags(&ctx.h2d_stream, cudaStreamNonBlocking);
-    cudaStreamCreateWithFlags(&ctx.d2h_stream, cudaStreamNonBlocking);
-    for (int i = 0; i < 3; ++i) {
-        cudaEventCreateWithFlags(&ctx.h2d_done[i], cudaEventDisableTiming);
-        cudaEventCreateWithFlags(&ctx.comp_done[i], cudaEventDisableTiming);
-        cudaEventCreateWithFlags(&ctx.d2h_done[i], cudaEventDisableTiming);
-    }
-    cudaEventCreateWithFlags(&ctx.stage_start, cudaEventDisableTiming);
-    cudaEventCreateWithFlags(&ctx.stage_end, cudaEventDisableTiming);
-    auto res = g_device_ctx.emplace(device_id, ctx);
-    return &res.first->second;
+template <typename KernelFn>
+inline cudaError_t ensure_dynamic_smem(KernelFn fn, size_t smem_bytes) {
+    if (smem_bytes <= 49152) return cudaSuccess;
+    return cudaFuncSetAttribute(
+        reinterpret_cast<const void*>(fn),
+        cudaFuncAttributeMaxDynamicSharedMemorySize,
+        static_cast<int>(smem_bytes));
 }
 
-void* lookup_host_residual(int64_t handle_id, int device_id, size_t needed_bytes) {
-    std::lock_guard<std::mutex> lock(g_host_mutex);
-    int64_t key = (handle_id << 8) | (int64_t)(device_id & 0xff);
-    auto it = g_host_buffers.find(key);
-    if (it != g_host_buffers.end() && it->second.total_bytes >= needed_bytes) {
-        return it->second.host_ptr;
-    }
-    if (it != g_host_buffers.end() && it->second.host_ptr != nullptr) {
-        cudaFreeHost(it->second.host_ptr);
-        g_host_buffers.erase(it);
-    }
-    void* ptr = nullptr;
-    cudaError_t err = cudaHostAlloc(&ptr, needed_bytes, cudaHostAllocDefault);
-    if (err != cudaSuccess) return nullptr;
-    g_host_buffers[key] = HostResidualEntry{device_id, ptr, needed_bytes};
-    return ptr;
-}
+}  // namespace genejax_kinetic
 
-ffi::Error KineticStageImpl(
-    cudaStream_t stream,
-    ffi::RemainingArgs args,
-    ffi::RemainingRets rets,
-    ffi::Dictionary attrs) {
-    auto get_i64 = [&](const char* name, int64_t fallback = 0) -> int64_t {
-        auto v = attrs.get<int64_t>(name);
-        return v.has_value() ? *v : fallback;
-    };
-
-    const int64_t mode = get_i64("mode", MODE_RHS);
-    KernelFlags flags{};
-    flags.with_bpar = (int)get_i64("with_bpar", 0);
-    flags.with_em_flutter = (int)get_i64("with_em_flutter", 1);
-    flags.with_hyp_y = (int)get_i64("with_hyp_y", 1);
-    flags.with_hyp_xz = (int)get_i64("with_hyp_xz", 1);
-    flags.with_hyp_vp = (int)get_i64("with_hyp_vp", 1);
-    flags.with_buffer_diffusion = (int)get_i64("with_buffer_diffusion", 1);
-    flags.has_vp_halos = (int)get_i64("has_vp_halos", 0);
-    flags.include_induction = (int)get_i64("include_induction", 1);
-    flags.is_first = (int)get_i64("is_first", 0);
-    flags.is_last = (int)get_i64("is_last", 0);
-    const int64_t host_handle = get_i64("host_handle", 0);
-
-    auto f_buf = args.get<ffi::AnyBuffer>(0);
-    if (!f_buf) return f_buf.error();
-    auto dims = f_buf->dimensions();
-    if (dims.size() != 5) return ffi::Error::InvalidArgument("f must have rank 5");
-    const int n_phi = (int)dims[0];
-    const int n_sp = (int)dims[1];
-    const int n_mesh = (int)dims[2];
-    const int n_vp = (int)dims[3];
-    const int n_mu = (int)dims[4];
-    const int V = n_vp * n_mu;
-
-    auto f_lower_buf = args.get<ffi::AnyBuffer>(1);
-    auto f_upper_buf = args.get<ffi::AnyBuffer>(2);
-    auto vp_lo_buf = args.get<ffi::AnyBuffer>(3);
-    auto vp_hi_buf = args.get<ffi::AnyBuffer>(4);
-    auto csr_indptr_buf = args.get<ffi::AnyBuffer>(5);
-    auto csr_indices_buf = args.get<ffi::AnyBuffer>(6);
-    auto csr_data_buf = args.get<ffi::AnyBuffer>(7);
-    auto neighbors_buf = args.get<ffi::AnyBuffer>(8);
-    auto geom_buf = args.get<ffi::AnyBuffer>(9);
-    auto fields_buf = args.get<ffi::AnyBuffer>(10);
-    auto coll_buf = args.get<ffi::AnyBuffer>(11);
-    auto sp_buf = args.get<ffi::AnyBuffer>(12);
-    auto vp_buf = args.get<ffi::AnyBuffer>(13);
-    auto mu_buf = args.get<ffi::AnyBuffer>(14);
-    auto scalars_buf = args.get<ffi::AnyBuffer>(15);
-
-    const int global_n_sp = (int)coll_buf->dimensions()[3];
-    if (global_n_sp > kMaxSpecies) {
-        return ffi::Error::InvalidArgument("global_n_sp exceeds kMaxSpecies");
-    }
-    const size_t smem_bytes = (
-        (size_t)(n_vp + 4) * (size_t)n_mu
-        + 2 * (size_t)V
-        + (size_t)global_n_sp * (size_t)(n_vp + n_mu)
-    ) * sizeof(double);
-
-    const double* f_ptr = f_buf->typed_data<double>();
-    const double* f_lower = f_lower_buf->typed_data<double>();
-    const double* f_upper = f_upper_buf->typed_data<double>();
-    const double* vp_lo = vp_lo_buf->typed_data<double>();
-    const double* vp_hi = vp_hi_buf->typed_data<double>();
-    const int32_t* csr_indptr = csr_indptr_buf->typed_data<int32_t>();
-    const int32_t* csr_indices = csr_indices_buf->typed_data<int32_t>();
-    const double* csr_data = csr_data_buf->typed_data<double>();
-    const int32_t* neighbors = neighbors_buf->typed_data<int32_t>();
-    const double* geom = geom_buf->typed_data<double>();
-    const double* fields_packed = fields_buf->typed_data<double>();
-    const double* coll_params = coll_buf->typed_data<double>();
-    const double* species_params = sp_buf->typed_data<double>();
-    const double* vp_arr = vp_buf->typed_data<double>();
-    const double* mu_arr = mu_buf->typed_data<double>();
-    const double* scalars = scalars_buf->typed_data<double>();
-
-    const int64_t phi_plane_elems = (int64_t)n_sp * (int64_t)n_mesh * V;
-    const size_t phi_plane_bytes = (size_t)phi_plane_elems * sizeof(double);
-
-    auto launch_all_planes = [&](auto tag_mode, const double* orig_p, const double* ohm_vw,
-                                 const double* ohm_sp, double* out0, double* out1,
-                                 double* ohm_lam, double* ohm_b) {
-        constexpr int M = decltype(tag_mode)::value;
-        dim3 grid(n_mesh, n_sp, n_phi);
-        fused_kinetic_plane_kernel<M><<<grid, kBlockSize, smem_bytes, stream>>>(
-            nullptr, nullptr, nullptr, nullptr, nullptr,
-            f_ptr, f_lower, f_upper, vp_lo, vp_hi,
-            csr_indptr, csr_indices, csr_data, neighbors, geom,
-            fields_packed, coll_params, species_params, vp_arr, mu_arr, scalars,
-            orig_p, ohm_vw, ohm_sp, out0, out1, ohm_lam, ohm_b,
-            n_phi, n_sp, global_n_sp, n_mesh, n_vp, n_mu, -1, flags);
-    };
-
-    if (mode == MODE_RHS) {
-        auto r0 = rets.get<ffi::AnyBuffer>(0);
-        launch_all_planes(std::integral_constant<int, MODE_RHS>{},
-                          nullptr, nullptr, nullptr,
-                          (*r0)->typed_data<double>(), nullptr, nullptr, nullptr);
-    } else if (mode == MODE_OHM) {
-        auto ohm_vw_buf = args.get<ffi::AnyBuffer>(16);
-        auto ohm_sp_buf = args.get<ffi::AnyBuffer>(17);
-        auto r_lam = rets.get<ffi::AnyBuffer>(0);
-        auto r_b = rets.get<ffi::AnyBuffer>(1);
-        launch_all_planes(std::integral_constant<int, MODE_OHM>{},
-                          nullptr,
-                          ohm_vw_buf->typed_data<double>(),
-                          ohm_sp_buf->typed_data<double>(),
-                          nullptr, nullptr,
-                          (*r_lam)->typed_data<double>(),
-                          (*r_b)->typed_data<double>());
-    } else if (mode == MODE_OHM_CACHED) {
-        auto ohm_vw_buf = args.get<ffi::AnyBuffer>(16);
-        auto ohm_sp_buf = args.get<ffi::AnyBuffer>(17);
-        auto r_lam = rets.get<ffi::AnyBuffer>(0);
-        auto r_b = rets.get<ffi::AnyBuffer>(1);
-        auto r_pre = rets.get<ffi::AnyBuffer>(2);
-        launch_all_planes(std::integral_constant<int, MODE_OHM_CACHED>{},
-                          nullptr,
-                          ohm_vw_buf->typed_data<double>(),
-                          ohm_sp_buf->typed_data<double>(),
-                          (*r_pre)->typed_data<double>(), nullptr,
-                          (*r_lam)->typed_data<double>(),
-                          (*r_b)->typed_data<double>());
-    } else if (mode == MODE_FERK4_FIRST) {
-        auto r_acc = rets.get<ffi::AnyBuffer>(0);
-        auto r_stg = rets.get<ffi::AnyBuffer>(1);
-        launch_all_planes(std::integral_constant<int, MODE_FERK4_FIRST>{},
-                          nullptr, nullptr, nullptr,
-                          (*r_acc)->typed_data<double>(),
-                          (*r_stg)->typed_data<double>(),
-                          nullptr, nullptr);
-    } else if (mode == MODE_FERK4_FINAL) {
-        auto r_acc = rets.get<ffi::AnyBuffer>(0);
-        launch_all_planes(std::integral_constant<int, MODE_FERK4_FINAL>{},
-                          nullptr, nullptr, nullptr,
-                          (*r_acc)->typed_data<double>(), nullptr, nullptr, nullptr);
-    } else if (mode == MODE_LSRK_FIRST) {
-        auto r_res = rets.get<ffi::AnyBuffer>(0);
-        launch_all_planes(std::integral_constant<int, MODE_LSRK_FIRST>{},
-                          nullptr, nullptr, nullptr,
-                          (*r_res)->typed_data<double>(), nullptr, nullptr, nullptr);
-    } else if (mode == MODE_LSRK_RESIDUAL) {
-        auto r_res = rets.get<ffi::AnyBuffer>(0);
-        launch_all_planes(std::integral_constant<int, MODE_LSRK_RESIDUAL>{},
-                          nullptr, nullptr, nullptr,
-                          (*r_res)->typed_data<double>(), nullptr, nullptr, nullptr);
-    } else if (mode == MODE_FERK4_ADVANCE) {
-        auto orig_buf = args.get<ffi::AnyBuffer>(16);
-        auto r_acc = rets.get<ffi::AnyBuffer>(0);
-        auto r_stg = rets.get<ffi::AnyBuffer>(1);
-        auto r_ring = rets.get<ffi::AnyBuffer>(2);
-        const double* orig_p = orig_buf->typed_data<double>();
-        double* acc_p = (*r_acc)->typed_data<double>();
-        double* stg_p = (*r_stg)->typed_data<double>();
-        double* ring_p = (*r_ring)->typed_data<double>();
-
-        cudaMemcpyAsync(ring_p, f_lower, 2 * phi_plane_bytes, cudaMemcpyDeviceToDevice, stream);
-        dim3 grid(n_mesh, n_sp, 1);
-        for (int k = 0; k < n_phi; ++k) {
-            double* s_mm = ring_p + (int64_t)((k + 0) % 3) * phi_plane_elems;
-            double* s_m = ring_p + (int64_t)((k + 1) % 3) * phi_plane_elems;
-            double* s_c = ring_p + (int64_t)((k + 2) % 3) * phi_plane_elems;
-            cudaMemcpyAsync(s_c, stg_p + (int64_t)k * phi_plane_elems,
-                            phi_plane_bytes, cudaMemcpyDeviceToDevice, stream);
-            const double* p_p = (k + 1 < n_phi) ? (stg_p + (int64_t)(k + 1) * phi_plane_elems) : f_upper;
-            const double* p_pp = (k + 2 < n_phi)
-                ? (stg_p + (int64_t)(k + 2) * phi_plane_elems)
-                : (f_upper + (int64_t)(k + 2 - n_phi) * phi_plane_elems);
-            fused_kinetic_plane_kernel<MODE_FERK4_ADVANCE><<<grid, kBlockSize, smem_bytes, stream>>>(
-                s_mm, s_m, s_c, p_p, p_pp,
-                nullptr, nullptr, nullptr, vp_lo, vp_hi,
-                csr_indptr, csr_indices, csr_data, neighbors, geom,
-                fields_packed, coll_params, species_params, vp_arr, mu_arr, scalars,
-                orig_p, nullptr, nullptr, acc_p, stg_p, nullptr, nullptr,
-                n_phi, n_sp, global_n_sp, n_mesh, n_vp, n_mu, k, flags);
-        }
-    } else if (mode == MODE_LSRK_FIRST_FUSED || mode == MODE_LSRK_STAGE_FUSED) {
-        auto r_f = rets.get<ffi::AnyBuffer>(0);
-        auto r_res = rets.get<ffi::AnyBuffer>(1);
-        auto r_ring = rets.get<ffi::AnyBuffer>(2);
-        double* f_out = (*r_f)->typed_data<double>();
-        double* res_out = (*r_res)->typed_data<double>();
-        double* ring_p = (*r_ring)->typed_data<double>();
-
-        cudaMemcpyAsync(ring_p, f_lower, 2 * phi_plane_bytes, cudaMemcpyDeviceToDevice, stream);
-        dim3 grid(n_mesh, n_sp, 1);
-        for (int k = 0; k < n_phi; ++k) {
-            double* s_mm = ring_p + (int64_t)((k + 0) % 3) * phi_plane_elems;
-            double* s_m = ring_p + (int64_t)((k + 1) % 3) * phi_plane_elems;
-            double* s_c = ring_p + (int64_t)((k + 2) % 3) * phi_plane_elems;
-            cudaMemcpyAsync(s_c, f_out + (int64_t)k * phi_plane_elems,
-                            phi_plane_bytes, cudaMemcpyDeviceToDevice, stream);
-            const double* p_p = (k + 1 < n_phi) ? (f_out + (int64_t)(k + 1) * phi_plane_elems) : f_upper;
-            const double* p_pp = (k + 2 < n_phi)
-                ? (f_out + (int64_t)(k + 2) * phi_plane_elems)
-                : (f_upper + (int64_t)(k + 2 - n_phi) * phi_plane_elems);
-            if (mode == MODE_LSRK_FIRST_FUSED) {
-                fused_kinetic_plane_kernel<MODE_LSRK_FIRST_FUSED><<<grid, kBlockSize, smem_bytes, stream>>>(
-                    s_mm, s_m, s_c, p_p, p_pp,
-                    nullptr, nullptr, nullptr, vp_lo, vp_hi,
-                    csr_indptr, csr_indices, csr_data, neighbors, geom,
-                    fields_packed, coll_params, species_params, vp_arr, mu_arr, scalars,
-                    nullptr, nullptr, nullptr, f_out, res_out, nullptr, nullptr,
-                    n_phi, n_sp, global_n_sp, n_mesh, n_vp, n_mu, k, flags);
-            } else {
-                fused_kinetic_plane_kernel<MODE_LSRK_STAGE_FUSED><<<grid, kBlockSize, smem_bytes, stream>>>(
-                    s_mm, s_m, s_c, p_p, p_pp,
-                    nullptr, nullptr, nullptr, vp_lo, vp_hi,
-                    csr_indptr, csr_indices, csr_data, neighbors, geom,
-                    fields_packed, coll_params, species_params, vp_arr, mu_arr, scalars,
-                    nullptr, nullptr, nullptr, f_out, res_out, nullptr, nullptr,
-                    n_phi, n_sp, global_n_sp, n_mesh, n_vp, n_mu, k, flags);
-            }
-        }
-    } else if (mode == MODE_LSRK_HOST_STAGE) {
-        auto r_f = rets.get<ffi::AnyBuffer>(0);
-        auto r_scratch = rets.get<ffi::AnyBuffer>(1);
-        double* f_out = (*r_f)->typed_data<double>();
-        double* scratch = (*r_scratch)->typed_data<double>();
-        double* ring_p = scratch;
-        double* stage_buf = scratch + 3 * phi_plane_elems;
-
-        int device_id = 0;
-        cudaGetDevice(&device_id);
-        const size_t total_bytes = (size_t)n_phi * phi_plane_bytes;
-        double* host_r = static_cast<double*>(lookup_host_residual(host_handle, device_id, total_bytes));
-        if (!host_r) {
-            return ffi::Error(ffi::ErrorCode::kResourceExhausted,
-                              "cudaHostAlloc failed for pinned host residual");
-        }
-        DeviceCopyContext* ctx = get_device_copy_ctx(device_id);
-
-        cudaEventRecord(ctx->stage_start, stream);
-        cudaStreamWaitEvent(ctx->h2d_stream, ctx->stage_start, 0);
-        cudaStreamWaitEvent(ctx->d2h_stream, ctx->stage_start, 0);
-
-        cudaMemcpyAsync(ring_p, f_lower, 2 * phi_plane_bytes, cudaMemcpyDeviceToDevice, stream);
-
-        if (!flags.is_first && n_phi > 0) {
-            cudaMemcpyAsync(stage_buf, host_r, phi_plane_bytes,
-                            cudaMemcpyHostToDevice, ctx->h2d_stream);
-            cudaEventRecord(ctx->h2d_done[0], ctx->h2d_stream);
-        }
-
-        dim3 grid(n_mesh, n_sp, 1);
-        for (int k = 0; k < n_phi; ++k) {
-            const int cur_slot = k % 3;
-            const int nxt_slot = (k + 1) % 3;
-            double* buf_cur = stage_buf + (int64_t)cur_slot * phi_plane_elems;
-
-            if (!flags.is_first && (k + 1) < n_phi) {
-                if ((k + 1) >= 3) {
-                    if (!flags.is_last) {
-                        cudaStreamWaitEvent(ctx->h2d_stream, ctx->d2h_done[nxt_slot], 0);
-                    } else {
-                        cudaStreamWaitEvent(ctx->h2d_stream, ctx->comp_done[nxt_slot], 0);
-                    }
-                }
-                double* buf_nxt = stage_buf + (int64_t)nxt_slot * phi_plane_elems;
-                cudaMemcpyAsync(buf_nxt, host_r + (int64_t)(k + 1) * phi_plane_elems,
-                                phi_plane_bytes, cudaMemcpyHostToDevice, ctx->h2d_stream);
-                cudaEventRecord(ctx->h2d_done[nxt_slot], ctx->h2d_stream);
-            }
-
-            double* s_mm = ring_p + (int64_t)((k + 0) % 3) * phi_plane_elems;
-            double* s_m = ring_p + (int64_t)((k + 1) % 3) * phi_plane_elems;
-            double* s_c = ring_p + (int64_t)((k + 2) % 3) * phi_plane_elems;
-            cudaMemcpyAsync(s_c, f_out + (int64_t)k * phi_plane_elems,
-                            phi_plane_bytes, cudaMemcpyDeviceToDevice, stream);
-
-            if (!flags.is_first) {
-                cudaStreamWaitEvent(stream, ctx->h2d_done[cur_slot], 0);
-            } else if (k >= 3 && !flags.is_last) {
-                cudaStreamWaitEvent(stream, ctx->d2h_done[cur_slot], 0);
-            }
-
-            const double* p_p = (k + 1 < n_phi) ? (f_out + (int64_t)(k + 1) * phi_plane_elems) : f_upper;
-            const double* p_pp = (k + 2 < n_phi)
-                ? (f_out + (int64_t)(k + 2) * phi_plane_elems)
-                : (f_upper + (int64_t)(k + 2 - n_phi) * phi_plane_elems);
-            fused_kinetic_plane_kernel<MODE_LSRK_HOST_STAGE><<<grid, kBlockSize, smem_bytes, stream>>>(
-                s_mm, s_m, s_c, p_p, p_pp,
-                nullptr, nullptr, nullptr, vp_lo, vp_hi,
-                csr_indptr, csr_indices, csr_data, neighbors, geom,
-                fields_packed, coll_params, species_params, vp_arr, mu_arr, scalars,
-                nullptr, nullptr, nullptr, f_out, buf_cur, nullptr, nullptr,
-                n_phi, n_sp, global_n_sp, n_mesh, n_vp, n_mu, k, flags);
-            cudaEventRecord(ctx->comp_done[cur_slot], stream);
-
-            if (!flags.is_last) {
-                cudaStreamWaitEvent(ctx->d2h_stream, ctx->comp_done[cur_slot], 0);
-                cudaMemcpyAsync(host_r + (int64_t)k * phi_plane_elems, buf_cur,
-                                phi_plane_bytes, cudaMemcpyDeviceToHost, ctx->d2h_stream);
-                cudaEventRecord(ctx->d2h_done[cur_slot], ctx->d2h_stream);
-            }
-        }
-
-        if (!flags.is_last) {
-            cudaEventRecord(ctx->stage_end, ctx->d2h_stream);
-            cudaStreamWaitEvent(stream, ctx->stage_end, 0);
-        }
-    } else {
-        return ffi::Error::InvalidArgument("Unsupported kinetic kernel mode");
-    }
-
-    cudaError_t err = cudaGetLastError();
-    if (err != cudaSuccess) {
-        return ffi::Error::Internal(cudaGetErrorString(err));
-    }
-    return ffi::Error::Success();
-}
-
-ffi::Error VelocityMomentsImpl(
-    cudaStream_t stream,
-    ffi::RemainingArgs args,
-    ffi::RemainingRets rets,
-    ffi::Dictionary attrs) {
-    (void)attrs;
-    auto f_buf = args.get<ffi::AnyBuffer>(0);
-    auto w_buf = args.get<ffi::AnyBuffer>(1);
-    auto r_out = rets.get<ffi::AnyBuffer>(0);
-    if (!f_buf) return f_buf.error();
-    if (!w_buf) return w_buf.error();
-    if (!r_out) return r_out.error();
-
-    auto fdims = f_buf->dimensions();
-    auto wdims = w_buf->dimensions();
-    const int n_phi = (int)fdims[0];
-    const int n_sp = (int)fdims[1];
-    const int n_mesh = (int)fdims[2];
-    const int V = (int)(fdims[3] * fdims[4]);
-    const int K = (int)wdims[0];
-
-    const double* f_ptr = f_buf->typed_data<double>();
-    const double* w_ptr = w_buf->typed_data<double>();
-    double* out_ptr = (*r_out)->typed_data<double>();
-    dim3 grid(n_mesh, n_sp, n_phi);
-
-    switch (K) {
-        case 2:
-            velocity_moments_kernel<2><<<grid, kBlockSize, 0, stream>>>(f_ptr, w_ptr, out_ptr, n_phi, n_sp, n_mesh, V);
-            break;
-        case 5:
-            velocity_moments_kernel<5><<<grid, kBlockSize, 0, stream>>>(f_ptr, w_ptr, out_ptr, n_phi, n_sp, n_mesh, V);
-            break;
-        case 6:
-            velocity_moments_kernel<6><<<grid, kBlockSize, 0, stream>>>(f_ptr, w_ptr, out_ptr, n_phi, n_sp, n_mesh, V);
-            break;
-        default:
-            return ffi::Error::InvalidArgument("velocity_moments supports K in {2, 5, 6}");
-    }
-    cudaError_t err = cudaGetLastError();
-    if (err != cudaSuccess) {
-        return ffi::Error::Internal(cudaGetErrorString(err));
-    }
-    return ffi::Error::Success();
-}
-
-ffi::Error FinishRhsImpl(
-    cudaStream_t stream,
-    ffi::RemainingArgs args,
-    ffi::RemainingRets rets,
-    ffi::Dictionary attrs) {
-    auto get_i64 = [&](const char* name, int64_t fallback = 0) -> int64_t {
-        auto v = attrs.get<int64_t>(name);
-        return v.has_value() ? *v : fallback;
-    };
-    const int has_vp_halos = (int)get_i64("has_vp_halos", 0);
-
-    auto f_buf = args.get<ffi::AnyBuffer>(1);
-    auto epar_buf = args.get<ffi::AnyBuffer>(2);
-    auto vp_lo_buf = args.get<ffi::AnyBuffer>(3);
-    auto vp_hi_buf = args.get<ffi::AnyBuffer>(4);
-    auto is_comp_buf = args.get<ffi::AnyBuffer>(5);
-    auto sp_buf = args.get<ffi::AnyBuffer>(6);
-    auto inv_dv_attr = attrs.get<double>("inv_dv");
-    if (!inv_dv_attr) return inv_dv_attr.error();
-
-    auto r_pre = rets.get<ffi::AnyBuffer>(0);
-    auto dims = f_buf->dimensions();
-    const int n_phi = (int)dims[0];
-    const int n_sp = (int)dims[1];
-    const int n_mesh = (int)dims[2];
-    const int n_vp = (int)dims[3];
-    const int n_mu = (int)dims[4];
-    const size_t smem_bytes = (size_t)(n_vp + 4) * (size_t)n_mu * sizeof(double);
-
-    dim3 grid(n_mesh, n_sp, n_phi);
-    finish_rhs_kernel<<<grid, kBlockSize, smem_bytes, stream>>>(
-        (*r_pre)->typed_data<double>(),
-        f_buf->typed_data<double>(),
-        epar_buf->typed_data<double>(),
-        vp_lo_buf->typed_data<double>(),
-        vp_hi_buf->typed_data<double>(),
-        is_comp_buf->typed_data<double>(),
-        sp_buf->typed_data<double>(),
-        *inv_dv_attr,
-        n_phi, n_sp, n_mesh, n_vp, n_mu, has_vp_halos);
-
-    cudaError_t err = cudaGetLastError();
-    if (err != cudaSuccess) {
-        return ffi::Error::Internal(cudaGetErrorString(err));
-    }
-    return ffi::Error::Success();
-}
-
-}  // namespace
-
-extern "C" void genejax_free_host_residual(int64_t handle_id) {
-    std::lock_guard<std::mutex> lock(g_host_mutex);
-    for (auto it = g_host_buffers.begin(); it != g_host_buffers.end();) {
-        if ((it->first >> 8) == handle_id) {
-            if (it->second.host_ptr != nullptr) {
-                cudaSetDevice(it->second.device_id);
-                cudaDeviceSynchronize();
-                cudaFreeHost(it->second.host_ptr);
-            }
-            it = g_host_buffers.erase(it);
-        } else {
-            ++it;
-        }
-    }
-}
-
-XLA_FFI_DEFINE_HANDLER_SYMBOL(
-    genejax_kinetic_stage_cuda,
-    KineticStageImpl,
-    ffi::Ffi::Bind()
-        .Ctx<ffi::PlatformStream<cudaStream_t>>()
-        .RemainingArgs()
-        .RemainingRets()
-        .Attrs());
-
-XLA_FFI_DEFINE_HANDLER_SYMBOL(
-    genejax_velocity_moments_cuda,
-    VelocityMomentsImpl,
-    ffi::Ffi::Bind()
-        .Ctx<ffi::PlatformStream<cudaStream_t>>()
-        .RemainingArgs()
-        .RemainingRets()
-        .Attrs());
-
-XLA_FFI_DEFINE_HANDLER_SYMBOL(
-    genejax_finish_rhs_cuda,
-    FinishRhsImpl,
-    ffi::Ffi::Bind()
-        .Ctx<ffi::PlatformStream<cudaStream_t>>()
-        .RemainingArgs()
-        .RemainingRets()
-        .Attrs());
+#endif  // GENEJAX_KINETIC_CUDA

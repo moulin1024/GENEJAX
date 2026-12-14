@@ -54,15 +54,9 @@ def static_operator_cache(
     physics = PhysicsPolicy.from_env() if physics_policy is None else physics_policy
     kernel = KernelTuningPolicy.from_env() if kernel_policy is None else kernel_policy
     parallel_stencil = physics.parallel_stencil
-    map_backend = kernel.map_backend
-    map_batch_rows = kernel.map_batch_rows
-    fuse_y_maps = kernel.fuse_y_maps
     lax_map_axes = frozenset(kernel.static_lax_map_axes)
     cache_key = (
         parallel_stencil,
-        map_backend,
-        map_batch_rows,
-        fuse_y_maps,
         tuple(sorted(lax_map_axes)),
     )
     all_caches = context.metadata.setdefault("_vlasov_static_operator_jax_cache", {})
@@ -85,7 +79,7 @@ def static_operator_cache(
     geom = context.equilibrium.derived_geometry
     arrays = {
         "neighbor": {key: jnp.asarray(value, dtype=jnp.int32) for key, value in neighbor_np.items()},
-        "maps": _jax_padded_maps(maps_np, n_mesh, jnp, map_backend=map_backend),
+        "maps": _jax_padded_maps(maps_np, n_mesh, jnp),
         "y_prefac": {key: jnp.asarray(value, dtype=jnp.float64) for key, value in y_prefac_np.items()},
         "is_compute": jnp.asarray(is_compute_np, dtype=jnp.float64),
         "abs_b": jnp.asarray(fields["absB"], dtype=jnp.float64),
@@ -164,9 +158,6 @@ def static_operator_cache(
         "with_buffer_diffusion": with_buffer_diffusion,
         "use_lax_mu_map": use_lax_mu_map,
         "parallel_stencil": parallel_stencil,
-        "map_backend": map_backend,
-        "map_batch_rows": map_batch_rows,
-        "fuse_y_maps": fuse_y_maps,
     }
 
     def stack_kernel(f_stack, phi, apar, bpar, species_params_stack, arrays, psolvers):
@@ -203,12 +194,12 @@ def static_operator_cache(
 
     def toroidal_center_kernel(
         f, phi, apar, bpar, species_params_stack, arrays, psolvers,
-        *, local_start, local_size, sequential_species=False, rhs_part="full",
+        *, local_start, local_size, sequential_species=False,
         dfdvp_stack=None, hyp_vp_stack=None,
     ):
         return static_toroidal_center_kernel(
             f, phi, apar, bpar, species_params_stack, arrays, psolvers,
-            local_start=local_start, local_size=local_size, rhs_part=rhs_part,
+            local_start=local_start, local_size=local_size,
             dfdvp_stack=dfdvp_stack, hyp_vp_stack=hyp_vp_stack,
             use_lax_phi_map=use_lax_phi_map,
             use_lax_species_map=use_lax_species_map or sequential_species,
@@ -238,7 +229,7 @@ def static_operator_cache(
         "toroidal_kernel_with_vp_terms": jax.jit(toroidal_kernel_with_vp_terms),
         "toroidal_center_kernel": jax.jit(
             toroidal_center_kernel,
-            static_argnames=("local_size", "sequential_species", "rhs_part"),
+            static_argnames=("local_size", "sequential_species"),
         ),
         "toroidal_center_kernel_with_vp_terms": jax.jit(
             toroidal_center_kernel_with_vp_terms,

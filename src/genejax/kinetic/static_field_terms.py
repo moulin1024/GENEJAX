@@ -26,8 +26,6 @@ def prepare_field_terms(
     with_bpar: bool,
     with_nlin_polarization: bool,
     parallel_stencil: str | None = None,
-    map_backend: str | None = None,
-    map_batch_rows: int | None = None,
 ):
     if resolve_parallel_stencil(parallel_stencil) == "skew":
         raise NotImplementedError("the skew parallel stencil needs the toroidal field-term path")
@@ -53,12 +51,12 @@ def prepare_field_terms(
         h2 = jnp.zeros_like(phi)
         dh2dx = jnp.zeros_like(phi)
         dh2dz = jnp.zeros_like(phi)
-    phi_y = y_stencils(phi, arrays["maps"], map_backend=map_backend, map_batch_rows=map_batch_rows)
-    apar_y = y_stencils(apar, arrays["maps"], map_backend=map_backend, map_batch_rows=map_batch_rows)
+    phi_y = y_stencils(phi, arrays["maps"])
+    apar_y = y_stencils(apar, arrays["maps"])
     if with_bpar:
-        bpar_y = y_stencils(bpar, arrays["maps"], map_backend=map_backend, map_batch_rows=map_batch_rows)
+        bpar_y = y_stencils(bpar, arrays["maps"])
     if with_nlin_polarization:
-        h2_y = y_stencils(h2, arrays["maps"], map_backend=map_backend, map_batch_rows=map_batch_rows)
+        h2_y = y_stencils(h2, arrays["maps"])
     return {
         "dphidx": dphidx,
         "dphidz": dphidz,
@@ -87,8 +85,6 @@ def prepare_field_terms_toroidal(
     with_bpar: bool,
     with_nlin_polarization: bool,
     parallel_stencil: str | None = None,
-    map_backend: str | None = None,
-    map_batch_rows: int | None = None,
 ):
     stencil = resolve_parallel_stencil(parallel_stencil)
     phi = phi_all[phi_index]
@@ -120,20 +116,12 @@ def prepare_field_terms_toroidal(
         h2 = jnp.zeros_like(phi)
         dh2dx = jnp.zeros_like(phi)
         dh2dz = jnp.zeros_like(phi)
-    phi_y = y_stencils_toroidal(
-        phi_all, arrays["maps"], phi_index, map_backend=map_backend, map_batch_rows=map_batch_rows
-    )
-    apar_y = y_stencils_toroidal(
-        apar_all, arrays["maps"], phi_index, map_backend=map_backend, map_batch_rows=map_batch_rows
-    )
+    phi_y = y_stencils_toroidal(phi_all, arrays["maps"], phi_index)
+    apar_y = y_stencils_toroidal(apar_all, arrays["maps"], phi_index)
     if with_bpar:
-        bpar_y = y_stencils_toroidal(
-            bpar_all, arrays["maps"], phi_index, map_backend=map_backend, map_batch_rows=map_batch_rows
-        )
+        bpar_y = y_stencils_toroidal(bpar_all, arrays["maps"], phi_index)
     if with_nlin_polarization:
-        h2_y = y_stencils_toroidal(
-            h2_all, arrays["maps"], phi_index, map_backend=map_backend, map_batch_rows=map_batch_rows
-        )
+        h2_y = y_stencils_toroidal(h2_all, arrays["maps"], phi_index)
 
     def parallel(center, center_all, mapped):
         native = y_first(center, mapped, arrays["y_prefac"])
@@ -146,8 +134,6 @@ def prepare_field_terms_toroidal(
             arrays["y_prefac"],
             phi_index,
             native,
-            map_backend=map_backend,
-            map_batch_rows=map_batch_rows,
         )
 
     return {

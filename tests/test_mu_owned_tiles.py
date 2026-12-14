@@ -17,10 +17,9 @@ from test_owned_tiles import model_state
 
 
 @pytest.mark.parametrize("phi,sp,mu", [(1, 1, 2), (1, 1, 4), (1, 2, 2), (2, 1, 2), (2, 2, 2)])
-def test_mu_rhs_moments_donation_and_collectives(tmp_path, monkeypatch, phi, sp, mu):
+def test_mu_rhs_moments_donation_and_collectives(tmp_path, phi, sp, mu):
     if jax.device_count() < phi * sp * mu:
         pytest.skip("requires up to eight devices")
-    monkeypatch.setenv("GENEJAX_OVERLAP_PLANES", "2")
     model, state = model_state(tmp_path, n_mu=8)
     # Exercise Ohm's affine boundary identity across BOTH reduced axes.
     model = replace(model, ohm_arrays={**model.ohm_arrays,

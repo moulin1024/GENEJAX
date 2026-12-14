@@ -40,8 +40,6 @@ def prepare(req):
     return build_step_context(req, static_model=model, initial_state=state, runtime_context=ctx)
 
 storage = os.environ.get("GENEJAX_LSRK_RESIDUAL_STORAGE")
-reuse_vp_halos = os.environ.get("GENEJAX_REUSE_VP_HALOS", "0")
-reuse_dfdvp = os.environ.get("GENEJAX_LSRK_REUSE_ENDPOINT_DFDVP", "0")
 reuse_endpoint = os.environ.get("GENEJAX_LSRK_REUSE_ENDPOINT_RHS", "0")
 endpoint_guess = os.environ.get("GENEJAX_LSRK_EXTRAPOLATE_ENDPOINT_GUESS", "0")
 batch_predict = os.environ.get("GENEJAX_LSRK_BATCH_PREDICT", "0")
@@ -49,14 +47,10 @@ if scheme == "fe-lsrk54":
     # Independent device-register reference for the streamed/native backend.
     os.environ["GENEJAX_LSRK_RESIDUAL_STORAGE"] = "hbm"
     os.environ["GENEJAX_LSRK_REUSE_ENDPOINT_RHS"] = "0"
-    os.environ["GENEJAX_LSRK_REUSE_ENDPOINT_DFDVP"] = "0"
-    os.environ["GENEJAX_REUSE_VP_HALOS"] = "0"
     os.environ["GENEJAX_LSRK_BATCH_PREDICT"] = "0"
     os.environ["GENEJAX_LSRK_EXTRAPOLATE_ENDPOINT_GUESS"] = "0"
 local = prepare(request)
 os.environ["GENEJAX_LSRK_REUSE_ENDPOINT_RHS"] = reuse_endpoint
-os.environ["GENEJAX_LSRK_REUSE_ENDPOINT_DFDVP"] = reuse_dfdvp
-os.environ["GENEJAX_REUSE_VP_HALOS"] = reuse_vp_halos
 os.environ["GENEJAX_LSRK_BATCH_PREDICT"] = batch_predict
 os.environ["GENEJAX_LSRK_EXTRAPOLATE_ENDPOINT_GUESS"] = endpoint_guess
 if storage is None:
@@ -64,27 +58,6 @@ if storage is None:
 else:
     os.environ["GENEJAX_LSRK_RESIDUAL_STORAGE"] = storage
 owned = prepare(distributed)
-if scheme == "fe-lsrk54" and storage == "pinned_host" and os.environ.get("GENEJAX_LSRK_PINNED_REUSE") == "1":
-    from genejax.backend.jax.pinned_residual import PinnedResidualPool
-    import jax.numpy as jnp
-    audit = PinnedResidualPool()
-    source = owned.state.distribution
-    assert not source.is_fully_addressable
-    local_bytes = sum(s.data.nbytes for s in source.addressable_shards)
-    for wait in (True, False):
-        host = audit.store(jnp.copy(source), wait=wait)
-        assert audit.allocated_bytes == local_bytes
-        assert all(d.process_index == jax.process_index() for d, _, _ in host.slot['buffers'])
-        restored = host.to_device(source.sharding, wait=wait)
-        restored.block_until_ready()
-        host.delete()
-        for actual, expected in zip(restored.addressable_shards, source.addressable_shards):
-            assert actual.index == expected.index
-            np.testing.assert_array_equal(np.asarray(actual.data), np.asarray(expected.data))
-        restored.delete()
-    assert len(audit.slots) == 1
-    audit.close()
-    print("process-local pinned residual roundtrip/reuse verified", flush=True)
 owner_calls = []
 def counted(fn):
     def call(*args, **kwargs):

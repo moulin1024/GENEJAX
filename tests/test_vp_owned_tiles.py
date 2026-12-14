@@ -45,10 +45,9 @@ def prepare_case(root, phi=2, vp=2, mu=2, sp=2):
 
 
 @pytest.mark.parametrize("phi,vp,mu,sp", [(1, 2, 1, 1), (2, 2, 2, 2), (1, 16, 1, 1)])
-def test_vp_rhs_moments_and_donation(tmp_path, monkeypatch, phi, vp, mu, sp):
+def test_vp_rhs_moments_and_donation(tmp_path, phi, vp, mu, sp):
     if jax.device_count() < phi * vp * mu * sp:
         pytest.skip("requires sixteen devices")
-    monkeypatch.setenv("GENEJAX_OVERLAP_PLANES", "2")
     base, req, model = prepare_case(tmp_path, phi, vp, mu, sp)
     # Random values test internal interfaces, endpoint values and cancellation.
     state = allocate_initial_state_from_request(base, model)
@@ -73,12 +72,6 @@ def test_vp_rhs_moments_and_donation(tmp_path, monkeypatch, phi, vp, mu, sp):
     for x, y in zip(actual, wanted):
         np.testing.assert_allclose(x, y, rtol=3e-11, atol=3e-11)
     np.testing.assert_allclose(local.finish_rhs(actual[2], f, a[3]), expected, rtol=3e-11, atol=3e-11)
-    cached = local.ohm_cached_halos(f, *a[:3], a[-1])
-    finish = local.finish_rhs_halos.lower(cached[2], f, a[3], *cached[3:]).compile()
-    assert finish.memory_analysis().alias_size_in_bytes == finish.memory_analysis().output_size_in_bytes
-    assert not re.search(r"(?:collective-permute|all-gather|all-reduce)(?:-start)?\(", finish.as_text())
-    np.testing.assert_allclose(local.finish_rhs_halos(cached[2], f, a[3], *cached[3:]), expected,
-                               rtol=3e-11, atol=3e-11)
     for x, y in zip(local.first(f, *a, .01, .02), (state.distribution + .01 * expected, state.distribution + .02 * expected)):
         np.testing.assert_allclose(x, y, rtol=3e-11, atol=3e-11)
     compiled = local.advance.lower(f, f, f, *a, .01, .02).compile()
@@ -100,7 +93,6 @@ def test_vp_initialization_and_cached_ferk4(tmp_path, monkeypatch, phi, vp, mu, 
         pytest.skip("requires sixteen devices")
     monkeypatch.setenv("GENEJAX_FIELD_OWNERS", "phi")
     monkeypatch.setenv("GENEJAX_BATCH_FIELD_DISPATCH", "1")
-    monkeypatch.setenv("GENEJAX_REUSE_VP_HALOS", "1")
     monkeypatch.setenv("GENEJAX_BPAR_ONLY", "1")
     if phi == 2:
         monkeypatch.setenv("GENEJAX_VP_MESH_ORDER", "phi_vp_2x2")

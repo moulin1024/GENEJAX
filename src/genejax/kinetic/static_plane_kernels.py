@@ -33,9 +33,6 @@ def static_stack_kernel(
     use_lax_species_map: bool = False,
     use_lax_mu_map: bool = False,
     parallel_stencil: str | None = None,
-    map_backend: str | None = None,
-    map_batch_rows: int | None = None,
-    fuse_y_maps: bool | None = None,
 ):
 
     field_terms = prepare_field_terms(
@@ -47,8 +44,6 @@ def static_stack_kernel(
         with_bpar=with_bpar,
         with_nlin_polarization=with_nlin_polarization,
         parallel_stencil=parallel_stencil,
-        map_backend=map_backend,
-        map_batch_rows=map_batch_rows,
     )
 
     use_external_vp_terms = dfdvp_stack is not None and hyp_vp_stack is not None
@@ -74,9 +69,6 @@ def static_stack_kernel(
             with_buffer_diffusion=with_buffer_diffusion,
             use_lax_mu_map=use_lax_mu_map,
             parallel_stencil=parallel_stencil,
-            map_backend=map_backend,
-            map_batch_rows=map_batch_rows,
-            fuse_y_maps=fuse_y_maps,
         )
 
     if not use_external_vp_terms:
@@ -115,9 +107,6 @@ def static_toroidal_kernel(
     use_lax_species_map: bool = False,
     use_lax_mu_map: bool = False,
     parallel_stencil: str | None = None,
-    map_backend: str | None = None,
-    map_batch_rows: int | None = None,
-    fuse_y_maps: bool | None = None,
 ):
 
     use_external_vp_terms = dfdvp_stack is not None and hyp_vp_stack is not None
@@ -136,8 +125,6 @@ def static_toroidal_kernel(
             with_bpar=with_bpar,
             with_nlin_polarization=with_nlin_polarization,
             parallel_stencil=parallel_stencil,
-            map_backend=map_backend,
-            map_batch_rows=map_batch_rows,
         )
 
         def species_body(species_f, species_params, species_dfdvp, species_hyp_vp):
@@ -163,9 +150,6 @@ def static_toroidal_kernel(
                 phi_index=phi_index,
                 use_lax_mu_map=use_lax_mu_map,
                 parallel_stencil=parallel_stencil,
-                map_backend=map_backend,
-                map_batch_rows=map_batch_rows,
-                fuse_y_maps=fuse_y_maps,
             )
 
         if use_lax_species_map:
@@ -212,19 +196,11 @@ def static_toroidal_center_kernel(
     use_lax_phi_map: bool = False,
     use_lax_species_map: bool = False,
     use_lax_mu_map: bool = False,
-    rhs_part: str = "full",
     parallel_stencil: str | None = None,
-    map_backend: str | None = None,
-    map_batch_rows: int | None = None,
-    fuse_y_maps: bool | None = None,
 ):
 
     start = jnp.asarray(local_start, dtype=jnp.int32)
     size = int(local_size)
-    if rhs_part not in {"full", "local", "toroidal"}:
-        raise ValueError("rhs_part must be full, local, or toroidal")
-    if rhs_part != "full" and size != 1:
-        raise ValueError("split RHS requires a single center plane")
     tuple_stencil = isinstance(f, tuple)
     if tuple_stencil and (size != 1 or len(f) != 5):
         raise ValueError("tuple stencil requires five neighbors and one center plane")
@@ -244,12 +220,10 @@ def static_toroidal_center_kernel(
             with_bpar=with_bpar,
             with_nlin_polarization=with_nlin_polarization,
             parallel_stencil=parallel_stencil,
-            map_backend=map_backend,
-            map_batch_rows=map_batch_rows,
         )
 
         def species_body(species_f, species_params, species_dfdvp, species_hyp_vp):
-            f_index = 2 if tuple_stencil else (0 if rhs_part == "local" else phi_index)
+            f_index = 2 if tuple_stencil else phi_index
             return static_species_kernel(
                 species_f[f_index],
                 phi[phi_index],
@@ -271,11 +245,7 @@ def static_toroidal_center_kernel(
                 f_toroidal=species_f,
                 phi_index=phi_index,
                 use_lax_mu_map=use_lax_mu_map,
-                rhs_part=rhs_part,
                 parallel_stencil=parallel_stencil,
-                map_backend=map_backend,
-                map_batch_rows=map_batch_rows,
-                fuse_y_maps=fuse_y_maps,
             )
 
         if use_lax_species_map:

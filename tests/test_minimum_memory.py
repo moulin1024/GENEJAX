@@ -16,13 +16,9 @@ from test_owned_tiles import model_state
 
 @pytest.mark.parametrize("phi,rz,vp,mu,sp", [
     (1, 1, 1, 1, 1), (2, 1, 1, 2, 2), (2, 1, 2, 1, 2), (1, 2, 1, 2, 2)])
-def test_minimum_kernels(tmp_path, monkeypatch, phi, rz, vp, mu, sp):
+def test_minimum_kernels(tmp_path, phi, rz, vp, mu, sp):
     if jax.device_count() < phi * rz * vp * mu * sp:
         pytest.skip("needs up to eight devices")
-    # Deliberately hostile tuning settings must not re-enable extra buffers.
-    monkeypatch.setenv("GENEJAX_OVERLAP_PLANES", "2")
-    monkeypatch.setenv("GENEJAX_OVERLAP_ALLOW_PARTIAL", "1")
-    monkeypatch.setenv("GENEJAX_REUSE_VP_HALOS", "1")
     model, state = model_state(tmp_path, n_phi=8, n_mu=4 if mu > 1 else 5)
     params = tmp_path / "params_in.txt"
     base = RunRequest.from_paths(params, memory_mode="bounded")
@@ -39,7 +35,7 @@ def test_minimum_kernels(tmp_path, monkeypatch, phi, rz, vp, mu, sp):
     cls = RZTileKernels if rz > 1 else OwnedTileKernels
     normal = cls(model, layout=layout)
     small = cls(model, layout=layout, minimum_memory=True)
-    assert small.overlap_planes == 0 and small.tuple_stencil and not small.reuse_vp_halos
+    assert small.minimum_memory
     f, fields = state.distribution, state.fields
     args = (fields.phi, fields.apar, fields.bpar, fields.epar, small.log_for(f))
     expected = normal.rhs(f, *args)

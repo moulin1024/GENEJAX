@@ -9,7 +9,7 @@ from typing import Any
 import numpy as np
 from scipy import sparse
 
-from genejax.model.policies import KernelTuningPolicy, PhysicsPolicy
+from genejax.model.policies import PhysicsPolicy
 
 _PACKED_STATIC_ARRAY_KEYS = (
     "neighbor",
@@ -122,12 +122,8 @@ def _jax_padded_maps(
     maps: dict[str, sparse.csr_matrix],
     n_mesh: int,
     jnp: Any,
-    *,
-    map_backend: str | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Convert fixed PARALLAX map matrices to padded row gathers for JAX."""
-
-    backend = KernelTuningPolicy.from_env().map_backend if map_backend is None else map_backend
     max_nnz = max(int(np.diff(matrix.indptr).max(initial=0)) for matrix in maps.values())
     result = {}
     for name, matrix in maps.items():
@@ -146,14 +142,6 @@ def _jax_padded_maps(
             "indices": jnp.asarray(indices, dtype=jnp.int32),
             "data": jnp.asarray(data, dtype=jnp.float64),
         }
-        if backend == "csr":
-            # Keep the original sparse row ordering and coefficients. Fields
-            # retain their small padded gathers; distribution maps use SpMM.
-            result[name].update(
-                csr_data=jnp.asarray(csr.data, dtype=jnp.float64),
-                csr_indices=jnp.asarray(csr.indices, dtype=jnp.int32),
-                csr_indptr=jnp.asarray(csr.indptr, dtype=jnp.int32),
-            )
     return result
 
 

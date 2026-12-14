@@ -15,10 +15,9 @@ from genejax.workflows.initial_state import allocate_initial_state_from_request
 from genejax.backend.jax.owned_tiles import OwnedTileKernels
 
 
-def test_owned_component_probe(tmp_path, monkeypatch):
+def test_owned_component_probe(tmp_path):
     if jax.device_count() < 16:
         pytest.skip('requires sixteen devices')
-    monkeypatch.setenv('GENEJAX_MINIMUM_RHS_MU_TILE','5')
     params = write_phi_case(tmp_path,n_phi=4,n_vp=8,n_mu=10)
     base = RunRequest.from_paths(params,field_solver='hypre',memory_mode='minimum',time_stepping_scheme='fe-lsrk54')
     req = replace(base,sharding='phi_species',distributed_backend='jax',phi_partitions=2,vp_partitions=2,mu_partitions=2,species_partitions=2)

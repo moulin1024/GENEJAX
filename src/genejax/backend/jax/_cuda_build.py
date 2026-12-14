@@ -43,9 +43,10 @@ def find_nvcc() -> str | None:
     return None
 
 
-def find_cxx() -> str | None:
+def find_cxx(*, prefer_mpi: bool = True) -> str | None:
     """Locate a C++17 host compiler for CPU-only FFI builds."""
-    for name in ("mpicxx", "g++", "clang++", "c++"):
+    candidates = ("mpicxx", "g++", "clang++", "c++") if prefer_mpi else ("g++", "clang++", "c++")
+    for name in candidates:
         found = shutil.which(name)
         if found:
             return found

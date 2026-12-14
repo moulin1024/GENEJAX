@@ -49,7 +49,7 @@ def test_execution_policies_defaults_and_json_serialization() -> None:
     encoded = json.dumps(policies.to_dict())
     decoded = json.loads(encoded)
     assert decoded["physics"]["parallel_stencil"] == "native"
-    assert decoded["kernel"]["map_backend"] == "tile"
+    assert decoded["kernel"]["fused_kinetic_ffi"] is True
     assert decoded["kernel"]["static_lax_map_axes"] == ["phi"]
 
 
@@ -59,8 +59,6 @@ def test_execution_policies_from_env_parses_all_groups() -> None:
         "GENEJAX_BPAR_ONLY": "1",
         "GENEJAX_LSRK_RESIDUAL_STORAGE": "hbm",
         "GENEJAX_LSRK_REUSE_ENDPOINT_RHS": "1",
-        "GENEJAX_MINIMUM_RHS_MU_TILE": "5",
-        "XLA_PJRT_GPU_HOST_MEMORY_LIMIT_GB": "128",
         "GENEJAX_FIELD_OWNERS": "phi",
         "GENEJAX_FIELD_OWNER_PLACEMENT": "mu_round_robin",
         "GENEJAX_PACK_FIELD_BRIDGE": "1",
@@ -72,14 +70,8 @@ def test_execution_policies_from_env_parses_all_groups() -> None:
         "GENEJAX_MU_MESH_ORDER": "species_mu_phi",
         "GENEJAX_VP_MESH_ORDER": "phi_vp_2x2",
         "GENEJAX_FUSED_INITIAL_BROADCAST": "1",
-        "GENEJAX_MAP_BACKEND": "csr",
-        "GENEJAX_MAP_BATCH_ROWS": "512",
-        "GENEJAX_FUSE_Y_MAPS": "1",
         "GENEJAX_STATIC_LAX_MAP_AXES": "phi,mu",
-        "GENEJAX_OVERLAP_PLANES": "2",
-        "GENEJAX_OVERLAP_ALLOW_PARTIAL": "1",
-        "GENEJAX_LOCAL_PREFIX_UNROLL": "1",
-        "GENEJAX_TUPLE_STENCIL": "1",
+        "GENEJAX_DISABLE_KINETIC_FFI": "1",
         "GENEJAX_BSPLINE_DISABLE_RAW_KERNEL": "true",
         "GENEJAX_BSPLINE_PROFILE": "on",
         "GENEJAX_TIMING": "1",
@@ -91,8 +83,6 @@ def test_execution_policies_from_env_parses_all_groups() -> None:
     assert policies.physics.bpar_only is True
     assert policies.memory.residual_storage == "hbm"
     assert policies.memory.reuse_endpoint_rhs is True
-    assert policies.memory.minimum_rhs_mu_tile == 5
-    assert policies.memory.pinned_host_limit_gb == 128
     assert policies.field_dispatch.field_owners == "phi"
     assert policies.field_dispatch.owner_placement == "mu_round_robin"
     assert policies.field_dispatch.pack_field_bridge is True
@@ -104,11 +94,8 @@ def test_execution_policies_from_env_parses_all_groups() -> None:
     assert policies.sharding.mu_mesh_order == "species_mu_phi"
     assert policies.sharding.vp_mesh_order == "phi_vp_2x2"
     assert policies.sharding.fused_initial_broadcast is True
-    assert policies.kernel.map_backend == "csr"
-    assert policies.kernel.map_batch_rows == 512
-    assert policies.kernel.fuse_y_maps is True
     assert policies.kernel.static_lax_map_axes == ("mu", "phi")
-    assert policies.kernel.overlap_planes == 2
+    assert policies.kernel.fused_kinetic_ffi is False
     assert policies.kernel.bspline_raw_kernel is False
     assert policies.kernel.bspline_profile is True
     assert policies.observability.timing_enabled is True
@@ -121,14 +108,10 @@ def test_execution_policies_from_env_parses_all_groups() -> None:
     [
         ({"GENEJAX_PARALLEL_STENCIL": "bogus"}, "native or skew"),
         ({"GENEJAX_LSRK_RESIDUAL_STORAGE": "disk"}, "device, hbm or pinned_host"),
-        ({"GENEJAX_MINIMUM_RHS_MU_TILE": "3"}, "2, 4, 5 or 8"),
         ({"GENEJAX_FIELD_OWNERS": "rz"}, "global or phi"),
         ({"GENEJAX_FIELD_OWNER_PLACEMENT": "bad"}, "mu_zero, mu_round_robin or redundant"),
         ({"GENEJAX_PHI_HALO_SCHEDULE": "star"}, "ring, paired or striped"),
         ({"GENEJAX_PHI_HALO_SELECT": "bad"}, "conditional or dataflow"),
-        ({"GENEJAX_MAP_BACKEND": "dense"}, "tile or csr"),
-        ({"GENEJAX_MAP_BATCH_ROWS": "0"}, "between 1 and 4096"),
-        ({"GENEJAX_OVERLAP_PLANES": "5"}, "between 0 and 4"),
         ({"GENEJAX_STATIC_LAX_MAP_AXES": "vp"}, "unsupported axes"),
     ],
 )
@@ -140,17 +123,10 @@ def test_execution_policies_reject_invalid_values(bad_env, match) -> None:
 def test_memory_policy_lsrk_mutual_exclusion_rules() -> None:
     with pytest.raises(ValueError, match="non-unified device allocator"):
         MemoryPolicy(residual_storage="hbm", allocator="unified").validate_for_lsrk()
-    with pytest.raises(ValueError, match="endpoint RHS reuse"):
-        MemoryPolicy(reuse_endpoint_rhs=False, reuse_endpoint_dfdvp=True).validate_for_lsrk()
     with pytest.raises(ValueError, match="device/HBM residual storage"):
         MemoryPolicy(residual_storage="pinned_host", reuse_endpoint_rhs=True).validate_for_lsrk()
-    with pytest.raises(ValueError, match="not both"):
-        layout = SimpleNamespace(mesh=SimpleNamespace(shape={"vp": 2}))
-        MemoryPolicy(
-            reuse_endpoint_rhs=True,
-            reuse_endpoint_dfdvp=True,
-            reuse_vp_halos=True,
-        ).validate_for_lsrk(layout=layout)
+    with pytest.raises(ValueError, match="minimum memory"):
+        MemoryPolicy(residual_storage="pinned_host").validate_for_lsrk(minimum_memory=False)
 
 
 def test_native_and_skew_parallel_stencil_coexist_in_same_process() -> None:
@@ -198,7 +174,7 @@ def test_native_and_skew_parallel_stencil_coexist_in_same_process() -> None:
 
     rng = np.random.default_rng(7)
     values = jnp.asarray(rng.standard_normal((n_phi, n_mesh)))
-    j_maps_skew = _jax_padded_maps(maps_skew, n_mesh, jnp, map_backend="tile")
+    j_maps_skew = _jax_padded_maps(maps_skew, n_mesh, jnp)
     j_pref_skew = {k: jnp.asarray(v) for k, v in pref_skew.items()}
 
     d_native, _ = _stencils.y_first_hyper_toroidal(

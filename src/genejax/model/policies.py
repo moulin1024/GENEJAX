@@ -100,27 +100,16 @@ class PhysicsPolicy:
 
 @dataclass(frozen=True)
 class MemoryPolicy:
-    """Register storage, endpoint retention, and host-offload policies."""
+    """Register storage and endpoint retention policies."""
 
     residual_storage: Literal["device", "hbm", "pinned_host"] = "device"
     allocator: str | None = None
     unified_memory_forced: bool = False
     reuse_endpoint_rhs: bool = False
-    reuse_endpoint_dfdvp: bool = False
-    reuse_vp_halos: bool = False
-    pinned_reuse: bool = False
-    upload_prefetch: bool = False
-    download_overlap: bool = False
-    pinned_host_limit_gb: int = 256
-    minimum_rhs_mu_tile: int = 2
 
     def __post_init__(self) -> None:
         if self.residual_storage not in {"device", "hbm", "pinned_host"}:
             raise ValueError("LSRK residual storage must be device, hbm or pinned_host")
-        if self.minimum_rhs_mu_tile not in (2, 4, 5, 8):
-            raise ValueError("GENEJAX_MINIMUM_RHS_MU_TILE must be 2, 4, 5 or 8")
-        if self.pinned_host_limit_gb < 1:
-            raise ValueError("XLA_PJRT_GPU_HOST_MEMORY_LIMIT_GB must be positive")
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> MemoryPolicy:
@@ -133,13 +122,6 @@ class MemoryPolicy:
             allocator=allocator,
             unified_memory_forced=unified,
             reuse_endpoint_rhs=_parse_flag(source, "GENEJAX_LSRK_REUSE_ENDPOINT_RHS"),
-            reuse_endpoint_dfdvp=_parse_flag(source, "GENEJAX_LSRK_REUSE_ENDPOINT_DFDVP"),
-            reuse_vp_halos=_parse_flag(source, "GENEJAX_REUSE_VP_HALOS"),
-            pinned_reuse=_parse_flag(source, "GENEJAX_LSRK_PINNED_REUSE"),
-            upload_prefetch=_parse_flag(source, "GENEJAX_LSRK_UPLOAD_PREFETCH"),
-            download_overlap=_parse_flag(source, "GENEJAX_LSRK_DOWNLOAD_OVERLAP"),
-            pinned_host_limit_gb=int(source.get("XLA_PJRT_GPU_HOST_MEMORY_LIMIT_GB", "256")),
-            minimum_rhs_mu_tile=int(source.get("GENEJAX_MINIMUM_RHS_MU_TILE", "2")),
         )
 
     def validate_for_lsrk(
@@ -151,7 +133,7 @@ class MemoryPolicy:
         cache_endpoint_rhs: bool = False,
     ) -> MemoryPolicy:
         """Validate mutually-exclusive FE-LSRK54 storage and endpoint retention options."""
-
+        del layout
         resolved = (
             self
             if residual_storage is None
@@ -166,17 +148,6 @@ class MemoryPolicy:
             )
         if resolved.reuse_endpoint_rhs and storage == "pinned_host":
             raise ValueError("LSRK endpoint reuse requires device/HBM residual storage")
-        if resolved.reuse_endpoint_dfdvp and not resolved.reuse_endpoint_rhs:
-            raise ValueError("endpoint derivative retention requires endpoint RHS reuse")
-        vp_parts = 1 if layout is None else int(layout.mesh.shape.get("vp", 1))
-        if resolved.reuse_endpoint_dfdvp and vp_parts <= 1:
-            raise ValueError("endpoint derivative retention requires VP sharding")
-        if resolved.reuse_vp_halos and not resolved.reuse_endpoint_rhs:
-            raise ValueError("endpoint VP halo retention requires endpoint RHS reuse")
-        if resolved.reuse_vp_halos and vp_parts <= 1:
-            raise ValueError("endpoint VP halo retention requires VP sharding")
-        if resolved.reuse_vp_halos and resolved.reuse_endpoint_dfdvp:
-            raise ValueError("select endpoint VP halos or derivative retention, not both")
         if storage == "pinned_host" and not minimum_memory:
             raise ValueError("pinned_host LSRK residuals require minimum memory mode")
         return resolved
@@ -187,13 +158,6 @@ class MemoryPolicy:
             "allocator": self.allocator,
             "unified_memory_forced": self.unified_memory_forced,
             "reuse_endpoint_rhs": self.reuse_endpoint_rhs,
-            "reuse_endpoint_dfdvp": self.reuse_endpoint_dfdvp,
-            "reuse_vp_halos": self.reuse_vp_halos,
-            "pinned_reuse": self.pinned_reuse,
-            "upload_prefetch": self.upload_prefetch,
-            "download_overlap": self.download_overlap,
-            "pinned_host_limit_gb": self.pinned_host_limit_gb,
-            "minimum_rhs_mu_tile": self.minimum_rhs_mu_tile,
         }
 
 
@@ -294,66 +258,42 @@ class ShardingTransportPolicy:
 
 @dataclass(frozen=True)
 class KernelTuningPolicy:
-    """Backend kernel lowering, fusion, tiling, and unrolling parameters."""
+    """Backend kernel lowering and native FFI dispatch switches."""
 
-    map_backend: Literal["tile", "csr"] = "tile"
-    map_batch_rows: int = 128
-    fuse_y_maps: bool = False
     static_lax_map_axes: tuple[str, ...] = ("phi",)
-    overlap_planes: int = 0
-    overlap_allow_partial: bool = False
-    local_prefix_unroll: bool = False
-    tuple_stencil: bool = False
     bspline_raw_kernel: bool = True
     bspline_profile: bool = False
-    fused_cuda_kinetic: bool = True
+    fused_kinetic_ffi: bool = True
 
     def __post_init__(self) -> None:
-        if self.map_backend not in {"tile", "csr"}:
-            raise ValueError("GENEJAX_MAP_BACKEND must be tile or csr")
-        if not 1 <= self.map_batch_rows <= 4096:
-            raise ValueError("GENEJAX_MAP_BATCH_ROWS must be between 1 and 4096")
         unknown = set(self.static_lax_map_axes) - _VALID_STATIC_LAX_AXES
         if unknown:
             raise ValueError(
                 "GENEJAX_STATIC_LAX_MAP_AXES contains unsupported axes "
                 f"{sorted(unknown)!r}; supported axes are phi,species,mu,all,none."
             )
-        if not 0 <= self.overlap_planes <= 4:
-            raise ValueError("GENEJAX_OVERLAP_PLANES must be between 0 and 4")
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> KernelTuningPolicy:
         source = _env_map(env)
+        disable_ffi = _parse_bool_word(source, "GENEJAX_DISABLE_KINETIC_FFI") or _parse_bool_word(
+            source, "GENEJAX_DISABLE_CUDA_KINETIC"
+        )
         return cls(
-            map_backend=source.get("GENEJAX_MAP_BACKEND", "tile"),  # type: ignore[arg-type]
-            map_batch_rows=int(source.get("GENEJAX_MAP_BATCH_ROWS", "128")),
-            fuse_y_maps=_parse_flag(source, "GENEJAX_FUSE_Y_MAPS"),
             static_lax_map_axes=_parse_static_lax_map_axes(
                 source.get("GENEJAX_STATIC_LAX_MAP_AXES", "")
             ),
-            overlap_planes=int(source.get("GENEJAX_OVERLAP_PLANES", "0")),
-            overlap_allow_partial=_parse_flag(source, "GENEJAX_OVERLAP_ALLOW_PARTIAL"),
-            local_prefix_unroll=_parse_flag(source, "GENEJAX_LOCAL_PREFIX_UNROLL"),
-            tuple_stencil=_parse_flag(source, "GENEJAX_TUPLE_STENCIL"),
             bspline_raw_kernel=not _parse_bool_word(source, "GENEJAX_BSPLINE_DISABLE_RAW_KERNEL"),
             bspline_profile=_parse_bool_word(source, "GENEJAX_BSPLINE_PROFILE"),
-            fused_cuda_kinetic=not _parse_bool_word(source, "GENEJAX_DISABLE_CUDA_KINETIC"),
+            fused_kinetic_ffi=not disable_ffi,
         )
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "map_backend": self.map_backend,
-            "map_batch_rows": self.map_batch_rows,
-            "fuse_y_maps": self.fuse_y_maps,
             "static_lax_map_axes": list(self.static_lax_map_axes),
-            "overlap_planes": self.overlap_planes,
-            "overlap_allow_partial": self.overlap_allow_partial,
-            "local_prefix_unroll": self.local_prefix_unroll,
-            "tuple_stencil": self.tuple_stencil,
             "bspline_raw_kernel": self.bspline_raw_kernel,
             "bspline_profile": self.bspline_profile,
-            "fused_cuda_kinetic": self.fused_cuda_kinetic,
+            "fused_kinetic_ffi": self.fused_kinetic_ffi,
         }
 
 

@@ -34,9 +34,6 @@ def test_endpoint_guess_coupled_and_history_invalidation(tmp_path, monkeypatch, 
     monkeypatch.setenv('GENEJAX_FIELD_OWNERS','phi')
     monkeypatch.setenv('GENEJAX_LSRK_RESIDUAL_STORAGE','hbm')
     monkeypatch.setenv('GENEJAX_LSRK_REUSE_ENDPOINT_RHS','1')
-    monkeypatch.setenv('GENEJAX_REUSE_VP_HALOS','1')
-    monkeypatch.setenv('GENEJAX_LSRK_REUSE_ENDPOINT_DFDVP','0')
-    monkeypatch.setenv('GENEJAX_MINIMUM_RHS_MU_TILE','5')
     params = write_phi_case(tmp_path,n_phi=4,n_vp=8,n_mu=5)
     req = RunRequest.from_paths(params,field_solver='hypre',memory_mode='minimum',
         time_stepping_scheme='fe-lsrk54',sharding='phi_species',distributed_backend='jax',

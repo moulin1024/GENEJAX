@@ -10,10 +10,10 @@ extensions.
   executables (`stage_bundle.py`, `owned_tiles.py`, `rz_tiles.py`).
 - Couple distributed kinetic stages to field solves (`field_bridge.py`,
   `phi_field_owner.py`, `field_owner.py`, `hypre/`).
-- Manage device and pinned-host residual registers (`residual_register.py`,
-  `host_residual.py`, `pinned_residual.py`).
-- Compile and cache native CUDA/C++ XLA FFI targets (`_cuda_build.py`,
-  `cuda_kinetic.py`, `hypre/`).
+- Manage device and host-offloaded 2N residual registers (`residual_register.py`,
+  `kinetic_ffi/host_stage.py`).
+- Compile and cache unified CUDA/CPU XLA FFI backends (`_cuda_build.py`,
+  `kinetic_ffi/`, `hypre/`).
 
 ## Forbidden Imports
 

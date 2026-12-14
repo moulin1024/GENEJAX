@@ -31,14 +31,11 @@ def model_state(tmp_path, n_phi=4, n_mu=3):
     return model, DynamicState(distribution=f, fields=fields, time=0., step=0)
 
 
-@pytest.mark.parametrize("phi_parts,species_parts,n_phi,partial", [
-    (1, 1, 4, False), (1, 2, 4, False), (2, 2, 4, False), (4, 1, 4, False),
-    (4, 2, 16, True)])
-@pytest.mark.parametrize("tuple_stencil", [False, True])
-def test_owned_rhs_moments_updates_and_communication(tmp_path, phi_parts, species_parts, n_phi, partial, tuple_stencil, monkeypatch):
-    monkeypatch.setenv("GENEJAX_TUPLE_STENCIL", str(int(tuple_stencil)))
-    monkeypatch.setenv("GENEJAX_OVERLAP_ALLOW_PARTIAL", str(int(partial)))
-    monkeypatch.setenv("GENEJAX_OVERLAP_PLANES", "2")
+@pytest.mark.parametrize("phi_parts,species_parts,n_phi", [
+    (1, 1, 4), (1, 2, 4), (2, 2, 4), (4, 1, 4), (4, 2, 16)])
+@pytest.mark.parametrize("use_ffi", [False, True])
+def test_owned_rhs_moments_updates_and_communication(tmp_path, phi_parts, species_parts, n_phi, use_ffi, monkeypatch):
+    monkeypatch.setenv("GENEJAX_DISABLE_KINETIC_FFI", "0" if use_ffi else "1")
     if jax.local_device_count() < phi_parts * species_parts:
         pytest.skip("requires four CPU/GPU devices")
     model, state = model_state(tmp_path, n_phi=n_phi)
@@ -170,38 +167,3 @@ def test_native_initialization_matches_global_noise(tmp_path):
     np.testing.assert_array_equal(actual.distribution, reference.distribution)
     assert len(actual.distribution.addressable_shards) == 4
     assert all(shard.data.shape[:2] == (2, 1) for shard in actual.distribution.addressable_shards)
-
-
-@pytest.mark.parametrize("overlap", [1, 2])
-def test_overlap_prefix_and_unsplit_tail_match_reference(tmp_path, monkeypatch, overlap):
-    if jax.local_device_count() < 4:
-        pytest.skip("requires four devices")
-    monkeypatch.setenv("GENEJAX_OVERLAP_PLANES", str(overlap))
-    monkeypatch.setenv("GENEJAX_OVERLAP_ALLOW_PARTIAL", "1")
-    model, state = model_state(tmp_path, n_phi=8)
-    layout = PhiSpeciesSharding.build(phi_parts=2, species_parts=2, species_count=2, n_phi=8)
-    owned = layout.place_state(state)
-    kernels = OwnedTileKernels(model, layout=layout)
-    assert kernels.overlap_planes == overlap
-    ref = SectionedRk4Runner(model, resources=prepare_solver_resources(model))
-    fields = state.fields
-    pre = ref.pre_dynamic_kernel(state.distribution, fields.phi, fields.apar, fields.bpar, 0.)
-    rhs = ref.total_rhs_kernel(pre, state.distribution, fields.epar)
-    f, fields = owned.distribution, owned.fields
-    args = (fields.phi, fields.apar, fields.bpar, fields.epar, kernels.log_for(f))
-    np.testing.assert_allclose(kernels.rhs(f, *args), rhs, rtol=2.e-11, atol=2.e-11)
-    acc, stage = kernels.advance(f, .3 * f, jnp.copy(f), *args, .01, .02)
-    np.testing.assert_allclose(acc, .3 * state.distribution + .01 * rhs, rtol=2.e-11, atol=2.e-11)
-    np.testing.assert_allclose(stage, state.distribution + .02 * rhs, rtol=2.e-11, atol=2.e-11)
-
-
-def test_overlap_default_rejects_partial_owned_block(tmp_path, monkeypatch):
-    if jax.local_device_count() < 4:
-        pytest.skip("requires four devices")
-    monkeypatch.setenv("GENEJAX_OVERLAP_PLANES", "2")
-    monkeypatch.delenv("GENEJAX_OVERLAP_ALLOW_PARTIAL", raising=False)
-    model, state = model_state(tmp_path, n_phi=8)
-    layout = PhiSpeciesSharding.build(phi_parts=2, species_parts=2, species_count=2, n_phi=8)
-    kernels = OwnedTileKernels(model, layout=layout)
-    assert kernels._overlap_count(jnp.zeros((4, 1, 9, 2, 2))) == 0
-    assert kernels._overlap_count(jnp.zeros((2, 1, 9, 2, 2))) == 2
