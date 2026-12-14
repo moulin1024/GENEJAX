@@ -13,7 +13,7 @@ def write_step_profile(path: Path, records, *, warmup_steps: int):
     report = {
         "schema": "genejax.step_profile.v3",
         "units": "seconds",
-        "scope": "single-layout GMG RK4; synchronized host wall time; initialization and output excluded",
+        "scope": "single-layout HYPRE RK4; synchronized host wall time; initialization and output excluded",
         "definitions": {
             "static_rhs_collision": "Fused static Vlasov and collision RHS, including composition and any prescribed kinetic source, summed over all evaluations",
             "exchange": "Zero: no inter-device exchange in the supported single layout",

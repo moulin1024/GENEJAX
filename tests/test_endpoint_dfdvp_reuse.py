@@ -32,7 +32,7 @@ def test_retained_derivative_and_finish(tmp_path, monkeypatch, phi, vp, mu, sp, 
         pytest.skip('requires up to sixteen devices')
     monkeypatch.setenv('GENEJAX_MINIMUM_RHS_MU_TILE', str(width))
     params = write_phi_case(tmp_path, n_phi=4, n_vp=8, n_mu=5*mu)
-    base = RunRequest.from_paths(params, field_solver='gmg', memory_mode='minimum',
+    base = RunRequest.from_paths(params, field_solver='hypre', memory_mode='minimum',
                                 time_stepping_scheme='fe-lsrk54')
     req = replace(base, sharding='phi_species', distributed_backend='jax',
                   phi_partitions=phi, vp_partitions=vp, mu_partitions=mu, species_partitions=sp)
@@ -79,7 +79,7 @@ def test_coupled_endpoint_derivative_reuse(tmp_path, monkeypatch, retention, vp)
     monkeypatch.setenv('GENEJAX_LSRK_RESIDUAL_STORAGE', 'hbm')
     monkeypatch.setenv('GENEJAX_MINIMUM_RHS_MU_TILE', '5')
     params = write_phi_case(tmp_path, n_phi=4, n_vp=8, n_mu=5)
-    req = RunRequest.from_paths(params, field_solver='gmg', memory_mode='minimum',
+    req = RunRequest.from_paths(params, field_solver='hypre', memory_mode='minimum',
         time_stepping_scheme='fe-lsrk54', sharding='phi_species', distributed_backend='jax',
         phi_partitions=1, vp_partitions=vp, species_partitions=2)
     model = build_static_model_from_request(req)

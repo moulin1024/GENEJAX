@@ -799,9 +799,9 @@ def _species_params(name: str) -> str:
 """
 
 
-@pytest.mark.parametrize(('solver', 'sharding'), [('direct', 'single'), ('gmg', 'phi')])
+@pytest.mark.parametrize(('solver', 'sharding'), [('direct', 'single'), ('hypre', 'phi')])
 def test_prescribed_sources_reject_unsupported_execution(tmp_path: Path, solver: str, sharding: str) -> None:
     params = _write_case(tmp_path, n_timesteps=0)
     request = RunRequest.from_paths(params, field_solver=solver, sharding=sharding)
-    with pytest.raises(ValueError, match='prescribed sources currently require single-layout GMG'):
+    with pytest.raises(ValueError, match='prescribed sources currently require single-layout HYPRE'):
         run_case(request, source_factory=lambda model: None)

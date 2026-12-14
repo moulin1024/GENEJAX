@@ -22,9 +22,8 @@ from genejax.field_solver.inputs import MaxwellFieldInputs, OhmInputs
 from genejax.field_solver.operators import field_matvec_batched
 from genejax.field_solver.stage import (
     FieldInitialGuess,
-    GMGPolicy,
-    build_jitted_gmg_field_stage_runner,
-    build_jitted_gmg_ohm_solve_runner,
+    FieldSolvePolicy,
+    solve_field_stage_direct,
 )
 from genejax.field_solver.validation.annulus_mms import (
     AnnulusMMSConfig,
@@ -32,6 +31,7 @@ from genejax.field_solver.validation.annulus_mms import (
     build_jax_operators,
     coefficient_values,
     manufactured_exact,
+    run_annulus_mms,
 )
 from genejax.model.policies import ExecutionPolicies, HyprePolicy
 from genejax.workflows.request import RunRequest
@@ -115,6 +115,17 @@ def test_run_request_accepts_hypre_for_ferk4_and_lsrk54(tmp_path: Path) -> None:
             memory_mode=mem,
         )
         assert req.field_solver == "hypre"
+    with pytest.raises(ValueError, match="direct|hypre"):
+        RunRequest.from_paths(params, field_solver="gmg")
+
+
+@pytest.mark.skipif(not _HAS_HYPRE, reason="HYPRE installation not available")
+def test_hypre_annulus_mms_report_passes() -> None:
+    report = run_annulus_mms(AnnulusMMSConfig(n=32, levels=1, batch_size=2, rtol=1.0e-10, atol=1.0e-14))
+    assert report["ok"], report
+    assert report["policy"]["solver"] == "hypre"
+    assert report["solution_relative_error"] <= 1.0e-8
+    assert report["residual_relative_norm"] <= 5.0e-10
 
 
 @pytest.mark.skipif(not _HAS_HYPRE, reason="HYPRE installation not available")
@@ -151,8 +162,8 @@ def test_hypre_annulus_mms_general_solver() -> None:
 
 
 @pytest.mark.skipif(not _HAS_HYPRE, reason="HYPRE installation not available")
-def test_hypre_maxwell_and_ohm_match_gmg_with_target_and_amg_reuse() -> None:
-    cfg = AnnulusMMSConfig(n=32, levels=2, batch_size=3, rtol=1.0e-10, atol=1.0e-14)
+def test_hypre_maxwell_and_ohm_match_direct_with_target_and_amg_reuse() -> None:
+    cfg = AnnulusMMSConfig(n=24, levels=1, batch_size=3, rtol=1.0e-10, atol=1.0e-14)
     host_levels = build_annulus_hierarchy(cfg)
     levels = jaxify_hierarchy(tuple(host_levels), jnp)
     static = make_static_from_levels(levels, jnp)
@@ -166,11 +177,9 @@ def test_hypre_maxwell_and_ohm_match_gmg_with_target_and_amg_reuse() -> None:
     not_in_target[inner0[::25]] = 0.0
     caches = build_field_equation_caches(jacobian, not_in_target, static, rho_over_l=0.02)
 
-    policy = GMGPolicy(tol=1.0e-10, atol=1.0e-15, maxiter=100, bpar_mode="zero")
+    policy = FieldSolvePolicy(tol=1.0e-10, atol=1.0e-15, maxiter=100, bpar_mode="zero")
     hypre_maxwell = build_jitted_hypre_field_stage_runner(static, caches, policy)
     hypre_ohm = build_jitted_hypre_ohm_solve_runner(static, caches, policy)
-    gmg_maxwell = build_jitted_gmg_field_stage_runner(static, caches, policy)
-    gmg_ohm = build_jitted_gmg_ohm_solve_runner(static, caches, policy)
 
     # Zero-RHS fast path check.
     zeros = jnp.zeros((3, n_pts), dtype=jnp.float64)
@@ -207,11 +216,10 @@ def test_hypre_maxwell_and_ohm_match_gmg_with_target_and_amg_reuse() -> None:
         ig = FieldInitialGuess(phi=guess_phi, apar=guess_apar, epar=guess_epar)
 
         h_m = hypre_maxwell(m_in, static, caches, initial_guess=ig)
-        g_m = gmg_maxwell(m_in, static, caches, initial_guess=ig)
         h_e, h_ed = hypre_ohm(o_in, initial_guess=guess_epar)
-        g_e, _ = gmg_ohm(o_in, initial_guess=guess_epar)
+        d_out = solve_field_stage_direct(m_in, static, caches, ohm_inputs=o_in, bpar_mode="zero")
 
-        for a, b in ((h_m.phi, g_m.phi), (h_m.apar, g_m.apar), (h_e, g_e)):
+        for a, b in ((h_m.phi, d_out.phi), (h_m.apar, d_out.apar), (h_e, d_out.epar)):
             rel = float(jnp.linalg.norm(a - b) / jnp.linalg.norm(b))
             assert rel <= 1.0e-9, f"step={step_idx} rel={rel}"
         assert float(h_m.diagnostics.quasineutrality.max_relative_residual) <= 1.0e-10
@@ -271,7 +279,7 @@ def test_field_solver_runtime_registry_resolves_hypre() -> None:
     fake_model = SimpleNamespace(
         field_static=static,
         field_caches=caches,
-        policies={"field": {"solver": "hypre", "policy": GMGPolicy(tol=1.0e-10, maxiter=50)}},
+        policies={"field": {"solver": "hypre", "policy": FieldSolvePolicy(tol=1.0e-10, maxiter=50)}},
     )
     solver = field_solver_for_model(fake_model)
     assert callable(solver)

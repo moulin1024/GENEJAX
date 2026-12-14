@@ -15,7 +15,7 @@ class FieldSolverStatic:
     """Static arrays consumed by matrix-free field solvers.
 
     The object mirrors the small part of the runtime static context needed by
-    GMG while remaining independent from the main GeneJAX runtime.
+    the field solvers while remaining independent from the main GeneJAX runtime.
     """
 
     field_solver_arrays: dict[str, Any]
@@ -38,10 +38,6 @@ def as_namespace(static: FieldSolverStatic) -> SimpleNamespace:
 def make_static_from_levels(
     levels: tuple[dict[str, Any], ...],
     array_api,
-    *,
-    presweeps: int = 2,
-    postsweeps: int = 2,
-    coarsest_sweeps: int = 10,
 ) -> FieldSolverStatic:
     """Build the solver static object from a JAX-typed hierarchy."""
 
@@ -51,11 +47,8 @@ def make_static_from_levels(
     csr = _jaxify_csr_template(finest, array_api)
     return FieldSolverStatic(
         field_solver_arrays={
-            "gmg_hierarchy": levels,
-            "gmg_n_levels": len(levels),
-            "gmg_presweeps": int(presweeps),
-            "gmg_postsweeps": int(postsweeps),
-            "gmg_coarsest_sweeps": int(coarsest_sweeps),
+            "levels": levels,
+            "n_levels": len(levels),
             "n_points": int(finest["n_points"]),
             "nnz": csr["nnz"],
             "spacing_f": finest["spacing"],

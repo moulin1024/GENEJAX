@@ -2,12 +2,10 @@
 
 from genejax.field_solver.placement import FieldSolverPlacement
 from genejax.field_solver.stage.direct import solve_field_stage_direct
-from genejax.field_solver.stage.jit_runner import (
-    build_jitted_gmg_field_stage_runner,
-    build_jitted_gmg_ohm_solve_runner,
-)
-from genejax.field_solver.stage.policies import GMGPolicy
+from genejax.field_solver.stage.policies import FieldSolvePolicy
 from genejax.field_solver.stage.solve import (
+    register_field_solver_backend,
+    solve_field_operator,
     solve_field_stage,
     solve_maxwell_fields,
     solve_ohm_field,
@@ -21,15 +19,15 @@ from genejax.field_solver.stage.types import (
 
 __all__ = [
     "EquationSolveDiagnostics",
-    "FieldSolverPlacement",
     "FieldInitialGuess",
     "FieldSolveDiagnostics",
     "FieldSolveOutputs",
-    "GMGPolicy",
-    "build_jitted_gmg_field_stage_runner",
-    "build_jitted_gmg_ohm_solve_runner",
-    "solve_field_stage_direct",
+    "FieldSolvePolicy",
+    "FieldSolverPlacement",
+    "register_field_solver_backend",
+    "solve_field_operator",
     "solve_field_stage",
+    "solve_field_stage_direct",
     "solve_maxwell_fields",
     "solve_ohm_field",
 ]

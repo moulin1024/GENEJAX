@@ -23,7 +23,7 @@ from phi_distributed_case import write_phi_case
 
 def model_state(tmp_path, n_phi=4, n_mu=3):
     model = build_static_model_from_request(RunRequest.from_paths(
-        write_phi_case(tmp_path, n_phi=n_phi, n_mu=n_mu), field_solver="gmg"))
+        write_phi_case(tmp_path, n_phi=n_phi, n_mu=n_mu), field_solver="hypre"))
     rng = np.random.default_rng(64)
     f = jnp.asarray(rng.uniform(.1, 1., (n_phi, 2, 9, model.velocity_grid.vp.size, model.velocity_grid.mu.size)))
     fields = FieldState(**{k: jnp.asarray(rng.normal(size=(n_phi, 9)) * .001)
@@ -130,7 +130,7 @@ def test_combined_workflow_ferk4_preserves_owned_state(tmp_path, cache):
         solve_initial_fields_for_runtime_state,
     )
     model, initial = model_state(tmp_path)
-    request = RunRequest.from_paths(tmp_path / "params_in.txt", field_solver="gmg",
+    request = RunRequest.from_paths(tmp_path / "params_in.txt", field_solver="hypre",
         sharding="phi_species", distributed_backend="jax",
         phi_partitions=2, species_partitions=2,
         time_stepping_scheme="ferk4", memory_mode="bounded", cache_endpoint_rhs=cache)

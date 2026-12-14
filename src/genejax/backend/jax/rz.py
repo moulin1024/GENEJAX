@@ -52,7 +52,7 @@ class RZModelPlan:
             maps[name].eliminate_zeros()
         neighbors = {key: np.asarray(value) for key, value in arrays["neighbor"].items()}
         graph = dependency_graph(neighbors, maps, n)
-        finest = model.field_static.field_solver_arrays["gmg_hierarchy"][0]
+        finest = model.field_static.field_solver_arrays["levels"][0]
         coords = np.stack((np.asarray(finest["cart_i"]), np.asarray(finest["cart_j"])), axis=1)
         self.groups = balanced_graph_partition(coords, graph, parts)
         self.distribution = rows_for_graph(self.groups, graph)

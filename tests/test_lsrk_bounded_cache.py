@@ -21,7 +21,7 @@ def test_bounded_lsrk_matches_minimum(tmp_path,monkeypatch,prefix):
         'GENEJAX_OVERLAP_PLANES':str(prefix),'GENEJAX_OVERLAP_ALLOW_PARTIAL':'0',
         'GENEJAX_LOCAL_PREFIX_UNROLL':'0'}.items():monkeypatch.setenv(name,value)
     params=write_phi_case(tmp_path,n_phi=8,n_vp=8,n_mu=10)
-    req=RunRequest.from_paths(params,field_solver='gmg',memory_mode='minimum',
+    req=RunRequest.from_paths(params,field_solver='hypre',memory_mode='minimum',
         time_stepping_scheme='fe-lsrk54',sharding='phi_species',distributed_backend='jax',
         phi_partitions=2,vp_partitions=2,mu_partitions=2,species_partitions=2)
     model=build_static_model_from_request(req)

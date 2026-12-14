@@ -23,14 +23,14 @@ from genejax.timestep.integrators import FERK4Integrator, RK4Integrator
 def supports_bounded(model: Any, axis: str, *, profile: bool = False) -> bool:
     """Keep automatic selection explicit; other physics retain their runner."""
 
-    return (
-        model.policies.get("field", {}).get("solver") in {"gmg", "hypre"}
+    return bool(
+        model.policies.get("field", {}).get("solver") == "hypre"
         and axis in {"single", "phi_species"}
-        and model.kinetic_static_arrays["static"].get("production_static_rhs")
-        and model.kinetic_static_arrays["collision"].get("production_collision_rhs")
-        and model.kinetic_static_arrays["induction"].get("production_dynamic_rhs")
-        and model.plans["induction"].include_epar
-        and not model.plans["collision"].include_relaxation
+        and model.kinetic_static_arrays.get("static", {}).get("production_static_rhs")
+        and model.kinetic_static_arrays.get("collision", {}).get("production_collision_rhs")
+        and model.kinetic_static_arrays.get("induction", {}).get("production_dynamic_rhs")
+        and getattr(model.plans.get("induction"), "include_epar", False)
+        and not getattr(model.plans.get("collision"), "include_relaxation", True)
         and model.prescribed_sources is None
         and not profile
     )

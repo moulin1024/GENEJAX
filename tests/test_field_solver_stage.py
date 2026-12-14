@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import numpy as np
 
+from genejax.backend.jax.hypre_field import build_jitted_hypre_field_stage_runner
 from genejax.field_solver.equations import (
     assemble_ampere_request,
     assemble_ohm_request,
@@ -13,9 +14,8 @@ from genejax.field_solver.inputs import MaxwellFieldInputs, OhmInputs
 from genejax.field_solver.operators import field_matvec_batched
 from genejax.field_solver.stage import (
     FieldInitialGuess,
+    FieldSolvePolicy,
     FieldSolverPlacement,
-    GMGPolicy,
-    build_jitted_gmg_field_stage_runner,
     solve_field_stage,
 )
 from genejax.field_solver.validation.annulus_mms import (
@@ -30,10 +30,10 @@ def test_field_stage_solves_maxwell_and_ohm_requests() -> None:
     import jax.numpy as jnp
 
     jax.config.update("jax_enable_x64", True)
-    config = AnnulusMMSConfig(n=32, levels=3)
+    config = AnnulusMMSConfig(n=32, levels=1)
     host_levels = build_annulus_hierarchy(config)
     levels = jaxify_hierarchy(tuple(host_levels), jnp)
-    static = make_static_from_levels(levels, jnp, presweeps=4, postsweeps=4, coarsest_sweeps=20)
+    static = make_static_from_levels(levels, jnp)
     jacobian = jnp.asarray(coefficient_values(host_levels[0], config), dtype=jnp.float64)
     not_in_target = jnp.ones_like(jacobian)
     caches = build_field_equation_caches(jacobian, not_in_target, static, rho_over_l=1.0)
@@ -75,7 +75,7 @@ def test_field_stage_solves_maxwell_and_ohm_requests() -> None:
         lambda_ohm=jnp.zeros_like(exact),
         b_ohm=ohm_rhs,
     )
-    policy = GMGPolicy(tol=1.0e-8, atol=1.0e-12, maxiter=80)
+    policy = FieldSolvePolicy(tol=1.0e-8, atol=1.0e-12, maxiter=80)
     outputs = solve_field_stage(
         field_inputs,
         static,
@@ -95,7 +95,7 @@ def test_field_stage_solves_maxwell_and_ohm_requests() -> None:
     assert np.all(np.asarray(outputs.diagnostics.ohm.iterations) <= 80)
     assert outputs.diagnostics.placement == FieldSolverPlacement()
 
-    runner = build_jitted_gmg_field_stage_runner(static, caches, policy)
+    runner = build_jitted_hypre_field_stage_runner(static, caches, policy)
     jitted_outputs = runner(
         field_inputs,
         static,

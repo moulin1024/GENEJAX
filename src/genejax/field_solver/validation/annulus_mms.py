@@ -7,7 +7,6 @@ from typing import Any
 
 import numpy as np
 
-from genejax.field_solver.gmg import solve_field_operator_gmg_batched
 from genejax.field_solver.hierarchy import (
     attach_inner_restriction,
     coarsen_cut_cell_geometry,
@@ -19,6 +18,7 @@ from genejax.field_solver.operators import (
     build_operator_hierarchy_from_components,
     field_matvec_batched,
 )
+from genejax.field_solver.stage import solve_field_operator
 
 
 @dataclass(frozen=True)
@@ -26,22 +26,19 @@ class AnnulusMMSConfig:
     """Configuration for the annulus weighted-Poisson MMS case."""
 
     n: int = 64
-    levels: int = 3
+    levels: int = 1
     batch_size: int = 2
     inner_radius: float = 0.22
     outer_radius: float = 0.45
     alpha: float = 0.0
     weight_amplitude: float = 0.5
-    rtol: float = 1.0e-8
-    atol: float = 1.0e-12
-    maxiter: int = 80
-    presweeps: int = 4
-    postsweeps: int = 4
-    coarse_sweeps: int = 20
+    rtol: float = 1.0e-10
+    atol: float = 1.0e-14
+    maxiter: int = 100
 
 
 def run_annulus_mms(config: AnnulusMMSConfig) -> dict[str, Any]:
-    """Run the solver GMG solver on a self-contained MMS problem."""
+    """Run the HYPRE field solver on a self-contained MMS problem."""
 
     import jax
     import jax.numpy as jnp
@@ -49,21 +46,8 @@ def run_annulus_mms(config: AnnulusMMSConfig) -> dict[str, Any]:
     jax.config.update("jax_enable_x64", True)
     host_levels = build_annulus_hierarchy(config)
     levels = jaxify_hierarchy(tuple(host_levels), jnp)
-    static = make_static_from_levels(
-        levels,
-        jnp,
-        presweeps=config.presweeps,
-        postsweeps=config.postsweeps,
-        coarsest_sweeps=config.coarse_sweeps,
-    )
+    static = make_static_from_levels(levels, jnp)
     operators = build_jax_operators(host_levels, static, config, jnp)
-    batched_operators = tuple(
-        {
-            "coeffs": jnp.broadcast_to(level["coeffs"], (config.batch_size,) + level["coeffs"].shape),
-            "diag": jnp.broadcast_to(level["diag"], (config.batch_size,) + level["diag"].shape),
-        }
-        for level in operators
-    )
 
     base_exact = jnp.asarray(manufactured_exact(host_levels[0], config), dtype=jnp.float64)
     exact_rows = [
@@ -71,32 +55,29 @@ def run_annulus_mms(config: AnnulusMMSConfig) -> dict[str, Any]:
         for batch_index in range(config.batch_size)
     ]
     x_exact = jnp.stack(exact_rows, axis=0)
-    coeffs = batched_operators[0]["coeffs"]
-    diag = batched_operators[0]["diag"]
+    coeffs = jnp.broadcast_to(operators[0]["coeffs"], (config.batch_size,) + operators[0]["coeffs"].shape)
     rhs = field_matvec_batched(coeffs, x_exact, static)
     x0 = jnp.zeros_like(x_exact).at[:, levels[0]["boundary0"]].set(
         x_exact[:, levels[0]["boundary0"]],
         unique_indices=True,
     )
+    h0 = host_levels[0]
+    co0 = jnp.asarray(coefficient_values(h0, config), dtype=jnp.float64)
+    co_batched = jnp.broadcast_to(co0[None, :], (config.batch_size, int(h0["n_points"])))
+    xi0 = jnp.ones((len(h0["inner0"]),), dtype=jnp.float64)
+    lam_batched = jnp.full((config.batch_size, len(h0["inner0"])), float(config.alpha), dtype=jnp.float64)
 
-    @jax.jit
-    def solve():
-        return solve_field_operator_gmg_batched(
-            coeffs,
-            rhs,
-            diag,
-            static,
-            level_operators=batched_operators,
-            x0=x0,
-            tol=config.rtol,
-            atol=config.atol,
-            maxiter=config.maxiter,
-            gmg_presweeps=config.presweeps,
-            gmg_postsweeps=config.postsweeps,
-            gmg_coarsest_sweeps=config.coarse_sweeps,
-        )
-
-    solution, info = solve()
+    solution, info = solve_field_operator(
+        co_batched,
+        xi0,
+        lam_batched,
+        rhs,
+        static,
+        x0=x0,
+        tol=config.rtol,
+        atol=config.atol,
+        maxiter=config.maxiter,
+    )
     residual = field_matvec_batched(coeffs, solution, static) - rhs
     inner0 = static.field_solver_arrays["inner0"]
     solution_error = solution[:, inner0] - x_exact[:, inner0]
@@ -112,15 +93,12 @@ def run_annulus_mms(config: AnnulusMMSConfig) -> dict[str, Any]:
         "mesh_levels": int(config.levels),
         "batch_size": int(config.batch_size),
         "policy": {
-            "krylov": "bicgstab",
-            "preconditioner": "gmg_vcycle",
-            "smoother": "weighted_jacobi",
+            "solver": "hypre",
+            "krylov": "pcg",
+            "preconditioner": "boomeramg",
             "rtol": float(config.rtol),
             "atol": float(config.atol),
             "maxiter": int(config.maxiter),
-            "presweeps": int(config.presweeps),
-            "postsweeps": int(config.postsweeps),
-            "coarse_sweeps": int(config.coarse_sweeps),
         },
         "level_active_points": [int(level["n_points"]) for level in host_levels],
         "level_inner_points": [int(level["inner0"].shape[0]) for level in host_levels],
@@ -139,7 +117,7 @@ def run_annulus_mms(config: AnnulusMMSConfig) -> dict[str, Any]:
 
 
 def build_annulus_hierarchy(config: AnnulusMMSConfig) -> list[dict[str, Any]]:
-    """Build compressed cut-cell annulus GMG levels."""
+    """Build compressed cut-cell annulus mesh levels."""
 
     n = int(config.n)
     h0 = 1.0 / float(n + 1)
@@ -210,11 +188,11 @@ def build_jax_operators(host_levels, static, config: AnnulusMMSConfig, jnp):
     co_levels = tuple(jnp.asarray(coefficient_values(level, config), dtype=jnp.float64) for level in host_levels)
     xi_levels = tuple(
         jnp.ones((int(level["inner0"].shape[0]),), dtype=jnp.float64)
-        for level in static.field_solver_arrays["gmg_hierarchy"]
+        for level in static.field_solver_arrays["levels"]
     )
     lambda_levels = tuple(
         jnp.full((int(level["inner0"].shape[0]),), float(config.alpha), dtype=jnp.float64)
-        for level in static.field_solver_arrays["gmg_hierarchy"]
+        for level in static.field_solver_arrays["levels"]
     )
     return build_operator_hierarchy_from_components(co_levels, xi_levels, lambda_levels, static)
 

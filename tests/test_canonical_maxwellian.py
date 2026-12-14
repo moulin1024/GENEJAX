@@ -462,10 +462,10 @@ def test_canonical_maxwellian_mesh_generation_and_run_workflow(tmp_path: Path):
         assert float(mag.getncattr("absB_max")) > 0.0
 
     art_canon = run_case(
-        RunRequest.from_paths(params_canon, mesh=mesh_path, output_dir=tmp_path / "out_canon", field_solver="gmg")
+        RunRequest.from_paths(params_canon, mesh=mesh_path, output_dir=tmp_path / "out_canon", field_solver="hypre")
     )
     art_ord = run_case(
-        RunRequest.from_paths(params_ord, mesh=mesh_path, output_dir=tmp_path / "out_ord", field_solver="gmg")
+        RunRequest.from_paths(params_ord, mesh=mesh_path, output_dir=tmp_path / "out_ord", field_solver="hypre")
     )
     assert dict(art_canon.report.metadata)["all_finite"] is True
     f_canon = np.asarray(art_canon.run_result.state.distribution)

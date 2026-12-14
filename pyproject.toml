@@ -37,7 +37,7 @@ genejax = "genejax.__main__:main"
 genejax-mesh = "genejax.cli.mesh:main"
 genejax-run = "genejax.cli.run:main"
 genejax-mesh-audit = "genejax.cli.mesh_audit:main"
-genejax-gmg-field-solver-audit = "genejax.cli.gmg_field_solver_audit:main"
+genejax-hypre-field-solver-audit = "genejax.cli.hypre_field_solver_audit:main"
 genejax-alignment-status = "genejax.cli.alignment_status:main"
 
 [tool.setuptools.package-dir]

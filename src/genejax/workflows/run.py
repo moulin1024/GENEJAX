@@ -35,11 +35,11 @@ def run_case(
 
     A source factory optionally binds prescribed verification data to the loaded
     geometry. Supply the same factory when restarting a forced run. It is
-    supported by the single-layout GMG path and does not replace stage physics.
+    supported by the single-layout HYPRE path and does not replace stage physics.
     """
 
-    if source_factory is not None and (request.sharding != "single" or request.field_solver not in {"gmg", "hypre"}):
-        raise ValueError("prescribed sources currently require single-layout GMG or HYPRE execution")
+    if source_factory is not None and (request.sharding != "single" or request.field_solver != "hypre"):
+        raise ValueError("prescribed sources currently require single-layout HYPRE execution")
     static_model = build_static_model_from_request(request)
     if source_factory is not None:
         static_model = replace(static_model, prescribed_sources=source_factory(static_model))

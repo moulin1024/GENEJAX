@@ -15,7 +15,7 @@ from phi_distributed_case import write_phi_case
 
 def case(tmp_path, *, rz=2, mu=2, sp=2, phi=1):
     params = write_phi_case(tmp_path, n_phi=4 * phi, n_vp=8, n_mu=4)
-    base = RunRequest.from_paths(params, field_solver="gmg", memory_mode="bounded", cache_endpoint_rhs=True,
+    base = RunRequest.from_paths(params, field_solver="hypre", memory_mode="bounded", cache_endpoint_rhs=True,
                                 time_stepping_scheme="ferk4")
     req = replace(base, sharding="phi_species", distributed_backend="jax", phi_partitions=phi,
                   rz_partitions=rz, mu_partitions=mu, species_partitions=sp)

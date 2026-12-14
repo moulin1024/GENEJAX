@@ -34,7 +34,7 @@ def assemble_field_operator_hierarchy_from_components(
     source,
     static,
 ) -> tuple[object, object, object, tuple[dict[str, object], ...]]:
-    """Assemble finest operator/RHS plus rediscretized GMG hierarchy."""
+    """Assemble finest operator/RHS plus rediscretized field-mesh level hierarchy."""
 
     levels = build_operator_hierarchy_from_components(co_levels, xi_levels, lambda_levels, static)
     coeffs = levels[0]["coeffs"]

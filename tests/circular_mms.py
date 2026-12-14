@@ -421,11 +421,10 @@ def request(params, output, *, dt, steps, restart=None):
     req = RunRequest.from_paths(
         params,
         output_dir=output,
-        field_solver="gmg",
+        field_solver="hypre",
         iterative_tol=1.0e-10,
         iterative_atol=1.0e-13,
         iterative_maxiter=200,
-        gmg_preconditioner_precision="fp64",
         restart_dir=restart,
     )
     loop = replace(

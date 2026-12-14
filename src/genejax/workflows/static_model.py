@@ -54,10 +54,7 @@ def build_static_model_from_request(request: RunRequest) -> StaticModel:
         kinetic_arrays.get("collision", {}).get("production_collision_rhs")
     )
     ohm_arrays = _ohm_arrays(request.run, mesh, velocity)
-    field_policy = field_policy_for_request(
-        request,
-        smoother_unroll=exec_policies.kernel.gmg_smoother_unroll,
-    )
+    field_policy = field_policy_for_request(request)
     model_policies: dict[str, Any] = {
         "field": field_policy,
         "execution": exec_policies,
@@ -213,20 +210,7 @@ def _read_map_matrices(ds) -> dict[str, dict[str, np.ndarray]]:
 def _read_field_hierarchy(ds) -> tuple[dict[str, Any], ...]:
     plane = ds.groups["multigrid"].groups["multigrid_plane001"]
     level_names = sorted(name for name in plane.groups if name.startswith("mesh_lvl_"))
-    levels = tuple(_read_field_level(plane.groups[name]) for name in level_names)
-    mutable_levels = [dict(level) for level in levels]
-    for fine_index in range(len(mutable_levels) - 1):
-        fine_level = fine_index + 1
-        coarse_level = fine_level + 1
-        transfer_names = {
-            "restriction": f"restriction_lvl_{fine_level:03d}_to_{coarse_level:03d}",
-            "restriction_inner": f"restriction_inner_lvl_{fine_level:03d}_to_{coarse_level:03d}",
-            "prolongation": f"prolongation_lvl_{coarse_level:03d}_to_{fine_level:03d}",
-        }
-        for key, group_name in transfer_names.items():
-            if group_name in plane.groups:
-                mutable_levels[fine_index][key] = _read_csr_transfer(plane.groups[group_name])
-    return tuple(mutable_levels)
+    return (_read_field_level(plane.groups[level_names[0]]),)
 
 
 def _read_field_level(level) -> dict[str, np.ndarray | float]:
@@ -245,143 +229,22 @@ def _read_field_level(level) -> dict[str, np.ndarray | float]:
     return item
 
 
-def _read_csr_transfer(group) -> dict[str, np.ndarray | int]:
-    indptr = np.asarray(group.variables["i"][:], dtype=np.int32) - 1
-    indices = np.asarray(group.variables["j"][:], dtype=np.int32) - 1
-    values = np.asarray(group.variables["val"][:], dtype=np.float64)
-    if indptr.ndim != 1 or indices.ndim != 1 or values.ndim != 1:
-        raise ValueError(f"CSR transfer {group.path} must be one-dimensional")
-    if int(indptr[0]) != 0 or int(indptr[-1]) != int(indices.size) or indices.size != values.size:
-        raise ValueError(f"invalid CSR transfer pointers in {group.path}")
-    return {
-        "indptr": indptr,
-        "indices": indices,
-        "values": values,
-        "row_ids": np.repeat(np.arange(indptr.size - 1, dtype=np.int32), np.diff(indptr)),
-        "n_rows": int(indptr.size - 1),
-    }
-
-
 def _field_solver_static_from_mesh(mesh: dict[str, Any], run: RunConfig):
-    hosts = []
     base_spacing = float(run.mesh.spacing_rz)
-    for level_index, level in enumerate(mesh["field_hierarchy"]):
-        is_parallax_level = "index_neighbor" in level
-        host = make_host_level(
-            level["cart_i"],
-            level["cart_j"],
-            level["pinfo"],
-            spacing=float(level["spacing"]) if "spacing" in level else base_spacing * float(2**level_index),
-            level_index=level_index,
-            index_neighbor=level.get("index_neighbor"),
-            inner_indices=level.get("inner_indices"),
-            boundary_indices=level.get("boundary_indices"),
-            ghost_indices=level.get("ghost_indices"),
-        )
-        if is_parallax_level:
-            boundary_types = _field_level_boundary_types(level, level_index=level_index, finest_boundary_types=None)
-            _attach_field_level_boundary_projection(host, boundary_types=boundary_types)
-        for transfer_name in ("restriction", "restriction_inner", "prolongation"):
-            if transfer_name in level:
-                host[transfer_name] = level[transfer_name]
-        hosts.append(host)
-    levels = jaxify_hierarchy(tuple(hosts), jnp)
-    return make_static_from_levels(levels, jnp)
-
-
-def _field_level_boundary_types(
-    level: dict[str, Any],
-    *,
-    level_index: int,
-    finest_boundary_types: np.ndarray | None,
-) -> np.ndarray:
-    boundary_indices = np.asarray(level.get("boundary_indices", ()), dtype=np.int32)
-    pinfo = np.asarray(level["pinfo"], dtype=np.int32)
-    boundary0 = boundary_indices - 1 if boundary_indices.size and int(boundary_indices.min()) >= 1 else boundary_indices
-    if boundary0.size == 0:
-        boundary0 = np.flatnonzero(pinfo == 2).astype(np.int32)
-    if level_index == 0 and finest_boundary_types is not None:
-        return np.asarray(finest_boundary_types, dtype=np.int32)
-    return np.ones((boundary0.size,), dtype=np.int32)
-
-
-def _attach_field_level_boundary_projection(host: dict[str, Any], *, boundary_types: np.ndarray) -> None:
-    projection = _boundary_projection_data(
-        np.asarray(host["cart_i"], dtype=np.int32),
-        np.asarray(host["cart_j"], dtype=np.int32),
-        np.asarray(host["pinfo"], dtype=np.int32),
-        np.asarray(host["boundary0"], dtype=np.int32),
-        np.asarray(boundary_types, dtype=np.int32),
+    level = mesh["field_hierarchy"][0]
+    host = make_host_level(
+        level["cart_i"],
+        level["cart_j"],
+        level["pinfo"],
+        spacing=float(level["spacing"]) if "spacing" in level else base_spacing,
+        level_index=0,
+        index_neighbor=level.get("index_neighbor"),
+        inner_indices=level.get("inner_indices"),
+        boundary_indices=level.get("boundary_indices"),
+        ghost_indices=level.get("ghost_indices"),
     )
-    host["boundary_types"] = projection["boundary_types"]
-    host["boundary_upstream0"] = projection["upstream0"]
-    host["boundary_upstream1"] = projection["upstream1"]
-    host["boundary_has_upstream1"] = projection["has_upstream1"]
-
-
-def _boundary_projection_data(
-    cart_i: np.ndarray,
-    cart_j: np.ndarray,
-    pinfo: np.ndarray,
-    boundary0: np.ndarray,
-    boundary_types: np.ndarray,
-) -> dict[str, np.ndarray]:
-    upstream0 = np.zeros((boundary0.size,), dtype=np.int32)
-    upstream1 = np.zeros((boundary0.size,), dtype=np.int32)
-    has_upstream1 = np.zeros((boundary0.size,), dtype=bool)
-    index_by_cell = {
-        (int(i), int(j)): index + 1
-        for index, (i, j) in enumerate(zip(cart_i, cart_j, strict=True))
-    }
-
-    def neighbor(point_1b: int, ishift: int, jshift: int) -> int:
-        idx = point_1b - 1
-        return index_by_cell.get(
-            (int(cart_i[idx]) + int(ishift), int(cart_j[idx]) + int(jshift)),
-            0,
-        )
-
-    def disc_value(point_1b: int) -> int:
-        if point_1b == 0:
-            return 0
-        point_type = int(pinfo[point_1b - 1])
-        if point_type == 1:
-            return 2
-        if point_type == 2:
-            return 1
-        return 0
-
-    for kb, point0 in enumerate(boundary0):
-        point_1b = int(point0) + 1
-        nbx = disc_value(neighbor(point_1b, 1, 0)) - disc_value(neighbor(point_1b, -1, 0))
-        nby = disc_value(neighbor(point_1b, 0, 1)) - disc_value(neighbor(point_1b, 0, -1))
-        b1, b2 = _upstream_boundary_points(neighbor, point_1b, nbx, nby)
-        upstream0[kb] = max(b1 - 1, 0)
-        upstream1[kb] = max(b2 - 1, 0)
-        has_upstream1[kb] = b2 != 0
-    return {
-        "boundary_types": boundary_types,
-        "upstream0": upstream0,
-        "upstream1": upstream1,
-        "has_upstream1": has_upstream1,
-    }
-
-
-def _upstream_boundary_points(neighbor, point_1b: int, nbx: int, nby: int) -> tuple[int, int]:
-    abs_nbx, abs_nby = abs(int(nbx)), abs(int(nby))
-    if abs_nbx == 0 and abs_nby == 2:
-        return neighbor(point_1b, 0, nby // 2), 0
-    if abs_nbx == 1 and abs_nby == 1:
-        return neighbor(point_1b, nbx, nby), 0
-    if abs_nbx == 1 and abs_nby == 2:
-        return neighbor(point_1b, 0, nby // 2), neighbor(point_1b, nbx, nby // 2)
-    if abs_nbx == 2 and abs_nby == 0:
-        return neighbor(point_1b, nbx // 2, 0), 0
-    if abs_nbx == 2 and abs_nby == 1:
-        return neighbor(point_1b, nbx // 2, 0), neighbor(point_1b, nbx // 2, nby)
-    if abs_nbx == 2 and abs_nby == 2:
-        return neighbor(point_1b, nbx // 2, nby // 2), 0
-    return 0, 0
+    levels = jaxify_hierarchy((host,), jnp)
+    return make_static_from_levels(levels, jnp)
 
 
 def _field_arrays(run: RunConfig, mesh: dict[str, Any], velocity: VelocityGrid) -> dict[str, Any]:

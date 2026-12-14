@@ -13,10 +13,10 @@ def build_operator_hierarchy_from_components(
     lambda_levels: tuple[object, ...],
     static,
 ) -> tuple[dict[str, object], ...]:
-    """Assemble rediscretized five-point operators for all GMG levels."""
+    """Assemble rediscretized five-point operators for all field-mesh levels."""
 
-    levels = static.field_solver_arrays["gmg_hierarchy"]
-    n_levels = int(static.field_solver_arrays.get("gmg_n_levels", len(levels)))
+    levels = static.field_solver_arrays["levels"]
+    n_levels = int(static.field_solver_arrays.get("n_levels", len(levels)))
     operators = []
     for level_index in range(n_levels):
         coeffs, diag = assemble_level_operator_coeffs(
@@ -36,8 +36,8 @@ def build_operator_base_hierarchy_from_components(
 ) -> tuple[dict[str, object], ...]:
     """Assemble the static part of rediscretized five-point operators."""
 
-    levels = static.field_solver_arrays["gmg_hierarchy"]
-    n_levels = int(static.field_solver_arrays.get("gmg_n_levels", len(levels)))
+    levels = static.field_solver_arrays["levels"]
+    n_levels = int(static.field_solver_arrays.get("n_levels", len(levels)))
     operators = []
     for level_index in range(n_levels):
         coeffs_base, diag_base = assemble_level_operator_base_coeffs(
@@ -56,8 +56,8 @@ def build_operator_hierarchy_from_base_lambda(
 ) -> tuple[dict[str, object], ...]:
     """Add dynamic lambda terms to a cached operator base hierarchy."""
 
-    levels = static.field_solver_arrays["gmg_hierarchy"]
-    n_levels = int(static.field_solver_arrays.get("gmg_n_levels", len(levels)))
+    levels = static.field_solver_arrays["levels"]
+    n_levels = int(static.field_solver_arrays.get("n_levels", len(levels)))
     operators = []
     for level_index in range(n_levels):
         coeffs, diag = add_lambda_to_level_operator_base(
@@ -76,8 +76,8 @@ def build_operator_hierarchy_from_base_lambda_terms(
 ) -> tuple[dict[str, object], ...]:
     """Build operator levels that keep base coefficients and lambda separate."""
 
-    levels = static.field_solver_arrays["gmg_hierarchy"]
-    n_levels = int(static.field_solver_arrays.get("gmg_n_levels", len(levels)))
+    levels = static.field_solver_arrays["levels"]
+    n_levels = int(static.field_solver_arrays.get("n_levels", len(levels)))
     operators = []
     for level_index in range(n_levels):
         lambda_values = lambda_levels[level_index]
@@ -178,7 +178,7 @@ def field_matvec_batched(coeffs, x, static):
 def level_field_matvec_batched(coeffs, x, static, level_index: int):
     """Compute batched hierarchy-level operator actions."""
 
-    level = static.field_solver_arrays["gmg_hierarchy"][int(level_index)]
+    level = static.field_solver_arrays["levels"][int(level_index)]
     inner_values = _stencil_inner_values(coeffs, x[:, level["fes"] - 1])
     out = jnp.zeros((x.shape[0], int(level["n_points"])), dtype=x.dtype)
     out = out.at[:, level["inner0"]].set(inner_values, unique_indices=True)

@@ -49,7 +49,7 @@ if args.warmup < 5 or args.steps < 5:
 requested_devices = args.phi_parts * args.rz_parts * args.vp_parts * args.mu_parts * args.species_parts
 if requested_devices != jax.device_count():
     parser.error(f"layout requires {requested_devices} GPUs, JAX exposes {jax.device_count()}")
-request = RunRequest.from_paths(args.params, field_solver="gmg",
+request = RunRequest.from_paths(args.params, field_solver="hypre",
     iterative_maxiter=args.maxiter,
     sharding="single" if requested_devices == 1 else "phi_species",
     distributed_backend="local" if requested_devices == 1 else "jax",
@@ -81,7 +81,6 @@ print(json.dumps({"phase": "start", "layout": [args.phi_parts, args.vp_parts, ar
         "GENEJAX_FUSE_Y_MAPS",
         "GENEJAX_LOCAL_PREFIX_UNROLL",
         "GENEJAX_MAP_BACKEND",
-        "GENEJAX_GMG_SMOOTHER_UNROLL",
         "GENEJAX_TUPLE_STENCIL",
         "GENEJAX_OVERLAP_ALLOW_PARTIAL",
         "GENEJAX_SOLVER_DETAIL", "GENEJAX_TRACE_WRAPPER", "GENEJAX_LSRK_RESIDUAL_STORAGE",
@@ -99,8 +98,7 @@ print(json.dumps({"phase": "start", "layout": [args.phi_parts, args.vp_parts, ar
 model = build_static_model_from_request(request)
 policy = model.policies["field"]["policy"]
 print(json.dumps({"phase": "model_ready", "field_policy": {
-    "rtol": policy.tol, "atol": policy.atol, "maxiter": policy.maxiter,
-    "preconditioner_precision": policy.preconditioner_precision}}), flush=True)
+    "rtol": policy.tol, "atol": policy.atol, "maxiter": policy.maxiter}}), flush=True)
 context = runtime_context_for_request(request, model)
 if args.rz_parts > 1:
     rz_plan = context.device_sharding.rz_plan
@@ -136,9 +134,7 @@ print(json.dumps({"phase": "stepper_ready", "effective_memory_policy": {
     "tuple_stencil": prepared.plan.stepper.tiles.tuple_stencil,
     "bpar_only": prepared.plan.stepper.bpar_only}}), flush=True)
 if args.rz_parts > 1:
-    print(json.dumps({"phase": "rz_gmg_hierarchy", "levels": [
-        {"active_owners": level.active, **level.rows.statistics()}
-        for level in prepared.plan.stepper.phi_field_owner.solver.levels]}), flush=True)
+    print(json.dumps({"phase": "rz_hypre_ready", "rz_parts": args.rz_parts}), flush=True)
 plan, step, state = prepared.plan, prepared.step_function, prepared.state
 del prepared
 if os.environ.get("GENEJAX_COMPILE_STATS") == "1":

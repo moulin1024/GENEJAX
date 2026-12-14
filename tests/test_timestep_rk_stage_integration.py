@@ -5,7 +5,7 @@ import numpy as np
 from genejax.field_solver.equations import build_field_equation_caches
 from genejax.field_solver.hierarchy import jaxify_hierarchy, make_static_from_levels
 from genejax.field_solver.inputs import MaxwellFieldInputs
-from genejax.field_solver.stage import GMGPolicy
+from genejax.field_solver.stage import FieldSolvePolicy
 from genejax.field_solver.validation.annulus_mms import (
     AnnulusMMSConfig,
     build_annulus_hierarchy,
@@ -29,10 +29,10 @@ def test_rk4_runs_real_kinetic_field_stage_smoke() -> None:
     import jax.numpy as jnp
 
     jax.config.update("jax_enable_x64", True)
-    config = AnnulusMMSConfig(n=32, levels=3)
+    config = AnnulusMMSConfig(n=32, levels=1)
     host_levels = build_annulus_hierarchy(config)
     levels = jaxify_hierarchy(tuple(host_levels), jnp)
-    field_static = make_static_from_levels(levels, jnp, presweeps=4, postsweeps=4, coarsest_sweeps=20)
+    field_static = make_static_from_levels(levels, jnp)
     jacobian = jnp.asarray(coefficient_values(host_levels[0], config), dtype=jnp.float64)
     not_in_target = jnp.ones_like(jacobian)
     field_caches = build_field_equation_caches(jacobian, not_in_target, field_static, rho_over_l=1.0)
@@ -79,7 +79,7 @@ def test_rk4_runs_real_kinetic_field_stage_smoke() -> None:
         ),
         field_static=field_static,
         field_caches=field_caches,
-        policies={"field": GMGPolicy(tol=1.0e-8, atol=1.0e-12, maxiter=80)},
+        policies={"field": FieldSolvePolicy(tol=1.0e-8, atol=1.0e-12, maxiter=80)},
     )
     stage_indices = []
     stage_outputs = []

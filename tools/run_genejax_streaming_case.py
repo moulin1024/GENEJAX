@@ -16,7 +16,7 @@ import numpy as np
 jax.config.update("jax_enable_x64", True)
 
 from genejax.field_solver.runtime import solve_fields_for_state  # noqa: E402
-from genejax.field_solver.stage import GMGPolicy  # noqa: E402
+from genejax.field_solver.stage import FieldSolvePolicy  # noqa: E402
 from genejax.runtime.step import run_one_step  # noqa: E402
 from genejax.workflows import (  # noqa: E402
     RunRequest,
@@ -34,9 +34,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--mesh", type=Path, required=True)
     parser.add_argument("--equilibrium", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
-    parser.add_argument("--field-solver", choices=("direct", "gmg"), default="gmg")
+    parser.add_argument("--field-solver", choices=("direct", "hypre"), default="hypre")
     parser.add_argument("--time-scheme", choices=("rk4", "rk4-3/8", "ab4"), default="rk4")
-    parser.add_argument("--gmg-preconditioner-precision", choices=("fp32", "fp64"), default="fp32")
     parser.add_argument("--iterative-tol", type=float, default=1.0e-8)
     parser.add_argument("--iterative-atol", type=float, default=None)
     parser.add_argument("--iterative-maxiter", type=int, default=None)
@@ -70,7 +69,6 @@ def main() -> int:
         iterative_tol=args.iterative_tol,
         iterative_atol=args.iterative_atol,
         iterative_maxiter=args.iterative_maxiter,
-        gmg_preconditioner_precision=args.gmg_preconditioner_precision,
         time_scheme=args.time_scheme,
         restart_dir=args.restart_dir,
     )
@@ -144,50 +142,43 @@ def main() -> int:
 
 def _initial_static_model(request, static_model, args):
     if args.initial_field_solver == "direct":
-        if _has_custom_initial_gmg_policy(args):
-            raise ValueError("initial GMG tolerance flags are only valid with --initial-field-solver same")
+        if _has_custom_initial_field_policy(args):
+            raise ValueError("initial field tolerance flags are only valid with --initial-field-solver same")
         initial_request = replace(request, field_solver="direct")
         return build_static_model_from_request(initial_request)
     if args.initial_field_solver != "same":
         raise ValueError(f"unsupported initial field solver: {args.initial_field_solver!r}")
-    if not _has_custom_initial_gmg_policy(args):
+    if not _has_custom_initial_field_policy(args):
         return static_model
-    policies = _initial_gmg_policies(static_model, args)
+    policies = _initial_field_policies(static_model, args)
     return replace(static_model, policies=policies)
 
 
-def _has_custom_initial_gmg_policy(args) -> bool:
+def _has_custom_initial_field_policy(args) -> bool:
     return (
         args.initial_field_tol is not None
         or args.initial_field_atol is not None
         or args.initial_field_maxiter is not None
-        or args.initial_field_preconditioner_precision is not None
     )
 
 
-def _initial_gmg_policies(static_model, args):
+def _initial_field_policies(static_model, args):
     if (
         args.initial_field_tol is None
         and args.initial_field_atol is None
         and args.initial_field_maxiter is None
-        and args.initial_field_preconditioner_precision is None
     ):
         return static_model.policies
     policies = dict(static_model.policies)
     field_policy = dict(policies["field"])
     policy = field_policy.get("policy")
-    if not isinstance(policy, GMGPolicy):
-        raise TypeError("custom initial field solve currently expects a GMGPolicy")
+    if not isinstance(policy, FieldSolvePolicy):
+        raise TypeError("custom initial field solve currently expects a FieldSolvePolicy")
     field_policy["policy"] = replace(
         policy,
         tol=float(policy.tol if args.initial_field_tol is None else args.initial_field_tol),
         atol=float(policy.atol if args.initial_field_atol is None else args.initial_field_atol),
         maxiter=int(policy.maxiter if args.initial_field_maxiter is None else args.initial_field_maxiter),
-        preconditioner_precision=str(
-            policy.preconditioner_precision
-            if args.initial_field_preconditioner_precision is None
-            else args.initial_field_preconditioner_precision
-        ),
     )
     policies["field"] = field_policy
     return policies

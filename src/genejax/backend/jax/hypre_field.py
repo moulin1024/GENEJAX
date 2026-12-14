@@ -43,7 +43,8 @@ from jax.sharding import PartitionSpec as P
 from genejax.backend.jax.compat import shard_map
 from genejax.field_solver.inputs import MaxwellFieldInputs, OhmInputs
 from genejax.field_solver.placement import FieldSolverPlacement
-from genejax.field_solver.stage.policies import GMGPolicy
+from genejax.field_solver.stage.policies import FieldSolvePolicy
+from genejax.field_solver.stage.solve import register_field_solver_backend
 from genejax.field_solver.stage.types import (
     EquationSolveDiagnostics,
     FieldInitialGuess,
@@ -440,7 +441,7 @@ def _pack_model_blob(
     model_id: int,
     static: Any,
     caches: Any | None,
-    gmg_policy: GMGPolicy,
+    solve_policy: FieldSolvePolicy,
     hypre_policy: HyprePolicy,
     *,
     rz_groups: tuple[np.ndarray, ...] | None = None,
@@ -453,7 +454,7 @@ def _pack_model_blob(
 ) -> bytes:
     """Serialize static mesh & equation metadata into ``ModelRegHeader`` + arrays."""
     arrays = static.field_solver_arrays
-    lvl0 = arrays["gmg_hierarchy"][0]
+    lvl0 = arrays["levels"][0]
     n_pts = int(arrays["n_points"])
     inner0 = np.asarray(lvl0["inner0"], dtype=np.int32)
     boundary0 = np.asarray(arrays["boundary0"], dtype=np.int32)
@@ -596,14 +597,14 @@ def _pack_model_blob(
         int(hypre_policy.num_sweeps),
         int(hypre_policy.max_coarse_size),
         int(_KRYLOV_MAP[hypre_policy.krylov]),
-        int(gmg_policy.maxiter),
+        int(solve_policy.maxiter),
         int(hypre_policy.amg_reuse_max_steps),
         int(hypre_policy.gpu_aware_mpi),
         int(hypre_policy.umpire_pool_mb),
         float(hypre_policy.relax_weight),
         float(hypre_policy.strong_threshold),
-        float(gmg_policy.tol),
-        float(gmg_policy.atol),
+        float(solve_policy.tol),
+        float(solve_policy.atol),
         float(hypre_policy.tol_safety_factor),
         float(hypre_policy.amg_refresh_iter_ratio),
     )
@@ -663,7 +664,7 @@ def _unregister_model_cb(lib: ct.CDLL, mode: str, model_id: int) -> None:
 def _register_local_model(
     static: Any,
     caches: Any | None,
-    gmg_policy: GMGPolicy,
+    solve_policy: FieldSolvePolicy,
     hypre_policy: HyprePolicy,
     *,
     xi_override: np.ndarray | None = None,
@@ -674,9 +675,9 @@ def _register_local_model(
         id(static),
         id(caches),
         mode,
-        gmg_policy.tol,
-        gmg_policy.atol,
-        gmg_policy.maxiter,
+        solve_policy.tol,
+        solve_policy.atol,
+        solve_policy.maxiter,
         hypre_policy,
         None if xi_override is None else hash(np.asarray(xi_override, dtype=np.float64).tobytes()),
     )
@@ -686,7 +687,7 @@ def _register_local_model(
 
     model_id = next(_MODEL_COUNTER)
     blob = _pack_model_blob(
-        model_id, static, caches, gmg_policy, hypre_policy, xi_override=xi_override,
+        model_id, static, caches, solve_policy, hypre_policy, xi_override=xi_override,
     )
     err_buf = ct.create_string_buffer(256)
     if mode == "gpu_ipc":
@@ -722,7 +723,7 @@ def _guess_or_zeros(value: Any | None, template: Any) -> jax.Array:
 def build_jitted_hypre_field_stage_runner(
     static: Any,
     caches: Any,
-    policy: GMGPolicy,
+    policy: FieldSolvePolicy,
     *,
     hypre_policy: HyprePolicy | None = None,
 ):
@@ -833,7 +834,7 @@ def build_jitted_hypre_field_stage_runner(
 def build_jitted_hypre_ohm_solve_runner(
     static: Any,
     caches: Any,
-    policy: GMGPolicy,
+    policy: FieldSolvePolicy,
     *,
     hypre_policy: HyprePolicy | None = None,
 ):
@@ -879,7 +880,7 @@ def solve_field_operator_hypre(
 ):
     """Solve a batched general 5-point elliptic system via HYPRE XLA FFI (e.g. MMS)."""
     resolved_hypre = resolve_execution_policies().hypre if hypre_policy is None else hypre_policy
-    gmg_policy = GMGPolicy(tol=float(tol), atol=float(atol), maxiter=int(maxiter))
+    solve_policy = FieldSolvePolicy(tol=float(tol), atol=float(atol), maxiter=int(maxiter))
 
     co_arr = jnp.asarray(co, dtype=jnp.float64)
     xi_arr = jnp.asarray(xi, dtype=jnp.float64)
@@ -896,7 +897,7 @@ def solve_field_operator_hypre(
         guess_arr = guess_arr[None, :]
 
     reg, mode = _register_local_model(
-        static, None, gmg_policy, resolved_hypre, xi_override=np.asarray(xi_arr, dtype=np.float64),
+        static, None, solve_policy, resolved_hypre, xi_override=np.asarray(xi_arr, dtype=np.float64),
     )
     target = _ffi_target_name("genejax_hypre_solve_general", mode)
     out_types = (
@@ -1117,3 +1118,8 @@ def _model_hypre_field_solver_factory(static_model: Any):
 from genejax.field_solver.runtime import register_field_solver_factory  # noqa: E402
 
 register_field_solver_factory("hypre", _model_hypre_field_solver_factory)
+register_field_solver_backend(
+    solve_maxwell=build_jitted_hypre_field_stage_runner,
+    solve_ohm=build_jitted_hypre_ohm_solve_runner,
+    solve_operator=solve_field_operator_hypre,
+)

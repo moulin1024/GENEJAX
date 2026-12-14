@@ -141,9 +141,9 @@ def test_request_selects_ferk4_and_rejects_unsupported_solver(tmp_path):
     from test_run_workflow import _write_case
 
     params = _write_case(tmp_path, scheme="ferk4")
-    request = RunRequest.from_paths(params, field_solver="gmg")
+    request = RunRequest.from_paths(params, field_solver="hypre")
     assert request.run.time_loop.time_stepping_scheme == "ferk4"
-    with pytest.raises(ValueError, match="ferk4 requires GMG"):
+    with pytest.raises(ValueError, match="ferk4 requires HYPRE"):
         RunRequest.from_paths(params, field_solver="direct")
 
 

@@ -14,7 +14,7 @@ from test_run_workflow import _write_case
 
 
 @pytest.mark.jax_distributed
-@pytest.mark.parametrize("axis,solver,parts,scheme", [("phi", "direct", 2, "rk4"), ("phi", "gmg", 3, "rk4"), ("phi", "gmg", 3, "ferk4"), ("v_parallel", "direct", 2, "rk4"), ("mu", "direct", 2, "rk4"), ("species", "direct", 2, "rk4")])
+@pytest.mark.parametrize("axis,solver,parts,scheme", [("phi", "direct", 2, "rk4"), ("phi", "hypre", 3, "rk4"), ("phi", "hypre", 3, "ferk4"), ("v_parallel", "direct", 2, "rk4"), ("mu", "direct", 2, "rk4"), ("species", "direct", 2, "rk4")])
 def test_jax_distributed_axis_gate(tmp_path: Path, axis: str, solver: str, parts: int, scheme: str) -> None:
     if os.environ.get("JAX_DISTRIBUTED_MULTIPROCESS") != "1":
         pytest.skip("set JAX_DISTRIBUTED_MULTIPROCESS=1 to run the multi-process JAX gates")

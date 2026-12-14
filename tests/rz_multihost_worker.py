@@ -18,7 +18,7 @@ from genejax.workflows import RunRequest, build_static_model_from_request, build
 from genejax.workflows.execution import runtime_context_for_request, solve_initial_fields_for_runtime_state
 from genejax.workflows.initial_state import allocate_initial_state_from_request
 
-base = RunRequest.from_paths(sys.argv[1], field_solver="gmg", time_stepping_scheme="ferk4",
+base = RunRequest.from_paths(sys.argv[1], field_solver="hypre", time_stepping_scheme="ferk4",
                              memory_mode="bounded", cache_endpoint_rhs=True,
                              iterative_tol=1.e-14, iterative_atol=1.e-16, iterative_maxiter=150)
 if os.environ.get("GENEJAX_RZ_GATE_SMALL_VELOCITY") == "1":

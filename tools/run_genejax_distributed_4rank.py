@@ -73,7 +73,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--mesh", type=Path, default=DEFAULT_AUDIT_CASE / "mesh.nc")
     parser.add_argument("--equilibrium", type=Path, default=DEFAULT_AUDIT_CASE / "TCV-X21.nc")
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
-    parser.add_argument("--field-solver", choices=("direct", "gmg"), default="gmg")
+    parser.add_argument("--field-solver", choices=("direct", "hypre"), default="hypre")
     parser.add_argument(
         "--sharding",
         choices=("phi", "v_parallel", "vp", "mu", "species", "sp"),
@@ -91,12 +91,6 @@ def parse_args() -> argparse.Namespace:
         choices=("auto", "sharded", "global"),
         default="auto",
         help="Distribution checkpoint mode. JAX distributed auto resolves to sharded.",
-    )
-    parser.add_argument(
-        "--preconditioner-precision",
-        choices=("fp32", "fp64"),
-        default="fp32",
-        dest="gmg_preconditioner_precision",
     )
     parser.add_argument(
         "--n-timesteps",
@@ -160,7 +154,6 @@ def _worker(
     sharding: str,
     field_solve_distribution: str,
     output_distribution: str,
-    gmg_preconditioner_precision: str,
     n_timesteps_override: int | None,
     warmup_steps: int,
     platform: str,
@@ -236,7 +229,6 @@ def _worker(
             field_solver=field_solver,
             field_solve_distribution=field_solve_distribution,
             output_distribution=output_distribution,
-            gmg_preconditioner_precision=gmg_preconditioner_precision,
             sharding=sharding,
             distributed_backend="jax",
             jax_mode="distributed",
@@ -609,7 +601,6 @@ def _run_local(args: argparse.Namespace) -> int:
         sharding=args.sharding,
         field_solve_distribution=args.field_solve_distribution,
         output_distribution=args.output_distribution,
-        gmg_preconditioner_precision=args.gmg_preconditioner_precision,
         n_timesteps_override=args.n_timesteps,
         warmup_steps=args.warmup_steps,
         platform=args.platform,
@@ -661,7 +652,6 @@ def _run_local(args: argparse.Namespace) -> int:
         "sharding": args.sharding,
         "field_solve_distribution": args.field_solve_distribution,
         "output_distribution": args.output_distribution,
-        "gmg_preconditioner_precision": args.gmg_preconditioner_precision,
         "n_timesteps_override": args.n_timesteps,
         "warmup_steps": args.warmup_steps,
         "wall_elapsed_s": round(wall_elapsed, 4),
@@ -719,7 +709,6 @@ def _run_cluster(args: argparse.Namespace) -> int:
         sharding=args.sharding,
         field_solve_distribution=args.field_solve_distribution,
         output_distribution=args.output_distribution,
-        gmg_preconditioner_precision=args.gmg_preconditioner_precision,
         n_timesteps_override=args.n_timesteps,
         warmup_steps=args.warmup_steps,
         platform=args.platform,

@@ -81,7 +81,6 @@ srun bash -lc '
     --mesh         "${MESH}" \
     --equilibrium  "${EQUILIBRIUM}" \
     --output-dir   "${OUTPUT_DIR}" \
-    --field-solver gmg \
-    --warmup-steps "${WARMUP_STEPS}" \
-    --preconditioner-precision fp32
+    --field-solver hypre \
+    --warmup-steps "${WARMUP_STEPS}"
   '

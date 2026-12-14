@@ -49,9 +49,9 @@ def build_banded_solver(indices, indptr):
     upper_fill = min(n - 1, lower + upper)
     width = lower + upper_fill + 1
     # Reject pathological bandwidth before allocating device storage. Workspace
-    # and compiler temporaries add to this estimate; GMG is the scalable path.
+    # and compiler temporaries add to this estimate; HYPRE is the scalable path.
     if n * width * np.dtype(np.float64).itemsize > 512 * 1024**2:
-        raise ValueError("native direct band storage exceeds 512 MiB; use field_solver='gmg'")
+        raise ValueError("native direct band storage exceeds 512 MiB; use field_solver='hypre'")
     order, r, slots = map(jnp.asarray, (order, r, c - r + lower))
     below = jnp.arange(1, lower + 1, dtype=jnp.int32)
     trailing = jnp.arange(upper_fill + 1, dtype=jnp.int32)

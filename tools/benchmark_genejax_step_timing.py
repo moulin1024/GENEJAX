@@ -10,7 +10,7 @@ Usage (called by run_genejax_cpu_gpu_benchmark.py, or directly):
         --params /path/to/params_in.txt \\
         --mesh /path/to/mesh.nc \\
         --equilibrium /path/to/TCV-X21.nc \\
-        --field-solver gmg \\
+        --field-solver hypre \\
         --warmup-steps 2 \\
         --benchmark-steps 5
 """
@@ -44,18 +44,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--params", type=Path, required=True)
     parser.add_argument("--mesh", type=Path, required=True)
     parser.add_argument("--equilibrium", type=Path, required=True)
-    parser.add_argument("--field-solver", choices=("direct", "gmg"), default="gmg")
+    parser.add_argument("--field-solver", choices=("direct", "hypre"), default="hypre")
     parser.add_argument(
         "--time-scheme",
         choices=("rk4",),
         default="rk4",
         help="Time stepping implementation to benchmark.",
-    )
-    parser.add_argument(
-        "--preconditioner-precision",
-        choices=("fp32", "fp64"),
-        default="fp32",
-        help="GMG preconditioner precision (fp32 = mixed, fp64 = full double)",
     )
     parser.add_argument("--warmup-steps", type=int, default=2,
                         help="Steps run before timing starts (trigger JIT compilation)")
@@ -73,8 +67,7 @@ def main() -> int:
 
     print(
         f"[timing] platform={platform} device={device_kind} "
-        f"field_solver={args.field_solver} time_scheme={args.time_scheme} "
-        f"preconditioner={args.preconditioner_precision}",
+        f"field_solver={args.field_solver} time_scheme={args.time_scheme}",
         file=sys.stderr, flush=True,
     )
 
@@ -87,7 +80,6 @@ def main() -> int:
         mesh=args.mesh,
         equilibrium=args.equilibrium,
         field_solver=args.field_solver,
-        gmg_preconditioner_precision=args.preconditioner_precision,
     )
     static_model = build_static_model_from_request(request)
     initial_state = solve_fields_for_state(

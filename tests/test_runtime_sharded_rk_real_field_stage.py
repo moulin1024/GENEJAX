@@ -8,7 +8,7 @@ from genejax.field_solver import FieldSolverPlacement
 from genejax.field_solver.equations import build_field_equation_caches
 from genejax.field_solver.hierarchy import jaxify_hierarchy, make_static_from_levels
 from genejax.field_solver.inputs import MaxwellFieldInputs
-from genejax.field_solver.stage import GMGPolicy
+from genejax.field_solver.stage import FieldSolvePolicy
 from genejax.field_solver.validation.annulus_mms import (
     AnnulusMMSConfig,
     build_annulus_hierarchy,
@@ -319,10 +319,10 @@ def _rank_state(plan: RuntimePlan, axis_sizes, stage_state: DynamicState, proces
 
 
 def _field_fixture(*, n_phi: int, n_vp: int, n_mu: int, jnp):
-    config = AnnulusMMSConfig(n=32, levels=3, maxiter=40, presweeps=3, postsweeps=3)
+    config = AnnulusMMSConfig(n=32, levels=1, maxiter=40)
     host_levels = build_annulus_hierarchy(config)
     levels = jaxify_hierarchy(tuple(host_levels), jnp)
-    field_static = make_static_from_levels(levels, jnp, presweeps=3, postsweeps=3, coarsest_sweeps=12)
+    field_static = make_static_from_levels(levels, jnp)
     jacobian = jnp.asarray(coefficient_values(host_levels[0], config), dtype=jnp.float64)
     n_points = int(field_static.field_solver_arrays["n_points"])
     zero_field = jnp.zeros((n_phi, n_points), dtype=jnp.float64)
@@ -342,7 +342,7 @@ def _field_fixture(*, n_phi: int, n_vp: int, n_mu: int, jnp):
             rho_over_l=1.0,
         ),
         "ohm_arrays": _ohm_arrays(n_points=n_points, n_vp=n_vp, n_mu=n_mu, jnp=jnp),
-        "field_policy": GMGPolicy(tol=1.0e-7, atol=1.0e-10, maxiter=40),
+        "field_policy": FieldSolvePolicy(tol=1.0e-7, atol=1.0e-10, maxiter=40),
         "n_points": n_points,
     }
 

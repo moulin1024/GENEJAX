@@ -57,25 +57,14 @@ class JaxFieldBridge:
         field_solver_name = model.policies.get("field", {}).get("solver")
         all_gpus = all(d.platform == "gpu" for d in jax.local_devices())
         if rz_sharded:
-            if field_solver_name == "hypre":
-                from genejax.backend.jax.hypre_field import HypreRZFieldOwner
+            from genejax.backend.jax.hypre_field import HypreRZFieldOwner
 
-                self.phi_field_owner = HypreRZFieldOwner(
-                    model, layout, hypre_policy=policies.hypre,
-                )
-            else:
-                from genejax.backend.jax.rz_field_owner import RZFieldOwner
-
-                self.phi_field_owner = RZFieldOwner(model, layout)
+            self.phi_field_owner = HypreRZFieldOwner(
+                model, layout, hypre_policy=policies.hypre,
+            )
         elif layout is not None and (
             field_layout == "phi"
-            or (
-                all_gpus
-                and (
-                    (jax.process_count() == 1 and field_solver_name in {"gmg", "hypre"})
-                    or field_solver_name == "hypre"
-                )
-            )
+            or (all_gpus and field_solver_name == "hypre")
         ):
             from genejax.backend.jax.phi_field_owner import PhiFieldOwner
 
@@ -84,7 +73,7 @@ class JaxFieldBridge:
                 or (
                     all_gpus
                     and policies.field_dispatch.owner_placement == "mu_zero"
-                    and (jax.process_count() == 1 or field_solver_name == "hypre")
+                    and field_solver_name == "hypre"
                 )
             )
             self.phi_field_owner = PhiFieldOwner(

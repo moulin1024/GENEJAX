@@ -73,7 +73,7 @@ def test_mu_initialization_ferk4_cache_and_restart(tmp_path, mu):
     if jax.device_count() < mu:
         pytest.skip("requires four devices")
     model, _ = model_state(tmp_path, n_mu=8)
-    base = RunRequest.from_paths(tmp_path / "params_in.txt", field_solver="gmg",
+    base = RunRequest.from_paths(tmp_path / "params_in.txt", field_solver="hypre",
         time_stepping_scheme="ferk4", memory_mode="bounded", cache_endpoint_rhs=True)
     request = replace(base, sharding="phi_species", distributed_backend="jax", mu_partitions=mu)
     def prepare(req):

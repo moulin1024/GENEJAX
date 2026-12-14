@@ -11,7 +11,7 @@ from genejax.field_solver.inputs import build_maxwell_field_inputs
 from genejax.field_solver.stage import (
     FieldInitialGuess,
     FieldSolveOutputs,
-    GMGPolicy,
+    FieldSolvePolicy,
     solve_field_stage,
     solve_field_stage_direct,
 )
@@ -34,11 +34,11 @@ def field_solver_for_model(static_model: StaticModel):
     solver = str(field_policy["solver"])
     if solver == "direct":
         return _direct_field_solver
-    if solver == "gmg":
-        return _gmg_field_solver_for_policy(static_model.policies["field"]["policy"])
     factory = _SOLVER_FACTORIES.get(solver)
     if factory is not None:
         return factory(static_model)
+    if solver == "hypre":
+        return _hypre_field_solver_for_policy(static_model.policies["field"]["policy"])
     raise ValueError(f"unsupported field solver policy: {solver!r}")
 
 
@@ -108,7 +108,7 @@ def _direct_field_solver(field_inputs, field_static, field_caches, **kwargs) -> 
     return solve_field_stage_direct(field_inputs, field_static, field_caches, **kwargs)
 
 
-def _gmg_field_solver_for_policy(policy: GMGPolicy):
+def _hypre_field_solver_for_policy(policy: FieldSolvePolicy):
     def solve(field_inputs, field_static, field_caches, **kwargs) -> FieldSolveOutputs:
         kwargs.pop("policy", None)
         return solve_field_stage(field_inputs, field_static, field_caches, policy=policy, **kwargs)

@@ -1,4 +1,4 @@
-"""Compare GMG iteration limits on identical target-case Maxwell sources."""
+"""Compare HYPRE iteration limits on identical target-case Maxwell sources."""
 import argparse
 from dataclasses import replace
 import json
@@ -21,7 +21,7 @@ def main():
     args = parser.parse_args()
     if jax.device_count() != 4 or jax.process_count() != 1:
         parser.error('requires one four-GPU node')
-    request = RunRequest.from_paths(args.params,field_solver='gmg',sharding='phi_species',
+    request = RunRequest.from_paths(args.params,field_solver='hypre',sharding='phi_species',
         distributed_backend='jax',jax_mode='single_host',phi_partitions=2,species_partitions=2,
         time_stepping_scheme='fe-lsrk54',memory_mode='minimum',cache_endpoint_rhs=False)
     model = build_static_model_from_request(request)
@@ -33,17 +33,16 @@ def main():
     shape = state.distribution.shape
     state.distribution.delete()  # Subsequent experiments are field-only.
     print(json.dumps({'phase':'sources_ready','distribution_shape':shape,
-                      'distribution_released':True,'gmg_levels':int(model.mesh['n_levels'])
-                      if 'n_levels' in model.mesh else int(request.run.mesh.n_levels)}),flush=True)
-    for precision,cap in (('fp32',15),('fp32',30),('fp32',60),('fp32',120),('fp64',120)):
-        trial = replace(request,iterative_maxiter=cap,gmg_preconditioner_precision=precision)
+                      'distribution_released':True}),flush=True)
+    for cap in (15, 30, 60, 120):
+        trial = replace(request,iterative_maxiter=cap)
         candidate = replace(model,policies={**model.policies,'field':field_policy_for_request(trial)})
         owner = PhiFieldOwner(candidate,prepare_solver_resources(candidate),layout)
         for repeat in range(2):
             begin = time.perf_counter()
             result = owner.maxwell(*sources,state.fields.phi,state.fields.apar)
             jax.block_until_ready(result)
-            print(json.dumps({'phase':'solve','preconditioner':precision,'maxiter':cap,
+            print(json.dumps({'phase':'solve','maxiter':cap,
                 'repeat':repeat,'seconds':time.perf_counter()-begin,
                 'diagnostic_columns':['max_abs_residual','max_relative_residual','iterations'],
                 'diagnostics':np.asarray(result[-1]).tolist(),

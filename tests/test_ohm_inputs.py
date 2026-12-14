@@ -15,7 +15,7 @@ from genejax.field_solver.ohm import (
     centered_vp_derivative_4th,
 )
 from genejax.field_solver.operators import field_matvec_batched
-from genejax.field_solver.stage import GMGPolicy, solve_field_stage
+from genejax.field_solver.stage import FieldSolvePolicy, solve_field_stage
 from genejax.field_solver.validation.annulus_mms import (
     AnnulusMMSConfig,
     build_annulus_hierarchy,
@@ -91,10 +91,10 @@ def test_dynamic_ohm_inputs_feed_field_stage() -> None:
     import jax.numpy as jnp
 
     jax.config.update("jax_enable_x64", True)
-    config = AnnulusMMSConfig(n=32, levels=3)
+    config = AnnulusMMSConfig(n=32, levels=1)
     host_levels = build_annulus_hierarchy(config)
     levels = jaxify_hierarchy(tuple(host_levels), jnp)
-    static = make_static_from_levels(levels, jnp, presweeps=4, postsweeps=4, coarsest_sweeps=20)
+    static = make_static_from_levels(levels, jnp)
     jacobian = jnp.asarray(coefficient_values(host_levels[0], config), dtype=jnp.float64)
     not_in_target = jnp.ones_like(jacobian)
     caches = build_field_equation_caches(jacobian, not_in_target, static, rho_over_l=1.0)
@@ -133,7 +133,7 @@ def test_dynamic_ohm_inputs_feed_field_stage() -> None:
         static,
         caches,
         ohm_inputs=ohm_inputs,
-        policy=GMGPolicy(tol=1.0e-8, atol=1.0e-12, maxiter=80),
+        policy=FieldSolvePolicy(tol=1.0e-8, atol=1.0e-12, maxiter=80),
     )
 
     inner0 = np.asarray(static.field_solver_arrays["inner0"])

@@ -108,10 +108,10 @@ def build_field_equation_caches(
 
 
 def restrict_field_co_levels(values, static) -> tuple[object, ...]:
-    """Restrict full-point coefficient values through all GMG levels."""
+    """Restrict full-point coefficient values through all field-mesh levels."""
 
-    levels = static.field_solver_arrays["gmg_hierarchy"]
-    n_levels = int(static.field_solver_arrays.get("gmg_n_levels", len(levels)))
+    levels = static.field_solver_arrays["levels"]
+    n_levels = int(static.field_solver_arrays.get("n_levels", len(levels)))
     level_values = values
     value_levels = []
     for level_index in range(n_levels):
@@ -130,10 +130,10 @@ def restrict_field_co_levels(values, static) -> tuple[object, ...]:
 
 
 def restrict_field_inner_levels(values, static) -> tuple[object, ...]:
-    """Restrict inner-row values through all GMG levels."""
+    """Restrict inner-row values through all field-mesh levels."""
 
-    levels = static.field_solver_arrays["gmg_hierarchy"]
-    n_levels = int(static.field_solver_arrays.get("gmg_n_levels", len(levels)))
+    levels = static.field_solver_arrays["levels"]
+    n_levels = int(static.field_solver_arrays.get("n_levels", len(levels)))
     level_values = values
     value_levels = []
     for level_index in range(n_levels):

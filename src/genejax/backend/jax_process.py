@@ -108,6 +108,11 @@ def initialize_jax_for_request(request):
     ids = os.environ.get("GENEJAX_JAX_LOCAL_DEVICE_IDS")
     count = request.jax_process_count
     coordinator = request.jax_coordinator_address or os.environ.get("GENEJAX_COORDINATOR")
+    if coordinator is None and count == "auto":
+        slurm_tasks = int(os.environ.get("SLURM_NTASKS", "1"))
+        ompi_size = int(os.environ.get("OMPI_COMM_WORLD_SIZE", "1"))
+        if slurm_tasks <= 1 and ompi_size <= 1:
+            return
     initialize_jax_distributed(
         coordinator_address=coordinator,
         num_processes=(int(os.environ["SLURM_NTASKS"]) if count == "auto" and coordinator

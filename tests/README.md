@@ -17,7 +17,7 @@ behind markers or combining unrelated assertions to disguise the count.
 The retained coverage is organized around:
 
 - Independent Maxwell/Ohm references, finite-difference primitives, kinetic
-  terms, and GMG manufactured solutions.
+  terms, and HYPRE manufactured solutions.
 - Real coupled RK stages and production workflows, including field placement,
   output cadence, restart, bounded retention, and failed-run recovery.
 - Actual local/JAX data movement, uneven shards, halo boundaries, and four-axis
@@ -43,7 +43,7 @@ allocation. Do not execute the suite on a login node. Results go to
 
 The `gpu` marker runs only when JAX exposes a GPU. The circular electromagnetic
 MMS test generates its own equilibrium and mesh, exercises the coupled
-production GMG/RK4 workflow, and checks analytic accuracy, output, and restart. The larger convergence
+production HYPRE/RK4 workflow, and checks analytic accuracy, output, and restart. The larger convergence
 study is an optional developer tool.
 See [circular MMS](../docs/validation/circular_mms.md) for the equations and
 single-GPU invocation.

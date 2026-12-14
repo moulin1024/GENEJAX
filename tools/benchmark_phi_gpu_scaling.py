@@ -61,9 +61,8 @@ def main():
         assert bool(jax.device_get(jax.numpy.all(jax.numpy.isfinite(state.distribution))))
 
     request = RunRequest.from_paths(
-        args.params, field_solver="gmg", output_dir=args.output,
+        args.params, field_solver="hypre", output_dir=args.output,
         iterative_tol=1.e-10, iterative_atol=1.e-12, iterative_maxiter=50,
-        gmg_preconditioner_precision="fp32",
         sharding="phi" if args.distributed else "single",
         distributed_backend="jax" if args.distributed else "local",
         jax_mode="distributed" if args.distributed else "single_host",
@@ -102,8 +101,8 @@ def main():
         "shape": list(state.distribution.shape), "step": int(state.step), "time": float(state.time),
         "params": str(args.params), "dt": request.dt, "jax_version": jax.__version__,
         "device": devices[0].device_kind, "hostname": os.uname().nodename,
-        "solver": "gmg", "tol": 1.e-10, "atol": 1.e-12, "maxiter": 50,
-        "preconditioner_precision": "fp32", "setup_seconds": setup_seconds,
+        "solver": "hypre", "tol": 1.e-10, "atol": 1.e-12, "maxiter": 50,
+        "setup_seconds": setup_seconds,
         "warmup_seconds": samples[:args.warmup], "step_seconds": samples[args.warmup:],
         "device_memory": devices[0].memory_stats(), "all_finite": True,
         "runner": prepared.step_function.__name__,

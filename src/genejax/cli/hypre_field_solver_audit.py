@@ -1,4 +1,4 @@
-"""Run the standalone GMG field-solver MMS audit."""
+"""Run the standalone HYPRE field-solver MMS audit."""
 
 from __future__ import annotations
 
@@ -13,18 +13,14 @@ from genejax.field_solver.validation.annulus_mms import AnnulusMMSConfig, run_an
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--n", type=int, default=64)
-    parser.add_argument("--levels", type=int, default=3)
     parser.add_argument("--batch-size", type=int, default=2)
     parser.add_argument("--inner-radius", type=float, default=0.22)
     parser.add_argument("--outer-radius", type=float, default=0.45)
     parser.add_argument("--alpha", type=float, default=0.0)
     parser.add_argument("--weight-amplitude", type=float, default=0.5)
-    parser.add_argument("--rtol", type=float, default=1.0e-8)
-    parser.add_argument("--atol", type=float, default=1.0e-12)
-    parser.add_argument("--maxiter", type=int, default=80)
-    parser.add_argument("--presweeps", type=int, default=4)
-    parser.add_argument("--postsweeps", type=int, default=4)
-    parser.add_argument("--coarse-sweeps", type=int, default=20)
+    parser.add_argument("--rtol", type=float, default=1.0e-10)
+    parser.add_argument("--atol", type=float, default=1.0e-14)
+    parser.add_argument("--maxiter", type=int, default=100)
     parser.add_argument("--report", type=Path, default=None)
     return parser.parse_args()
 
@@ -33,7 +29,7 @@ def main() -> int:
     args = parse_args()
     config = AnnulusMMSConfig(
         n=args.n,
-        levels=args.levels,
+        levels=1,
         batch_size=args.batch_size,
         inner_radius=args.inner_radius,
         outer_radius=args.outer_radius,
@@ -42,13 +38,10 @@ def main() -> int:
         rtol=args.rtol,
         atol=args.atol,
         maxiter=args.maxiter,
-        presweeps=args.presweeps,
-        postsweeps=args.postsweeps,
-        coarse_sweeps=args.coarse_sweeps,
     )
     solver = run_annulus_mms(config)
     report: dict[str, Any] = {
-        "schema": "genejax.field_solver.gmg_audit.v1",
+        "schema": "genejax.field_solver.hypre_audit.v1",
         "ok": bool(solver["ok"]),
         "solver": solver,
     }

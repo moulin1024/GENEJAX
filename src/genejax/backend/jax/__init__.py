@@ -10,6 +10,7 @@ from genejax.backend.jax.field_bridge import (
 )
 from genejax.backend.jax.field_owner import FieldOwner
 from genejax.backend.jax.host_residual import StreamedResidualKernels
+from genejax.backend.jax.hypre_field import HypreRZFieldOwner
 from genejax.backend.jax.owned_tiles import OwnedTileKernels
 from genejax.backend.jax.phi_field_owner import PhiFieldOwner
 from genejax.backend.jax.phi_species import (
@@ -27,7 +28,6 @@ from genejax.backend.jax.residual_register import (
     build_residual_register,
 )
 from genejax.backend.jax.rz import RZModelPlan, RZSharding, balanced_csr_tables, model_plan
-from genejax.backend.jax.rz_field_owner import RZFieldOwner
 from genejax.backend.jax.rz_tiles import RZTileKernels
 from genejax.backend.jax.stage_bundle import (
     JaxLoweredStageBundle,
@@ -35,9 +35,12 @@ from genejax.backend.jax.stage_bundle import (
     lower_gyrokinetic_stage_bundle,
 )
 
+RZFieldOwner = HypreRZFieldOwner
+
 __all__ = [
     "DeviceResidualRegister",
     "FieldOwner",
+    "HypreRZFieldOwner",
     "JaxFieldBridge",
     "JaxLoweredStageBundle",
     "LocalBlock",

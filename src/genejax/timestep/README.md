@@ -20,7 +20,7 @@ Forbidden responsibilities:
 ## FERK4
 
 Set `time_stepping_scheme = 'ferk4'` in `params_time_loop`. The prepared
-runner supports GMG with single execution, JAX phi sharding, or the bounded
+runner supports HYPRE with single execution, JAX phi sharding, or the bounded
 one-host phi/species mesh. The built-in
 `--profile` observer currently supports RK4 only; external kernel timing can
 instrument FERK4's shared callables.

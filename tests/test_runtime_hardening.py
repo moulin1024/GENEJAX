@@ -61,7 +61,7 @@ def test_zero_steps_has_summary_without_history():
 
 def test_prepared_runs_isolate_collision_data_and_do_not_mutate_policy(monkeypatch):
     import genejax.timestep.sectioned_runner as module
-    from genejax.field_solver.stage import GMGPolicy
+    from genejax.field_solver.stage import FieldSolvePolicy
 
     class Runner:
         def __init__(self, model, *, cached_collog, resources):
@@ -73,7 +73,7 @@ def test_prepared_runs_isolate_collision_data_and_do_not_mutate_policy(monkeypat
             return state.distribution + self.collog
 
     monkeypatch.setattr(module, "SectionedRk4Runner", Runner)
-    policy = FieldPolicy(solver="gmg", policy=GMGPolicy())
+    policy = FieldPolicy(solver="hypre", policy=FieldSolvePolicy())
     model = StaticModel(policies={"field": policy})
     state = DynamicState(time=0.0, step=0, distribution=10.0)
 
@@ -103,33 +103,9 @@ def test_prepared_runs_isolate_collision_data_and_do_not_mutate_policy(monkeypat
         StaticModel(policies={"field": {"runner": lambda: None}})
 
 
-@pytest.mark.parametrize("solver", ["direct", "gmg"])
+@pytest.mark.parametrize("solver", ["direct", "hypre"])
 def test_streamed_workflow_matches_retained_history(tmp_path, solver):
     params = _write_case(tmp_path, n_timesteps=3)
-    if solver == "gmg":
-        from netCDF4 import Dataset
-
-        params.write_text(params.read_text().replace("n_levels = 1", "n_levels = 2"))
-        with Dataset(tmp_path / "mesh.nc", "a") as ds:
-            plane = ds["multigrid/multigrid_plane001"]
-            fine = plane["mesh_lvl_001"]
-            coarse = plane.createGroup("mesh_lvl_002")
-            coarse.setncattr("spacing_f", 2.0)
-            coarse.createDimension("n_points", 9)
-            for name in ("cart_i", "cart_j", "pinfo"):
-                coarse.createVariable(name, "i4", ("n_points",))[:] = fine[name][:]
-            for name, size in [
-                ("restriction_lvl_001_to_002", 9),
-                ("restriction_inner_lvl_001_to_002", 1),
-                ("prolongation_lvl_002_to_001", 9),
-            ]:
-                transfer = plane.createGroup(name)
-                transfer.createDimension("rows", size + 1)
-                transfer.createDimension("nnz", size)
-                transfer.createVariable("i", "i4", ("rows",))[:] = np.arange(1, size + 2)
-                transfer.createVariable("j", "i4", ("nnz",))[:] = np.arange(1, size + 1)
-                transfer.createVariable("val", "f8", ("nnz",))[:] = np.ones(size)
-
     request = RunRequest.from_paths(params, field_solver=solver, output_dir=tmp_path / "streamed")
     streamed = run_case(request)
     retained = run_case(

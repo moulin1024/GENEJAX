@@ -57,7 +57,6 @@ class FieldPolicy(Mapping[str, Any]):
     solver: str
     policy: Any
     levels: int = 1
-    gmg_preconditioner_precision: str = "fp32"
     field_solve_distribution: str = "owner_broadcast"
 
     def __getitem__(self, key: str) -> Any:
@@ -292,7 +291,6 @@ class KernelTuningPolicy:
     overlap_allow_partial: bool = False
     local_prefix_unroll: bool = False
     tuple_stencil: bool = False
-    gmg_smoother_unroll: int = 10
     bspline_raw_kernel: bool = True
     bspline_profile: bool = False
     fused_cuda_kinetic: bool = True
@@ -310,8 +308,6 @@ class KernelTuningPolicy:
             )
         if not 0 <= self.overlap_planes <= 4:
             raise ValueError("GENEJAX_OVERLAP_PLANES must be between 0 and 4")
-        if not 1 <= self.gmg_smoother_unroll <= 10:
-            raise ValueError("GENEJAX_GMG_SMOOTHER_UNROLL must be between 1 and 10")
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> KernelTuningPolicy:
@@ -327,7 +323,6 @@ class KernelTuningPolicy:
             overlap_allow_partial=_parse_flag(source, "GENEJAX_OVERLAP_ALLOW_PARTIAL"),
             local_prefix_unroll=_parse_flag(source, "GENEJAX_LOCAL_PREFIX_UNROLL"),
             tuple_stencil=_parse_flag(source, "GENEJAX_TUPLE_STENCIL"),
-            gmg_smoother_unroll=int(source.get("GENEJAX_GMG_SMOOTHER_UNROLL", "10")),
             bspline_raw_kernel=not _parse_bool_word(source, "GENEJAX_BSPLINE_DISABLE_RAW_KERNEL"),
             bspline_profile=_parse_bool_word(source, "GENEJAX_BSPLINE_PROFILE"),
             fused_cuda_kinetic=not _parse_bool_word(source, "GENEJAX_DISABLE_CUDA_KINETIC"),
@@ -343,7 +338,6 @@ class KernelTuningPolicy:
             "overlap_allow_partial": self.overlap_allow_partial,
             "local_prefix_unroll": self.local_prefix_unroll,
             "tuple_stencil": self.tuple_stencil,
-            "gmg_smoother_unroll": self.gmg_smoother_unroll,
             "bspline_raw_kernel": self.bspline_raw_kernel,
             "bspline_profile": self.bspline_profile,
             "fused_cuda_kinetic": self.fused_cuda_kinetic,

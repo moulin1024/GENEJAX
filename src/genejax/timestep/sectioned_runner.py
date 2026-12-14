@@ -46,9 +46,9 @@ class SectionedRk4Runner:
         self.ohm_solver = resources.ohm_solver
         self.ohm_input_runner = resources.ohm_input_runner
         if self.ohm_solver is None:
-            raise ValueError("sectioned GMG RK runner requires an Ohm solve runner")
+            raise ValueError("sectioned RK runner requires an Ohm solve runner")
         if self.ohm_input_runner is None:
-            raise ValueError("sectioned GMG RK runner requires prepared Ohm inputs")
+            raise ValueError("sectioned RK runner requires prepared Ohm inputs")
         self.cached_collog = cached_collog
         self._make_kernels()
 

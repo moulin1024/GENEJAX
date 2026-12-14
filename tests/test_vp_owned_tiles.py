@@ -36,7 +36,7 @@ def test_vp_global_edges_and_internal_stencils(vp, nvp):
 
 def prepare_case(root, phi=2, vp=2, mu=2, sp=2):
     params = write_phi_case(root, n_phi=4, n_mu=4, n_vp=80)
-    base = RunRequest.from_paths(params, field_solver="gmg", memory_mode="bounded",
+    base = RunRequest.from_paths(params, field_solver="hypre", memory_mode="bounded",
                                 time_stepping_scheme="ferk4", cache_endpoint_rhs=True)
     request = replace(base, sharding="phi_species", distributed_backend="jax",
                       phi_partitions=phi, vp_partitions=vp, mu_partitions=mu, species_partitions=sp)

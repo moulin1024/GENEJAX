@@ -56,8 +56,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--mesh-levels", type=int, default=3)
     parser.add_argument(
         "--field-solver",
-        choices=("direct", "gmg"),
-        default="gmg",
+        choices=("direct", "hypre"),
+        default="hypre",
     )
     parser.add_argument("--atol", type=float, default=1.0e-10)
     parser.add_argument("--overwrite", action="store_true")

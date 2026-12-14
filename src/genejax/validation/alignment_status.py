@@ -17,9 +17,9 @@ _CASES = (
         "tolerance_target": ALIGNMENT_TOLERANCE,
     },
     {
-        "name": "gmg_annulus_mms",
-        "path": Path("tests/test_gmg_field_solver_mms.py"),
-        "solver": "gmg",
+        "name": "hypre_annulus_mms",
+        "path": Path("tests/test_hypre_field_solver.py"),
+        "solver": "hypre",
         "runtime": "manufactured_solution",
         "audit_role": "solver_quality",
         "tolerance_target": "mms_report_thresholds",
@@ -41,17 +41,17 @@ def build_alignment_status(repo_root: Path) -> dict[str, Any]:
     root = Path(repo_root)
     return {
         "schema": "genejax.alignment_status.v1",
-        "oracle": "GENEX direct output + solver GMG MMS",
+        "oracle": "GENEX direct output + solver HYPRE MMS",
         "tolerance": ALIGNMENT_TOLERANCE,
         "cases": tuple(_case_status(root, case) for case in _CASES),
         "surfaces": {
             "solver_v1": "complete",
             "single_process_direct": "production_audit",
-            "single_process_gmg": "implemented_mms_audited",
+            "single_process_hypre": "implemented_mms_audited",
             "output_cadence": "implemented",
             "restart_single_process": "implemented",
             "sharded_runtime": "phi_local_parity_audited",
-            "sharded_gmg": "distribution_axis_default_audited",
+            "sharded_hypre": "distribution_axis_default_audited",
             "sharded_restart": "phi_local_restart_audited",
             "jax_sharding_phi": "audited",
             "jax_sharding_v_parallel": "audited",
@@ -60,7 +60,7 @@ def build_alignment_status(repo_root: Path) -> dict[str, Any]:
             "jax_sharding_mesh": "planned_field_solver_domain_decomposition",
             "jax_distributed": "process_local_source_reduce_audited",
             "field_source_reduce": "direct_runtime_audited",
-            "distributed_field_solver": "planned",
+            "distributed_field_solver": "hypre_mpi_audited",
         },
     }
 

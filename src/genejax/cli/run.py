@@ -18,12 +18,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--mesh", type=Path, default=None)
     parser.add_argument("--equilibrium", type=Path, default=None)
     parser.add_argument("--output-dir", type=Path, default=None)
-    parser.add_argument("--field-solver", choices=("direct", "gmg", "multigrid", "hypre"), default="gmg")
+    parser.add_argument("--field-solver", choices=("direct", "hypre"), default="hypre")
     parser.add_argument("--time-stepping-scheme", choices=("rk4", "ferk4", "fe-lsrk54"), default=None)
     parser.add_argument("--iterative-tol", type=float, default=1.0e-10)
     parser.add_argument("--iterative-atol", type=float, default=None)
     parser.add_argument("--iterative-maxiter", type=int, default=None)
-    parser.add_argument("--gmg-preconditioner-precision", choices=("fp32", "fp64"), default="fp32")
     parser.add_argument(
         "--field-solve-distribution",
         choices=("owner_broadcast", "equation_split", "source_reduce", "distributed_solver"),
@@ -45,7 +44,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--vp-partitions", type=int, default=1,
                         help="Parallel-velocity partitions within bounded phi_species execution.")
     parser.add_argument("--rz-partitions", type=int, default=1,
-                        help="Spatial RZ partitions with distributed GMG and unique field-plane owners.")
+                        help="Spatial RZ partitions with distributed HYPRE and unique field-plane owners.")
     parser.add_argument("--memory-mode", choices=("auto", "bounded", "minimum", "legacy"), default="auto",
                         help="minimum bounds local stencil scratch to two mu points and disables RHS caching.")
     parser.add_argument("--cache-endpoint-rhs", action="store_true",
@@ -54,7 +53,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--jax-process-id", type=int, default=None, help="Rank for explicit JAX startup; otherwise discover from the launcher.")
     parser.add_argument("--output-distribution", choices=("auto", "sharded", "global"), default="auto")
     parser.add_argument("--restart-dir", type=Path, default=None)
-    parser.add_argument("--profile", action="store_true", help="Record synchronized timestep components (single-layout GMG).")
+    parser.add_argument("--profile", action="store_true", help="Record synchronized timestep components (single-layout HYPRE).")
     parser.add_argument("--profile-warmup-steps", type=int, default=3, help="Initial steps excluded from profile averages (default: 3).")
     return parser.parse_args()
 
@@ -78,7 +77,6 @@ def main() -> int:
         iterative_tol=args.iterative_tol,
         iterative_atol=args.iterative_atol,
         iterative_maxiter=args.iterative_maxiter,
-        gmg_preconditioner_precision=args.gmg_preconditioner_precision,
         field_solve_distribution=args.field_solve_distribution,
         sharding=args.jax_axis if args.jax_axis is not None else args.sharding,
         distributed_backend=args.distributed_backend,

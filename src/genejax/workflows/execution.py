@@ -315,18 +315,6 @@ def runtime_context_for_request(request: RunRequest, static_model: StaticModel) 
         else None
     )
     resources = prepare_solver_resources(static_model)
-    if (
-        device_sharding is not None
-        and request.field_solver == "gmg"
-        and request.species_partitions == 2
-        and not _uses_bounded_execution(request, static_model)
-    ):
-        from genejax.field_solver.stage import build_jitted_gmg_field_stage_runner
-
-        resources = replace(resources, field_solver=build_jitted_gmg_field_stage_runner(
-            static_model.field_static, static_model.field_caches,
-            static_model.policies["field"]["policy"], equation_mesh=device_sharding.mesh,
-        ))
     return RuntimeExecutionContext(
         jax_context=jax_context,
         process_context=process_context,

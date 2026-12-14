@@ -18,7 +18,7 @@ from genejax.workflows.initial_state import allocate_initial_state_from_request
 from genejax.workflows.execution import runtime_context_for_request, solve_initial_fields_for_runtime_state
 
 scheme = os.environ.get("GENEJAX_TIME_SCHEME", "ferk4")
-request = RunRequest.from_paths(sys.argv[1] if slurm else sys.argv[3], field_solver="gmg",
+request = RunRequest.from_paths(sys.argv[1] if slurm else sys.argv[3], field_solver="hypre",
     time_stepping_scheme=scheme, memory_mode="minimum" if scheme == "fe-lsrk54" else "bounded",
     cache_endpoint_rhs=scheme != "fe-lsrk54")
 model = build_static_model_from_request(request)

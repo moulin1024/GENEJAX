@@ -20,7 +20,7 @@ def main():
     args = parser.parse_args()
     if jax.device_count() != 4 or jax.process_count() != 1:
         parser.error('requires one four-GPU process')
-    request = RunRequest.from_paths(args.params,field_solver='gmg',
+    request = RunRequest.from_paths(args.params,field_solver='hypre',
         sharding='phi_species',distributed_backend='jax',jax_mode='single_host',
         phi_partitions=2,species_partitions=2,time_stepping_scheme='fe-lsrk54',
         memory_mode='minimum',cache_endpoint_rhs=False)

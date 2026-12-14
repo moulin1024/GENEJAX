@@ -66,7 +66,6 @@ def test_execution_policies_from_env_parses_all_groups() -> None:
         "GENEJAX_OVERLAP_ALLOW_PARTIAL": "1",
         "GENEJAX_LOCAL_PREFIX_UNROLL": "1",
         "GENEJAX_TUPLE_STENCIL": "1",
-        "GENEJAX_GMG_SMOOTHER_UNROLL": "4",
         "GENEJAX_BSPLINE_DISABLE_RAW_KERNEL": "true",
         "GENEJAX_BSPLINE_PROFILE": "on",
         "GENEJAX_TIMING": "1",
@@ -94,7 +93,6 @@ def test_execution_policies_from_env_parses_all_groups() -> None:
     assert policies.kernel.fuse_y_maps is True
     assert policies.kernel.static_lax_map_axes == ("mu", "phi")
     assert policies.kernel.overlap_planes == 2
-    assert policies.kernel.gmg_smoother_unroll == 4
     assert policies.kernel.bspline_raw_kernel is False
     assert policies.kernel.bspline_profile is True
     assert policies.observability.timing_enabled is True
@@ -113,7 +111,6 @@ def test_execution_policies_from_env_parses_all_groups() -> None:
         ({"GENEJAX_MAP_BACKEND": "dense"}, "tile or csr"),
         ({"GENEJAX_MAP_BATCH_ROWS": "0"}, "between 1 and 4096"),
         ({"GENEJAX_OVERLAP_PLANES": "5"}, "between 0 and 4"),
-        ({"GENEJAX_GMG_SMOOTHER_UNROLL": "11"}, "between 1 and 10"),
         ({"GENEJAX_STATIC_LAX_MAP_AXES": "vp"}, "unsupported axes"),
     ],
 )

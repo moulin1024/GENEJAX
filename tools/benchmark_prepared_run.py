@@ -24,7 +24,7 @@ from genejax.workflows.initial_state import allocate_initial_state_from_request
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("params", type=Path)
-    parser.add_argument("--field-solver", choices=("direct", "gmg"), default="gmg")
+    parser.add_argument("--field-solver", choices=("direct", "hypre"), default="hypre")
     parser.add_argument("--steps", type=int, default=10)
     args = parser.parse_args()
     if args.steps < 1:

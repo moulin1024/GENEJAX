@@ -24,7 +24,7 @@ def main():
     args = parser.parse_args()
     if jax.process_count() != 1 or jax.device_count() != 4:
         parser.error('requires one four-GPU node')
-    req = RunRequest.from_paths(args.params,field_solver='gmg',sharding='phi_species',
+    req = RunRequest.from_paths(args.params,field_solver='hypre',sharding='phi_species',
         distributed_backend='jax',jax_mode='single_host',phi_partitions=2,species_partitions=2,
         time_stepping_scheme='fe-lsrk54',memory_mode='minimum',cache_endpoint_rhs=False)
     model = build_static_model_from_request(req)
