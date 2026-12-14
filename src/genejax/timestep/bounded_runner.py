@@ -24,7 +24,7 @@ def supports_bounded(model: Any, axis: str, *, profile: bool = False) -> bool:
     """Keep automatic selection explicit; other physics retain their runner."""
 
     return (
-        model.policies.get("field", {}).get("solver") == "gmg"
+        model.policies.get("field", {}).get("solver") in {"gmg", "hypre"}
         and axis in {"single", "phi_species"}
         and model.kinetic_static_arrays["static"].get("production_static_rhs")
         and model.kinetic_static_arrays["collision"].get("production_collision_rhs")

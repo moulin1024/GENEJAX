@@ -89,19 +89,19 @@ class RunRequest:
                 raise ValueError("distributed phi_species requires bounded execution")
             if self.jax_mode == "distributed" and self.run.time_loop.start_from_checkpoint:
                 raise NotImplementedError("multi-host phi_species checkpoint loading is not supported yet")
-            if self.field_solver != "gmg":
-                raise ValueError("phi_species currently requires GMG")
+            if self.field_solver not in {"gmg", "hypre"}:
+                raise ValueError("phi_species currently requires GMG or HYPRE")
         elif self.phi_partitions != 1 or self.species_partitions != 1:
             raise ValueError("explicit phi/species partitions require sharding='phi_species'")
         if self.profile_warmup_steps < 0:
             raise ValueError("profile_warmup_steps must be non-negative")
         if self.profile and (
-            self.field_solver != "gmg"
+            self.field_solver not in {"gmg", "hypre"}
             or self.sharding != "single"
             or self.distributed_backend != "local"
             or self.jax_mode != "single_host"
         ):
-            raise ValueError("profiling currently requires single-layout GMG with a local backend")
+            raise ValueError("profiling currently requires single-layout GMG or HYPRE with a local backend")
 
     @property
     def n_timesteps(self) -> int:
@@ -283,15 +283,15 @@ def _validate_request(
     if scheme not in {"rk4", "ferk4", "fe-lsrk54"}:
         raise ValueError("genejax-run supports rk4, ferk4 or fe-lsrk54")
     if scheme in {"ferk4", "fe-lsrk54"} and (
-        _normalize_field_solver(field_solver) != "gmg"
+        _normalize_field_solver(field_solver) not in {"gmg", "hypre"}
         or sharding not in {"single", "phi", "phi_species"}
         or (sharding == "phi" and distributed_backend != "jax")
     ):
-        raise ValueError("ferk4 requires GMG with single or JAX phi execution")
+        raise ValueError("ferk4 requires GMG or HYPRE with single or JAX phi execution")
     if int(run.time_loop.n_timesteps) < 0:
         raise ValueError("n_timesteps must be non-negative")
-    if _normalize_field_solver(field_solver) not in {"direct", "gmg"}:
-        raise ValueError("genejax-run currently supports only --field-solver direct|gmg")
+    if _normalize_field_solver(field_solver) not in {"direct", "gmg", "hypre"}:
+        raise ValueError("genejax-run currently supports only --field-solver direct|gmg|hypre")
     if float(iterative_tol) <= 0.0:
         raise ValueError("iterative_tol must be positive")
     if iterative_atol is not None and float(iterative_atol) <= 0.0:

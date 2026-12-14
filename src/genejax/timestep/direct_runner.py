@@ -30,7 +30,7 @@ def step_direct_case(plan: RuntimePlan, state: DynamicState) -> StepResult:
     """Advance one global state with the selected single-layout timestep runner."""
 
     static_model = plan.static_model
-    if static_model.policies["field"].get("solver") == "gmg":
+    if static_model.policies["field"].get("solver") in {"gmg", "hypre"}:
         return sectioned_rk4_runner_for_plan(plan).step(plan, state)
 
     def solve(stage_state, guess):

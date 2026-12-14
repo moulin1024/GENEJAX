@@ -351,6 +351,104 @@ class KernelTuningPolicy:
 
 
 @dataclass(frozen=True)
+class HyprePolicy:
+    """Distributed HYPRE XLA FFI solver configuration and library discovery."""
+
+    hypre_root: str | None = None
+    mpi_root: str | None = None
+    coarsen_type: int = 8
+    interp_type: int = 6
+    relax_type: int = 7
+    relax_weight: float = 0.80
+    num_sweeps: int = 1
+    strong_threshold: float = 0.25
+    max_coarse_size: int = 256
+    krylov: Literal["auto", "pcg", "bicgstab"] = "auto"
+    amg_reuse_max_steps: int = 100
+    amg_refresh_iter_ratio: float = 1.5
+    gpu_aware_mpi: bool = False
+    umpire_pool_mb: int = 128
+    tol_safety_factor: float = 0.50
+    worker_mode: Literal["auto", "direct", "ipc"] = "auto"
+
+    def __post_init__(self) -> None:
+        if self.krylov not in {"auto", "pcg", "bicgstab"}:
+            raise ValueError("GENEJAX_HYPRE_KRYLOV must be auto, pcg, or bicgstab")
+        if self.worker_mode not in {"auto", "direct", "ipc"}:
+            raise ValueError("GENEJAX_HYPRE_WORKER_MODE must be auto, direct, or ipc")
+        if self.num_sweeps < 1:
+            raise ValueError("GENEJAX_HYPRE_NUM_SWEEPS must be positive")
+        if not 0.0 < self.relax_weight <= 2.0:
+            raise ValueError("GENEJAX_HYPRE_RELAX_WEIGHT must be in (0, 2]")
+        if not 0.0 <= self.strong_threshold <= 1.0:
+            raise ValueError("GENEJAX_HYPRE_STRONG_THRESHOLD must be in [0, 1]")
+        if self.max_coarse_size < 1:
+            raise ValueError("GENEJAX_HYPRE_MAX_COARSE_SIZE must be positive")
+        if self.amg_reuse_max_steps < 0:
+            raise ValueError("GENEJAX_HYPRE_AMG_REUSE_MAX_STEPS must be non-negative")
+        if self.amg_refresh_iter_ratio < 1.0:
+            raise ValueError("GENEJAX_HYPRE_AMG_REFRESH_ITER_RATIO must be >= 1.0")
+        if self.umpire_pool_mb < 16:
+            raise ValueError("GENEJAX_HYPRE_UMPIRE_POOL_MB must be at least 16")
+        if not 0.0 < self.tol_safety_factor <= 1.0:
+            raise ValueError("GENEJAX_HYPRE_TOL_SAFETY_FACTOR must be in (0, 1]")
+
+    @classmethod
+    def from_env(cls, env: Mapping[str, str] | None = None) -> HyprePolicy:
+        source = _env_map(env)
+        hypre_root = (
+            source.get("GENEJAX_HYPRE_ROOT")
+            or source.get("HYPRE_DIR")
+            or source.get("HYPRE_ROOT")
+            or None
+        )
+        mpi_root = (
+            source.get("GENEJAX_MPI_ROOT")
+            or source.get("MPI_HOME")
+            or source.get("MPI_ROOT")
+            or None
+        )
+        return cls(
+            hypre_root=hypre_root,
+            mpi_root=mpi_root,
+            coarsen_type=int(source.get("GENEJAX_HYPRE_COARSEN_TYPE", "8")),
+            interp_type=int(source.get("GENEJAX_HYPRE_INTERP_TYPE", "6")),
+            relax_type=int(source.get("GENEJAX_HYPRE_RELAX_TYPE", "7")),
+            relax_weight=float(source.get("GENEJAX_HYPRE_RELAX_WEIGHT", "0.80")),
+            num_sweeps=int(source.get("GENEJAX_HYPRE_NUM_SWEEPS", "1")),
+            strong_threshold=float(source.get("GENEJAX_HYPRE_STRONG_THRESHOLD", "0.25")),
+            max_coarse_size=int(source.get("GENEJAX_HYPRE_MAX_COARSE_SIZE", "256")),
+            krylov=source.get("GENEJAX_HYPRE_KRYLOV", "auto").strip().lower(),  # type: ignore[arg-type]
+            amg_reuse_max_steps=int(source.get("GENEJAX_HYPRE_AMG_REUSE_MAX_STEPS", "100")),
+            amg_refresh_iter_ratio=float(source.get("GENEJAX_HYPRE_AMG_REFRESH_ITER_RATIO", "1.5")),
+            gpu_aware_mpi=_parse_bool_word(source, "GENEJAX_HYPRE_GPU_AWARE_MPI", default=False),
+            umpire_pool_mb=int(source.get("GENEJAX_HYPRE_UMPIRE_POOL_MB", "128")),
+            tol_safety_factor=float(source.get("GENEJAX_HYPRE_TOL_SAFETY_FACTOR", "0.50")),
+            worker_mode=source.get("GENEJAX_HYPRE_WORKER_MODE", "auto").strip().lower(),  # type: ignore[arg-type]
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "hypre_root": self.hypre_root,
+            "mpi_root": self.mpi_root,
+            "coarsen_type": self.coarsen_type,
+            "interp_type": self.interp_type,
+            "relax_type": self.relax_type,
+            "relax_weight": self.relax_weight,
+            "num_sweeps": self.num_sweeps,
+            "strong_threshold": self.strong_threshold,
+            "max_coarse_size": self.max_coarse_size,
+            "krylov": self.krylov,
+            "amg_reuse_max_steps": self.amg_reuse_max_steps,
+            "amg_refresh_iter_ratio": self.amg_refresh_iter_ratio,
+            "gpu_aware_mpi": self.gpu_aware_mpi,
+            "umpire_pool_mb": self.umpire_pool_mb,
+            "tol_safety_factor": self.tol_safety_factor,
+            "worker_mode": self.worker_mode,
+        }
+
+
+@dataclass(frozen=True)
 class ObservabilityPolicy:
     """Timing and profiling switches."""
 
@@ -374,6 +472,7 @@ class ExecutionPolicies:
     field_dispatch: FieldDispatchPolicy = FieldDispatchPolicy()
     sharding: ShardingTransportPolicy = ShardingTransportPolicy()
     kernel: KernelTuningPolicy = KernelTuningPolicy()
+    hypre: HyprePolicy = HyprePolicy()
     observability: ObservabilityPolicy = ObservabilityPolicy()
 
     @classmethod
@@ -385,6 +484,7 @@ class ExecutionPolicies:
             field_dispatch=FieldDispatchPolicy.from_env(source),
             sharding=ShardingTransportPolicy.from_env(source),
             kernel=KernelTuningPolicy.from_env(source),
+            hypre=HyprePolicy.from_env(source),
             observability=ObservabilityPolicy.from_env(source),
         )
 
@@ -395,6 +495,7 @@ class ExecutionPolicies:
             "field_dispatch": self.field_dispatch.to_dict(),
             "sharding": self.sharding.to_dict(),
             "kernel": self.kernel.to_dict(),
+            "hypre": self.hypre.to_dict(),
             "observability": self.observability.to_dict(),
         }
 

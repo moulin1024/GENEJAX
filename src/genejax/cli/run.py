@@ -18,7 +18,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--mesh", type=Path, default=None)
     parser.add_argument("--equilibrium", type=Path, default=None)
     parser.add_argument("--output-dir", type=Path, default=None)
-    parser.add_argument("--field-solver", choices=("direct", "gmg", "multigrid"), default="gmg")
+    parser.add_argument("--field-solver", choices=("direct", "gmg", "multigrid", "hypre"), default="gmg")
     parser.add_argument("--time-stepping-scheme", choices=("rk4", "ferk4", "fe-lsrk54"), default=None)
     parser.add_argument("--iterative-tol", type=float, default=1.0e-10)
     parser.add_argument("--iterative-atol", type=float, default=None)

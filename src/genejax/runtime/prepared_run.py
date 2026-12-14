@@ -23,7 +23,7 @@ def prepare_run(plan: RuntimePlan, state: DynamicState, step_function, *, profil
     from genejax.timestep.sectioned_runner import SectionedRk4Runner
 
     if profile and (
-        plan.static_model.policies.get("field", {}).get("solver") != "gmg"
+        plan.static_model.policies.get("field", {}).get("solver") not in {"gmg", "hypre"}
         or plan.execution.axis != "single"
         or plan.execution.backend != "local"
         or plan.execution.parts != 1
@@ -32,7 +32,7 @@ def prepare_run(plan: RuntimePlan, state: DynamicState, step_function, *, profil
     if plan.time_stepping_scheme not in {"rk4", "ferk4", "fe-lsrk54"}:
         raise ValueError("unsupported time stepping scheme")
     if plan.time_stepping_scheme == "ferk4" and (
-        plan.static_model.policies.get("field", {}).get("solver") != "gmg"
+        plan.static_model.policies.get("field", {}).get("solver") not in {"gmg", "hypre"}
         or plan.execution.axis not in {"single", "phi", "phi_species"}
         or (plan.execution.axis == "phi" and plan.execution.backend != "jax")
         or profile
@@ -90,7 +90,7 @@ def prepare_run(plan: RuntimePlan, state: DynamicState, step_function, *, profil
     if plan.execution.axis == "phi_species" and plan.time_stepping_scheme == "ferk4":
         raise ValueError("phi_species FERK4 requires bounded memory execution")
     plan = replace(plan, memory_mode="legacy")
-    if plan.static_model.policies.get("field", {}).get("solver") == "gmg":
+    if plan.static_model.policies.get("field", {}).get("solver") in {"gmg", "hypre"}:
         runner_type = SectionedRk4Runner
         if plan.time_stepping_scheme == "ferk4":
             from genejax.timestep.ferk4_runner import Ferk4Runner

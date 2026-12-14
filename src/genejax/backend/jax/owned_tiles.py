@@ -111,6 +111,7 @@ class OwnedTileKernels:
         self.use_cuda_kinetic = (
             resolved.kernel.fused_cuda_kinetic
             and resolved.physics.parallel_stencil == "native"
+            and (layout is None or "rz" not in layout.mesh.shape)
             and cuda_kinetic_available()
             and n_vp_local >= 2
             and ((n_vp_local + 4) * n_mu_local + 2 * n_vp_local * n_mu_local) <= 5600

@@ -38,8 +38,8 @@ def run_case(
     supported by the single-layout GMG path and does not replace stage physics.
     """
 
-    if source_factory is not None and (request.sharding != "single" or request.field_solver != "gmg"):
-        raise ValueError("prescribed sources currently require single-layout GMG execution")
+    if source_factory is not None and (request.sharding != "single" or request.field_solver not in {"gmg", "hypre"}):
+        raise ValueError("prescribed sources currently require single-layout GMG or HYPRE execution")
     static_model = build_static_model_from_request(request)
     if source_factory is not None:
         static_model = replace(static_model, prescribed_sources=source_factory(static_model))

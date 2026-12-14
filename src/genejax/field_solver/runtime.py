@@ -18,6 +18,14 @@ from genejax.field_solver.stage import (
 from genejax.model import StaticModel
 from genejax.state import DynamicState, FieldState
 
+_SOLVER_FACTORIES: dict[str, object] = {}
+
+
+def register_field_solver_factory(name: str, factory) -> None:
+    """Register a backend-provided field solver factory by policy name."""
+
+    _SOLVER_FACTORIES[str(name).strip().lower()] = factory
+
 
 def field_solver_for_model(static_model: StaticModel):
     """Return the field solver selected by ``static_model`` policy."""
@@ -28,6 +36,9 @@ def field_solver_for_model(static_model: StaticModel):
         return _direct_field_solver
     if solver == "gmg":
         return _gmg_field_solver_for_policy(static_model.policies["field"]["policy"])
+    factory = _SOLVER_FACTORIES.get(solver)
+    if factory is not None:
+        return factory(static_model)
     raise ValueError(f"unsupported field solver policy: {solver!r}")
 
 
