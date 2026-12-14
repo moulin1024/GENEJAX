@@ -1,10 +1,11 @@
 # JAX Backend
 
-This page defines the JAX-specific lowering boundary. The current implementation
-is the first distributed-backend route for the solver: it supports JAX-backed
-single-axis communication/materialization and a `run_case` sharded field-solver
-path. GMG is the default sharded solver; direct remains an explicit audit/debug
-choice. This is not yet an R-Z domain-decomposed distributed field solver.
+This page defines the JAX-specific lowering boundary. The backend supports
+JAX-backed multi-axis sharding (`phi`, `rz`, `vp`, `mu`, `species`),
+device-resident field ownership (`PhiFieldOwner`, `HypreRZFieldOwner`), and
+native CUDA/HYPRE XLA FFI extensions (`backend/jax/hypre/`, `cuda_kinetic.py`).
+HYPRE is the default production solver; `direct` remains an explicit small-mesh
+verification oracle.
 
 ## Current Responsibilities
 
@@ -19,7 +20,7 @@ choice. This is not yet an R-Z domain-decomposed distributed field solver.
 - report JAX process topology through `JaxProcessContext`: process index/count,
   local devices, primary-writer status, and coordinator address
 - run `genejax-run --distributed-backend jax --sharding phi|vp|mu|sp`
-  through the GMG-default gather/materialize path
+  through the HYPRE-default path
 - run `--jax-mode distributed` through a process-local field-solve runtime branch:
   the timestep state carries only the current process shard, and primary output
   materializes a global state before writing files
@@ -89,8 +90,8 @@ The field-solver distribution policy accepts:
 - `owner_broadcast`: current owner/global solve and broadcast contract.
 - `source_reduce`: reduced field-source input contract.  It is executable in
   process-local sharded runs and reports source-reduce diagnostics.
-- `distributed_solver`: reserved interface slot; it fails explicitly until a
-  distributed GMG or equivalent solver is implemented.
+- `distributed_solver`: distributed MPI RZ HYPRE field solves are enabled
+  through `sharding="phi_species"` with `rz_partitions > 1` (`HypreRZFieldOwner`).
 
 ## Still Pending
 

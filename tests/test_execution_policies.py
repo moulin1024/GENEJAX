@@ -15,6 +15,7 @@ from genejax.kinetic.static_operator import _jax_padded_maps, _map_operators, _p
 from genejax.model.policies import (
     ExecutionPolicies,
     FieldDispatchPolicy,
+    HyprePolicy,
     KernelTuningPolicy,
     MemoryPolicy,
     ObservabilityPolicy,
@@ -31,7 +32,20 @@ def test_execution_policies_defaults_and_json_serialization() -> None:
     assert policies.field_dispatch == FieldDispatchPolicy()
     assert policies.sharding == ShardingTransportPolicy()
     assert policies.kernel == KernelTuningPolicy()
+    assert policies.hypre == HyprePolicy()
     assert policies.observability == ObservabilityPolicy()
+    assert policies.field_dispatch.field_owners == "auto"
+    assert policies.field_dispatch.split_field_planes is None
+    resolved_gpu = policies.field_dispatch.resolve_for_runtime(on_gpu=True, field_solver="hypre")
+    assert resolved_gpu.field_owners == "phi"
+    assert resolved_gpu.split_field_planes is True
+    resolved_cpu = policies.field_dispatch.resolve_for_runtime(on_gpu=False, field_solver="hypre")
+    assert resolved_cpu.field_owners == "global"
+    assert resolved_cpu.split_field_planes is False
+    explicit_global = FieldDispatchPolicy(field_owners="global").resolve_for_runtime(
+        on_gpu=True, field_solver="hypre",
+    )
+    assert explicit_global.field_owners == "global"
     encoded = json.dumps(policies.to_dict())
     decoded = json.loads(encoded)
     assert decoded["physics"]["parallel_stencil"] == "native"
@@ -69,6 +83,8 @@ def test_execution_policies_from_env_parses_all_groups() -> None:
         "GENEJAX_BSPLINE_DISABLE_RAW_KERNEL": "true",
         "GENEJAX_BSPLINE_PROFILE": "on",
         "GENEJAX_TIMING": "1",
+        "GENEJAX_HYPRE_TRACE": "1",
+        "GENEJAX_HYPRE_NUM_SWEEPS": "2",
     }
     policies = ExecutionPolicies.from_env(env)
     assert policies.physics.parallel_stencil == "skew"
@@ -96,6 +112,8 @@ def test_execution_policies_from_env_parses_all_groups() -> None:
     assert policies.kernel.bspline_raw_kernel is False
     assert policies.kernel.bspline_profile is True
     assert policies.observability.timing_enabled is True
+    assert policies.observability.hypre_trace is True
+    assert policies.hypre.num_sweeps == 2
 
 
 @pytest.mark.parametrize(

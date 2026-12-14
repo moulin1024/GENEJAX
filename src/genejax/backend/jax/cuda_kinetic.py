@@ -10,10 +10,6 @@ from __future__ import annotations
 import ctypes as ct
 import hashlib
 import itertools
-import os
-import shutil
-import subprocess
-import tempfile
 import threading
 from pathlib import Path
 from typing import Any
@@ -23,6 +19,21 @@ import jax.ffi
 import jax.numpy as jnp
 import numpy as np
 
+from genejax.backend.jax._cuda_build import (
+    atomic_compile as _atomic_compile,
+)
+from genejax.backend.jax._cuda_build import (
+    c_layout as _c_layout,
+)
+from genejax.backend.jax._cuda_build import (
+    cache_dir as _shared_cache_dir,
+)
+from genejax.backend.jax._cuda_build import (
+    detect_sm_arch as _detect_sm_arch,
+)
+from genejax.backend.jax._cuda_build import (
+    find_nvcc as _find_nvcc,
+)
 from genejax.kinetic._stencils import (
     xz_first_derivatives,
     xz_second_order_derivatives,
@@ -67,46 +78,8 @@ _LOAD_ATTEMPTED = False
 _HOST_HANDLE_COUNTER = itertools.count(1)
 
 
-def _c_layout(ndim: int) -> tuple[int, ...]:
-    # jax.ffi.ffi_call expects major-to-minor axis order (0, 1, ..., ndim-1) for row-major.
-    return tuple(range(ndim))
-
-
-def _detect_sm_arch() -> str | None:
-    try:
-        cudart = ct.CDLL("libcudart.so")
-        fn = cudart.cudaDeviceGetAttribute
-        fn.argtypes = [ct.POINTER(ct.c_int), ct.c_int, ct.c_int]
-        fn.restype = ct.c_int
-        major = ct.c_int(0)
-        minor = ct.c_int(0)
-        # cudaDevAttrComputeCapabilityMajor = 75, Minor = 76
-        if fn(ct.byref(major), 75, 0) != 0 or fn(ct.byref(minor), 76, 0) != 0:
-            return None
-        return f"sm_{major.value}{minor.value}"
-    except Exception:
-        return None
-
-
-def _find_nvcc() -> str | None:
-    found = shutil.which("nvcc")
-    if found:
-        return found
-    for candidate in ("/usr/local/cuda/bin/nvcc",):
-        if Path(candidate).is_file():
-            return candidate
-    return None
-
-
 def _cache_dir() -> Path:
-    try:
-        base = Path.home() / ".cache" / "genejax_cuda"
-        base.mkdir(parents=True, exist_ok=True)
-        return base
-    except Exception:
-        base = Path(tempfile.gettempdir()) / f"genejax_cuda_{os.getuid()}"
-        base.mkdir(parents=True, exist_ok=True)
-        return base
+    return _shared_cache_dir("genejax_cuda")
 
 
 def _ensure_loaded() -> ct.CDLL | None:
@@ -141,26 +114,26 @@ def _ensure_loaded() -> ct.CDLL | None:
             if nvcc is None:
                 return None
             inc_dir = jax.ffi.include_dir()
-            tmp_path = so_path.with_suffix(f".{os.getpid()}.tmp.so")
-            cmd = [
-                nvcc,
-                "-O3",
-                "-std=c++17",
-                f"-arch={arch}",
-                "--compiler-options",
-                "-fPIC",
-                "-shared",
-                "-diag-suppress=940,2473",
-                f"-I{inc_dir}",
-                str(src_path),
-                "-o",
-                str(tmp_path),
-            ]
-            proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
-            if proc.returncode != 0:
-                tmp_path.unlink(missing_ok=True)
+            try:
+                _atomic_compile(
+                    [
+                        nvcc,
+                        "-O3",
+                        "-std=c++17",
+                        f"-arch={arch}",
+                        "--compiler-options",
+                        "-fPIC",
+                        "-shared",
+                        "-diag-suppress=940,2473",
+                        f"-I{inc_dir}",
+                        str(src_path),
+                    ],
+                    so_path,
+                    ".tmp.so",
+                    "CUDA kinetic FFI library",
+                )
+            except RuntimeError:
                 return None
-            os.replace(tmp_path, so_path)
 
         try:
             lib = ct.CDLL(str(so_path))

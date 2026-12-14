@@ -48,7 +48,8 @@ where = ["src"]
 include = ["genejax", "genejax.*"]
 
 [tool.setuptools.package-data]
-"genejax.backend.jax" = ["*.cu", "*.hpp"]
+"genejax.backend.jax" = ["*.cu"]
+"genejax.backend.jax.hypre.csrc" = ["*.cu", "*.cuh", "*.hpp"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

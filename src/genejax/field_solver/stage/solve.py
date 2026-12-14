@@ -1,10 +1,10 @@
-"""Orchestrate field-equation stage solves via the registered HYPRE backend."""
+"""Orchestrate field-equation stage solves via the lazily registered HYPRE backend."""
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
-
-import jax.numpy as jnp
 
 from genejax.field_solver.equations import FieldEquationStaticCaches
 from genejax.field_solver.inputs import MaxwellFieldInputs, OhmInputs
@@ -17,30 +17,45 @@ from genejax.field_solver.stage.types import (
     FieldSolveOutputs,
 )
 
-_BACKEND: dict[str, Any] = {}
+
+@dataclass(frozen=True)
+class FieldSolverBackend:
+    """Backend-lowering contract consumed by ``field_solver`` and ``timestep``."""
+
+    build_maxwell_runner: Callable[..., Any]
+    build_ohm_runner: Callable[..., Any]
+    build_model_maxwell_runner: Callable[[Any], Any]
+    build_model_ohm_runner: Callable[[Any], Any]
+    solve_operator: Callable[..., Any]
 
 
-def register_field_solver_backend(
-    *,
-    solve_maxwell,
-    solve_ohm,
-    solve_operator,
-) -> None:
-    """Register the concrete HYPRE field-solver backend callables."""
-
-    _BACKEND["maxwell"] = solve_maxwell
-    _BACKEND["ohm"] = solve_ohm
-    _BACKEND["operator"] = solve_operator
+_BACKEND: FieldSolverBackend | None = None
+_BACKEND_LOADER: Callable[[], FieldSolverBackend] | None = None
 
 
-def _require_backend(key: str):
-    fn = _BACKEND.get(key)
-    if fn is None:
+def register_field_solver_backend(backend: FieldSolverBackend) -> None:
+    """Register a concrete field-solver backend directly."""
+    global _BACKEND
+    _BACKEND = backend
+
+
+def register_field_solver_backend_loader(loader: Callable[[], FieldSolverBackend]) -> None:
+    """Register a lazy loader invoked on first field solve (avoids import-time JAX init)."""
+    global _BACKEND_LOADER
+    _BACKEND_LOADER = loader
+
+
+def get_field_solver_backend() -> FieldSolverBackend:
+    """Return the active HYPRE field-solver backend, loading it lazily if needed."""
+    global _BACKEND
+    if _BACKEND is None and _BACKEND_LOADER is not None:
+        _BACKEND = _BACKEND_LOADER()
+    if _BACKEND is None:
         raise RuntimeError(
             "HYPRE field-solver backend is not registered. "
-            "Import genejax or genejax.backend.jax.hypre_field first."
+            "Import genejax or register a backend via register_field_solver_backend()."
         )
-    return fn
+    return _BACKEND
 
 
 def solve_field_stage(
@@ -101,7 +116,7 @@ def solve_maxwell_fields(
 
     resolved_policy = FieldSolvePolicy() if policy is None else policy
     resolved_guess = FieldInitialGuess() if initial_guess is None else initial_guess
-    runner = _require_backend("maxwell")(static, caches, resolved_policy)
+    runner = get_field_solver_backend().build_maxwell_runner(static, caches, resolved_policy)
     outputs = runner(field_inputs, static, caches, initial_guess=resolved_guess)
     return outputs.phi, outputs.apar, outputs.bpar, outputs.diagnostics
 
@@ -116,8 +131,10 @@ def solve_ohm_field(
 ) -> tuple[Any, EquationSolveDiagnostics]:
     """Solve Ohm-law equations for all planes using HYPRE."""
 
+    import jax.numpy as jnp
+
     resolved_policy = FieldSolvePolicy() if policy is None else policy
-    runner = _require_backend("ohm")(static, caches, resolved_policy)
+    runner = get_field_solver_backend().build_ohm_runner(static, caches, resolved_policy)
     return runner(
         ohm_inputs,
         initial_guess=None if initial_guess is None else jnp.asarray(initial_guess, dtype=jnp.float64),
@@ -133,10 +150,11 @@ def solve_field_operator(
     *,
     x0=None,
     tol: float = 1.0e-10,
-    atol: float = 1.0e-22,
+    atol: float = 1.0e-12,
     maxiter: int = 100,
 ):
     """Solve a general batched five-point elliptic operator using HYPRE."""
 
-    fn = _require_backend("operator")
-    return fn(co, xi, lam, rhs, static, x0=x0, tol=tol, atol=atol, maxiter=maxiter)
+    return get_field_solver_backend().solve_operator(
+        co, xi, lam, rhs, static, x0=x0, tol=tol, atol=atol, maxiter=maxiter,
+    )

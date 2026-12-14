@@ -22,8 +22,6 @@ from genejax.field_solver.stage.types import (
     FieldSolveOutputs,
 )
 
-jax.config.update("jax_enable_x64", True)
-
 
 def solve_field_stage_direct(
     field_inputs: MaxwellFieldInputs,
@@ -32,6 +30,8 @@ def solve_field_stage_direct(
     **kwargs,
 ) -> FieldSolveOutputs:
     """Solve field equations with the direct implementation for the active backend."""
+
+    jax.config.update("jax_enable_x64", True)
 
     ohm_inputs = kwargs.get("ohm_inputs")
     n_phi = int(np.asarray(field_inputs.b_qn).shape[0])

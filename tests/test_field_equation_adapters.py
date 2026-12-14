@@ -26,7 +26,7 @@ def test_field_equation_adapters_build_solver_requests() -> None:
     import jax.numpy as jnp
 
     jax.config.update("jax_enable_x64", True)
-    config = AnnulusMMSConfig(n=32, levels=3)
+    config = AnnulusMMSConfig(n=32, levels=1)
     host_levels = build_annulus_hierarchy(config)
     levels = jaxify_hierarchy(tuple(host_levels), jnp)
     static = make_static_from_levels(levels, jnp)

@@ -363,6 +363,10 @@ def test_integrators_are_backend_neutral() -> None:
             assert not module.startswith(forbidden), f"{path} imports forbidden module {module}"
 
 
+def test_timestep_does_not_import_hypre_backend() -> None:
+    _assert_no_import_prefixes(SOURCE_ROOT / "timestep", ("genejax.backend.jax.hypre",))
+
+
 def test_no_direct_env_reads_in_physics_or_kernel_layers() -> None:
     allowed_env_files = {
         SOURCE_ROOT / "model" / "policies.py",

@@ -8,8 +8,6 @@ from typing import Any
 import numpy as np
 
 from genejax.field_solver.hierarchy import (
-    attach_inner_restriction,
-    coarsen_cut_cell_geometry,
     jaxify_hierarchy,
     make_host_level,
     make_static_from_levels,
@@ -117,8 +115,10 @@ def run_annulus_mms(config: AnnulusMMSConfig) -> dict[str, Any]:
 
 
 def build_annulus_hierarchy(config: AnnulusMMSConfig) -> list[dict[str, Any]]:
-    """Build compressed cut-cell annulus mesh levels."""
+    """Build the finest compressed cut-cell annulus mesh level."""
 
+    if int(config.levels) != 1:
+        raise ValueError("HYPRE annulus MMS uses a single finest level (levels=1)")
     n = int(config.n)
     h0 = 1.0 / float(n + 1)
     cart_i, cart_j, pinfo = finest_annulus_points(
@@ -126,24 +126,8 @@ def build_annulus_hierarchy(config: AnnulusMMSConfig) -> list[dict[str, Any]]:
         inner_radius=config.inner_radius,
         outer_radius=config.outer_radius,
     )
-    levels: list[dict[str, Any]] = []
-    for level_index in range(int(config.levels)):
-        pinfo = complete_inner_stencils(cart_i, cart_j, pinfo)
-        levels.append(make_host_level(cart_i, cart_j, pinfo, spacing=h0 * float(2**level_index), level_index=level_index))
-        if level_index == int(config.levels) - 1:
-            break
-        transfer = coarsen_cut_cell_geometry(cart_i, cart_j, pinfo)
-        fine = levels[-1]
-        cart_i = transfer["coarse_cart_i"]
-        cart_j = transfer["coarse_cart_j"]
-        pinfo = complete_inner_stencils(cart_i, cart_j, transfer["coarse_pinfo"])
-        fine_to_coarse = transfer["fine_to_coarse"]
-        fine["fine_to_coarse"] = fine_to_coarse
-        counts = np.bincount(fine_to_coarse, minlength=int(cart_i.size)).astype(np.float64)
-        fine["restriction_weights"] = (1.0 / counts[fine_to_coarse]).astype(np.float64)
-        fine["coarse_n_points"] = int(cart_i.size)
-        attach_inner_restriction(fine, pinfo, fine_to_coarse)
-    return levels
+    pinfo = complete_inner_stencils(cart_i, cart_j, pinfo)
+    return [make_host_level(cart_i, cart_j, pinfo, spacing=h0, level_index=0)]
 
 
 def finest_annulus_points(*, n: int, inner_radius: float, outer_radius: float):

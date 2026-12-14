@@ -53,17 +53,17 @@ The default placement is local single-device execution.
 
 ## Solver Policy
 
-`GMGPolicy` controls:
+`FieldSolvePolicy` controls:
 
-- tolerance
-- absolute tolerance
-- max iterations
-- pre/post smoothing sweeps
-- coarsest-level sweeps
-- `bpar_mode`
+- tolerance (`tol`)
+- absolute tolerance (`atol`)
+- max iterations (`maxiter`)
+- `bpar_mode` (`"source"` or `"zero"`)
 
-The policy is intentionally small.  It selects how to solve already assembled
-field-equation requests; it does not construct coefficients or source buffers.
+Backend-specific HYPRE BoomerAMG, Krylov, and IPC worker knobs live separately
+in `genejax.model.policies.HyprePolicy`. The stage policy is intentionally small:
+it selects convergence targets without constructing coefficients, source buffers,
+or sharding layouts.
 
 ## Boundaries
 

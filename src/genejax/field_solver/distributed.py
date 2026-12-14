@@ -144,12 +144,6 @@ def reduce_ohm_sources(
     )
 
 
-def distributed_solver_not_implemented(*_args, **_kwargs):
-    """Fail explicitly for the planned distributed field solver slot."""
-
-    raise NotImplementedError("distributed field solver is planned but not implemented")
-
-
 def _identity(value):
     return value
 

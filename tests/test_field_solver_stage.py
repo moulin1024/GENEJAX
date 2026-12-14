@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from genejax.backend.jax.hypre_field import build_jitted_hypre_field_stage_runner
+from genejax.backend.jax.hypre import build_jitted_hypre_field_stage_runner
 from genejax.field_solver.equations import (
     assemble_ampere_request,
     assemble_ohm_request,

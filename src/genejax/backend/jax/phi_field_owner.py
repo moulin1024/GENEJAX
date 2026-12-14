@@ -23,7 +23,7 @@ class PhiFieldOwner:
         resolved = FieldDispatchPolicy.from_env() if dispatch_policy is None else dispatch_policy
         self.model, self.resources, self.layout = model, resources, layout
         self.owner_placement = resolved.owner_placement
-        self.split_planes = resolved.split_field_planes if split_planes is None else bool(split_planes)
+        self.split_planes = bool(resolved.split_field_planes) if split_planes is None else bool(split_planes)
         self.axes = tuple(name for name in ("species", "mu", "vp") if name in layout.mesh.shape)
         self._team_size = 1
         for axis in self.axes:

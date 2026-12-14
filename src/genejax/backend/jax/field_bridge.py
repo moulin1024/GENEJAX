@@ -53,43 +53,34 @@ class JaxFieldBridge:
         self.owner = SingleDeviceSharding(device)
         self.field_owner = None
         self.phi_field_owner = None
-        field_layout = policies.field_dispatch.field_owners
         field_solver_name = model.policies.get("field", {}).get("solver")
-        all_gpus = all(d.platform == "gpu" for d in jax.local_devices())
+        on_gpu = all(d.platform == "gpu" for d in jax.local_devices())
+        resolved_dispatch = policies.field_dispatch.resolve_for_runtime(
+            on_gpu=on_gpu, field_solver=field_solver_name,
+        )
+        self.dispatch_policy = resolved_dispatch
         if rz_sharded:
-            from genejax.backend.jax.hypre_field import HypreRZFieldOwner
+            from genejax.backend.jax.hypre import HypreRZFieldOwner
 
             self.phi_field_owner = HypreRZFieldOwner(
                 model, layout, hypre_policy=policies.hypre,
             )
-        elif layout is not None and (
-            field_layout == "phi"
-            or (all_gpus and field_solver_name == "hypre")
-        ):
+        elif layout is not None and resolved_dispatch.field_owners == "phi":
             from genejax.backend.jax.phi_field_owner import PhiFieldOwner
 
-            auto_split = (
-                policies.field_dispatch.split_field_planes
-                or (
-                    all_gpus
-                    and policies.field_dispatch.owner_placement == "mu_zero"
-                    and field_solver_name == "hypre"
-                )
-            )
             self.phi_field_owner = PhiFieldOwner(
                 model,
                 resources,
                 layout,
-                dispatch_policy=policies.field_dispatch,
-                split_planes=auto_split,
+                dispatch_policy=resolved_dispatch,
+                split_planes=bool(resolved_dispatch.split_field_planes),
             )
         elif layout is not None and jax.process_count() > 1:
             from genejax.backend.jax.field_owner import FieldOwner
 
-            self.field_owner = FieldOwner(device, dispatch_policy=policies.field_dispatch)
+            self.field_owner = FieldOwner(device, dispatch_policy=resolved_dispatch)
 
-        self.batch_field_dispatch = policies.field_dispatch.batch_field_dispatch
-        on_gpu = all(d.platform == "gpu" for d in jax.local_devices())
+        self.batch_field_dispatch = resolved_dispatch.batch_field_dispatch
         self.bpar_only = minimum_memory or rz_sharded or on_gpu or policies.physics.bpar_only
 
     def _to_owner(self, value: Any) -> Any:

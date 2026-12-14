@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import gc
+import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -10,7 +13,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from genejax.backend.jax.hypre_field import (
+from genejax.backend.jax.hypre import (
     build_jitted_hypre_field_stage_runner,
     build_jitted_hypre_ohm_solve_runner,
     hypre_available,
@@ -130,7 +133,7 @@ def test_hypre_annulus_mms_report_passes() -> None:
 
 @pytest.mark.skipif(not _HAS_HYPRE, reason="HYPRE installation not available")
 def test_hypre_annulus_mms_general_solver() -> None:
-    cfg = AnnulusMMSConfig(n=32, levels=2, batch_size=2, rtol=1.0e-10, atol=1.0e-14)
+    cfg = AnnulusMMSConfig(n=32, levels=1, batch_size=2, rtol=1.0e-10, atol=1.0e-14)
     host_levels = build_annulus_hierarchy(cfg)
     levels = jaxify_hierarchy(tuple(host_levels), jnp)
     static = make_static_from_levels(levels, jnp)
@@ -232,7 +235,7 @@ def test_hypre_maxwell_and_ohm_match_direct_with_target_and_amg_reuse() -> None:
 @pytest.mark.gpu
 @pytest.mark.skipif(not (_HAS_HYPRE and _HAS_GPU), reason="Requires GPU and HYPRE")
 def test_hypre_gpu_annulus_mms_large_batch() -> None:
-    cfg = AnnulusMMSConfig(n=48, levels=2, batch_size=4, rtol=1.0e-10, atol=1.0e-14)
+    cfg = AnnulusMMSConfig(n=48, levels=1, batch_size=4, rtol=1.0e-10, atol=1.0e-14)
     host_levels = build_annulus_hierarchy(cfg)
     levels = jaxify_hierarchy(tuple(host_levels), jnp)
     static = make_static_from_levels(levels, jnp)
@@ -265,7 +268,7 @@ def test_field_solver_runtime_registry_resolves_hypre() -> None:
     if not _HAS_HYPRE:
         pytest.skip("HYPRE installation not available")
 
-    cfg = AnnulusMMSConfig(n=20, levels=2, batch_size=1, rtol=1.0e-10, atol=1.0e-14)
+    cfg = AnnulusMMSConfig(n=20, levels=1, batch_size=1, rtol=1.0e-10, atol=1.0e-14)
     host_levels = build_annulus_hierarchy(cfg)
     levels = jaxify_hierarchy(tuple(host_levels), jnp)
     static = make_static_from_levels(levels, jnp)
@@ -283,3 +286,51 @@ def test_field_solver_runtime_registry_resolves_hypre() -> None:
     )
     solver = field_solver_for_model(fake_model)
     assert callable(solver)
+
+
+def test_import_genejax_does_not_eagerly_import_hypre_backend() -> None:
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys, genejax; assert 'genejax.backend.jax.hypre' not in sys.modules",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
+@pytest.mark.skipif(not _HAS_HYPRE, reason="HYPRE installation not available")
+def test_hypre_model_cache_releases_on_gc_without_leak() -> None:
+    from genejax.backend.jax.hypre.runtime import _MODEL_CACHE, ensure_runtime_mode
+
+    lib, mode = ensure_runtime_mode(HyprePolicy.from_env())
+    use_gpu = 1 if mode == "gpu_direct" else 0
+    gc.collect()
+    before_cache = len(_MODEL_CACHE)
+    before_direct = lib.genejax_hypre_direct_model_count(use_gpu) if mode != "gpu_ipc" else None
+
+    def _make_and_run() -> None:
+        cfg = AnnulusMMSConfig(n=20, levels=1, batch_size=1, rtol=1.0e-10, atol=1.0e-14)
+        host_levels = build_annulus_hierarchy(cfg)
+        static = make_static_from_levels(jaxify_hierarchy(tuple(host_levels), jnp), jnp)
+        n_pts = int(host_levels[0]["n_points"])
+        caches = build_field_equation_caches(
+            np.ones((n_pts,), dtype=np.float64),
+            np.ones((n_pts,), dtype=np.float64),
+            static,
+            rho_over_l=0.02,
+        )
+        runner = build_jitted_hypre_field_stage_runner(static, caches, FieldSolvePolicy())
+        zeros = jnp.zeros((1, n_pts), dtype=jnp.float64)
+        ones = jnp.ones((1, n_pts), dtype=jnp.float64)
+        out = runner(MaxwellFieldInputs(ones, zeros, zeros, zeros), static, caches)
+        jax.block_until_ready(out.phi)
+
+    _make_and_run()
+    gc.collect()
+    assert len(_MODEL_CACHE) <= before_cache
+    if before_direct is not None:
+        assert lib.genejax_hypre_direct_model_count(use_gpu) <= before_direct

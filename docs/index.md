@@ -64,7 +64,7 @@ steppers, and observers are separate variation axes.
 - `architecture/`: layering, package ownership, and design rules
 - `model/`: case, static model, state, axes, and policies
 - `mesh/`: mesh generation design, artifact schema, and validation
-- `field_solver/`: matrix-free field solves and GMG validation
+- `field_solver/`: HYPRE field-equation solves, direct oracle, and validation
 - `parallelism/`: sharding, layouts, collectives, and halos
 - `operators/`: physics operator contracts and solver policies
 - `timestep/`: coupled stage orchestration and future stepper integration
@@ -147,7 +147,7 @@ field_solver/overview
 field_solver/inputs
 field_solver/ohm
 field_solver/equations
-field_solver/gmg
+field_solver/hypre
 field_solver/stage
 field_solver/placement
 field_solver/validation

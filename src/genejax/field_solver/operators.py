@@ -49,26 +49,6 @@ def build_operator_base_hierarchy_from_components(
     return tuple(operators)
 
 
-def build_operator_hierarchy_from_base_lambda(
-    base_levels: tuple[dict[str, object], ...],
-    lambda_levels: tuple[object, ...],
-    static,
-) -> tuple[dict[str, object], ...]:
-    """Add dynamic lambda terms to a cached operator base hierarchy."""
-
-    levels = static.field_solver_arrays["levels"]
-    n_levels = int(static.field_solver_arrays.get("n_levels", len(levels)))
-    operators = []
-    for level_index in range(n_levels):
-        coeffs, diag = add_lambda_to_level_operator_base(
-            base_levels[level_index],
-            lambda_levels[level_index],
-            levels[level_index],
-        )
-        operators.append({"coeffs": coeffs, "diag": diag})
-    return tuple(operators)
-
-
 def build_operator_hierarchy_from_base_lambda_terms(
     base_levels: tuple[dict[str, object], ...],
     lambda_levels: tuple[object, ...],
@@ -173,17 +153,6 @@ def field_matvec_batched(coeffs, x, static):
     out = out.at[:, arrays["inner0"]].set(inner_values, unique_indices=True)
     out = out.at[:, arrays["boundary0"]].set(x[:, arrays["boundary0"]], unique_indices=True)
     return out.at[:, arrays["ghost0"]].set(x[:, arrays["ghost0"]], unique_indices=True)
-
-
-def level_field_matvec_batched(coeffs, x, static, level_index: int):
-    """Compute batched hierarchy-level operator actions."""
-
-    level = static.field_solver_arrays["levels"][int(level_index)]
-    inner_values = _stencil_inner_values(coeffs, x[:, level["fes"] - 1])
-    out = jnp.zeros((x.shape[0], int(level["n_points"])), dtype=x.dtype)
-    out = out.at[:, level["inner0"]].set(inner_values, unique_indices=True)
-    out = out.at[:, level["boundary0"]].set(x[:, level["boundary0"]], unique_indices=True)
-    return out.at[:, level["ghost0"]].set(x[:, level["ghost0"]], unique_indices=True)
 
 
 def field_operator_residual_batched(coeffs, x, rhs, static):

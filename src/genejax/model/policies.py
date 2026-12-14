@@ -201,17 +201,17 @@ class MemoryPolicy:
 class FieldDispatchPolicy:
     """Field-owner placement, dispatch packing, and extrapolation switches."""
 
-    field_owners: Literal["global", "phi"] = "global"
+    field_owners: Literal["auto", "global", "phi"] = "auto"
     owner_placement: Literal["mu_zero", "mu_round_robin", "redundant"] = "mu_zero"
     pack_field_bridge: bool = False
     batch_field_dispatch: bool = False
     extrapolate_endpoint_guess: bool = False
     batch_predict: bool = False
-    split_field_planes: bool = False
+    split_field_planes: bool | None = None
 
     def __post_init__(self) -> None:
-        if self.field_owners not in {"global", "phi"}:
-            raise ValueError("GENEJAX_FIELD_OWNERS must be global or phi")
+        if self.field_owners not in {"auto", "global", "phi"}:
+            raise ValueError("GENEJAX_FIELD_OWNERS must be auto, global or phi")
         if self.owner_placement not in {"mu_zero", "mu_round_robin", "redundant"}:
             raise ValueError(
                 "GENEJAX_FIELD_OWNER_PLACEMENT must be mu_zero, mu_round_robin or redundant"
@@ -220,15 +220,28 @@ class FieldDispatchPolicy:
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> FieldDispatchPolicy:
         source = _env_map(env)
+        raw_split = source.get("GENEJAX_SPLIT_FIELD_PLANES")
+        split_planes = None if raw_split is None else (raw_split == "1")
         return cls(
-            field_owners=source.get("GENEJAX_FIELD_OWNERS", "global"),  # type: ignore[arg-type]
+            field_owners=source.get("GENEJAX_FIELD_OWNERS", "auto"),  # type: ignore[arg-type]
             owner_placement=source.get("GENEJAX_FIELD_OWNER_PLACEMENT", "mu_zero"),  # type: ignore[arg-type]
             pack_field_bridge=_parse_flag(source, "GENEJAX_PACK_FIELD_BRIDGE"),
             batch_field_dispatch=_parse_flag(source, "GENEJAX_BATCH_FIELD_DISPATCH"),
             extrapolate_endpoint_guess=_parse_flag(source, "GENEJAX_LSRK_EXTRAPOLATE_ENDPOINT_GUESS"),
             batch_predict=_parse_flag(source, "GENEJAX_LSRK_BATCH_PREDICT"),
-            split_field_planes=_parse_flag(source, "GENEJAX_SPLIT_FIELD_PLANES"),
+            split_field_planes=split_planes,
         )
+
+    def resolve_for_runtime(self, *, on_gpu: bool, field_solver: str | None) -> FieldDispatchPolicy:
+        """Resolve 'auto' defaults into concrete, auditable dispatch settings."""
+        is_gpu_hypre = on_gpu and field_solver == "hypre"
+        owners = ("phi" if is_gpu_hypre else "global") if self.field_owners == "auto" else self.field_owners
+        split = (
+            bool(is_gpu_hypre and self.owner_placement == "mu_zero")
+            if self.split_field_planes is None
+            else bool(self.split_field_planes)
+        )
+        return replace(self, field_owners=owners, split_field_planes=split)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -350,6 +363,7 @@ class HyprePolicy:
 
     hypre_root: str | None = None
     mpi_root: str | None = None
+    search_prefixes: tuple[str, ...] = ()
     coarsen_type: int = 8
     interp_type: int = 6
     relax_type: int = 7
@@ -402,9 +416,23 @@ class HyprePolicy:
             or source.get("MPI_ROOT")
             or None
         )
+        prefixes: list[str] = []
+        for var in ("CMAKE_PREFIX_PATH", "CONDA_PREFIX", "VIRTUAL_ENV"):
+            val = source.get(var)
+            if val:
+                prefixes.extend(p for p in val.split(os.pathsep) if p)
+        ld_path = source.get("LD_LIBRARY_PATH")
+        if ld_path:
+            for entry in ld_path.split(os.pathsep):
+                if entry:
+                    parent = os.path.dirname(entry.rstrip("/"))
+                    if parent:
+                        prefixes.append(parent)
+        dedup_prefixes = tuple(dict.fromkeys(prefixes))
         return cls(
             hypre_root=hypre_root,
             mpi_root=mpi_root,
+            search_prefixes=dedup_prefixes,
             coarsen_type=int(source.get("GENEJAX_HYPRE_COARSEN_TYPE", "8")),
             interp_type=int(source.get("GENEJAX_HYPRE_INTERP_TYPE", "6")),
             relax_type=int(source.get("GENEJAX_HYPRE_RELAX_TYPE", "7")),
@@ -425,6 +453,7 @@ class HyprePolicy:
         return {
             "hypre_root": self.hypre_root,
             "mpi_root": self.mpi_root,
+            "search_prefixes": list(self.search_prefixes),
             "coarsen_type": self.coarsen_type,
             "interp_type": self.interp_type,
             "relax_type": self.relax_type,
@@ -444,17 +473,24 @@ class HyprePolicy:
 
 @dataclass(frozen=True)
 class ObservabilityPolicy:
-    """Timing and profiling switches."""
+    """Timing, profiling, and native solver tracing switches."""
 
     timing_enabled: bool = False
+    hypre_trace: bool = False
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> ObservabilityPolicy:
         source = _env_map(env)
-        return cls(timing_enabled=_parse_flag(source, "GENEJAX_TIMING"))
+        return cls(
+            timing_enabled=_parse_flag(source, "GENEJAX_TIMING"),
+            hypre_trace=_parse_flag(source, "GENEJAX_HYPRE_TRACE"),
+        )
 
     def to_dict(self) -> dict[str, Any]:
-        return {"timing_enabled": self.timing_enabled}
+        return {
+            "timing_enabled": self.timing_enabled,
+            "hypre_trace": self.hypre_trace,
+        }
 
 
 @dataclass(frozen=True)

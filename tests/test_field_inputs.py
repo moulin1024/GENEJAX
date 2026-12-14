@@ -37,7 +37,7 @@ def test_maxwell_field_inputs_match_reference_and_feed_equations() -> None:
     assert np.all(np.asarray(inputs.b_qn)[:, 1] == 0.0)
     assert np.all(np.asarray(inputs.b_amps_law)[:, 1] == 0.0)
 
-    config = AnnulusMMSConfig(n=8, levels=2)
+    config = AnnulusMMSConfig(n=8, levels=1)
     host_levels = build_annulus_hierarchy(config)
     levels = jaxify_hierarchy(tuple(host_levels), jnp)
     static = make_static_from_levels(levels, jnp)

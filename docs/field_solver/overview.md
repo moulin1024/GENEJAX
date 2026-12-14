@@ -1,52 +1,37 @@
 # Field Solver Overview
 
-The field-solver package owns linear solves for field equations.  It is not a
+The field-solver package owns linear solves for field equations. It is not a
 physics-operator package and it is not a runtime package.
 
-## First Implemented Slice
+## Production Solver Pipeline
 
-The first implemented slice is a compressed-grid geometric multigrid solver for
-a five-point weighted-Poisson operator:
+Production solves use distributed **HYPRE** (ParCSR PCG + BoomerAMG) bound via
+XLA FFI in `backend/jax/hypre/`, with a small SciPy/JAX banded `direct` solver
+retained solely as an exact verification oracle for small-mesh tests:
 
 ```text
-host hierarchy
-  -> JAX hierarchy
-  -> field inputs
-  -> field solve stage
-  -> field-equation adapter
-  -> rediscretized 5-point operator levels
-  -> batched BiCGSTAB + GMG V-cycle preconditioner
-  -> field solve outputs
+finest mesh level (mesh_lvl_001)
+  -> field inputs (MaxwellFieldInputs / OhmInputs)
+  -> field solve stage (FieldSolvePolicy)
+  -> lazily bound HYPRE backend (backend/jax/hypre/)
+  -> GPU direct / CUDA IPC worker pool / CPU host fallback
+  -> FieldSolveOutputs + exact unscaled per-plane L2 diagnostics
 ```
 
-This slice is validated by an annulus manufactured-solution problem.  The
-field-equation adapter now connects quasineutrality, Ampere, and Ohm coefficient
-rules to the same solver request contract.
+This pipeline is validated against both the direct oracle and an annulus
+weighted-Poisson manufactured-solution problem (`genejax-hypre-field-solver-audit`).
 
 ## Ownership Boundaries
 
-- `field_solver.hierarchy`: static mesh hierarchy and transfer metadata
-- `field_solver.inputs`: source buffers for field-equation adapters
+- `field_solver.hierarchy`: finest-level static mesh and CSR template metadata
+- `field_solver.inputs`: source buffers for Maxwell equations
 - `field_solver.ohm`: dynamic Ohm input builder
-- `field_solver.equations`: physics equation coefficients to solver requests
-- `field_solver.operators`: matrix-free operator coefficients and matvecs
-- `field_solver.gmg.transfer`: restriction, prolongation, boundary projection
-- `field_solver.gmg.smoother`: level smoothers
-- `field_solver.gmg.krylov`: Krylov iteration
-- `field_solver.gmg.solver`: high-level GMG-preconditioned solve
-- `field_solver.stage`: per-plane field solve orchestration
-- `field_solver.validation`: solver-specific validation cases
+- `field_solver.equations`: physics equation coefficients and static caches
+- `field_solver.operators`: five-point stencil coefficients and residual matvecs
+- `field_solver.stage`: per-plane stage orchestration, `FieldSolvePolicy`,
+  backend-neutral `FieldSolverBackend` registry, and small-mesh `direct` oracle
+- `field_solver.validation`: standalone annulus MMS validation case
+- `backend.jax.hypre`: concrete HYPRE XLA FFI lowering (CUDA + CPU + MPI RZ)
 
-Field-solver modules follow the package dependency rules.
-
-## Non-Goals For This Slice
-
-- coupling to the production runtime lifecycle
-- constructing static/collision/dynamic kinetic RHS terms
-- composing RK stage updates
-- sharded multi-device execution
-- PARALLAX `mesh.nc` hierarchy loading
-
-Those are separate adapter layers.  The solver core must stay small enough that
-each extension is visible as a new module, not another branch inside one large
-solver file.
+`field_solver` modules follow strict architecture layer boundaries and never
+import `genejax.backend`, `genejax.runtime`, `genejax.timestep`, or `genejax.cli`.

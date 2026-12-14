@@ -1,13 +1,11 @@
 // Persistent multi-GPU MPI + CUDA IPC worker process for single-host multi-GPU
 // GENEJAX HYPRE XLA FFI execution.
-//
-// Each MPI rank owns one GPU, its own process-global HYPRE _hypre_handle and
-// Umpire device pool, and a persistent CUDA IPC staging buffer mapped by the
-// parent JAX process for zero-PCIe (~20 us D2D) same-GPU transfers.
-// Also enables true distributed MPI RZ solves (MPI_Comm_split) even from a
-// single-process JAX run.
 
-#include "_hypre_common.hpp"
+#ifndef GENEJAX_HYPRE_CUDA
+#define GENEJAX_HYPRE_CUDA 1
+#endif
+
+#include "hypre_engine.hpp"
 
 #include <csignal>
 #include <sched.h>
@@ -21,9 +19,6 @@ static void handle_signal(int) {
     g_stop_requested = 1;
 }
 
-// If an interactive SLURM step masked all spawned workers onto fewer CPUs than
-// workers (e.g. SLURM_CPU_BIND=core 0), try widening to available CPUs so all
-// per-GPU MPI workers launch CUDA kernels without CPU core contention.
 static void relax_worker_cpu_affinity(int rank, int nprocs) {
     cpu_set_t cur;
     CPU_ZERO(&cur);
@@ -35,21 +30,17 @@ static void relax_worker_cpu_affinity(int rank, int nprocs) {
     cpu_set_t wide;
     CPU_ZERO(&wide);
     for (int c = 0; c < cap; ++c) CPU_SET(c, &wide);
-    if (sched_setaffinity(0, sizeof(wide), &wide) == 0) {
-        // Pin each worker cleanly to a distinct core stride if plenty of cores exist.
-        if (cap >= nprocs * 2) {
-            cpu_set_t single;
-            CPU_ZERO(&single);
-            int stride = std::max(1, (cap / 2) / nprocs);
-            int base = (rank * stride) % cap;
-            for (int c = base; c < std::min(cap, base + stride); ++c) CPU_SET(c, &single);
-            sched_setaffinity(0, sizeof(single), &single);
-        }
+    if (sched_setaffinity(0, sizeof(wide), &wide) == 0 && cap >= nprocs * 2) {
+        cpu_set_t single;
+        CPU_ZERO(&single);
+        int stride = std::max(1, (cap / 2) / nprocs);
+        int base = (rank * stride) % cap;
+        for (int c = base; c < std::min(cap, base + stride); ++c) CPU_SET(c, &single);
+        sched_setaffinity(0, sizeof(single), &single);
     }
 }
 
 int main(int argc, char** argv) {
-    // Automatically exit if parent JAX process dies unexpectedly (no orphans!).
     prctl(PR_SET_PDEATHSIG, SIGTERM);
     std::signal(SIGTERM, handle_signal);
     std::signal(SIGINT, handle_signal);
@@ -94,9 +85,12 @@ int main(int argc, char** argv) {
     }
 
     LocalHypreEngine engine;
-    engine.ensure_hypre_init(true, rank, ctrl->gpu_aware_mpi, ctrl->umpire_pool_mb, MPI_COMM_WORLD);
+    std::string init_err;
+    if (!engine.ensure_hypre_init(true, rank, ctrl->gpu_aware_mpi, ctrl->umpire_pool_mb, MPI_COMM_WORLD, init_err)) {
+        fprintf(stderr, "[hypre_worker %d] HYPRE init failed: %s\n", rank, init_err.c_str());
+        MPI_Abort(MPI_COMM_WORLD, 1);
+    }
 
-    // Allocate initial 16 MB CUDA IPC staging buffer on this worker's GPU.
     void* d_staging = nullptr;
     size_t staging_bytes = 16ULL * 1024ULL * 1024ULL;
     ce = cudaMalloc(&d_staging, staging_bytes);

@@ -11,20 +11,11 @@ from genejax.field_solver.inputs import build_maxwell_field_inputs
 from genejax.field_solver.stage import (
     FieldInitialGuess,
     FieldSolveOutputs,
-    FieldSolvePolicy,
-    solve_field_stage,
+    get_field_solver_backend,
     solve_field_stage_direct,
 )
 from genejax.model import StaticModel
 from genejax.state import DynamicState, FieldState
-
-_SOLVER_FACTORIES: dict[str, object] = {}
-
-
-def register_field_solver_factory(name: str, factory) -> None:
-    """Register a backend-provided field solver factory by policy name."""
-
-    _SOLVER_FACTORIES[str(name).strip().lower()] = factory
 
 
 def field_solver_for_model(static_model: StaticModel):
@@ -34,11 +25,8 @@ def field_solver_for_model(static_model: StaticModel):
     solver = str(field_policy["solver"])
     if solver == "direct":
         return _direct_field_solver
-    factory = _SOLVER_FACTORIES.get(solver)
-    if factory is not None:
-        return factory(static_model)
     if solver == "hypre":
-        return _hypre_field_solver_for_policy(static_model.policies["field"]["policy"])
+        return get_field_solver_backend().build_model_maxwell_runner(static_model)
     raise ValueError(f"unsupported field solver policy: {solver!r}")
 
 
@@ -106,14 +94,6 @@ def field_initial_guess_from_outputs(fields: FieldSolveOutputs) -> FieldInitialG
 
 def _direct_field_solver(field_inputs, field_static, field_caches, **kwargs) -> FieldSolveOutputs:
     return solve_field_stage_direct(field_inputs, field_static, field_caches, **kwargs)
-
-
-def _hypre_field_solver_for_policy(policy: FieldSolvePolicy):
-    def solve(field_inputs, field_static, field_caches, **kwargs) -> FieldSolveOutputs:
-        kwargs.pop("policy", None)
-        return solve_field_stage(field_inputs, field_static, field_caches, policy=policy, **kwargs)
-
-    return solve
 
 
 def _field_array(value, *, materialize: bool):

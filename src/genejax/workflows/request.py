@@ -296,7 +296,9 @@ def _validate_request(
             "or distributed_solver"
         )
     if str(field_solve_distribution) == "distributed_solver":
-        raise NotImplementedError("distributed field solver is planned but not implemented")
+        raise NotImplementedError(
+            "distributed field solver mode is selected via sharding='phi_species' with rz_partitions > 1"
+        )
     normalized_sharding = _normalize_sharding(sharding)
     if normalized_sharding not in {"single", "phi", "v_parallel", "mu", "species", "phi_species"}:
         raise NotImplementedError(

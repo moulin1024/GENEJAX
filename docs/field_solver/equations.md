@@ -3,7 +3,7 @@
 Field equation adapters translate physics-specific coefficient rules into the
 generic field-solver request contract.
 
-They do not run GMG, choose a solver policy, allocate runtime state, or know
+They do not run HYPRE, choose a solver policy, allocate runtime state, or know
 about sharding placement.
 
 The upstream source buffers are defined in `field_solver/inputs`.
@@ -26,8 +26,8 @@ diag
 level_operators
 ```
 
-This request can be passed to a matrix-free solver such as the current GMG
-field solver.
+This request is consumed by the direct verification oracle and validation
+helpers, while HYPRE reads the same static caches directly for GPU/CPU CSR assembly.
 
 ## Static Caches
 
@@ -36,7 +36,7 @@ field solver.
 - `jacobian`
 - `not_in_target`
 - `rho_over_l`
-- `static.field_solver_arrays["gmg_hierarchy"]`
+- `static.field_solver_arrays["levels"]`
 
 The cache mirrors the legacy formulas:
 
@@ -62,7 +62,7 @@ The adapter layer owns:
 
 The adapter layer does not own:
 
-- GMG transfer, smoothing, or Krylov iteration
+- HYPRE/Krylov/BoomerAMG solver execution
 - runtime lifecycle
 - Maxwell or Ohm source-buffer construction
 - device sharding

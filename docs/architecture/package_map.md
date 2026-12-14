@@ -1,8 +1,8 @@
 # Package Map
 
-The source tree started as a design skeleton. Mesh generation and the first GMG
-field-solver slice are now implemented, while runtime integration remains
-future work.
+The source tree is organized into clean responsibility layers with HYPRE
+(CUDA + CPU fallback via XLA FFI) as the production field solver and a small
+SciPy/JAX banded direct solver as a verification oracle.
 
 This map should eventually become the documentation site's package guide.
 
@@ -14,7 +14,7 @@ genejax/
   kinetic/     kinetic physics terms and RHS composition
   state/       dynamic global-state contract
   mesh/        mesh generation contracts and artifact schema
-  field_solver/ matrix-free field-equation solves
+  field_solver/ field-equation contracts, direct oracle, and validation
   operators/   backend-neutral physics operators
   timestep/    time integration composition
   sharding/    axes, shard ranges, layouts, collectives
