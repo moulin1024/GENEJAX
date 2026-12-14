@@ -17,6 +17,7 @@ from genejax.mesh.products import (
     build_equilibrium_mesh_products,
     read_equilibrium_reference_for_mesh,
 )
+from genejax.mesh.variables import read_phi_variable
 
 from .artifact.schema import create_base_mesh_nc
 from .artifact.writers import (
@@ -180,8 +181,18 @@ def generate_mesh_nc(
         log("writing magnetic-field attributes")
         abs_b_max = None
         if products_by_phi:
-            first_product = next(iter(products_by_phi.values()))
-            abs_b_max = float(np.max(np.asarray(first_product.fields["absB"], dtype=np.float64)))
+            first_phi_key, first_product = next(iter(products_by_phi.items()))
+            abs_b = np.asarray(first_product.fields["absB"], dtype=np.float64)
+            if "RZ_grid" in mesh.groups and "not_filler" in mesh["RZ_grid"].variables:
+                not_filler = read_phi_variable(
+                    mesh["RZ_grid"]["not_filler"],
+                    first_phi_key,
+                    dtype=np.float64,
+                )
+                valid = abs_b[not_filler == 1.0]
+                abs_b_max = float(np.max(valid)) if valid.size > 0 else 0.0
+            else:
+                abs_b_max = float(np.max(abs_b))
         write_magnetic_attributes(
             mesh,
             reference,

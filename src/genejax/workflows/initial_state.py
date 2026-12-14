@@ -179,42 +179,86 @@ def _initial_distribution(
 ) -> np.ndarray:
     if run is None:
         raise ValueError("run config is required for current GeneJAX-compatible initialization")
-    if run.initial_condition.use_canonical_maxw:
-        raise NotImplementedError("canonical Maxwellian initialization is not implemented in genejax yet")
+    eq_type = int(run.mesh.equilibrium_type)
+    use_canonical = bool(run.initial_condition.use_canonical_maxw) and eq_type in {3, 5}
+    canonical_context = (
+        _prepare_canonical_context(mesh, run, species=species, velocity=velocity)
+        if use_canonical
+        else None
+    )
     if mesh_rows is not None:
         # Neutrality is pointwise in RZ: retain full velocity quadrature but
         # allocate only this owner's spatial rows. Noise keeps global IDs.
         names = ("rho", "abs_b", "curl_normb_y", "not_in_target", "not_ghost", "not_filler")
-        mesh = {**mesh, **{key: np.asarray(mesh[key])[:, mesh_rows] for key in names}}
+        sliced = {key: np.asarray(mesh[key])[:, mesh_rows] for key in names}
+        for optional_key in ("R", "psi", "normb_tor", "jacobian"):
+            if mesh.get(optional_key) is not None:
+                sliced[optional_key] = np.asarray(mesh[optional_key])[:, mesh_rows]
+        mesh = {**mesh, **sliced}
         mesh["is_core"] = np.asarray(mesh["is_core"])[mesh_rows]
+        if canonical_context is not None:
+            canonical_context = {
+                **canonical_context,
+                "psi_base": canonical_context["psi_base"][mesh_rows],
+                "r_coord": canonical_context["r_coord"][mesh_rows],
+                "normb_tor": canonical_context["normb_tor"][mesh_rows],
+            }
     profile_rho = jnp.asarray(mesh["rho"][0], dtype=jnp.float64)[:, None, None]
-    if int(run.mesh.equilibrium_type) == 3:
+    is_core = jnp.asarray(mesh["is_core"], dtype=jnp.float64)
+    if eq_type == 3:
         profile_rho = jnp.where(
-            jnp.asarray(mesh["is_core"], dtype=jnp.float64)[:, None, None] == 0.0,
+            is_core[:, None, None] == 0.0,
             1.0,
             profile_rho,
         )
     abs_b = jnp.asarray(mesh["abs_b"][0], dtype=jnp.float64)
     vp = jnp.asarray(velocity.vp, dtype=jnp.float64)
     mu = jnp.asarray(velocity.mu, dtype=jnp.float64)
+    if canonical_context is not None:
+        psi_base = jnp.asarray(canonical_context["psi_base"], dtype=jnp.float64)
+        r_coord = jnp.asarray(canonical_context["r_coord"], dtype=jnp.float64)
+        normb_tor = jnp.asarray(canonical_context["normb_tor"], dtype=jnp.float64)
+        abs_b_max = jnp.asarray(canonical_context["abs_b_max"], dtype=jnp.float64)
+        psi_lo = jnp.asarray(canonical_context["psi_lo"], dtype=jnp.float64)
+        psi_up = jnp.asarray(canonical_context["psi_up"], dtype=jnp.float64)
     distributions = []
     for item in species:
         if item.dist_initial_type not in {"maxw", "maxwellian"}:
             raise ValueError(f"unsupported initial distribution type: {item.dist_initial_type!r}")
         if not item.is_isotropic:
             raise ValueError("runtime initialization only supports isotropic Maxwellians")
-        density = _profile_values_jax(item, profile_rho, kind="density")
-        temperature = _profile_values_jax(item, profile_rho, kind="temperature")
-        distributions.append(
-            _maxwellian_distribution_jax(
-                density=density,
-                temperature=temperature,
-                abs_b=abs_b,
-                vp=vp,
-                mu=mu,
-                temp_scaling=float(item.temp_scaling),
+        if canonical_context is not None:
+            prefac = jnp.asarray(_canonical_species_prefac(item, run), dtype=jnp.float64)
+            distributions.append(
+                _canonical_maxwellian_species_jax(
+                    psi_base=psi_base,
+                    r_coord=r_coord,
+                    abs_b=abs_b,
+                    normb_tor=normb_tor,
+                    is_core=is_core,
+                    vp=vp,
+                    mu=mu,
+                    abs_b_max=abs_b_max,
+                    prefac=prefac,
+                    psi_lo=psi_lo,
+                    psi_up=psi_up,
+                    item=item,
+                    clamp_sol=eq_type == 3,
+                )
             )
-        )
+        else:
+            density = _profile_values_jax(item, profile_rho, kind="density")
+            temperature = _profile_values_jax(item, profile_rho, kind="temperature")
+            distributions.append(
+                _maxwellian_distribution_jax(
+                    density=density,
+                    temperature=temperature,
+                    abs_b=abs_b,
+                    vp=vp,
+                    mu=mu,
+                    temp_scaling=float(item.temp_scaling),
+                )
+            )
     f_plane = _apply_quasineutrality_correction_jax(distributions, species, mesh, velocity, run)
     if phi_end is None:
         phi_end = int(mesh["n_phi"])
@@ -249,6 +293,192 @@ def _initial_distribution(
             broadcast_n_phi=local_n_phi if fused_initial else None,
         )
     return np.asarray(f, dtype=np.float64)
+
+
+def _canonical_species_prefac(item: SpeciesConfig, run: RunConfig) -> float:
+    return (
+        float(run.normalization.rho_ref)
+        / float(run.normalization.l_ref)
+        / float(item.charge)
+        * float(np.sqrt(2.0 * float(item.mass) * float(item.temp_scaling)))
+    )
+
+
+def _resolve_abs_b_max(mesh: dict[str, Any]) -> float:
+    if mesh.get("abs_b_max") is not None:
+        return float(mesh["abs_b_max"])
+    abs_b = np.asarray(mesh["abs_b"], dtype=np.float64)
+    if mesh.get("not_filler") is not None:
+        not_filler = np.asarray(mesh["not_filler"], dtype=np.float64)
+        valid = abs_b[not_filler == 1.0]
+        return float(np.max(valid)) if valid.size > 0 else 0.0
+    return float(np.max(abs_b)) if abs_b.size > 0 else 0.0
+
+
+def _prepare_canonical_context(
+    mesh: dict[str, Any],
+    run: RunConfig,
+    *,
+    species: tuple[SpeciesConfig, ...],
+    velocity: VelocityGrid,
+) -> dict[str, Any]:
+    """Prepare global canonical-flux inputs matching GENE-X mesh_5d_magfield_s."""
+    eq_type = int(run.mesh.equilibrium_type)
+    psi_raw_buf = mesh.get("psi")
+    if psi_raw_buf is None:
+        raise ValueError("canonical Maxwellian initialization requires magnetic_field/psi in mesh")
+    r_source = mesh.get("R") if mesh.get("R") is not None else mesh.get("jacobian")
+    if r_source is None:
+        raise ValueError("canonical Maxwellian initialization requires RZ_grid/R or jacobian in mesh")
+    normb_tor_source = mesh.get("normb_tor")
+    if normb_tor_source is None:
+        raise ValueError("canonical Maxwellian initialization requires magnetic_field/normb_tor in mesh")
+
+    psi_dump_norm_fac = 2.0 * np.pi * float(run.normalization.l_ref) ** 2 * float(run.normalization.b_ref)
+    abs_b_max = _resolve_abs_b_max(mesh)
+    r_coord = np.asarray(r_source[0], dtype=np.float64)
+    normb_tor = np.asarray(normb_tor_source[0], dtype=np.float64)
+    psi_buf = np.asarray(psi_raw_buf[0], dtype=np.float64)
+
+    if eq_type == 3:
+        psi_norm_fac = mesh.get("psi_norm_fac")
+        psi_lo = mesh.get("psi_lo")
+        psi_up = mesh.get("psi_up")
+        if psi_norm_fac is None or psi_lo is None or psi_up is None:
+            raise ValueError(
+                "canonical Maxwellian initialization for numerical equilibrium requires "
+                "psi_norm_fac, psi_lo, and psi_up attributes in magnetic_field"
+            )
+        psi_norm_fac = float(psi_norm_fac)
+        psi_lo = float(psi_lo)
+        psi_up = float(psi_up)
+        if psi_norm_fac == 0.0:
+            raise ValueError("magnetic_field attribute psi_norm_fac must be nonzero")
+        if psi_up == psi_lo:
+            raise ValueError("magnetic_field attributes psi_lo and psi_up must differ")
+        psi_base = psi_buf * (psi_dump_norm_fac / psi_norm_fac)
+    else:
+        psi_norm_fac = (
+            float(mesh["psi_norm_fac"])
+            if mesh.get("psi_norm_fac") is not None
+            else psi_dump_norm_fac
+        )
+        if psi_norm_fac == 0.0:
+            raise ValueError("magnetic_field attribute psi_norm_fac must be nonzero")
+        psi_base = psi_buf * (psi_dump_norm_fac / psi_norm_fac)
+        if mesh.get("psi_lo") is not None and mesh.get("psi_up") is not None:
+            psi_lo = float(mesh["psi_lo"])
+            psi_up = float(mesh["psi_up"])
+        else:
+            abs_b_full = jnp.asarray(mesh["abs_b"][0], dtype=jnp.float64)
+            vp_full = jnp.asarray(velocity.vp, dtype=jnp.float64)
+            mu_full = jnp.asarray(velocity.mu, dtype=jnp.float64)
+            psi_base_j = jnp.asarray(psi_base, dtype=jnp.float64)
+            r_j = jnp.asarray(r_coord, dtype=jnp.float64)
+            nb_j = jnp.asarray(normb_tor, dtype=jnp.float64)
+            psi_lo = np.inf
+            psi_up = -np.inf
+            for item in species:
+                psi_c = _canonical_psi_jax(
+                    psi_base=psi_base_j,
+                    r_coord=r_j,
+                    abs_b=abs_b_full,
+                    normb_tor=nb_j,
+                    vp=vp_full,
+                    mu=mu_full,
+                    abs_b_max=jnp.asarray(abs_b_max, dtype=jnp.float64),
+                    prefac=jnp.asarray(_canonical_species_prefac(item, run), dtype=jnp.float64),
+                )
+                psi_lo = min(psi_lo, float(jnp.min(psi_c)))
+                psi_up = max(psi_up, float(jnp.max(psi_c)))
+        if psi_up == psi_lo:
+            raise ValueError("canonical psi bounds psi_lo and psi_up must differ")
+
+    return {
+        "psi_base": psi_base,
+        "r_coord": r_coord,
+        "normb_tor": normb_tor,
+        "abs_b_max": abs_b_max,
+        "psi_lo": psi_lo,
+        "psi_up": psi_up,
+    }
+
+
+def _canonical_psi_jax(
+    *,
+    psi_base,
+    r_coord,
+    abs_b,
+    normb_tor,
+    vp,
+    mu,
+    abs_b_max,
+    prefac,
+):
+    """Canonical poloidal flux psi_c(mesh, vp, mu), matching GENE-X mesh_5d_magfield_s."""
+    energy_diff = (
+        vp[None, :, None] * vp[None, :, None]
+        + mu[None, None, :] * (abs_b[:, None, None] - abs_b_max)
+    )
+    # Match Fortran SIGN(1.0_GP, vp): +1 for vp >= 0, -1 for vp < 0.
+    vp_sign = jnp.where(vp < 0.0, -1.0, 1.0)
+    vp_bar = jnp.where(
+        energy_diff > 0.0,
+        vp_sign[None, :, None] * jnp.sqrt(jnp.maximum(energy_diff, 0.0)),
+        0.0,
+    )
+    psi_corr = prefac * (
+        normb_tor[:, None, None] * r_coord[:, None, None] * vp[None, :, None] - vp_bar
+    )
+    return psi_base[:, None, None] + psi_corr
+
+
+def _canonical_rho_jax(*, canonical_psi, psi_lo, psi_up):
+    """Canonical flux-surface label rho_c from canonical_psi, matching GENE-X."""
+    rho_sq = (canonical_psi - psi_lo) / (psi_up - psi_lo)
+    return jnp.where(rho_sq > 0.0, jnp.sqrt(jnp.maximum(rho_sq, 0.0)), 0.0)
+
+
+@partial(jax.jit, static_argnames=("item", "clamp_sol"))
+def _canonical_maxwellian_species_jax(
+    *,
+    psi_base,
+    r_coord,
+    abs_b,
+    normb_tor,
+    is_core,
+    vp,
+    mu,
+    abs_b_max,
+    prefac,
+    psi_lo,
+    psi_up,
+    item: SpeciesConfig,
+    clamp_sol: bool,
+):
+    canonical_psi = _canonical_psi_jax(
+        psi_base=psi_base,
+        r_coord=r_coord,
+        abs_b=abs_b,
+        normb_tor=normb_tor,
+        vp=vp,
+        mu=mu,
+        abs_b_max=abs_b_max,
+        prefac=prefac,
+    )
+    rho = _canonical_rho_jax(canonical_psi=canonical_psi, psi_lo=psi_lo, psi_up=psi_up)
+    if clamp_sol:
+        rho = jnp.where(is_core[:, None, None] == 0.0, 1.0, rho)
+    density = _profile_values_jax(item, rho, kind="density")
+    temperature = _profile_values_jax(item, rho, kind="temperature")
+    return _maxwellian_distribution_jax(
+        density=density,
+        temperature=temperature,
+        abs_b=abs_b,
+        vp=vp,
+        mu=mu,
+        temp_scaling=float(item.temp_scaling),
+    )
 
 
 def _maxwellian_distribution_jax(

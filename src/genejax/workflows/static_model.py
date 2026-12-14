@@ -113,16 +113,40 @@ def _read_mesh_summary(path: Path) -> dict[str, Any]:
         district = np.asarray(field_level.get("district", np.zeros(n_mesh, dtype=np.int32)), dtype=np.int64)
         outside_closed = np.isin(district, [815, 816, 817, 818, 819])
         is_core = np.where((not_filler[0] == 1.0) & ~outside_closed, 1.0, 0.0)
+        jacobian = np.asarray(rz.variables["jacobian"][:])
+        r_coord = (
+            np.asarray(rz.variables["R"][:], dtype=np.float64)
+            if "R" in rz.variables
+            else np.asarray(jacobian, dtype=np.float64)
+        )
+        abs_b = np.asarray(ds.groups["magnetic_field"].variables["absB"][:])
+        psi = (
+            np.asarray(magnetic.variables["psi"][:], dtype=np.float64)
+            if magnetic is not None and "psi" in magnetic.variables
+            else None
+        )
+        magnetic_attrs = set(magnetic.ncattrs()) if magnetic is not None else set()
+        if "absB_max" in magnetic_attrs:
+            abs_b_max = float(magnetic.getncattr("absB_max"))
+        else:
+            valid_abs_b = abs_b[not_filler == 1.0]
+            abs_b_max = float(np.max(valid_abs_b)) if valid_abs_b.size > 0 else 0.0
         return {
             "schema": "genejax.mesh.runtime_summary.v1",
             "path": str(path),
             "n_phi": int(n_phi),
             "n_mesh": int(n_mesh),
+            "R": r_coord,
             "rho": rho,
-            "jacobian": np.asarray(rz.variables["jacobian"][:]),
+            "psi": psi,
+            "psi_norm_fac": float(magnetic.getncattr("psi_norm_fac")) if "psi_norm_fac" in magnetic_attrs else None,
+            "psi_lo": float(magnetic.getncattr("psi_lo")) if "psi_lo" in magnetic_attrs else None,
+            "psi_up": float(magnetic.getncattr("psi_up")) if "psi_up" in magnetic_attrs else None,
+            "abs_b_max": abs_b_max,
+            "jacobian": jacobian,
             "not_ghost": not_ghost,
             "not_filler": not_filler,
-            "abs_b": np.asarray(ds.groups["magnetic_field"].variables["absB"][:]),
+            "abs_b": abs_b,
             "curl_normb_y": np.asarray(ds.groups["magnetic_field"].variables["curl_normb_y"][:]),
             "normb_R": _read_group_variable(ds, "magnetic_field", "normb_R", (n_phi, n_mesh)),
             "normb_Z": _read_group_variable(ds, "magnetic_field", "normb_Z", (n_phi, n_mesh)),

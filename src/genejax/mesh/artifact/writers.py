@@ -294,10 +294,17 @@ def write_magnetic_attributes(
     if "magnetic_field" not in mesh.groups:
         return
     magnetic = mesh["magnetic_field"]
-    magnetic.setncattr("psi_norm_fac", reference.psi_dump_norm_fac)
-    magnetic.setncattr("psi_lo", reference.psi_axis / reference.psi_dump_norm_fac)
-    magnetic.setncattr("psi_up", reference.psi_separatrix / reference.psi_dump_norm_fac)
+    psi_norm_fac = float(2.0 * np.pi * float(reference.r0) ** 2 * float(reference.axis_btor))
+    magnetic.setncattr("psi_norm_fac", psi_norm_fac)
+    magnetic.setncattr("psi_lo", float(reference.psi_axis) / psi_norm_fac)
+    magnetic.setncattr("psi_up", float(reference.psi_separatrix) / psi_norm_fac)
     if abs_b_max is None and "absB" in magnetic.variables:
-        abs_b_max = float(np.max(magnetic["absB"][:]))
+        abs_b = np.asarray(magnetic["absB"][:], dtype=np.float64)
+        if "RZ_grid" in mesh.groups and "not_filler" in mesh["RZ_grid"].variables:
+            not_filler = np.asarray(mesh["RZ_grid"]["not_filler"][:], dtype=np.float64)
+            valid = abs_b[not_filler == 1.0]
+            abs_b_max = float(np.max(valid)) if valid.size > 0 else 0.0
+        else:
+            abs_b_max = float(np.max(abs_b))
     if abs_b_max is not None:
         magnetic.setncattr("absB_max", float(abs_b_max))
