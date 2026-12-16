@@ -64,19 +64,23 @@ def prepare_run(
             profile=profile,
             bundle=stage_bundle,
         )
-        import jax
-
-        if plan.device_sharding is not None:
-            state = plan.device_sharding.place_state(state)
+        layout = getattr(runner, "layout", None)
+        if layout is not None:
+            state = layout.place_state(state)
         else:
+            import jax
+
             state = replace(state, distribution=jax.device_put(state.distribution, runner.owner))
-        if plan.cached_collision_logarithm is None and model.kinetic_static_arrays.get("collision", {}).get(
-            "production_collision_rhs"
+        if plan.cached_collision_logarithm is None and getattr(
+            getattr(runner, "tiles", None), "has_collision", False
         ):
             collog_src = (
                 state.distribution
                 if model.prescribed_sources is None
-                else jax.device_put(model.prescribed_sources.initial_distribution(), runner.owner)
+                else layout.place_array(
+                    model.prescribed_sources.initial_distribution(),
+                    layout.distribution,
+                )
             )
             collog = runner.tiles.coulomb_log(collog_src)
             runner.tiles.set_cached_collog(collog)

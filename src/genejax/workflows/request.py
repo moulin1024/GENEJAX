@@ -194,13 +194,6 @@ class RunRequest:
         )
 
 
-def is_axis_sharded_request(request: RunRequest) -> bool:
-    """Legacy single-axis sharding is retired; all multi-device runs use ``phi_species``."""
-
-    del request
-    return False
-
-
 def field_policy_for_request(
     request: RunRequest,
 ) -> FieldPolicy:

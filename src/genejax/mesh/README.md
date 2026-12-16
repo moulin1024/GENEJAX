@@ -7,7 +7,7 @@ Allowed responsibilities:
 - mesh generation request records
 - equilibrium-to-topology pipeline contracts
 - geometry product contracts
-- mesh artifact schema
+- single-layer mesh artifact schema (`multigrid/multigrid_plane001/mesh_lvl_001`; no multi-level GMG hierarchy)
 - legacy-compatible mesh writer boundary
 - mesh validation report contracts
 

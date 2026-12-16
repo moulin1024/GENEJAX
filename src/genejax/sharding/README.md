@@ -21,5 +21,5 @@ Forbidden responsibilities:
 Current records:
 
 - `AxisPartition`: global size, owned local range, halo width
-- `ShardingLayout`: resolved local process layout
+- `ShardingLayout`: resolved local process layout (single-device and multi-axis Cartesian via `resolve_sharding_layout`, attached to `PhiSpeciesSharding` / `RZSharding`)
 - `ShardedArraySpec`: logical array shape contract derived from a layout

@@ -19,35 +19,30 @@ Forbidden responsibilities:
 
 ## FERK4
 
-Set `time_stepping_scheme = 'ferk4'` in `params_time_loop`. The prepared
-runner supports HYPRE with single execution, JAX phi sharding, or the bounded
-one-host phi/species mesh. The built-in
-`--profile` observer currently supports RK4 only; external kernel timing can
-instrument FERK4's shared callables.
+Set `time_stepping_scheme = 'ferk4'` in `params_time_loop`. All production HYPRE
+runs (`rk4`, `ferk4`, `fe-lsrk54`) share one unified `LoweredStageBundle` path across
+single-device (1-partition layout) and multi-device `phi_species` / `rz` meshes,
+with `--profile` and `GENEJAX_TIMING=1` attached as observers (`ProfilingObserver` /
+`TimingObserver`).
 
-The implementation follows `genex/src/timestep/ferk4_s.f90`:
+The implementation follows `genex/src/timestep/ferk4_s.f90` on `BoundedRkRunner`
+(storing only field history and recomputing RHS tiles by default, with optional
+endpoint RHS caching via `--cache-endpoint-rhs`; see
+`docs/parallelism/bounded_memory_execution.md`):
 
-The schedule below describes the legacy cached-RHS runner. Production single
-and phi/species runs now default to a bounded runner that stores only field
-history and recomputes RHS tiles. Its buffer budget, shared halo contract,
-two-pass Ohm calculation, and optional endpoint cache are documented in
-`docs/parallelism/bounded_memory_execution.md`.
-
-- Complete the initial endpoint Ohm solve and RHS, then take three conventional
-  RK4 startup steps to obtain four solved field endpoints.
+- Complete the initial endpoint Ohm solve, then take three conventional RK4 startup
+  steps to obtain four solved field endpoints.
 - Extrapolate the fields from nodes `(-3, -2, -1, 0)` using cubic weights
-  `(-5, 21, -35, 35)/16` at the half step and `(-1, 4, -6, 4)` at the full step.
-- Reuse the cached endpoint RHS for stage 1; evaluate stages 2–4 with predicted
-  fields. Reconstruct B_parallel moments at those stages when enabled.
-- Solve Maxwell and Ohm once at the new endpoint and cache the completed RHS.
-  Thus steady steps use four kinetic RHS evaluations and one solve of each
-  field equation. Endpoint solves use the previous solved fields as the initial
-  guess (the GENEX default).
+  `(-5, 21, -35, 35)/16` at the half step and `(-1, 4, -6, 4)` at the full step
+  (machine-verified in `formal/Formal/TimeIntegration.lean`).
+- Evaluate stages 1–4 with predicted fields (or reuse the optional cached endpoint
+  RHS at stage 1). Reconstruct `B_parallel` moments at internal stages when enabled.
+- Solve Maxwell and Ohm once at the new endpoint, using the previous solved fields
+  as the initial guess (the GENEX default).
 
 History belongs to the prepared runner. Cold restarts rebuild it through three
 RK4 startup steps, as GENEX does. A changed timestep or unrelated input state
 also resets it; restart trajectories can differ from uninterrupted FERK4.
-FERK4 uses the same owned-slice kernels and halo exchange as distributed RK4.
 Benchmarks must warm up past the startup and first extrapolated step; five
 warmup steps are used by the GPU validation.
 
@@ -56,14 +51,15 @@ warmup steps are used by the GPU validation.
 Select `time_stepping_scheme = 'fe-lsrk54'` with `memory_mode='minimum'`
 or explicit `memory_mode='bounded'`
 and no endpoint RHS cache. `FeLsrk54Runner` uses the Carpenter--Kennedy
-five-stage, fourth-order two-register recurrence, including its three startup
-steps. Intermediate fields are extrapolated at the CK54 stage times once
-four solved endpoints are available. This is a distinct integrator, not a
-storage-only transformation of FERK4.
+five-stage, fourth-order two-register recurrence (`FeLsrk54Integrator`), including
+its three startup steps. Intermediate fields are extrapolated at the CK54 stage
+times once four solved endpoints are available. This is a distinct integrator,
+not a storage-only transformation of FERK4.
 
-The runner consumes its input distribution through donation. Retaining past
-step results is rejected; synchronous snapshots can be written in the step
-callback. The optional `GENEJAX_LSRK_RESIDUAL_STORAGE=pinned_host` keeps only
-the residual register in Grace memory and streams bounded device tiles.
-See `docs/parallelism/fe_lsrk54.md` for ownership, stability, validation,
-memory measurements and launch instructions.
+The runner consumes its input distribution through linear buffer ownership
+(`donate_argnums` and `consumes_distribution=True`). Retaining past step results
+is rejected by `run_steps`; synchronous snapshots can be written in the step
+callback. The optional `GENEJAX_LSRK_RESIDUAL_STORAGE=pinned_host` keeps the 2N
+residual register in JAX pinned host memory (`PallasHostResidualStage`) and streams
+bounded device planes without C++/CUDA FFI. See `docs/parallelism/fe_lsrk54.md`
+for ownership, stability, validation, memory measurements, and launch instructions.

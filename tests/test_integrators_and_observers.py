@@ -50,6 +50,14 @@ class _ScalarStageBundle:
         return self._operator
 
     @property
+    def layout(self) -> Any:
+        return "scalar_single_device"
+
+    @property
+    def communication_schedule(self) -> tuple[dict[str, Any], ...]:
+        return ()
+
+    @property
     def field_bridge(self) -> Any:
         return self
 

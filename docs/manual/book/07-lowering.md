@@ -15,11 +15,11 @@ state    = stepper.apply(lowered, state)
 
 前六章一直在搭前两行:算符(第四章,配方加支集)和布局(第三章,$\mathbf{Lay}$)。这一章站到第三行—— `backend.lower`。降低拿三样东西,造出可运行的代码:算符、布局、和一个策略(选哪个后端、它有什么能力);产出是一个可执行的 stage——一段核,给它摊开了的状态,它算出摊开了的右端项。
 
-> **定义 7.1(降低).** 给定算符 $\mathsf{op}=([\![\mathsf{op}]\!],\sigma)$、布局 $\Lambda$、后端策略 $p$,$\Pi_\Lambda(\mathsf{op},p)=\texttt{ExecutableStage}$,由一段在 $\mathcal{S}_\Lambda$ 上实现 $[\![\mathsf{op}]\!]$ 的核,与一份在 $\Lambda$ 上实现 $\sigma$ 的通信调度组成。这正是第四章那个二元组的**两半**各自落地:指称变成核,支集变成通信调度。代码里是一条装配线:`lower_runtime_plan` + `lower_dynamic_state` + `lower_communication_plan` → `build_executable_stage`。
+> **定义 7.1(降低).** 给定算符 $\mathsf{op}=([\![\mathsf{op}]\!],\sigma)$(`GyrokineticRhsOperator`)、统一布局 $\Lambda$(`PhiSpeciesSharding` / `RZSharding`,单设备为 1 分区特例 `PhiSpeciesSharding.single_device`)与策略 $p$(`ExecutionPolicies`),$\Pi_\Lambda(\mathsf{op},p)=\texttt{LoweredStageBundle}$,由在 $\mathcal{S}_\Lambda$ 上实现 $[\![\mathsf{op}]\!]$ 的可执行动理学核、场耦合桥(`JaxFieldBridge`)以及经校验的通信调度组成。代码入口:`lower_gyrokinetic_stage_bundle` + `resolve_operator_communication` → `JaxLoweredStageBundle`。
 
-> **注(后端边界).** 这是后端专属之物(`BackendKind`、`BackendCapabilities`:JAX 编译、device mesh、partition spec)的**唯一**容身处(第一章、设计准则)。它之上,物理一无所知;它之下,有的也就只是这些。降低,就是物理意图与执行细节这两条线交汇的那一个点——全书反复说的那个"碰头处"。$\mathbf{Phys}$ 与 $\mathbf{Lay}$ 不携带其中任何一项。
+> **注(后端边界).** 这是后端专属之物(JAX 编译、`shard_map`、Pallas-Triton GPU 核、HYPRE XLA FFI、device mesh、partition spec)的**唯一**容身处(第一章、设计准则)。它之上,物理层(`operators/`、`kinetic/`、`model/`)一无所知;它之下,有的也就只是这些。降低,就是物理意图与执行细节交汇的那一个点。$\mathbf{Phys}$ 与 $\mathbf{Lay}$ 不携带其中任何一项。
 
-> **注(当前实现).** 目前后端是 "fake":一个契约层的降低,把这条边界和它要守的三条律(§7.2–7.4)都跑通、都测到;真正的 JAX 后端还是个桩。按"文档先于代码"的立场,降低边界与其三条定理已定义、已在契约层受测,JAX 的落地是后话。
+> **注(生产 JAX + Pallas-Triton 实现).** 生产 JAX 后端通过 `OwnedTileKernels` / `RZTileKernels`(原生 JAX Pallas-Triton 融合 GPU 核 + 纯 JAX 回退)与 `JaxFieldBridge`(经 XLA FFI 绑定的 HYPRE BoomerAMG)直接实现 `LoweredStageBundle`。单设备运行同样走 `PhiSpeciesSharding` 的 1 分区布局(`is_single_device=True`),免除 `shard_map` 开销的同时保持同一表示。守护:`test_operators.py`、`test_kinetic_pallas.py`、`test_owned_tiles.py`,并已在 `formal/Formal/Lowering.lean` 中机器证明。
 
 本章其余三节,是降低必须守住的三个承诺:拼装自由(§7.2)、布局无关(§7.3)、通信照带(§7.4)。正是这三条,让"一条运行路径"成为可能。
 
@@ -27,7 +27,7 @@ state    = stepper.apply(lowered, state)
 
 第四章 §4.4 许过一个诺:降低会尊重那个加号。这里把诺还上,再添一个同样的——关于复合。**加性**:把静态、碰撞、感应各自降低再相加,和把整个和一次降低,是同一回事;道理朴素——把数组摊到布局上,和把数组加起来,可交换次序(摊开只是重排,而重排对加法透明)。**函子性**:一串接续的 stage 降下来,就是先做降好的 $f$、再做降好的 $g$。
 
-> **定理 7.1 (Claim 7.1:拼装自由).** $\Pi_\Lambda$ 既加性又函子:$\Pi_\Lambda(f+g)=\Pi_\Lambda(f)+\Pi_\Lambda(g)$,$\Pi_\Lambda(0)=0$;$\Pi_\Lambda(g\circ f)=\Pi_\Lambda(g)\circ\Pi_\Lambda(f)$,$\Pi_\Lambda(\mathrm{id})=\mathrm{id}$。误差:精确(结构性)。守护:`test_backend_jax_runner`。
+> **定理 7.1 (Claim 7.1:拼装自由).** $\Pi_\Lambda$ 既加性又函子:$\Pi_\Lambda(f+g)=\Pi_\Lambda(f)+\Pi_\Lambda(g)$,$\Pi_\Lambda(0)=0$;$\Pi_\Lambda(g\circ f)=\Pi_\Lambda(g)\circ\Pi_\Lambda(f)$,$\Pi_\Lambda(\mathrm{id})=\mathrm{id}$。误差:精确(结构性)。守护:`test_operators.py`、`test_owned_tiles.py` 与 `formal/Formal/Lowering.lean`。
 
 > **证明.** 在算符上,降低取共轭形 $\Pi_\Lambda(\,\cdot\,)=\mathrm{arrange}_\ell\circ(\,\cdot\,)_g\circ\mathrm{arrange}_\ell^{-1}$,$(\,\cdot\,)_g$ 为网格层离散算子,$\mathrm{arrange}_\ell$ 为线性同构(§3.1)。线性给出加性;共轭给出函子性($\mathrm{arrange}_\ell^{-1}\mathrm{arrange}_\ell=\mathrm{id}$ 相消)。全程精确:$\mathrm{arrange}_\ell$ 无损,此比较不跨 $\mathrm{sample}_g$(两边同一网格 $g$)。证毕。$\qquad\blacksquare$
 
@@ -59,9 +59,9 @@ $$
 
 两个承诺还完了,都在**值**这一侧。第三个,关乎算符的**另一半**——支集 $\sigma$(第四章)。降低拿过 $\sigma$,把它变成这个布局下一份实际的通信调度:每条 halo 变成相邻进程间的交换,每条 reduction 变成 all-reduce,每条 gather 变成 gather。布局知道谁跟谁相邻(第三章),$\sigma$ 知道该送什么,降低把两边撮合到一起。
 
-> **定义 7.2($\sigma$ 的降低).** $\Pi_\Lambda^{\sigma}:\text{CommPlans}\to\text{Schedules}_\Lambda$,把每条 halo/reduction/gather 需求按布局 $\Lambda$ 的进程拓扑(§3.4)解析为一次 collective。代码中即 `lower_communication_plan`。
+> **定义 7.2($\sigma$ 的降低).** $\Pi_\Lambda^{\sigma}:\text{CommPlans}\to\text{Schedules}_\Lambda$,把每条 halo/reduction/gather 需求按布局 $\Lambda$ 的进程拓扑(§3.4)解析为一次 collective。代码中即 `resolve_operator_communication`。
 
-> **定理 7.3 (Claim 7.3:lax 相容).** $\Pi_\Lambda^{\sigma}$ 是并半格同态:$\Pi_\Lambda^{\sigma}(p\vee q)=\Pi_\Lambda^{\sigma}(p)\vee\Pi_\Lambda^{\sigma}(q)$,$\Pi_\Lambda^{\sigma}(\bot)=\varnothing$。故复合算符的通信无论"先并再降"还是"先降再并"得同一调度,且 §4.3 的 lax 不等式被照实携带:$\Pi_\Lambda^{\sigma}(\sigma(g\circ f))\sqsubseteq\Pi_\Lambda^{\sigma}(\sigma(g))\vee\Pi_\Lambda^{\sigma}(\sigma(f))$。误差:降低本身精确;lax 自 §4.3 继承。守护:`test_kinetic_communication_contract`。
+> **定理 7.3 (Claim 7.3:lax 相容).** $\Pi_\Lambda^{\sigma}$ 是并半格同态:$\Pi_\Lambda^{\sigma}(p\vee q)=\Pi_\Lambda^{\sigma}(p)\vee\Pi_\Lambda^{\sigma}(q)$,$\Pi_\Lambda^{\sigma}(\bot)=\varnothing$。故复合算符的通信无论"先并再降"还是"先降再并"得同一调度,且 §4.3 的 lax 不等式被照实携带:$\Pi_\Lambda^{\sigma}(\sigma(g\circ f))\sqsubseteq\Pi_\Lambda^{\sigma}(\sigma(g))\vee\Pi_\Lambda^{\sigma}(\sigma(f))$。误差:降低本身精确;lax 自 §4.3 继承。守护:`test_operators.py` 与 `formal/Formal/Lowering.lean`。
 
 > **证明.** 解析逐需求进行,需求的并集映为已解析 collective 的并集(去重保留),$\bot$ 映为空调度,故为并半格同态。$\sqsubseteq$ 由 $\sigma(g\circ f)\le\sigma(g)\vee\sigma(f)$(§4.3)与单调性得。证毕。$\qquad\blacksquare$
 

@@ -35,7 +35,12 @@ from genejax.backend.jax.kinetic_pallas import (
     prepare_fields_packed_pallas,
     velocity_moments_cublas,
 )
-from genejax.backend.jax.phi_species import LocalBlock, phi_halos, stencil_tile, vp_halos
+from genejax.backend.jax.phi_species import (
+    PhiSpeciesSharding,
+    phi_halos,
+    stencil_tile,
+    vp_halos,
+)
 from genejax.field_solver.inputs.builders import maxwell_b_bpar_kernel, maxwell_field_inputs_kernel
 from genejax.field_solver.ohm.builders import (
     adjoint_vp_weights,
@@ -52,6 +57,7 @@ from genejax.kinetic.collision_operator import (
 )
 from genejax.kinetic.terms.induction.epar import accumulate_dynamic_induction
 from genejax.model.policies import ExecutionPolicies, resolve_execution_policies
+from genejax.operators.gyrokinetic import GyrokineticRhsOperator, build_gyrokinetic_rhs_operator
 
 
 def _species_arrays(arrays, keys, start, count):
@@ -69,6 +75,7 @@ class OwnedTileKernels:
         model,
         *,
         layout=None,
+        operator: GyrokineticRhsOperator | None = None,
         cached_collog=None,
         minimum_memory: bool = False,
         policies: ExecutionPolicies | None = None,
@@ -76,17 +83,24 @@ class OwnedTileKernels:
         resolved = resolve_execution_policies(policies, model=model)
         self.policies = resolved
         self.minimum_memory = minimum_memory
-        self.layout = layout
-        self.block = (
-            LocalBlock()
-            if layout is None
-            else LocalBlock(
-                layout.mesh.shape["phi"],
-                layout.mesh.shape["species"],
-                mu_parts=layout.mesh.shape.get("mu", 1),
-                vp_parts=layout.mesh.shape.get("vp", 1),
-            )
+        self.operator = (
+            build_gyrokinetic_rhs_operator(model, parallel_stencil=resolved.physics.parallel_stencil)
+            if operator is None
+            else operator
         )
+        if layout is None:
+            layout = PhiSpeciesSharding.single_device(
+                axis_sizes={
+                    "phi": int(model.mesh["n_phi"]),
+                    "species": len(model.species),
+                    "mesh": int(model.mesh["n_mesh"]),
+                    "v_parallel": int(model.velocity_grid.vp.size),
+                    "mu": int(model.velocity_grid.mu.size),
+                }
+            )
+        self.layout = layout
+        self.block = layout.block
+        self._use_shard_map = not layout.is_single_device
         self.model = model
         self.cached = cached_collog is not None
         self.collog = cached_collog
@@ -94,7 +108,7 @@ class OwnedTileKernels:
         self.collision = model.kinetic_static_arrays["collision"]
         self.induction = model.kinetic_static_arrays["induction"]["dynamic_arrays"]
         self.velocity_axes = tuple(
-            a for a in ("mu", "vp") if layout is not None and layout.mesh.shape.get(a, 1) > 1
+            a for a in ("mu", "vp") if layout.mesh.shape.get(a, 1) > 1
         )
         self.ohm_arrays = model.ohm_arrays
         if self.block.vp_parts > 1:
@@ -105,16 +119,33 @@ class OwnedTileKernels:
                 "vp_lambda_weights": adjoint_vp_weights(weights, a["vp"]),
                 "vp2_lambda_weights": adjoint_vp_weights(weights * a["vp"][:, None], a["vp"]),
             }
-        self.has_static = bool(self.static.get("production_static_rhs", False))
-        self.has_collision = bool(self.collision.get("production_collision_rhs", False))
-        if model.plans["collision"].include_relaxation and not np.all(
+        static_plan = self.operator.static_vlasov.plan
+        coll_plan = self.operator.collision.plan
+        ind_plan = self.operator.induction.plan
+        if not ind_plan.include_epar:
+            raise ValueError("owned tile lowering requires inductive E_parallel term")
+        if coll_plan.include_relaxation and not np.all(
             np.asarray(self.collision.get("collision_frequency", 0.0)) == 0.0
         ):
             raise ValueError(
                 "bounded tiles currently require production BGK without extra relaxation"
             )
+        self.has_static = bool(static_plan.include_production_fci)
+        if self.has_static and not self.static.get("production_static_rhs", False):
+            raise ValueError("operator enables production_fci but static arrays lack FCI maps")
+        self.has_collision = bool(coll_plan.include_bgk)
+        if self.has_collision and not self.collision.get("production_collision_rhs", False):
+            raise ValueError("operator enables BGK collision but collision arrays lack BGK kernel")
 
-        self._use_skew = resolved.physics.parallel_stencil == "skew"
+        self._use_skew = self.operator.static_vlasov.parallel_stencil == "skew"
+        if (
+            self._use_skew
+            and self.has_static
+            and "mmT" not in self.static["static_arrays"]["maps"]
+        ):
+            raise ValueError(
+                "operator selects skew parallel_stencil but static arrays lack transpose maps"
+            )
         self.use_kinetic_pallas = (
             self.has_static and resolved.kernel.fused_kinetic_pallas and pallas_kinetic_available()
         )
@@ -135,8 +166,8 @@ class OwnedTileKernels:
             }
             self._with_nlin_polarization = bool(self.static.get("with_nlin_polarization", True))
 
-        d = P("phi", "species") if layout is None else layout.distribution_spec
-        f = P("phi") if layout is None else layout.field_spec
+        d = self.layout.distribution_spec
+        f = self.layout.field_spec
         self.coulomb_log = self._lift(self._coulomb_log, (d,), f)
         self.maxwell = self._lift(self._maxwell, (d,), (f, f, f, f))
         self.bpar = self._lift(self._bpar, (d,), f)
@@ -180,11 +211,11 @@ class OwnedTileKernels:
     def _init_pallas_static(self) -> None:
         self._pallas_static = pack_static_kinetic_arrays(
             self.static["static_arrays"],
-            parallel_stencil=self.policies.physics.parallel_stencil,
+            parallel_stencil=self.operator.static_vlasov.parallel_stencil,
         )
 
     def _lift(self, fn, inputs, outputs, donate=()):
-        if self.layout is not None:
+        if self._use_shard_map:
             fn = shard_map(
                 fn, mesh=self.layout.mesh, in_specs=inputs, out_specs=outputs, check_rep=False
             )
@@ -201,7 +232,7 @@ class OwnedTileKernels:
 
     def _coefficients(self, f):
         count = f.shape[1]
-        start = jax.lax.axis_index("species") * count if self.layout is not None else 0
+        start = jax.lax.axis_index("species") * count if self.block.species_parts > 1 else 0
         local_collision = (
             _species_arrays(
                 self.collision["collision_arrays"],
@@ -264,10 +295,12 @@ class OwnedTileKernels:
         }
 
     def _sum_species(self, values):
-        axes = ("species", *self.velocity_axes)
+        axes = tuple(
+            a for a in ("species", *self.velocity_axes) if self.layout.mesh.shape.get(a, 1) > 1
+        )
         return (
             jax.tree_util.tree_map(lambda x: jax.lax.psum(x, axes), values)
-            if self.layout is not None
+            if axes
             else values
         )
 

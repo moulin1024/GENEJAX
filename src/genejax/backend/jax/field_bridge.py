@@ -47,11 +47,12 @@ class JaxFieldBridge:
         self.static_model = model
         self.tiles = tiles
         self.resources = resources
-        self.layout = layout
+        self.layout = tiles.layout if layout is None else layout
         self.policies = policies
 
-        rz_sharded = layout is not None and "rz" in layout.mesh.shape
-        device = layout.mesh.devices.flat[0] if layout is not None else jax.local_devices()[0]
+        rz_sharded = "rz" in self.layout.mesh.shape
+        is_multi_device = not self.layout.is_single_device
+        device = self.layout.mesh.devices.flat[0]
         self.owner = SingleDeviceSharding(device)
         self.field_owner = None
         self.phi_field_owner = None
@@ -65,19 +66,19 @@ class JaxFieldBridge:
             from genejax.backend.jax.hypre import HypreRZFieldOwner
 
             self.phi_field_owner = HypreRZFieldOwner(
-                model, layout, hypre_policy=policies.hypre,
+                model, self.layout, hypre_policy=policies.hypre,
             )
-        elif layout is not None and resolved_dispatch.field_owners == "phi":
+        elif is_multi_device and resolved_dispatch.field_owners == "phi":
             from genejax.backend.jax.phi_field_owner import PhiFieldOwner
 
             self.phi_field_owner = PhiFieldOwner(
                 model,
                 resources,
-                layout,
+                self.layout,
                 dispatch_policy=resolved_dispatch,
                 split_planes=bool(resolved_dispatch.split_field_planes),
             )
-        elif layout is not None and jax.process_count() > 1:
+        elif is_multi_device and jax.process_count() > 1:
             from genejax.backend.jax.field_owner import FieldOwner
 
             self.field_owner = FieldOwner(device, dispatch_policy=resolved_dispatch)
@@ -99,8 +100,6 @@ class JaxFieldBridge:
         return None if value is None else jax.device_put(value, self.owner)
 
     def place_fields(self, fields: FieldState) -> FieldState:
-        if self.layout is None:
-            return fields
         return replace(
             fields,
             **{

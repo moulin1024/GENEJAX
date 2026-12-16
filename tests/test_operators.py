@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -227,3 +228,119 @@ def test_static_operator_split_preserves_exports_and_loc_budget() -> None:
     for path in split_files:
         loc = len(path.read_text(encoding="utf-8").splitlines())
         assert loc <= 350, f"{path.name} exceeded 350 LOC budget ({loc} lines)"
+
+
+def test_operator_driven_lowering_communication_and_unified_layout(tmp_path: Path) -> None:
+    import jax
+
+    from genejax.backend.jax.phi_species import PhiSpeciesSharding
+    from genejax.backend.jax.stage_bundle import (
+        lower_gyrokinetic_stage_bundle,
+        resolve_operator_communication,
+    )
+    from genejax.backend.stage_bundle import LoweredStageBundle
+    from genejax.operators.gyrokinetic import InductionOperator
+    from genejax.sharding import single_process_layout
+    from genejax.timestep.preparation import prepare_solver_resources
+    from genejax.workflows import RunRequest, build_static_model_from_request
+    from phi_distributed_case import write_phi_case
+
+    params = write_phi_case(tmp_path, n_phi=4)
+    request = RunRequest.from_paths(params, field_solver="hypre")
+    model = build_static_model_from_request(request)
+    resources = prepare_solver_resources(model)
+
+    # Single-device lowering uses a real 1-partition PhiSpeciesSharding + ShardingLayout (Claim 3.1).
+    bundle = lower_gyrokinetic_stage_bundle(model, resources=resources)
+    assert isinstance(bundle, LoweredStageBundle)
+    assert isinstance(bundle.layout, PhiSpeciesSharding)
+    assert bundle.layout.is_single_device
+    assert bundle.layout.sharding_layout == single_process_layout(
+        {
+            "phi": 4,
+            "species": 2,
+            "mesh": int(model.mesh["n_mesh"]),
+            "v_parallel": int(model.velocity_grid.vp.size),
+            "mu": int(model.velocity_grid.mu.size),
+        },
+        halo_widths={"phi": 2, "v_parallel": 2},
+    )
+    assert bundle.communication_schedule == ()
+    assert bundle.tiles.has_static is True
+    assert bundle.tiles.has_collision is True
+    assert bundle.tiles._use_skew is False
+
+    # Explicit operator override drives lowering (collisionless mode on native model).
+    collisionless_op = GyrokineticRhsOperator(
+        static_vlasov=StaticVlasovOperator(
+            plan=model.plans["static_vlasov"],
+            parallel_stencil="native",
+        ),
+        collision=CollisionOperator(plan=CollisionPlan(include_bgk=False, include_relaxation=False)),
+        induction=InductionOperator(plan=InductionPlan(include_epar=True)),
+    )
+    bundle_override = lower_gyrokinetic_stage_bundle(model, resources=resources, operator=collisionless_op)
+    assert bundle_override.tiles.has_collision is False
+    assert bundle_override.tiles._use_skew is False
+
+    # Skew operator lowers cleanly when static arrays provide transpose maps, and rejects mismatch.
+    skew_request = RunRequest.from_paths(
+        params,
+        field_solver="hypre",
+        policies=replace(
+            ExecutionPolicies.from_env(),
+            physics=PhysicsPolicy(parallel_stencil="skew"),
+        ),
+    )
+    skew_model = build_static_model_from_request(skew_request)
+    bundle_skew = lower_gyrokinetic_stage_bundle(
+        skew_model,
+        resources=prepare_solver_resources(skew_model),
+    )
+    assert bundle_skew.operator.static_vlasov.parallel_stencil == "skew"
+    assert bundle_skew.tiles._use_skew is True
+
+    mismatched_skew_op = GyrokineticRhsOperator(
+        static_vlasov=StaticVlasovOperator(plan=model.plans["static_vlasov"], parallel_stencil="skew"),
+        collision=CollisionOperator(plan=model.plans["collision"]),
+        induction=InductionOperator(plan=InductionPlan(include_epar=True)),
+    )
+    with pytest.raises(ValueError, match="transpose maps"):
+        lower_gyrokinetic_stage_bundle(model, resources=resources, operator=mismatched_skew_op)
+
+    # Invalid operator constraints fail fast at lowering time.
+    bad_halo_op = GyrokineticRhsOperator(
+        static_vlasov=StaticVlasovOperator(
+            plan=StaticVlasovPlan(include_production_fci=True, phi_halo_width=3, phi_halo_boundary="periodic"),
+        ),
+        collision=CollisionOperator(plan=model.plans["collision"]),
+        induction=InductionOperator(plan=InductionPlan(include_epar=True)),
+    )
+    with pytest.raises(ValueError, match="phi halo width"):
+        resolve_operator_communication(bad_halo_op, bundle.layout, model=model)
+
+    no_epar_op = GyrokineticRhsOperator(
+        static_vlasov=StaticVlasovOperator(plan=model.plans["static_vlasov"]),
+        collision=CollisionOperator(plan=model.plans["collision"]),
+        induction=InductionOperator(plan=InductionPlan(include_epar=False)),
+    )
+    with pytest.raises(ValueError, match="E_parallel"):
+        lower_gyrokinetic_stage_bundle(model, resources=resources, operator=no_epar_op)
+
+    # Multi-device layout lowers operator.communication into active collectives (Claim 7.3).
+    if jax.local_device_count() >= 4:
+        sharded = PhiSpeciesSharding.build(
+            phi_parts=2,
+            species_parts=2,
+            species_count=2,
+            n_phi=4,
+            n_mesh=int(model.mesh["n_mesh"]),
+            n_vp=int(model.velocity_grid.vp.size),
+            n_mu=int(model.velocity_grid.mu.size),
+        )
+        assert not sharded.is_single_device
+        assert sharded.sharding_layout is not None
+        assert sharded.sharding_layout.process_count == 4
+        schedule = resolve_operator_communication(bundle.operator, sharded, model=model)
+        assert {"kind": "halo", "axis": "phi", "width": 2, "boundary": "periodic", "collective": "ppermute", "parts": 2} in schedule
+        assert {"kind": "reduction", "axis": "species", "operation": "sum", "collective": "psum", "parts": 2} in schedule

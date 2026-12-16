@@ -72,11 +72,16 @@ Physics APIs should not grow execution-specific suffixes such as `sharded`,
 The intended shape is:
 
 ```text
-operator = StaticRhs(model)
-layout = RuntimeLayout(sharding)
-lowered = backend.lower(operator, layout, policies)
-state = stepper.apply(lowered, state)
+operator = build_gyrokinetic_rhs_operator(model)
+layout = PhiSpeciesSharding.single_device(...) | PhiSpeciesSharding.build(...) | RZSharding.from_request(...)
+lowered = lower_gyrokinetic_stage_bundle(model, resources=resources, layout=layout, operator=operator, policies=policies)
+state = integrator.step(plan, state)
 ```
+
+Low-storage integrators (`BoundedRkRunner`, 2N `FeLsrk54Runner`) use linear buffer
+ownership (`donate_argnums` + `consumes_distribution=True`, guarded by `run_steps`)
+so GPU memory remains bounded without violating referential transparency or layout
+naturality.
 
 This keeps the runtime from expanding the product of:
 

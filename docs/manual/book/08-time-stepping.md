@@ -10,7 +10,7 @@
 
 > **定义 8.1(阶段).** $\mathrm{stage}=\mathrm{eval}\circ\mathrm{build}$,其中 $\mathrm{build}$(`stage_input_builder`)在 $(t,y)$ 处装配阶段输入(含第六章场求解),$\mathrm{eval}$(`stage_evaluator`)按第四章加性拼出总 RHS。代码中 `build_stage_term` 将二者裹为 $\mathrm{term}(t,y,\text{args};\text{stage\_index})$。
 
-> **注(纯性).** 每一步产出一个**新**状态;$\text{state}_n$ 自己一根毫毛都不动。代码里那句 `state = step_result.state`,是把名字重新绑到新状态上,不是在原地涂改它。这正是第七章函子性(§7.2)与自然性(§7.3)在推进一层的前提——一个会原地涂改状态的步进,会让"先分片再推进 = 先推进再分片"那句话失去意义。
+> **注(纯性与线性缓冲区所有权).** 在语义上,每一步产出**新**状态(`state = step_result.state`),不存在可观测的别名共享。为了让全托卡马克五维分布装进 GPU 显存,低内存积分器(`BoundedRkRunner`、2N `FeLsrk54Runner` 以及可选 pinned-host 残差卸载)采用**线性/仿射所有权**:通过 JAX `donate_argnums` 将已消费输入缓冲区的所有权移交给下一步状态,并由 `run_steps` 以 `consumes_distribution=True` 禁止保留旧状态句柄。由于已消费缓冲区绝不被重复读取,第七章的函子性(§7.2)与自然性(§7.3)与严格不可变语义完全等价。
 
 ## 8.2 Runge–Kutta:阶段与仿射组合
 
@@ -28,7 +28,7 @@ march 起来:$k_1$ 是起点处的 RHS;$k_2$ 是中点处的 RHS,用 $k_1$ 走�
 
 最后一块:stepper 和算符,能干干净净地分开。看一步是怎么被调用的:`step(term, y0, t0, dt, args, state_update, tableau)`。stepper 把 `term` 当作一个**参数**收进来,它从不往 `term` 里看一眼——每个阶段,只是去**调用**它。算符那一侧递进来的是 `term`,stepper 那一侧递进来的是 `tableau`,两个彼此独立的注入。
 
-> **定理 8.1 (Claim 8.1:stepper 与 term 解耦).** stepper 是一个高阶映射 $S$,对 term **参数式**地定义:$S(\mathrm{term},\text{tableau},\texttt{state\_update})=\Phi_{\mathrm{d}t}$,且 $S$ 不窥探 term 的任何内部结构。故 stepper 与 term 正交——换 tableau 不改 term,换 term 不改 tableau。误差:精确(结构性)。守护:`test_timestep_rk_stage_integration`。
+> **定理 8.1 (Claim 8.1:stepper 与 term 解耦).** stepper 是对 `LoweredStageBundle` 协议(`backend/stage_bundle.py`)**参数式**定义的高阶映射:`RK4Integrator`、`FERK4Integrator`、`FeLsrk54Integrator`(`timestep/integrators.py`)不窥探后端或算符内部结构。故积分器(RK4 / FERK4 / FE-LSRK54)与算符正交——换格式不改算符,换算符不改积分器。误差:精确(结构性)。守护:`test_timestep_rk_stage_integration`、`test_integrators_and_observers` 与 `formal/Formal/TimeIntegration.lean`。
 
 > **注(参数性,即"对 term 的函子").** stepper 对 term 内部的无知,就是参数性(一个对 term 一致的构造);这正是"对 term 的函子"的确切含义。而真正在操作上要紧的那种函子性——降低能穿过 stepper——已在 §8.2 由"仿射 ⇒ 与降低对易"给出。两者合起来:stepper 是设计中的"stepper"轴;添一个 stepper(一张表,或经另一个 step 实现的隐式格式)不触任何算符,添一个算符不触任何 stepper。
 

@@ -48,7 +48,6 @@ def run_case(
         request,
         static_model,
         layout_builder=runtime_layout_for_request,
-        process_context=runtime_context.process_context,
         device_sharding=runtime_context.device_sharding,
     )
     if source_factory is not None and not request.run.time_loop.start_from_checkpoint:

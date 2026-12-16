@@ -65,7 +65,6 @@ class RuntimeExecutionContext:
     """Process topology and local runtime context for one request."""
 
     jax_context: Any
-    process_context: Any | None
     sharding_parts: int
     resources: SolverResources | None = None
     device_sharding: Any | None = None
@@ -116,19 +115,22 @@ def build_step_context(
         if is_hypre
         else _cached_collision_logarithm_direct(static_model, initial_state)
     )
+    is_multi_device = request.sharding == "phi_species"
+    device_sharding = runtime_context.device_sharding
     plan = RuntimePlan(
         static_model=static_model,
         dt=request.dt,
         time_stepping_scheme=str(request.run.time_loop.time_stepping_scheme).lower(),
         memory_mode=request.memory_mode,
         cache_endpoint_rhs=request.cache_endpoint_rhs,
-        device_sharding=runtime_context.device_sharding,
+        device_sharding=device_sharding,
         resources=runtime_context.resources,
         execution=ExecutionSpec(
             request.sharding, request.distributed_backend, runtime_context.sharding_parts
         ),
         cached_collision_logarithm=cached_collog,
-        sharding_spec=None,
+        sharding_spec=None if device_sharding is None else device_sharding.sharding_spec,
+        sharding_layout=None if device_sharding is None else device_sharding.sharding_layout,
         metadata=(
             ("collision_logarithm_policy", "fixed_initial"),
             ("runtime", request.sharding),
@@ -138,15 +140,11 @@ def build_step_context(
             ("sharding_parts", sharding_parts),
             (
                 "runtime_storage",
-                "device_sharded"
-                if runtime_context.device_sharding is not None
-                else "global_primary_materialized",
+                "device_sharded" if is_multi_device else "global_primary_materialized",
             ),
             (
                 "distribution_storage",
-                "phi_species_sharded"
-                if runtime_context.device_sharding is not None
-                else "global",
+                "phi_species_sharded" if is_multi_device else "global",
             ),
             ("execution_policies", active_policies.to_dict()),
         ),
@@ -188,7 +186,7 @@ def execute_run(
         else runtime_context
     )
     jax_context = runtime_context.jax_context
-    output_distribution = resolve_output_distribution(request, process_context=None)
+    output_distribution = resolve_output_distribution(request)
     prepared = build_step_context(
         request,
         static_model=static_model,
@@ -216,7 +214,6 @@ def execute_run(
                 request,
                 step_result.state,
                 primary_writer=jax_context.primary_writer,
-                process_context=None,
             )
         )
 
@@ -226,7 +223,6 @@ def execute_run(
                 request,
                 runtime_initial_state,
                 primary_writer=jax_context.primary_writer,
-                process_context=None,
             )
         )
         state_transfer = [runtime_initial_state]
@@ -261,6 +257,7 @@ def execute_run(
             )
     output_run_result = run_result
     all_finite = bool(state_all_finite(output_run_result.state))
+    is_multi_device = request.sharding == "phi_species"
     report = build_runtime_report(
         output_run_result,
         event_summary=counter.summary(),
@@ -272,7 +269,7 @@ def execute_run(
             ("distributed_backend", request.distributed_backend),
             ("jax_mode", request.jax_mode),
             ("initial_state_source", initial_state_source(request)),
-            ("restart_storage", restart_storage_mode(request, process_context=None)),
+            ("restart_storage", restart_storage_mode(request)),
             ("collision_logarithm_policy", "fixed_initial"),
             ("params", str(request.paths.params)),
             ("audit_tolerance", 1.0e-10),
@@ -283,15 +280,11 @@ def execute_run(
             ("output_materialization", "global"),
             (
                 "runtime_storage",
-                "device_sharded"
-                if runtime_context.device_sharding is not None
-                else "global_primary_materialized",
+                "device_sharded" if is_multi_device else "global_primary_materialized",
             ),
             (
                 "distribution_storage",
-                "phi_species_sharded"
-                if runtime_context.device_sharding is not None
-                else "global",
+                "phi_species_sharded" if is_multi_device else "global",
             ),
             ("memory_mode", plan.memory_mode),
             (
@@ -315,7 +308,6 @@ def execute_run(
             report,
             manifest=tuple(output_manifest),
             primary_writer=jax_context.primary_writer,
-            process_context=None,
             events_streamed=True,
         )
     )
@@ -333,6 +325,7 @@ def runtime_context_for_request(
     """Return the JAX/device-sharding context implied by a request before allocation."""
 
     device_sharding = None
+    is_hypre = static_model.policies.get("field", {}).get("solver") == "hypre"
     if request.sharding == "phi_species":
         from genejax.timestep.bounded_runner import supports_bounded
 
@@ -355,13 +348,25 @@ def runtime_context_for_request(
                 n_mu=int(static_model.velocity_grid.mu.size),
                 vp_parts=request.vp_partitions,
                 n_vp=int(static_model.velocity_grid.vp.size),
+                n_mesh=int(static_model.mesh["n_mesh"]),
                 transport_policy=active_policies.sharding,
             )
+    elif is_hypre:
+        from genejax.backend.jax.phi_species import PhiSpeciesSharding
+
+        device_sharding = PhiSpeciesSharding.single_device(
+            axis_sizes={
+                "phi": int(static_model.mesh["n_phi"]),
+                "species": len(static_model.species),
+                "mesh": int(static_model.mesh["n_mesh"]),
+                "v_parallel": int(static_model.velocity_grid.vp.size),
+                "mu": int(static_model.velocity_grid.mu.size),
+            }
+        )
     jax_context = _jax_process_context_for_request(request)
     resources = prepare_solver_resources(static_model)
     return RuntimeExecutionContext(
         jax_context=jax_context,
-        process_context=None,
         sharding_parts=1,
         resources=resources,
         device_sharding=device_sharding,
@@ -381,11 +386,8 @@ def solve_initial_fields_for_runtime_state(
     """Solve initial Maxwell fields reusing the run's lowered stage bundle."""
 
     if static_model.policies.get("field", {}).get("solver") == "hypre":
-        if runtime_context.device_sharding is not None:
-            state = runtime_context.device_sharding.place_state(state)
         bundle = _get_or_build_stage_bundle(request, static_model, runtime_context)
-        if runtime_context.device_sharding is None:
-            state = replace(state, distribution=jax.device_put(state.distribution, bundle.owner))
+        state = bundle.layout.place_state(state)
         bundle.set_stage_time(state.time)
         fields, _ = bundle.solve_maxwell(state.distribution, state.fields)
         return replace(state, fields=fields)

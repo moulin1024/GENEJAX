@@ -18,11 +18,21 @@ from genejax.field_solver.ohm.builders import ohm_inputs_from_distribution_kerne
 class RZTileKernels(OwnedTileKernels):
     """RZ-sharded kinetic tiles reading compact 1-ring remote ghost rows."""
 
-    def __init__(self, model, *, layout, cached_collog=None, minimum_memory=False, policies=None):
+    def __init__(
+        self,
+        model,
+        *,
+        layout,
+        operator=None,
+        cached_collog=None,
+        minimum_memory=False,
+        policies=None,
+    ):
         self.rz = layout.rz_plan
         super().__init__(
             model,
             layout=layout,
+            operator=operator,
             cached_collog=cached_collog,
             minimum_memory=minimum_memory,
             policies=policies,
@@ -38,7 +48,7 @@ class RZTileKernels(OwnedTileKernels):
         self._rz_pallas_static = pack_rz_static_kinetic_arrays(
             self.static["static_arrays"],
             self.rz,
-            parallel_stencil=self.policies.physics.parallel_stencil,
+            parallel_stencil=self.operator.static_vlasov.parallel_stencil,
         )
 
     def _mu_arrays(self, arrays, f):
@@ -81,7 +91,7 @@ class RZTileKernels(OwnedTileKernels):
             self.static["static_psolvers"],
             with_bpar=self._pallas_flags["with_bpar"],
             with_nlin_polarization=self._with_nlin_polarization,
-            parallel_stencil=self.policies.physics.parallel_stencil,
+            parallel_stencil=self.operator.static_vlasov.parallel_stencil,
         )
         slots = self.rz.fields.rank_array(self.rz.f_to_field)
         fields_packed = fields_packed_ext[:, :, slots]

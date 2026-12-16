@@ -96,6 +96,7 @@ class BoundedRkRunner:
                 policies=resolved,
                 residual_storage=residual_storage,
             )
+        self.layout = self.bundle.layout
         self.tiles = self.bundle.tiles
         self.owner = self.bundle.owner
         self.field_owner = self.bundle.field_bridge.field_owner

@@ -6,23 +6,23 @@
 
 "它对吗?"这个问题,其实有两个意思,答案也不同,各带不同的误差预算。须分立陈之。
 
-**一,它复现了目标实现的离散输出吗?(回归 / 审计)** GENEX 和当前 Python GeneJAX 都算的是一套特定的离散格式——同一张 FCI 网格、同样的 stencil。solver 算的是同一套格式。所以同格式比较时,差异应当来自舍入、归约次序和实现细节,**不是** $O(h^k)$ 截断。当前 Python GeneJAX 用来守住迁移期的一步内部回归;真正的十步生产审计对象,是 GENEX direct 输出夹具。GENEX 的 GMG 路径使用 GMRES/GSRB 求解策略,不作为 solver 的 BiCGSTAB/JAX GMG 数值 oracle。
+**一,它复现了目标实现的离散输出吗?(回归 / 审计)** GENEX 与 GeneJAX 计算同一套离散格式——同一张单层 FCI 网格、同样的 stencil。同格式比较时,差异仅来自浮点舍入、归约次序与迭代求解容差,**不是** $O(h^k)$ 截断。
 
-**二,这套离散格式逼近真实物理吗?(收敛)** solver 和老代码都只是离散化,两者都跟真实连续解差一个截断误差 $O(h^k)$($\mathrm{sample}_g$、FCI stencil)。要查这个,你得有一道**知道真answer**的题——人造解(MMS):挑一个解析的场,代进算子,看它要什么源,然后解出来、查你是不是把那个解析场又找回来了,并盯着误差随网格加密以 $h^k$ 缩小。
+**二,这套离散格式逼近真实物理吗?(收敛)** 离散求解器与连续真解之间存在 $O(h^k)$ 截断误差($\mathrm{sample}_g$、FCI stencil)。通过人造解(MMS)验证:挑定解析场与分布,代入连续算子求出对应源项,再求解并检验 $O(h^k)$ 收敛(`test_hypre_field_solver.py` 的环形域椭圆 MMS 与 `test_circular_mms_gpu.py` 的全电磁 BGK 圆形 MMS)。
 
-> **定理 10.1(同格式回归,Claim 10.1).** solver 与同格式参照(当前 Python GeneJAX,或同一 GENEX direct 离散输出面)只差浮点舍入与归约次序:$\|\text{solver}-\text{reference}\|=O(\varepsilon_{\text{machine}})$,而非 $O(h^k)$。守护:`test_run_workflow` 的活 GeneJAX 一步切片,与 GENEX direct 十步 checkpoint/em_fields 里程碑。
+> **定理 10.1(同格式回归,Claim 10.1).** solver 与同格式参照(直接求解 oracle 或 GENEX direct 离散输出)只差浮点舍入、归约次序与迭代容差:$\|\text{solver}-\text{reference}\|=O(\varepsilon_{\text{machine}} + \text{tol})$,而非 $O(h^k)$。守护:`test_run_workflow.py`、`test_hypre_field_solver.py`、`test_kinetic_pallas.py`、`test_owned_tiles.py`。
 
-> **定理 10.2(收敛,Claim 10.2).** 离散格式相对真解的误差为 $\|\text{discrete}-\text{truth}\|=O(h^k)$。守护:`test_gmg_field_solver_mms` / MMS。
+> **定理 10.2(收敛,Claim 10.2).** 离散格式相对真解的误差为 $\|\text{discrete}-\text{truth}\|=O(h^k)$。守护:`test_hypre_field_solver.py`(环形域 MMS)与 `test_circular_mms_gpu.py`(耦合电磁 BGK MMS + 重启)。
 
 二者不可混同。回归比较两个**同格式**的离散量,其差只在浮点舍入与归约次序;收敛比较离散量与**连续真值**,其差是 $\mathrm{sample}_g$ 与 FCI stencil 的截断 $O(h^k)$。
 
 > **注.** 全书自第一章起的 $+O(h^k)$ 记账,专指定理 10.2 那道缝——离散与真值之间。定理 10.1 的回归,则是忠实复现一套**固定格式**:参照不是真值,只是同一格式的另一实现,故缝仅为舍入。这与第 7.3 节"布局无关精确、仅差 $O(\varepsilon)$"是同一种诚实:凡比较只跨重排或同格式者精确,凡跨越采样向真值者方带 $O(h^k)$。
 
-## 10.2 oracle 策略:GENEX direct 是生产审计对象
+## 10.2 oracle 策略:直接求解 oracle、HYPRE MMS 与 Pallas 对齐
 
-GENEX direct 输出夹具是生产审计 oracle。GMG 的生产质量由 MMS 守护,因为 GENEX GMG 和 solver GMG 的 Krylov/smoother policy 不同。当前 Python GeneJAX **只**被当作迁移期回归参照,而**绝不**被当作 solver 去 import 的依赖(第一章、README 导入规则)。
+带状直接场求解器(`field_solver/stage/direct.py`)与纯 JAX 动理学参考算子(`kinetic/terms/`)作为同格式精确验证 oracle。生产 HYPRE BoomerAMG 同时由直接求解对比与环形域 MMS 守护(`test_hypre_field_solver.py`);原生 Pallas-Triton GPU 融合核由纯 JAX 参考核对比守护(`test_kinetic_pallas.py`、`test_owned_tiles.py`);耦合电磁时间推进由圆形 BGK MMS 守护(`test_circular_mms_gpu.py`)。
 
-> **注(oracle 边界).** direct 生产审计经文件(签入的 GENEX checkpoint、em_fields);GMG 收敛审计经 MMS;迁移回归可在测试里跑活的 current GeneJAX 再比数组——`test_run_workflow` 只在测试内部 import `genejax`,而 `src` 包从不 import 它。架构守卫(import guard)确保这条线。这保住了独立性:若 solver import 了老代码,"复现老代码"就成了循环论证,重写也就不再独立。
+> **注(oracle 与形式验证边界).** 生产包 `src/genejax` 绝不导入退役模块(`test_source_does_not_import_retired_solver_modules`)。结构不变量——算符命名、通信并半格、降低自然性、斜对称平行能量守恒与 FERK4/FE-LSRK54 外推阶条件——均在 Lean 4(`formal/Formal/`)中完成机器验证。
 
 要把同格式回归压到舍入级,意味着连那些不起眼的运行时语义都得分毫不差地复现,这里有一个真实的例子值得记下。
 
@@ -39,16 +39,16 @@ GENEX direct 输出夹具是生产审计 oracle。GMG 的生产质量由 MMS 守
 
 最后再沿脊椎走一遍,作为一列断言,各带其测试:
 
-| 断言 | 内容 | 测试 |
+| 断言 | 内容 | 测试 / 形式证明 |
 |---|---|---|
 | 2.1 | 模型/状态与后端、坐标无涉 | `test_architecture_layers` |
-| 3.1 | 单进程是布局 | `test_sharding_*` |
-| 4.1 / 4.2 | 算符名无执行变体 / $\sigma$ lax | 架构 / 通信契约 |
-| 5.1 | FCI 平行算符 | `test_static_vlasov_term` / MMS |
-| 6.1 | 求解器与方程正交 | `test_gmg_field_solver_mms` |
-| 7.1 / 7.2 / 7.3 | 拼装自由 / 布局无关 / σ 携带 | `test_backend_jax_runner`、`test_sharding_*`、通信契约 |
-| 8.1 | stepper 与 term 解耦 | `test_timestep_rk_stage_integration` |
-| 9.1 / 9.2 / 9.3 | 观察者不回流 / 一条路径 / 入口解析 | observers、execution、`test_run_workflow` |
-| 10.1 / 10.2 | 回归 / 收敛 | `test_run_workflow`、MMS |
+| 3.1 | 单进程是 1 分区布局 | `test_sharding_*`、`test_operators` |
+| 4.1 / 4.2 | 算符名无执行变体 / $\sigma$ lax | `test_architecture_layers`、`test_operators`、`formal/Formal/Lowering.lean` |
+| 5.1 | 坐标无关 FCI 平行算符 | `test_static_vlasov_term`、`test_circular_mms_gpu`、`formal/Formal/SkewSymmetric.lean` |
+| 6.1 | 求解器与方程正交(HYPRE / direct) | `test_hypre_field_solver` |
+| 7.1 / 7.2 / 7.3 | 拼装自由 / 布局无关 / $\sigma$ 携带 | `test_operators`、`test_kinetic_pallas`、`test_owned_tiles`、`formal/Formal/Lowering.lean` |
+| 8.1 | stepper 与 term 解耦 | `test_timestep_rk_stage_integration`、`test_integrators_and_observers`、`formal/Formal/TimeIntegration.lean` |
+| 9.1 / 9.2 / 9.3 | 观察者不回流 / 一条路径 / 入口解析 | `test_runtime_observers_contract`、`test_runtime_hardening`、`test_step_profiling`、`test_run_workflow` |
+| 10.1 / 10.2 | 回归 / 收敛 | `test_run_workflow`、`test_hypre_field_solver`、`test_circular_mms_gpu` |
 
 全书始于一句话:**把"什么是真的"和"它怎么被表示"分开描述;然后保证这两者永不矛盾,除了一个截断误差。** 此后每一章,都是它的展开:$\mathbf{Phys}$(真的)对 $\mathbf{Lay}/\mathbf{Exec}$(表示),由 $\pi_\Lambda=\mathrm{arrange}_\ell\circ\mathrm{sample}_g$ 与函子 $\Pi_\Lambda$ 相连;那道缝在每一步都被诚实命名——凡跨越 $\mathrm{sample}_g$ 处带 $O(h^k)$,凡只经 $\mathrm{arrange}_\ell$(重排)处精确;支集 $\sigma$ 以并半格 lax 携过;自然性令物理对布局精确无关。两层坐标无关——物理的 FCI 与计算的降低——是同一个自然性用了两次。而这一路上的每个承诺,都被检验着。这就是整本书:一个念头,两本手册,和一张把它们摁在这念头上的断言表。

@@ -8,9 +8,11 @@ import jax
 
 from genejax.backend.jax.field_bridge import JaxFieldBridge
 from genejax.backend.jax.owned_tiles import OwnedTileKernels
+from genejax.backend.jax.phi_species import PhiSpeciesSharding
 from genejax.backend.jax.residual_register import build_residual_register
 from genejax.model.policies import ExecutionPolicies, resolve_execution_policies
 from genejax.operators.gyrokinetic import GyrokineticRhsOperator, build_gyrokinetic_rhs_operator
+from genejax.sharding import GatherRequirement, HaloRequirement, ReductionRequirement
 from genejax.state import FieldState
 
 HALF_STEP_WEIGHTS = (-5 / 16, 21 / 16, -35 / 16, 35 / 16)
@@ -79,6 +81,7 @@ class JaxLoweredStageBundle:
         tiles: Any,
         field_bridge: JaxFieldBridge,
         policies: ExecutionPolicies,
+        communication_schedule: tuple[dict[str, Any], ...] = (),
         residual_register: Any | None = None,
     ) -> None:
         self._operator = operator
@@ -86,11 +89,20 @@ class JaxLoweredStageBundle:
         self.tiles = tiles
         self._field_bridge = field_bridge
         self.policies = policies
+        self._communication_schedule = communication_schedule
         self._residual_register = residual_register
 
     @property
     def operator(self) -> GyrokineticRhsOperator:
         return self._operator
+
+    @property
+    def layout(self) -> PhiSpeciesSharding:
+        return self.tiles.layout
+
+    @property
+    def communication_schedule(self) -> tuple[dict[str, Any], ...]:
+        return self._communication_schedule
 
     @property
     def field_bridge(self) -> JaxFieldBridge:
@@ -192,11 +204,103 @@ class JaxLoweredStageBundle:
         jax.block_until_ready(values)
 
 
+_LOGICAL_TO_MESH_AXIS = {
+    "phi": "phi",
+    "species": "species",
+    "mesh": "rz",
+    "v_parallel": "vp",
+    "mu": "mu",
+}
+
+
+def resolve_operator_communication(
+    operator: GyrokineticRhsOperator,
+    layout: PhiSpeciesSharding,
+    *,
+    model: Any | None = None,
+) -> tuple[dict[str, Any], ...]:
+    """Lower ``operator.communication`` against ``layout`` and validate support constraints."""
+
+    schedule: list[dict[str, Any]] = []
+    block = layout.block
+    for req in operator.communication.requirements:
+        mesh_axis = _LOGICAL_TO_MESH_AXIS.get(req.axis, req.axis)
+        parts = int(layout.mesh.shape.get(mesh_axis, 1))
+        if isinstance(req, HaloRequirement):
+            if req.axis == "phi":
+                if req.width > block.halo_width:
+                    raise ValueError(
+                        f"operator requires phi halo width {req.width}, layout supports {block.halo_width}"
+                    )
+                if parts > 1:
+                    schedule.append(
+                        {
+                            "kind": "halo",
+                            "axis": "phi",
+                            "width": req.width,
+                            "boundary": req.boundary,
+                            "collective": "ppermute",
+                            "parts": parts,
+                        }
+                    )
+            elif req.axis == "v_parallel":
+                if req.width > 2:
+                    raise ValueError(f"unsupported v_parallel halo width {req.width} (max 2)")
+                if parts > 1:
+                    if model is not None and int(model.velocity_grid.vp.size) // parts < req.width:
+                        raise ValueError("v_parallel shard is narrower than operator halo width")
+                    schedule.append(
+                        {
+                            "kind": "halo",
+                            "axis": "v_parallel",
+                            "width": req.width,
+                            "boundary": req.boundary,
+                            "collective": "ppermute",
+                            "parts": parts,
+                        }
+                    )
+            elif req.axis == "mesh" and parts > 1:
+                if not hasattr(layout, "rz_plan"):
+                    raise ValueError("partitioned mesh halo requires RZSharding with rz_plan")
+                schedule.append(
+                    {
+                        "kind": "halo",
+                        "axis": "mesh",
+                        "width": req.width,
+                        "boundary": req.boundary,
+                        "collective": "rz_ghost_exchange",
+                        "parts": parts,
+                    }
+                )
+        elif isinstance(req, ReductionRequirement) and parts > 1:
+            schedule.append(
+                {
+                    "kind": "reduction",
+                    "axis": req.axis,
+                    "operation": req.operation,
+                    "collective": f"p{req.operation}",
+                    "parts": parts,
+                }
+            )
+        elif isinstance(req, GatherRequirement) and parts > 1:
+            schedule.append(
+                {
+                    "kind": "gather",
+                    "axis": req.axis,
+                    "target": req.target,
+                    "collective": "all_gather",
+                    "parts": parts,
+                }
+            )
+    return tuple(schedule)
+
+
 def lower_gyrokinetic_stage_bundle(
     model: Any,
     *,
     resources: Any,
     layout: Any = None,
+    operator: GyrokineticRhsOperator | None = None,
     cached_collog: Any = None,
     minimum_memory: bool = False,
     policies: ExecutionPolicies | None = None,
@@ -205,17 +309,35 @@ def lower_gyrokinetic_stage_bundle(
     """Lower the gyrokinetic RHS operator, layout, and policies into a JAX stage bundle."""
 
     resolved = resolve_execution_policies(policies, model=model)
-    operator = build_gyrokinetic_rhs_operator(
-        model,
-        parallel_stencil=resolved.physics.parallel_stencil,
+    resolved_operator = (
+        build_gyrokinetic_rhs_operator(model, parallel_stencil=resolved.physics.parallel_stencil)
+        if operator is None
+        else operator
     )
-    rz_sharded = layout is not None and "rz" in layout.mesh.shape
+    resolved_layout = (
+        PhiSpeciesSharding.single_device(
+            axis_sizes={
+                "phi": int(model.mesh["n_phi"]),
+                "species": len(model.species),
+                "mesh": int(model.mesh["n_mesh"]),
+                "v_parallel": int(model.velocity_grid.vp.size),
+                "mu": int(model.velocity_grid.mu.size),
+            }
+        )
+        if layout is None
+        else layout
+    )
+    comm_schedule = resolve_operator_communication(
+        resolved_operator, resolved_layout, model=model
+    )
+    rz_sharded = "rz" in resolved_layout.mesh.shape
     if rz_sharded:
         from genejax.backend.jax.rz_tiles import RZTileKernels
 
         tiles = RZTileKernels(
             model,
-            layout=layout,
+            layout=resolved_layout,
+            operator=resolved_operator,
             cached_collog=cached_collog,
             minimum_memory=minimum_memory,
             policies=resolved,
@@ -223,7 +345,8 @@ def lower_gyrokinetic_stage_bundle(
     else:
         tiles = OwnedTileKernels(
             model,
-            layout=layout,
+            layout=resolved_layout,
+            operator=resolved_operator,
             cached_collog=cached_collog,
             minimum_memory=minimum_memory,
             policies=resolved,
@@ -232,7 +355,7 @@ def lower_gyrokinetic_stage_bundle(
         model,
         tiles=tiles,
         resources=resources,
-        layout=layout,
+        layout=resolved_layout,
         policies=resolved,
         minimum_memory=minimum_memory,
     )
@@ -240,10 +363,11 @@ def lower_gyrokinetic_stage_bundle(
     if residual_storage is not None:
         residual_register = build_residual_register(tiles, storage=residual_storage)
     return JaxLoweredStageBundle(
-        operator=operator,
+        operator=resolved_operator,
         static_model=model,
         tiles=tiles,
         field_bridge=field_bridge,
         policies=resolved,
+        communication_schedule=comm_schedule,
         residual_register=residual_register,
     )

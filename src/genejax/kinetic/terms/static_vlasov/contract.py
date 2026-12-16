@@ -21,6 +21,7 @@ class StaticVlasovSubterms:
     vp_advection: bool = True
     phi_advection: bool = False
     field_vp_advection: bool = False
+    production_fci: bool = False
     communication: CommunicationPlan = CommunicationPlan()
 
     @property
@@ -34,6 +35,8 @@ class StaticVlasovSubterms:
             names.append("phi_advection")
         if self.field_vp_advection:
             names.append("field_vp_advection")
+        if self.production_fci:
+            names.append("production_fci")
         return tuple(names)
 
 
@@ -44,6 +47,7 @@ class StaticVlasovPlan:
     include_vp_advection: bool = True
     include_phi_advection: bool = False
     field_vp_advection_field: str | None = None
+    include_production_fci: bool = False
     phi_halo_width: int = 2
     phi_halo_boundary: BoundaryMode = "none"
 
@@ -66,6 +70,7 @@ class StaticVlasovPlan:
             vp_advection=self.include_vp_advection,
             phi_advection=self.include_phi_advection,
             field_vp_advection=self.field_vp_advection_field is not None,
+            production_fci=self.include_production_fci,
             communication=self.communication,
         )
 
@@ -73,11 +78,20 @@ class StaticVlasovPlan:
     def communication(self) -> CommunicationPlan:
         """Communication required by enabled static Vlasov subterms."""
 
-        if not self.include_phi_advection:
-            return CommunicationPlan()
-        return CommunicationPlan(
-            (requires_halo("phi", self.phi_halo_width, boundary=self.phi_halo_boundary),)
-        )
+        requirements = []
+        if self.include_production_fci:
+            requirements.extend(
+                (
+                    requires_halo("phi", self.phi_halo_width, boundary=self.phi_halo_boundary),
+                    requires_halo("v_parallel", 2, boundary="none"),
+                    requires_halo("mesh", 1, boundary="none"),
+                )
+            )
+        elif self.include_phi_advection:
+            requirements.append(
+                requires_halo("phi", self.phi_halo_width, boundary=self.phi_halo_boundary)
+            )
+        return CommunicationPlan(tuple(requirements))
 
 
 @dataclass(frozen=True)

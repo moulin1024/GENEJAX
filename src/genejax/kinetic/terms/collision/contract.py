@@ -23,15 +23,19 @@ class CollisionSubterms:
     """Collision subterms included in one RHS contribution."""
 
     relaxation: bool = True
+    bgk: bool = False
     communication: CommunicationPlan = CommunicationPlan()
 
     @property
     def names(self) -> tuple[str, ...]:
         """Stable names of active subterms."""
 
+        names = []
+        if self.bgk:
+            names.append("bgk")
         if self.relaxation:
-            return ("relaxation",)
-        return ()
+            names.append("relaxation")
+        return tuple(names)
 
 
 @dataclass(frozen=True)
@@ -39,6 +43,7 @@ class CollisionPlan:
     """Explicit selection of collision subterms and input names."""
 
     include_relaxation: bool = True
+    include_bgk: bool = False
     target_name: str = "collision_target"
     frequency_name: str = "collision_frequency"
 
@@ -54,6 +59,7 @@ class CollisionPlan:
 
         return CollisionSubterms(
             relaxation=self.include_relaxation,
+            bgk=self.include_bgk,
             communication=self.communication,
         )
 
@@ -61,13 +67,21 @@ class CollisionPlan:
     def communication(self) -> CommunicationPlan:
         """Communication required by enabled collision subterms."""
 
-        if not self.include_relaxation:
-            return CommunicationPlan()
-        reduction = _communication_reduction(self.target_name)
-        if reduction is None:
-            return CommunicationPlan()
-        axis, operation = reduction
-        return CommunicationPlan((requires_reduction(axis, operation=operation),))
+        requirements = []
+        if self.include_bgk:
+            requirements.extend(
+                (
+                    requires_reduction("species", operation="sum"),
+                    requires_reduction("v_parallel", operation="sum"),
+                    requires_reduction("mu", operation="sum"),
+                )
+            )
+        if self.include_relaxation:
+            reduction = _communication_reduction(self.target_name)
+            if reduction is not None:
+                axis, operation = reduction
+                requirements.append(requires_reduction(axis, operation=operation))
+        return CommunicationPlan(tuple(requirements))
 
 
 @dataclass(frozen=True)

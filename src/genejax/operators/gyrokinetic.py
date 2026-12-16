@@ -23,7 +23,6 @@ from genejax.kinetic.types import KineticTermInputs, KineticTermResult
 from genejax.model.policies import PhysicsPolicy, resolve_execution_policies
 from genejax.operators.algebra import _OperatorMixin, sum_operators
 from genejax.operators.contracts import OperatorSpec, PhysicsOperator, join_communication
-from genejax.sharding.requirements import CommunicationPlan
 
 
 @dataclass(frozen=True)
@@ -91,7 +90,7 @@ class InductionOperator(_OperatorMixin):
             name=INDUCTION_TERM.name,
             inputs=("distribution", *INDUCTION_TERM.required_fields),
             outputs=("dfdt_induction",),
-            communication=CommunicationPlan(),
+            communication=self.plan.communication,
             math_ops=INDUCTION_TERM.math_ops,
             metadata=(("subterms", self.plan.subterms.names),),
         )

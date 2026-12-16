@@ -8,7 +8,7 @@ from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 from scipy import sparse
 
-from genejax.backend.jax.phi_species import PhiSpeciesSharding
+from genejax.backend.jax.phi_species import PhiSpeciesSharding, _resolve_backend_layout
 from genejax.sharding.rz_partition import balanced_graph_partition, dependency_graph, rows_for_graph
 
 _PLANS = {}
@@ -158,7 +158,22 @@ class RZSharding(PhiSpeciesSharding):
         # Adjacent phi ranks on-node initially; RZ neighbor scheduling is
         # independent of placement and can later use a 2-phi x 2-RZ tile.
         grid = np.asarray(devices[:count]).reshape(sp, mu, rz, phi).transpose(3, 2, 1, 0)
-        return cls(Mesh(grid, ("phi", "rz", "mu", "species")), model_plan(model, rz))
+        resolved_layout = _resolve_backend_layout(
+            phi_parts=phi,
+            species_parts=sp,
+            rz_parts=rz,
+            mu_parts=mu,
+            n_phi=int(model.mesh["n_phi"]),
+            species_count=len(model.species),
+            n_mesh=int(model.mesh["n_mesh"]),
+            n_vp=int(model.velocity_grid.vp.size),
+            n_mu=int(model.velocity_grid.mu.size),
+        )
+        return cls(
+            Mesh(grid, ("phi", "rz", "mu", "species")),
+            model_plan(model, rz),
+            sharding_layout=resolved_layout,
+        )
 
     @property
     def distribution_spec(self):

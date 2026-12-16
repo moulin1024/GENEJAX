@@ -34,7 +34,7 @@ The physical operator and the execution layout, two lines, meet only at **loweri
 3. [Discretization and Layout](03-discretization-and-layout.en.md) — $\pi_\Lambda=\mathrm{arrange}_\ell\circ\mathrm{sample}_g$; the groupoid $\mathbf{Lay}$
 4. [Operators](04-operators.en.md) — $\mathsf{op}=([\![\mathsf{op}]\!],\sigma)$; the join-semilattice
 5. [FCI Geometry](05-fci-geometry.en.md) — $b\cdot\nabla$ as the generator of the field-line-flow pullback
-6. [Field Solve](06-field-solve.en.md) — the fixed point $Au=b$; the $M$/$\Gamma$ adapter; GMG
+6. [Field Solve](06-field-solve.en.md) — the fixed point $Au=b$; the $M$/$\Gamma$ adapter; HYPRE BoomerAMG (single-layer mesh)
 7. [Lowering](07-lowering.en.md) — **the central theorem**: functoriality · naturality · lax carrying
 8. [Time Stepping](08-time-stepping.en.md) — affine combination; the stepper parametric in the term
 9. [Runtime, Events, Observers](09-runtime-events-observers.en.md) — catamorphism; observer = monoid homomorphism

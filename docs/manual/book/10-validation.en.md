@@ -6,23 +6,23 @@
 
 "Is it correct?" has, in fact, two meanings, with two different answers and two different error budgets. They must be stated apart.
 
-**First, does it reproduce the target implementation's discrete output? (regression / audit)** Both GENEX and the current Python GeneJAX compute a particular discrete scheme — the same FCI grid, the same stencils. The solver computes the same scheme. So in a same-scheme comparison the differences should come from round-off, reduction order, and implementation detail — not from $O(h^k)$ truncation. The current Python GeneJAX holds a one-step internal regression through the migration; the true ten-step production audit target is the GENEX direct output fixture. GENEX's GMG path uses a GMRES/GSRB solver policy, so it is not the numerical oracle for the solver's BiCGSTAB/JAX GMG path.
+**First, does it reproduce the target implementation's discrete output? (regression / audit)** Both GENEX and GeneJAX compute the same discrete scheme — the same single-layer FCI grid, the same stencils. So in a same-scheme comparison the differences come from floating-point round-off, reduction order, and iterative solver tolerance — not from $O(h^k)$ truncation.
 
-**Second, does the discrete scheme approximate the true physics? (convergence)** Both the solver and the old code are only discretizations, both differing from the true continuous solution by $O(h^k)$ (the $\mathrm{sample}_g$ of Chapter 3, the FCI stencil of Chapter 5). To check it you need a problem whose true answer you know — a manufactured solution (MMS): pick an analytic field, put it through the operator, see what source it demands, then solve and check that you recover the analytic field, watching the error shrink as $h^k$ under refinement.
+**Second, does the discrete scheme approximate the true physics? (convergence)** Any discrete solver differs from the continuous solution by $O(h^k)$ (the $\mathrm{sample}_g$ of Chapter 3, the FCI stencil of Chapter 5). To check it you need a problem whose true answer you know — a manufactured solution (MMS): pick an analytic field or distribution, apply the continuous operators to determine the prescribed sources, solve, and verify $O(h^k)$ convergence (Annulus elliptic MMS for HYPRE in `test_hypre_field_solver.py` and full electromagnetic BGK Circular MMS in `test_circular_mms_gpu.py`).
 
-> **Theorem 10.1 (same-scheme regression, Claim 10.1).** The solver and a same-scheme reference (the current Python GeneJAX, or the same GENEX direct discrete output surface) differ only by floating-point round-off and reduction order: $\|\text{solver}-\text{reference}\|=O(\varepsilon_{\text{machine}})$, not $O(h^k)$. Guarded by the live-GeneJAX one-step slices of `test_run_workflow` and the ten-step GENEX direct checkpoint/em_fields milestone.
+> **Theorem 10.1 (same-scheme regression, Claim 10.1).** The solver and a same-scheme reference (direct oracle or GENEX direct discrete output surface) differ only by floating-point round-off, reduction order, and iterative solve tolerance: $\|\text{solver}-\text{reference}\|=O(\varepsilon_{\text{machine}} + \text{tol})$, not $O(h^k)$. Guarded by `test_run_workflow.py`, `test_hypre_field_solver.py`, `test_kinetic_pallas.py`, and `test_owned_tiles.py`.
 
-> **Theorem 10.2 (convergence, Claim 10.2).** The discrete scheme's error against the true solution is $\|\text{discrete}-\text{truth}\|=O(h^k)$. Guarded by `test_gmg_field_solver_mms` / MMS.
+> **Theorem 10.2 (convergence, Claim 10.2).** The discrete scheme's error against the true solution is $\|\text{discrete}-\text{truth}\|=O(h^k)$. Guarded by `test_hypre_field_solver.py` (Annulus MMS) and `test_circular_mms_gpu.py` (coupled electromagnetic BGK MMS + restart).
 
 The two must not be conflated. Regression compares two **same-scheme** discrete quantities, whose difference is only round-off and reduction order; convergence compares a discrete quantity with the **continuous truth**, whose difference is the truncation $O(h^k)$ of $\mathrm{sample}_g$ and the FCI stencil.
 
 > **Remark.** The $+O(h^k)$ bookkeeping the book has carried since Chapter 1 refers to the gap of Theorem 10.2 — between discrete and truth. The regression of Theorem 10.1 is the faithful reproduction of a **fixed scheme**: the reference is not the truth but another implementation of the same scheme, so the gap is only round-off. This is the same honesty as §7.3's "layout-independence is exact, off only by $O(\varepsilon)$": a comparison that crosses only a rearrangement, or stays within one scheme, is exact; only one crossing the sampling toward the truth carries $O(h^k)$.
 
-## 10.2 The Oracle Policy: GENEX Direct is the Production Audit Target
+## 10.2 The Oracle Policy: Direct Oracle, HYPRE MMS, and Pallas Parity
 
-The GENEX direct output fixture is the production audit oracle. GMG quality is guarded by MMS, because GENEX GMG and solver GMG use different Krylov/smoother policies. The current Python GeneJAX is used **only** as a migration-period regression reference, and **never** as a dependency the solver imports (Chapter 1, the README import rule).
+The small banded direct field solver (`field_solver/stage/direct.py`) and pure-JAX kinetic reference operators (`kinetic/terms/`) serve as exact same-scheme verification oracles. Production HYPRE BoomerAMG is validated against both the direct oracle and Annulus MMS (`test_hypre_field_solver.py`); the fused Pallas-Triton GPU kinetic backend is validated against pure-JAX reference kernels (`test_kinetic_pallas.py`, `test_owned_tiles.py`); and end-to-end coupled time stepping is validated with Circular electromagnetic BGK MMS (`test_circular_mms_gpu.py`).
 
-> **Remark (the oracle boundary).** The direct production audit goes through files (the checked-in GENEX checkpoints and em_fields); the GMG convergence audit goes through MMS; the migration regression may run the live current GeneJAX inside the test and compare arrays — `test_run_workflow` imports `genejax` only inside the test, while the `src` package never imports it. The architecture guard (the import guard) keeps this line. This preserves independence: were the solver to import the old code, "reproduces the old code" would be circular, and the rewrite no longer independent.
+> **Remark (the oracle boundary).** Production `src/genejax` never imports retired solver modules (`test_source_does_not_import_retired_solver_modules`). Structural laws — operator naming, lax communication semilattice, lowering naturality, skew-symmetric discrete energy conservation, and FERK4/FE-LSRK54 extrapolation order conditions — are additionally machine-verified in Lean 4 (`formal/Formal/`).
 
 To push the same-scheme regression down to round-off means reproducing even the unglamorous runtime semantics exactly, and here is one real example worth recording.
 
@@ -39,16 +39,16 @@ Recall the design set down on the first pages: two manuals, chapter for chapter,
 
 One last walk along the spine, as a list of claims, each with its test:
 
-| Claim | Statement | Test |
+| Claim | Statement | Test / Proof |
 |---|---|---|
 | 2.1 | model/state neutral in backend and coordinates | `test_architecture_layers` |
-| 3.1 | single process is a layout | `test_sharding_*` |
-| 4.1 / 4.2 | names carry no execution variant / $\sigma$ lax | architecture / communication contract |
-| 5.1 | the FCI parallel operator | `test_static_vlasov_term` / MMS |
-| 6.1 | solver orthogonal to equation | `test_gmg_field_solver_mms` |
-| 7.1 / 7.2 / 7.3 | assemble anywhere / layout-blind / $\sigma$ carried | `test_backend_jax_runner`, `test_sharding_*`, communication contract |
-| 8.1 | stepper and term decoupled | `test_timestep_rk_stage_integration` |
-| 9.1 / 9.2 / 9.3 | observers do not feed back / one path / entry resolves | observers, execution, `test_run_workflow` |
-| 10.1 / 10.2 | regression / convergence | `test_run_workflow`, MMS |
+| 3.1 | single process is a 1-partition layout | `test_sharding_*`, `test_operators` |
+| 4.1 / 4.2 | names carry no execution variant / $\sigma$ lax | `test_architecture_layers`, `test_operators`, `formal/Formal/Lowering.lean` |
+| 5.1 | coordinate-independent FCI parallel operator | `test_static_vlasov_term`, `test_circular_mms_gpu`, `formal/Formal/SkewSymmetric.lean` |
+| 6.1 | solver orthogonal to equation (HYPRE / direct) | `test_hypre_field_solver` |
+| 7.1 / 7.2 / 7.3 | assemble anywhere / layout-blind / $\sigma$ carried | `test_operators`, `test_kinetic_pallas`, `test_owned_tiles`, `formal/Formal/Lowering.lean` |
+| 8.1 | stepper and term decoupled | `test_timestep_rk_stage_integration`, `test_integrators_and_observers`, `formal/Formal/TimeIntegration.lean` |
+| 9.1 / 9.2 / 9.3 | observers do not feed back / one path / entry resolves | `test_runtime_observers_contract`, `test_runtime_hardening`, `test_step_profiling`, `test_run_workflow` |
+| 10.1 / 10.2 | regression / convergence | `test_run_workflow`, `test_hypre_field_solver`, `test_circular_mms_gpu` |
 
 The book began with one sentence: **describe what is true separately from how it is represented; then guarantee that the two never disagree, save for a truncation error.** Every chapter since has been its unfolding: $\mathbf{Phys}$ (the true) against $\mathbf{Lay}/\mathbf{Exec}$ (the representation), joined by $\pi_\Lambda=\mathrm{arrange}_\ell\circ\mathrm{sample}_g$ and the functor $\Pi_\Lambda$; the gap named honestly at every step — $O(h^k)$ wherever $\mathrm{sample}_g$ is crossed, exact wherever only $\mathrm{arrange}_\ell$ (rearrangement) is; the support $\sigma$ carried across, lax, as a join-semilattice; and naturality making the physics exactly independent of the layout. The two coordinate independences — the physical (FCI) and the computational (lowering) — are one naturality, used twice. And every promise along the way is checked. That is the whole book: one idea, and a registry that holds it to that idea.

@@ -82,6 +82,14 @@ class LoweredStageBundle(Protocol):
         """Source backend-neutral physics operator lowered into this bundle."""
 
     @property
+    def layout(self) -> Any:
+        """Resolved unified layout (single-device is a 1-partition layout)."""
+
+    @property
+    def communication_schedule(self) -> tuple[dict[str, Any], ...]:
+        """Lowered active communication collectives resolved from ``operator.communication``."""
+
+    @property
     def field_bridge(self) -> FieldBridge:
         """Lowered electromagnetic field-coupling bridge."""
 

@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import Any, TypedDict
 
 from genejax.kinetic.types import KineticTermRequest
-from genejax.sharding.requirements import CommunicationPlan
+from genejax.sharding.requirements import CommunicationPlan, requires_halo
 
 INDUCTION_TERM = KineticTermRequest(
     name="induction",
@@ -43,7 +43,15 @@ class InductionPlan:
     def subterms(self) -> InductionSubterms:
         """Subterm flags implied by this plan."""
 
-        return InductionSubterms(epar=self.include_epar)
+        return InductionSubterms(epar=self.include_epar, communication=self.communication)
+
+    @property
+    def communication(self) -> CommunicationPlan:
+        """Communication required by dynamic induction (4th-order vp derivative)."""
+
+        if not self.include_epar:
+            return CommunicationPlan()
+        return CommunicationPlan((requires_halo("v_parallel", 2, boundary="none"),))
 
 
 @dataclass(frozen=True)

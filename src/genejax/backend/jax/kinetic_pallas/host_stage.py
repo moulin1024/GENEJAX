@@ -24,16 +24,6 @@ def _plane_shardings(tiles: Any) -> tuple[Any, Any]:
     """Return ``(device_sharding, pinned_host_sharding)`` for a single-plane ``(1, sp, ...)`` buffer."""
     layout = tiles.layout
     is_gpu = jax.local_devices()[0].platform == "gpu"
-    if layout is None:
-        dev = jax.local_devices()[0]
-        if is_gpu:
-            from jax.sharding import SingleDeviceSharding
-
-            return (
-                SingleDeviceSharding(dev, memory_kind="device"),
-                SingleDeviceSharding(dev, memory_kind="pinned_host"),
-            )
-        return None, None
     spec = layout.distribution_spec
     dev_sh = NamedSharding(layout.mesh, spec, memory_kind="device")
     pin_sh = NamedSharding(layout.mesh, spec, memory_kind="pinned_host") if is_gpu else dev_sh
@@ -47,8 +37,8 @@ class PallasHostResidualStage:
         self.tiles = tiles
         self.last_stage_timing: dict[str, float] = {}
         self._dev_plane_sh, self._pin_plane_sh = _plane_shardings(tiles)
-        self._d = P("phi", "species") if tiles.layout is None else tiles.layout.distribution_spec
-        self._f = P("phi") if tiles.layout is None else tiles.layout.field_spec
+        self._d = tiles.layout.distribution_spec
+        self._f = tiles.layout.field_spec
         self._use_pallas = bool(getattr(tiles, "use_kinetic_pallas", False))
         self._prep_fn: Any = None
         self._step_fns: dict[tuple[str, bool, bool, bool], Any] = {}
@@ -174,11 +164,9 @@ class PallasHostResidualStage:
         self._prep_specs = prep_out_specs
 
         # Pre-stage device-resident plane index scalars (zero H2D syncs in the plane loop)
-        rep_sh = NamedSharding(tiles.layout.mesh, P()) if tiles.layout is not None else None
+        rep_sh = NamedSharding(tiles.layout.mesh, P())
         self._k_arrs = tuple(
             jax.device_put(jnp.asarray([k], dtype=jnp.int32), rep_sh)
-            if rep_sh is not None
-            else jnp.asarray([k], dtype=jnp.int32)
             for k in range(n_phi_loc)
         )
 

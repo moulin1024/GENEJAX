@@ -16,7 +16,7 @@
 
 > **注(走出 $\mathbf{Phys}$).** 这一耦合并非 $\mathbf{Phys}$ 内的态射 $\mathcal{S}\to\mathcal{S}$,而是**经由低维 $\mathcal{V}_{\text{fields}}$ 与一次求解的分解**。这正是为什么场求解是单独一章、单独一类算子,而非第四章那种 $\mathcal{S}\to\mathcal{S}$ 的 RHS 项。代码里 `field_solver/ohm/kinetic_adapter` 与 `inputs/builders` 实现 $M$ 与源装配。
 
-第四章那条因果链 $\mathcal{L}_{\mathrm{pre}}\to E_\parallel\to\mathcal{L}_{\mathrm{ind}}$,正是这个回路的一段:$E_\parallel$ 就是在这一章里被造出来的。§6.2 说清场求解到底解什么,§6.3 是解它的几何多重网格,§6.4 是那个闭合动态环、解出 $E_\parallel$ 的 Ohm 定律。
+第四章那条因果链 $\mathcal{L}_{\mathrm{pre}}\to E_\parallel\to\mathcal{L}_{\mathrm{ind}}$,正是这个回路的一段:$E_\parallel$ 就是在这一章里被造出来的。§6.2 说清场求解到底解什么,§6.3 是单层网格上的代数多重网格求解策略(HYPRE BoomerAMG),§6.4 是那个闭合动态环、解出 $E_\parallel$ 的 Ohm 定律。
 
 ## 6.2 场方程作为不动点
 
@@ -32,25 +32,23 @@ matrix-free 这件事值得停一下:$A$ 是一个巨大的矩阵——每个网
 
 > **定理 6.1 (Claim 6.1:求解器与方程正交).** 方程确定二元组 $(A,b)$,从而确定解 $u$;求逆 $A^{-1}$ 由一个求解策略实现(§6.3),该策略以容差、扫数、精度为参数,而这些都不属于 $(A,b)$。更换策略,既不改 $(A,b)$,也不改 $u$——至多差一个求解容差。误差:求解容差。
 
-这是设计中"求解器"那根变化轴:$A$ 是算子,GMG/BiCGSTAB 是求解策略,二者之积不被逐点列举,求解策略对任意 $A$ 一律适用。它与第一章"避免 operator × solver × … 之积"完全同构,只是这里的对象是椭圆算子,而非动理学算符。
+这是设计中"求解器"那根变化轴:$A$ 是算子,HYPRE PCG/BoomerAMG(或带状直接求解 oracle)是求解策略,二者之积不被逐点列举,求解策略对任意 $A$ 一律适用。它与第一章"避免 operator × solver × … 之积"完全同构,只是这里的对象是椭圆算子,而非动理学算符。
 
-## 6.3 几何多重网格 GMG
+## 6.3 单层网格上的代数多重网格(HYPRE BoomerAMG)
 
-$A\,u=b$ 到底怎么解?这个程序用几何多重网格,值得弄懂它为什么这么干——多重网格是数值计算里真正漂亮的几个想法之一。
+$A\,u=b$ 到底怎么解?在带有 X 点、偏滤器腿和靶板掩码的复杂托卡马克极向网格上,维护几何粗网格层级及限制/延拓算子会把网格生成与线性求解器死死绑在一起。因此 GeneJAX 仅保留**单层网格**(`mesh_lvl_001`),将多重网格粗化交给**代数多重网格**——经由 XLA FFI 绑定的 HYPRE PCG + BoomerAMG(同时保留一个小型 SciPy/JAX 带状直接求解器作为小网格精确验证 oracle)。
 
-先从最朴素的松弛(Jacobi)说起:猜一个 $u$,反复把每个节点往"满足自己那条 stencil 方程"的方向推。它有个软肋:特别擅长抹掉**锯齿状、短波长**的误差,可**长波长**的误差——整个区域上一道平缓的倾斜——几乎不动。多重网格的想法是个换视角的把戏:一个在细网格上看着平缓的长波长误差,搬到**粗网格**上看就变尖锐了(点少了,同一道倾斜跨的格子少了)。于是:在细网格上扫几下抹掉锯齿,把剩下的(此刻以光滑误差为主)搬到更粗网格上,在那儿它又成了锯齿,再扫;一路递归到一张小得几乎不花钱就能解的网格,再把修正一层层带回来,边带边扫。下去,再上来——这就是 V-cycle。
+> **定义 6.4(HYPRE 求解策略).** 从单层离散算子 $A$(`field_solver/equations`)出发,按几何与系数更新频次装配压缩 CSR 模板,并经 XLA FFI 后端(`genejax.backend.jax.hypre`)以 $\mathrm{PCG}(A,\,M_{\mathrm{BoomerAMG}}^{-1})$ 求解 $A\,u=b$,支持 GPU-direct(CUDA + HYPRE)与 CPU 执行,以及 RZ 分片下的分布式 IJ 装配。
 
-> **定义 6.4(GMG 求解策略).** 在重离散层级 $\{A_\ell\}_{\ell=0}^{L}$ 上,V-cycle 算子 $M^{-1}$:于层 $\ell<L$,以加权 Jacobi 光滑器前光滑,作残差 $r=b_\ell-A_\ell x$,限制 $R\,r$ 到层 $\ell+1$,递归求修正,延拓 $P$ 加回,再后光滑;于最粗层多次 Jacobi 扫。完整求解为 $\mathrm{BiCGSTAB}(A,\,M^{-1})$。代码:`solve_field_operator_gmg_batched`。
+因为 BoomerAMG 直接从算子 $A$ 的代数元素构造粗网格层级,网格产物只需携带最细层(`mesh_lvl_001`)而无需任何多层几何粗化数据,同时在复杂偏滤器位形上仍保持 $O(N)$ 的多重网格收敛性。
 
-其所以为 $O(N)$,在于频谱分工:光滑器迅速收缩高频误差,而重离散层级间的限制/延拓把低频映为下一更粗层的高频,故 V-cycle 每轮收缩整个误差谱、收缩率与 $N$ 无关。V-cycle 仅是 $A^{-1}$ 的近似,故外裹 Krylov:$\mathrm{BiCGSTAB}(A,M^{-1})$ 把残差收敛到所求容差,对 $M^{-1}$ 的不精确稳健。
-
-> **注(皆为策略).** 扫数、cycle 形状、容差、以及 float32/float64 的精度切分,皆为策略参数,不在 $(A,b)$ 之中。故 Claim 6.1:解 $u$ 由 $(A,b)$ 定到容差,与策略无关。又:每个 $A_\ell$ 皆 matrix-free 且几何重离散,故整个求解器始终不组装矩阵。这整台精巧的机器,只是求解器那根轴上的一个点;它产出的 $u$,和任何正确求解器会产出的 $u$,是同一个。
+> **注(皆为策略).** 容差、迭代上限、BoomerAMG 粗化与光滑参数、热启动以及 GPU-direct/CPU 调度模式(`HyprePolicy`)皆为求解策略参数,不在 $(A,b)$ 之中。故 Claim 6.1:解 $u$ 由 $(A,b)$ 定到容差,与选用 HYPRE 还是直接求解器无关。守护:`test_hypre_field_solver.py`。
 
 ## 6.4 Ohm 定律与 $E_\parallel$
 
 三个场方程里,Ohm 这个最特别,因为它正卡在第四章那条因果链的铰链上。回想 §4.2:总 RHS = 动前(静态+碰撞) + 感应;感应要 $E_\parallel$;而 $E_\parallel$ 由 Ohm 定律解出,这条定律的源,正是动前 RHS。所以 Ohm 不是孤立的一个解,它接在动前之后、感应之前。
 
-> **定义 6.5(Ohm 方程).** Ohm 是定义 6.3 在 `FieldEquationKind = "ohm"` 下的实例:$A_{\mathrm{ohm}}\,u=b_{\mathrm{ohm}}$,$u=E_\parallel$。其系数 $\lambda_{\mathrm{ohm}}$ 与源 $b_{\mathrm{ohm}}$ 由动前 RHS $\mathcal{L}_{\mathrm{pre}}(f)$ 与 $\partial_{v_\parallel}f$ 装配(`build_ohm_inputs_from_distribution`),并由 §6.3 的 GMG 求解。于是 §4.2 的因果链得以具体实现:
+> **定义 6.5(Ohm 方程).** Ohm 是定义 6.3 在 `FieldEquationKind = "ohm"` 下的实例:$A_{\mathrm{ohm}}\,u=b_{\mathrm{ohm}}$,$u=E_\parallel$。其系数 $\lambda_{\mathrm{ohm}}$ 与源 $b_{\mathrm{ohm}}$ 由动前 RHS $\mathcal{L}_{\mathrm{pre}}(f)$ 与 $\partial_{v_\parallel}f$ 装配(`build_ohm_inputs_from_distribution` / 融合 Pallas-Triton Ohm 核),并由 §6.3 的 HYPRE 策略(或直接求解 oracle)求解。于是 §4.2 的因果链得以具体实现:
 > $$\mathcal{L}_{\mathrm{pre}}(f)\ \xrightarrow{\ \text{装配 }b_{\mathrm{ohm}}\ }\ \text{源}\ \xrightarrow{\ A_{\mathrm{ohm}}^{-1}\ }\ E_\parallel\ \xrightarrow{\ \Gamma\ }\ \mathcal{L}_{\mathrm{ind}}.$$
 
 Ohm 方程的**形状**,和 §6.2 那两个一模一样;它的**特别之处在源**。

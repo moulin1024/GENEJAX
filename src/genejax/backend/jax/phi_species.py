@@ -1,6 +1,7 @@
 """Global phi × vp × mu × species placement with owned velocity tiles."""
 
-from dataclasses import dataclass, replace
+from collections.abc import Mapping
+from dataclasses import dataclass, field, replace
 from functools import cache
 
 import jax
@@ -9,6 +10,14 @@ import numpy as np
 from jax.sharding import Mesh, NamedSharding, PartitionSpec
 
 from genejax.model.policies import ShardingTransportPolicy
+from genejax.sharding import (
+    AxisShardingSpec,
+    ProcessInfo,
+    ShardingLayout,
+    ShardingSpec,
+    resolve_sharding_layout,
+    single_process_layout,
+)
 
 
 @cache
@@ -160,14 +169,65 @@ def stencil_tile(value, halos, index, previous=None, *, stack=True):
     return jnp.stack(planes) if stack else planes
 
 
+def _resolve_backend_layout(
+    *,
+    phi_parts: int,
+    species_parts: int,
+    rz_parts: int = 1,
+    vp_parts: int = 1,
+    mu_parts: int = 1,
+    n_phi: int,
+    species_count: int,
+    n_mesh: int | None = None,
+    n_vp: int | None = None,
+    n_mu: int | None = None,
+) -> ShardingLayout:
+    spec = ShardingSpec(
+        axes=(
+            AxisShardingSpec("phi", parts=phi_parts, halo_width=2),
+            AxisShardingSpec("species", parts=species_parts, halo_width=0),
+            AxisShardingSpec("mesh", parts=rz_parts, halo_width=1 if rz_parts > 1 else 0),
+            AxisShardingSpec("v_parallel", parts=vp_parts, halo_width=2),
+            AxisShardingSpec("mu", parts=mu_parts, halo_width=0),
+        )
+    )
+    axis_sizes = {
+        "phi": int(n_phi),
+        "species": int(species_count),
+        "mesh": int(n_mesh) if n_mesh is not None else max(int(rz_parts), 1),
+        "v_parallel": int(n_vp) if n_vp is not None else max(int(vp_parts), 1),
+        "mu": int(n_mu) if n_mu is not None else max(int(mu_parts), 1),
+    }
+    count = phi_parts * species_parts * rz_parts * vp_parts * mu_parts
+    return resolve_sharding_layout(spec, axis_sizes, ProcessInfo(0, count))
+
+
 @dataclass(frozen=True)
 class PhiSpeciesSharding:
     mesh: Mesh
+    sharding_layout: ShardingLayout | None = field(default=None, kw_only=True)
+
+    @classmethod
+    def single_device(
+        cls,
+        *,
+        device=None,
+        axis_sizes: Mapping[str, int] | None = None,
+    ) -> "PhiSpeciesSharding":
+        """Build a 1-partition layout on one device (Claim 3.1: single-process as layout)."""
+        dev = jax.local_devices()[0] if device is None else device
+        layout = (
+            single_process_layout(axis_sizes, halo_widths={"phi": 2, "v_parallel": 2})
+            if axis_sizes is not None
+            else None
+        )
+        return cls(Mesh(np.asarray([[dev]]), ("phi", "species")), sharding_layout=layout)
 
     @classmethod
     def build(cls, *, phi_parts: int, species_parts: int, species_count: int, n_phi: int,
               mu_parts: int = 1, n_mu: int | None = None,
               vp_parts: int = 1, n_vp: int | None = None,
+              n_mesh: int | None = None,
               transport_policy: ShardingTransportPolicy | None = None):
         if vp_parts < 1:
             raise ValueError("vp partition count must be positive")
@@ -189,6 +249,17 @@ class PhiSpeciesSharding:
             raise ValueError("distributed phi_species must use all initialized devices")
         if len(devices) < count:
             raise ValueError(f"JAX exposes {len(devices)} devices, but {count} are required")
+        resolved_layout = _resolve_backend_layout(
+            phi_parts=phi_parts,
+            species_parts=species_parts,
+            vp_parts=vp_parts,
+            mu_parts=mu_parts,
+            n_phi=n_phi,
+            species_count=species_count,
+            n_mesh=n_mesh,
+            n_vp=n_vp,
+            n_mu=n_mu,
+        )
         resolved_transport = (
             ShardingTransportPolicy.from_env() if transport_policy is None else transport_policy
         )
@@ -206,12 +277,15 @@ class PhiSpeciesSharding:
                     species_parts, mu_parts, vp_parts // 2, phi_parts // 2, 2, 2)
                 grid = grid.transpose(3, 4, 2, 5, 1, 0).reshape(
                     phi_parts, vp_parts, mu_parts, species_parts)
-                return cls(Mesh(grid, axes))
+                return cls(Mesh(grid, axes), sharding_layout=resolved_layout)
             order = tuple(placement.split("_"))
             if len(order) != 4 or set(order) != set(axes):
                 raise ValueError("GENEJAX_VP_MESH_ORDER must permute phi, vp, mu, species or be phi_vp_2x2")
             grid = np.asarray(devices[:count]).reshape(*(sizes[a] for a in order))
-            return cls(Mesh(grid.transpose(*(order.index(a) for a in axes)), axes))
+            return cls(
+                Mesh(grid.transpose(*(order.index(a) for a in axes)), axes),
+                sharding_layout=resolved_layout,
+            )
         order = resolved_transport.mu_mesh_order
         if order == "phi_mu_species":
             device_grid = np.asarray(devices[:count]).reshape(phi_parts, mu_parts, species_parts)
@@ -229,8 +303,34 @@ class PhiSpeciesSharding:
             # Keep the public two-axis contract while honoring physical
             # placement. In particular, species_mu_phi groups four adjacent
             # phi ranks per GH200 node even when mu is not partitioned.
-            return cls(Mesh(device_grid[:, 0, :], ("phi", "species")))
-        return cls(Mesh(device_grid, ("phi", "mu", "species")))
+            return cls(Mesh(device_grid[:, 0, :], ("phi", "species")), sharding_layout=resolved_layout)
+        return cls(Mesh(device_grid, ("phi", "mu", "species")), sharding_layout=resolved_layout)
+
+    @property
+    def is_single_device(self) -> bool:
+        return int(self.mesh.size) == 1 and "rz" not in self.mesh.shape
+
+    @property
+    def block(self) -> LocalBlock:
+        return LocalBlock(
+            phi_parts=int(self.mesh.shape.get("phi", 1)),
+            species_parts=int(self.mesh.shape.get("species", 1)),
+            mu_parts=int(self.mesh.shape.get("mu", 1)),
+            vp_parts=int(self.mesh.shape.get("vp", 1)),
+        )
+
+    @property
+    def sharding_spec(self) -> ShardingSpec:
+        rz_parts = int(self.mesh.shape.get("rz", 1))
+        return ShardingSpec(
+            axes=(
+                AxisShardingSpec("phi", parts=self.block.phi_parts, halo_width=self.block.halo_width),
+                AxisShardingSpec("species", parts=self.block.species_parts, halo_width=0),
+                AxisShardingSpec("mesh", parts=rz_parts, halo_width=1 if rz_parts > 1 else 0),
+                AxisShardingSpec("v_parallel", parts=self.block.vp_parts, halo_width=2),
+                AxisShardingSpec("mu", parts=self.block.mu_parts, halo_width=0),
+            )
+        )
 
     @property
     def distribution(self):

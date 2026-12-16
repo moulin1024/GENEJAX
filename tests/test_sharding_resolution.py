@@ -48,16 +48,33 @@ def test_resolve_two_process_uneven_split_assigns_remainder_to_low_rank() -> Non
     assert (rank1.axis("phi").local_start, rank1.axis("phi").local_end) == (6, 11)
 
 
-def test_resolve_rejects_unsupported_multi_axis_partition() -> None:
+def test_resolve_multi_axis_cartesian_partition() -> None:
     spec = ShardingSpec(
         axes=(
-            AxisShardingSpec("phi", parts=2),
-            AxisShardingSpec("mesh", parts=2),
+            AxisShardingSpec("phi", parts=2, halo_width=2),
+            AxisShardingSpec("species", parts=2),
         )
     )
+    axis_sizes = {"phi": 8, "species": 2, "mesh": 9}
+    layouts = [resolve_sharding_layout(spec, axis_sizes, ProcessInfo(rank, 4)) for rank in range(4)]
 
-    with pytest.raises(NotImplementedError, match="one partitioned axis"):
-        resolve_sharding_layout(spec, {"phi": 8, "mesh": 8}, ProcessInfo(0, 2))
+    assert [(l.axis("phi").local_start, l.axis("phi").local_end) for l in layouts] == [
+        (0, 4),
+        (0, 4),
+        (4, 8),
+        (4, 8),
+    ]
+    assert [(l.axis("species").local_start, l.axis("species").local_end) for l in layouts] == [
+        (0, 1),
+        (1, 2),
+        (0, 1),
+        (1, 2),
+    ]
+    assert all(l.axis("mesh").local_size == 9 for l in layouts)
+    assert dict(layouts[0].metadata)["partitioned_axes"] == (("phi", 2), ("species", 2))
+
+    with pytest.raises(ValueError, match="process_count"):
+        resolve_sharding_layout(spec, axis_sizes, ProcessInfo(0, 2))
 
 
 def test_resolve_rejects_process_metadata_mismatch() -> None:

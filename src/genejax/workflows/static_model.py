@@ -50,6 +50,9 @@ def build_static_model_from_request(request: RunRequest) -> StaticModel:
         velocity,
         execution_policies=exec_policies,
     )
+    static_has_production_kernel = bool(
+        kinetic_arrays.get("static", {}).get("production_static_rhs")
+    )
     collision_has_production_kernel = bool(
         kinetic_arrays.get("collision", {}).get("production_collision_rhs")
     )
@@ -72,8 +75,16 @@ def build_static_model_from_request(request: RunRequest) -> StaticModel:
         field_static=solver_static,
         field_caches=field_caches,
         plans={
-            "static_vlasov": StaticVlasovPlan(include_vp_advection=True),
-            "collision": CollisionPlan(include_relaxation=not collision_has_production_kernel),
+            "static_vlasov": StaticVlasovPlan(
+                include_vp_advection=True,
+                include_production_fci=static_has_production_kernel,
+                phi_halo_width=2,
+                phi_halo_boundary="periodic",
+            ),
+            "collision": CollisionPlan(
+                include_bgk=collision_has_production_kernel,
+                include_relaxation=not collision_has_production_kernel,
+            ),
             "induction": InductionPlan(include_epar=True),
         },
         policies=model_policies,

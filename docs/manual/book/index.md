@@ -34,7 +34,7 @@
 3. [离散化与布局](03-discretization-and-layout.md) — $\pi_\Lambda=\mathrm{arrange}_\ell\circ\mathrm{sample}_g$;群胚 $\mathbf{Lay}$
 4. [算符](04-operators.md) — $\mathsf{op}=([\![\mathsf{op}]\!],\sigma)$;并半格
 5. [FCI 几何](05-fci-geometry.md) — $b\cdot\nabla$ 是场线流拉回的生成元
-6. [场求解](06-field-solve.md) — 不动点 $Au=b$;$M$/$\Gamma$ 适配器;GMG
+6. [场求解](06-field-solve.md) — 不动点 $Au=b$;$M$/$\Gamma$ 适配器;HYPRE BoomerAMG(单层网格)
 7. [降低](07-lowering.md) — **中心定理**:函子性 · 自然性 · lax 携带
 8. [时间推进](08-time-stepping.md) — 仿射组合;stepper 对 term 参数式
 9. [运行时 / 事件 / 观察者](09-runtime-events-observers.md) — catamorphism;observer = monoid 同态
