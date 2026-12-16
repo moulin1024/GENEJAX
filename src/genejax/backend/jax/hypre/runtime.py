@@ -130,10 +130,12 @@ def _mpirun_executable(bundle: LoadedHypreLibrary) -> str:
 
 
 def num_ipc_workers() -> int:
+    """Return the active multi-GPU HYPRE CUDA-IPC worker count (0 if direct mode)."""
     return _NUM_IPC_WORKERS
 
 
 def next_model_id() -> int:
+    """Allocate the next monotonic HYPRE C++ model registry identifier."""
     return next(_MODEL_COUNTER)
 
 
@@ -280,4 +282,5 @@ def register_local_model(
 
 
 def ffi_target_name(base: str, mode: str) -> str:
+    """Resolve the registered XLA FFI target name for CPU or CUDA execution."""
     return f"{base}_cpu" if mode == "cpu_direct" else f"{base}_cuda"

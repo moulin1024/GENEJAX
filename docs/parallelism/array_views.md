@@ -30,13 +30,9 @@ If the payload exposes `.shape`, the view checks:
 Opaque payloads without `.shape` are accepted. This keeps the contract usable
 before every array-producing path has been migrated.
 
-## Migration Rule
+## Usage Rule
 
-Existing kinetic and field-solver inputs may continue to carry raw arrays while
-the solver is still incremental. New sharding-aware boundaries should prefer
-array views when they need to state whether a payload is local, global, or
-backend-distributed.
-
-`state.allocation.allocate_dynamic_state` is the first producer of these views.
-`timestep.stage.validation.validate_kinetic_field_stage_inputs` is the first
-consumer that treats the view metadata as a boundary contract.
+Sharding-aware contracts use `LocalArrayView` and `make_local_array_view`
+(`genejax.sharding.views`) whenever an interface must explicitly distinguish
+`local`, `global`, and `backend` payloads without inferring placement from
+array rank alone.

@@ -45,8 +45,9 @@ multifrontal sparse factorization. With lower bandwidth `l` and upper bandwidth
 `u` after ordering, band storage is O(n (2l + u + 1)) and elimination work is
 O(n l (l + u)). Wide-band graphs can approach dense cost. A plan needing more
 than 512 MiB for float64 band storage is rejected before device allocation;
-workspace/compiler temporaries consume additional memory. Use GMG for large
-mesh solves. This fallback has no production throughput claim.
+workspace/compiler temporaries consume additional memory. Use HYPRE
+(`--field-solver hypre`) for large mesh solves. This fallback has no production
+throughput claim.
 
 ## Validation
 

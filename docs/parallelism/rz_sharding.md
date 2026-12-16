@@ -1,6 +1,11 @@
 # RZ sharding
 
-Branch: `feat/rz-sharding`, based on `feat/vp-sharding` at `85c8bff`.
+> **Current status:** `RZSharding` is integrated on `main`
+> (`backend/jax/rz.py`, `backend/jax/rz_tiles.py`, `sharding/rz_partition.py`)
+> and uses distributed MPI HYPRE (`backend/jax/hypre/rz_owner.py`,
+> `HypreRZFieldOwner`) as its production distributed field solver on
+> single-layer meshes (`mesh_lvl_001`). The dated 2026-09-11 validation and
+> scaling sections below preserve the original pre-HYPRE GMG4 records.
 
 ## Ownership
 
@@ -36,31 +41,17 @@ ownership are retained. Field halos contain two dependency rings for nonlinear
 polarization. Current combined phi/RZ halos use RZ exchange followed by phi
 exchange, not a direct joint-neighbor schedule.
 
-## Distributed field solve
+## Distributed field solve (Current HYPRE MPI & Historical GMG Notes)
 
-Matrix-free GMG/BiCGSTAB preserves native equations, physical boundaries,
-convergence tolerances and preconditioner arithmetic. Iterative vectors are
-owned-RZ arrays; matrix products and transfers fetch sparse dependencies.
-Krylov dot products reduce within RZ teams only. Global diagnostics reduce
-across independent phi/mu/species teams after the RZ norms are computed.
+On `main`, distributed RZ field solves run through `HypreRZFieldOwner`
+(`backend/jax/hypre/rz_owner.py`), assembling each owned RZ partition's global
+CSR rows directly into HYPRE `IJMatrix` / `IJVector` objects and solving with
+distributed MPI BoomerAMG + PCG on single-layer meshes (`mesh_lvl_001`).
 
-Coarse levels halve their active RZ owner count until they have at least
-2,048 rows per owner, or only one owner remains. Transfers redistribute to
-those owners; inactive coarse owners do not evaluate stencils or transmit
-coarse halo edges. Restriction currently transfers required fine values,
-not pre-aggregated local restriction contributions.
-
-Scalar field halos color the complete neighbor graph before choosing message
-capacities, reducing latency-bearing rounds. Large kinetic halos retain
-capacity bucketing to limit transferred bytes. The distributed smoother honors
-the existing `GENEJAX_GMG_SMOOTHER_UNROLL` setting (10 in these benchmarks).
-Equal-capacity CSR descriptors spread zero padding across rows instead of
-creating one disproportionately long padded row; nonzero entries are unchanged.
-
-**Remaining limitation:** equation/coefficient assembly gathers field-sized
-sources once per solve to reuse the validated native hierarchy assembly.
-This does not gather distributions and there is no full-RZ gather inside the
-iterative solver. Geometry and hierarchy setup are still replicated.
+*Historical pre-HYPRE implementation note (retained for context on the
+2026-09-11 benchmark records below):* the original branch solved field systems
+with matrix-free GMG/BiCGSTAB over owned-RZ arrays and coarse-level owner
+agglomeration. Matrix-free GMG was subsequently retired in favor of HYPRE.
 
 ## Supported entry point and safety
 
@@ -70,7 +61,7 @@ direct stepping. `run_case` output and legacy checkpoints are explicitly
 rejected because they do not encode packed row ownership. VP+RZ composition
 is explicitly rejected for now rather than silently using wrong stencils.
 
-## Validation and scaling protocol
+## Historical validation and scaling protocol (2026-09-11, pre-HYPRE GMG4)
 
 CPU tests cover sparse halos through 16 RZ partitions; manufactured GMG
 solutions with coarse agglomeration through 16 partitions; kinetic moments,

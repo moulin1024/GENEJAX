@@ -1,44 +1,43 @@
 # Runtime Execution Handoff
 
-`runtime.execution.prepare_execution(...)` is the first end-to-end handoff from
-runtime contracts to backend lowering.
+Runtime preparation connects immutable case/model configuration to lowered
+backend execution bundles without leaking backend or physics internals into
+`runtime.step` and `runtime.loop`.
 
-## Sequence
+## Preparation Sequence
 
 ```text
-RuntimePlan + axis_sizes
-  -> prepare_runtime_plan
-  -> allocate_dynamic_state or use provided state
-  -> StageContext
-  -> build_kinetic_field_stage_inputs
-  -> validate_kinetic_field_stage_inputs
-  -> lower_runtime_plan
-  -> lower_dynamic_state
-  -> lower_communication_plan
-  -> build_executable_stage
+StaticModel + RunConfig + ExecutionSpec
+  -> prepare_solver_resources            (genejax.timestep.preparation)
+       -> SolverResources (field solver policy, caches, HYPRE/direct handles)
+  -> lower_gyrokinetic_stage_bundle      (genejax.backend.jax.stage_bundle)
+       -> GyrokineticRhsOperator + ShardingLayout + ExecutionPolicies
+       -> JaxLoweredStageBundle (tiles, field_bridge, residual_register, comm schedule)
+  -> BoundedRkRunner / FeLsrk54Runner / DirectRkRunner
+  -> PreparedRun (RuntimePlan + SolverResources + reusable step callable)
 ```
 
-The returned `PreparedExecution` contains:
+## Key Records
 
-- prepared runtime plan
-- dynamic state
-- stage inputs
-- fake executable stage
+- `ExecutionSpec` (`genejax.runtime.resources`): immutable specification of
+  field solver, time-stepping scheme, sharding layout, memory mode, and
+  observer/profiling switches.
+- `SolverResources` (`genejax.runtime.resources`): run-owned field-solver
+  handles and compiled caches scoped to one `PreparedRun` (no hidden global
+  mutable state across runs).
+- `PreparedRun` (`genejax.runtime.prepared_run`): pairs a `RuntimePlan`,
+  `SolverResources`, and the prepared step callable; rejects stale models or
+  mismatched collision inputs if reused improperly.
+- `RunRetention` (`genejax.runtime.types`): controls whether intermediate
+  states or events are kept in memory (defaults to streaming/no retained
+  history to keep memory bounded).
 
-## Boundary
+## Layering Boundary
 
-`runtime.execution` is allowed to import backend and timestep orchestration
-contracts. `runtime.step` and `runtime.loop` remain backend-free.
-
-This keeps regular lifecycle loops simple while still making the executable
-handoff explicit and testable.
-
-`prepare_execution(..., execute_fake_communication=True)` asks the fake backend
-to attach a communication trace to the executable. This is still not real
-communication; it records scheduled actions as executed or skipped according to
-backend capabilities.
-
-`backend.local_execution` can consume multiple `PreparedExecution` records and
-run local in-memory gather/broadcast data movement over their lowered state.
-This keeps payload transformation in the backend package rather than in
-`runtime.execution`.
+- `runtime.step` and `runtime.loop` remain backend-free: they invoke the
+  injected step callable, emit `RuntimeEvent` records, and dispatch them to
+  observers (`ProfilingObserver`, `TimingObserver`, output sinks).
+- `timestep.preparation` and `backend.jax.stage_bundle` own resource assembly
+  and lowering into `LoweredStageBundle`.
+- Workflow entry points (`genejax.workflows.run_case`) wire `PreparedRun`
+  together with file sinks and report serialization.

@@ -8,6 +8,7 @@ from genejax.runtime.profiling import COMPONENTS
 
 
 def write_step_profile(path: Path, records, *, warmup_steps: int):
+    """Atomically write ``genejax.step_profile.v4`` JSON with warmup-excluded summary statistics."""
     measured = records[warmup_steps:]
     seen_keys: list[str] = []
     for row in measured:

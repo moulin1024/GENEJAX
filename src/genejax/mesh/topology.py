@@ -33,6 +33,7 @@ def mesh_cart_topology(
     spacing: float,
     flip_z: bool,
 ) -> dict[str, np.ndarray]:
+    """Build the single-layer Cartesian R-Z topology, point classifications, and neighbor table."""
     timings: dict[str, float] = {}
     if spacing <= 0.0:
         raise ValueError("spacing_RZ must be positive for mesh generation")
@@ -172,6 +173,7 @@ def mesh_cart_topology(
 
 
 def params_exclusion_polygon(numerical: dict[str, object], *, flip_z: bool) -> tuple[np.ndarray, np.ndarray] | None:
+    """Extract the optional exclusion polygon from namelist parameters, flipping Z if requested."""
     if not bool(numerical.get("set_exclusion_polygon", False)):
         return None
     x_values = np.asarray(numerical.get("exclusion_polygon_X_pts", ()), dtype=np.float64)
@@ -195,6 +197,7 @@ def build_cart_points(
     exclusion_polygon: tuple[np.ndarray, np.ndarray] | None,
     extend_beyond_wall: bool,
 ) -> tuple[np.ndarray, np.ndarray]:
+    """Select active Cartesian R-Z points and return their coordinates with a padded boolean mask."""
     if _has_cupy_spline(reference):
         return build_cart_points_cupy(
             reference=reference,
@@ -248,6 +251,7 @@ def build_cart_points_cupy(
     exclusion_polygon: tuple[np.ndarray, np.ndarray] | None,
     extend_beyond_wall: bool,
 ) -> tuple[np.ndarray, np.ndarray]:
+    """CuPy-accelerated active Cartesian R-Z point selection matching ``build_cart_points``."""
     import cupy as cp
 
     i_values = cp.arange(1, nx_f + 1, dtype=cp.float64)
@@ -291,6 +295,7 @@ def district_for_points(
     rho_min: float,
     exclusion_polygon: tuple[np.ndarray, np.ndarray] | None,
 ) -> np.ndarray:
+    """Classify ``(r, z)`` points into PARALLAX magnetic-topology district codes."""
     r_arr = np.asarray(r, dtype=np.float64)
     z_arr = np.asarray(z, dtype=np.float64)
     fields = evaluate_fields(reference, r_arr, z_arr)
@@ -336,6 +341,7 @@ def district_for_points_cupy(
     rho_min: float,
     exclusion_polygon: tuple[np.ndarray, np.ndarray] | None,
 ):
+    """CuPy-accelerated PARALLAX district classification for ``(r, z)`` arrays."""
     import cupy as cp
 
     psi = reference.psi_spline.ev_many(r, z, ((0, 0),), return_cupy=True)[0]
@@ -383,6 +389,7 @@ def district_for_points_cupy(
 
 
 def points_inside(district: np.ndarray, *, extend_beyond_wall: bool) -> np.ndarray:
+    """Return boolean mask of points belonging to active plasma districts."""
     inside = np.isin(district, [DISTRICT_CLOSED, DISTRICT_SOL, DISTRICT_PRIVFLUX])
     if extend_beyond_wall:
         inside |= np.isin(district, [DISTRICT_WALL, DISTRICT_DOME])
@@ -390,6 +397,7 @@ def points_inside(district: np.ndarray, *, extend_beyond_wall: bool) -> np.ndarr
 
 
 def points_inside_cupy(district, *, extend_beyond_wall: bool):
+    """CuPy equivalent of ``points_inside`` over district code arrays."""
 
     inside = (
         (district == DISTRICT_CLOSED)
@@ -407,6 +415,7 @@ def points_inside_polygon_cupy(
     polygon_x: np.ndarray,
     polygon_y: np.ndarray,
 ):
+    """CuPy-accelerated ray-casting point-in-polygon predicate."""
     import cupy as cp
 
     px = cp.asarray(polygon_x, dtype=cp.float64)
@@ -424,6 +433,7 @@ def points_inside_polygon_cupy(
 
 
 def cart_index_neighbor(cart_i: np.ndarray, cart_j: np.ndarray, *, size_neighbor: int) -> np.ndarray:
+    """Build the 1-based ``(2*size_neighbor+1)^2`` Cartesian stencil neighbor table."""
     min_i = int(np.min(cart_i)) - int(size_neighbor)
     max_i = int(np.max(cart_i)) + int(size_neighbor)
     min_j = int(np.min(cart_j)) - int(size_neighbor)
@@ -470,6 +480,7 @@ def corrected_district(
     exclusion_polygon: tuple[np.ndarray, np.ndarray] | None,
     extend_beyond_wall: bool,
 ) -> np.ndarray:
+    """Re-evaluate district codes for inner/boundary points displaced slightly off the domain edge."""
     inv_sqrt2 = np.sqrt(2.0) / 2.0
     r = xmin + (cart_i.astype(np.float64) - 1.0) * spacing
     z = ymin + (cart_j.astype(np.float64) - 1.0) * spacing
@@ -507,6 +518,7 @@ def normals_to_boundary(
     pinfo: np.ndarray,
     indices: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray]:
+    """Estimate discrete inward boundary normal components ``(nbx, nby)`` from neighbor ``pinfo``."""
     selected = np.asarray(indices, dtype=np.int64)
     neighbors = np.asarray(index_neighbor[selected, 1:4, 1:4], dtype=np.int64)
     disc = np.zeros(neighbors.shape, dtype=np.int32)
@@ -525,6 +537,7 @@ def normals_to_boundary(
 
 
 def patch_boundary_points(pinfo: np.ndarray, index_neighbor: np.ndarray) -> np.ndarray:
+    """Reclassify boundary points with no adjacent inner point as ghost points."""
     patched = np.asarray(pinfo, dtype=np.int32).copy()
     patch_indices: list[int] = []
     for idx0 in np.flatnonzero(patched == 2):
@@ -541,6 +554,7 @@ def patch_boundary_points(pinfo: np.ndarray, index_neighbor: np.ndarray) -> np.n
 
 
 def redblack_indices_for_topology(cart_i: np.ndarray, cart_j: np.ndarray, pinfo: np.ndarray) -> np.ndarray:
+    """Return 1-based point ordering with red inner, black inner, boundary, then ghost indices."""
     inner0 = np.flatnonzero(pinfo == 1)
     red = inner0[((cart_i[inner0] + cart_j[inner0]) % 2) == 0] + 1
     black = inner0[((cart_i[inner0] + cart_j[inner0]) % 2) == 1] + 1

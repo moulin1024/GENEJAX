@@ -18,6 +18,7 @@ from genejax.kinetic.velocity_space import (
 
 
 def collision_cache(context: Any, jnp: Any) -> dict[str, object]:
+    """Build or reuse cached JAX arrays, parameters, and jitted BGK collision kernel."""
 
     cache = context.metadata.setdefault("_bgk_collision_jax_cache", {})
     if cache:

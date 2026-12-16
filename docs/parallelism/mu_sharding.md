@@ -65,9 +65,8 @@ request = RunRequest.from_paths(
 )
 ```
 
-The CLI also accepts `--mu-partitions`; combined mu sharding requires the
-bounded production GMG/BGK path. The existing standalone `--sharding mu`
-axis runtime is separate and unchanged. Multi-host production output and
+The CLI also accepts `--mu-partitions` under `--sharding phi_species` on the
+bounded production HYPRE/BGK path. Multi-host production output and
 checkpoint loading remain unsupported; use the direct step API/benchmark.
 
 ## Ownership and reductions
@@ -84,7 +83,8 @@ checkpoint loading remain unsupported; use the direct step API/benchmark.
 - Fields are replicated over mu/species. By default, multi-host field solves
   use the global owner. With `GENEJAX_FIELD_OWNERS=phi`, the mu=0, species=0
   GPU of each phi block solves its independent local planes. Each individual
-  R–Z GMG/Krylov system remains entirely on one GPU. Field-sized results are
+  R–Z HYPRE BoomerAMG/PCG system remains on its owner GPU (unless RZ
+  partitioning is also enabled). Field-sized results are
   broadcast within the phi group using device collectives, without host
   staging or gathering all phi planes. Global diagnostics report the worst
   residual and iteration count across phi owners. Distribution, RK

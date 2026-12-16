@@ -5,7 +5,13 @@ Select `time_stepping_scheme="fe-lsrk54", memory_mode="minimum"` in
 in the CLI. The scaling worker accepts `GENEJAX_TIME_SCHEME=fe-lsrk54` together
 with `GENEJAX_MEMORY_MODE=minimum`. Existing RK4 and FERK4 remain unchanged.
 
-## Current measured status (2026-09-12)
+## Historical GH200 measured status (2026-09-12, pre-HYPRE GMG4)
+
+> **Note:** The chronological GH200 experiments below were collected on the
+> pre-HYPRE GMG4 stack. On current `main`, `fe-lsrk54` runs on HYPRE XLA FFI
+> (single-layer meshes) with native JAX Pallas-Triton GPU kinetic kernels and
+> `PallasHostResidualStage` (`backend/jax/kinetic_pallas/host_stage.py`) when
+> `GENEJAX_LSRK_RESIDUAL_STORAGE=pinned_host` is enabled.
 
 **Recommended configuration:** native reusable Grace residuals, fused initial
 broadcast, a 90% caching pool, width-four mu tiles, download overlap on,
@@ -120,8 +126,8 @@ Startup also uses two-register CK54: four intermediate field-solve bundles
 plus the endpoint bundle per step, for three steps. On initial/replaced state
 an additional Maxwell/Ohm bundle establishes a consistent starting endpoint.
 Changing dt or replacing the input state invalidates field history. The scheme
-is restricted to the existing autonomous production bounded GMG/BGK path;
-prescribed time-dependent sources and profiling are not supported.
+is restricted to the autonomous production bounded HYPRE/BGK path;
+prescribed time-dependent sources are not supported.
 
 ## Accuracy and stability
 

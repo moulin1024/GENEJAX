@@ -1,26 +1,27 @@
 # Documentation Standard
 
-Before implementation begins, the solver should have documentation that is
-close to a publishable `genejax.readthedocs.io` site. It does not need to be
-hosted yet, but it should be complete enough that an implementer can follow the
-design without reverse-engineering the legacy module structure.
+GeneJAX maintains a Sphinx documentation site (`docs/`) alongside package
+`README.md` files and full public docstrings in `src/genejax/`. The site is
+kept synchronized with the implementation so contributors can understand every
+contract without reverse-engineering internal details.
 
 ## Goal
 
-The documentation should answer:
+The documentation answers:
 
-- what the standalone implementation is trying to build
-- which public contracts exist
-- how data flows from input files to runtime events
-- how sharding participates from the top level
-- how physics operators are separated from backend lowering
-- how the implementation will be validated against GENEX reference artifacts
-- where each future package belongs
-- what each package must not import or own
+- what the solver implements and which public contracts exist
+- how data flows from input files to runtime events and observers
+- how unified multi-axis sharding (`PhiSpeciesSharding`, `RZSharding`)
+  participates from the top level
+- how physics operators (`GyrokineticRhsOperator`) stay separated from backend
+  lowering (`LoweredStageBundle`, Pallas-Triton, HYPRE XLA FFI)
+- how the implementation is validated via manufactured solutions, synthetic
+  regression gates, and Lean 4 formal proofs
+- where each package belongs and what it must not import or own
 
 ## Site Shape
 
-A future documentation site should have at least these sections:
+The documentation site is organized into these sections:
 
 ```text
 Overview
@@ -82,18 +83,20 @@ Implementation Roadmap
   reference-aligned implementation
 ```
 
-## Definition Of Ready For Code
+## Maintenance Checklist
 
-Implementation should not start until:
+Before merging changes that add or reshape a package or public contract:
 
-- every major package has a README
-- every variation axis has an owning document
-- the first vertical slice is documented end to end
-- sharding and layout are specified before state allocation
-- the runtime event contract is stable enough for observers
-- validation against legacy output is planned
-- architecture tests to add in Phase 1 are listed
-- remaining open questions are explicit
+- every major package has an up-to-date `README.md` (ownership, forbidden
+  imports, vocabulary)
+- every public module, class, and function in `src/genejax/` has a concise,
+  accurate docstring
+- every variation axis has an owning page under `docs/` linked from
+  `docs/index.md`
+- architecture tests in `tests/test_architecture_layers.py` protect any new
+  package boundary
+- `sphinx-build -b html docs docs/_build/html` succeeds with no broken toctree
+  entries or missing references
 
 ## Writing Rules
 

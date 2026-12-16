@@ -30,8 +30,8 @@ def maxwell_field_inputs_kernel(distribution, arrays):
     - ``(n_phi, n_species, n_mesh, n_vp, n_mu)``
     - ``(n_phi, n_species, n_i, n_j, n_vp, n_mu)``
 
-    The formula matches the legacy JAX ``field_inputs_kernel`` for the same
-    static arrays.
+    Returns ``(co_qn, b_qn, b_amps_law, b_bpar)`` integrated over species and
+    velocity space using the geometric and normalization weights in ``arrays``.
     """
 
     return (
@@ -43,6 +43,7 @@ def maxwell_field_inputs_kernel(distribution, arrays):
 
 
 def maxwell_co_qn_kernel(distribution, arrays):
+    """Compute the quasi-neutrality polarization coefficient ``co_qn``."""
     abs_b, curl_normb_y, jac_over_b2, _is_compute = _maxwell_mesh_factors(distribution, arrays)
     moment_weight_0, moment_weight_vp, _moment_weight_vp2, _moment_weight_mu, _moment_weight_vp_mu = (
         _field_velocity_weight_terms(
@@ -63,6 +64,7 @@ def maxwell_co_qn_kernel(distribution, arrays):
 
 
 def maxwell_b_qn_kernel(distribution, arrays):
+    """Compute the quasi-neutrality charge-density right-hand side ``b_qn``."""
     abs_b, curl_normb_y, _jac_over_b2, is_compute = _maxwell_mesh_factors(distribution, arrays)
     moment_weight_0, moment_weight_vp, _moment_weight_vp2, _moment_weight_mu, _moment_weight_vp_mu = (
         _field_velocity_weight_terms(
@@ -84,6 +86,7 @@ def maxwell_b_qn_kernel(distribution, arrays):
 
 
 def maxwell_b_amps_law_kernel(distribution, arrays):
+    """Compute the parallel Ampere's-law current right-hand side ``b_amps_law``."""
     abs_b, curl_normb_y, _jac_over_b2, is_compute = _maxwell_mesh_factors(distribution, arrays)
     _moment_weight_0, moment_weight_vp, moment_weight_vp2, _moment_weight_mu, _moment_weight_vp_mu = (
         _field_velocity_weight_terms(
@@ -105,6 +108,7 @@ def maxwell_b_amps_law_kernel(distribution, arrays):
 
 
 def maxwell_b_bpar_kernel(distribution, arrays):
+    """Compute the perpendicular magnetic-pressure moment ``b_bpar``."""
     abs_b, curl_normb_y, _jac_over_b2, _is_compute = _maxwell_mesh_factors(distribution, arrays)
     _moment_weight_0, _moment_weight_vp, _moment_weight_vp2, moment_weight_mu, moment_weight_vp_mu = (
         _field_velocity_weight_terms(

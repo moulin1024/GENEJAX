@@ -17,6 +17,8 @@ TWO_PI = 2.0 * np.pi
 
 @dataclass(frozen=True)
 class FluxRegion:
+    """Polygonal sub-region carrying local normalized flux-surface bounds."""
+
     r: np.ndarray
     z: np.ndarray
     local_rho_min: float
@@ -27,6 +29,8 @@ class FluxRegion:
 
 @dataclass(frozen=True)
 class NumericalEquilibriumReference:
+    """Loaded 2D axisymmetric numerical equilibrium spline, limits, and vessel polygons."""
+
     psi_spline: Any
     r0: float
     z0: float
@@ -185,6 +189,7 @@ def evaluate_components(
     r: np.ndarray,
     z: np.ndarray,
 ) -> dict[str, np.ndarray]:
+    """Evaluate raw poloidal flux ``psi`` and normalized magnetic-field components at ``(r, z)``."""
     r = np.asarray(r, dtype=np.float64)
     z = np.asarray(z, dtype=np.float64)
     if hasattr(eq.psi_spline, "ev_many"):
@@ -217,6 +222,7 @@ def evaluate_fields(
     r: np.ndarray,
     z: np.ndarray,
 ) -> dict[str, np.ndarray]:
+    """Evaluate normalized equilibrium flux, magnetic unit vector, and cylindrical Jacobian."""
     components = evaluate_components(eq, r, z)
     psi = components["psi_raw"]
     b_r = components["b_r"]
@@ -333,6 +339,7 @@ def rk4_trace(
     substeps: int,
     phi0: float = 0.0,
 ) -> dict[str, np.ndarray]:
+    """Trace magnetic field lines toroidally by ``dphi`` using fixed-step classical RK4."""
     r = np.asarray(r0, dtype=np.float64).copy()
     z = np.asarray(z0, dtype=np.float64).copy()
     phi = np.full_like(r, float(phi0), dtype=np.float64)
@@ -384,6 +391,7 @@ def norm_b_cartesian(
     yc: np.ndarray,
     zc: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Evaluate the Cartesian magnetic unit vector ``(b_x, b_y, b_z)`` at ``(xc, yc, zc)``."""
     xc = np.asarray(xc, dtype=np.float64)
     yc = np.asarray(yc, dtype=np.float64)
     zc = np.asarray(zc, dtype=np.float64)
@@ -401,6 +409,7 @@ def evaluate_derived_geometry(
     r: np.ndarray,
     z: np.ndarray,
 ) -> dict[str, np.ndarray]:
+    """Compute finite-difference metric and field-curvature derivatives required by the Vlasov operator."""
     if type(eq.psi_spline).__name__ == "ParallaxBSpline2DCuPy":
         return _evaluate_derived_geometry_cupy(eq, r, z)
 

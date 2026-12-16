@@ -41,11 +41,11 @@ local symbol of `-v_max D - hyp_y D4`:
 If confirmed, the production `hyp_y` mainly stabilizes the parallel stencil, for any time
 integrator. The FERK4-specific weak instability needs only `hyp_y ~ 1e-4`.
 
-**Side findings in the canonical case.**
+**Side findings in the canonical case (updated after HYPRE & canonical Maxwellian work).**
 - `n_ref = 0.05` (β̂ ≈ 0.007) is unusable because of the growth above.
 - `buf_zone_strength = 1` caused fast growth at the outer boundary; use 200 as in production.
-- `ferk4` requires the GMG solver, so the mesh needs `n_levels > 1`.
-- Canonical Maxwellian initialization is not implemented; use `use_canonical_maxw = .false.`.
+- Historically `ferk4` required GMG (`n_levels > 1`); GMG has since been retired and `ferk4` runs directly on single-layer HYPRE meshes (`n_levels = 1`).
+- Canonical Maxwellian initialization (`use_canonical_maxw = .true.`) has since been implemented in `genejax.workflows.initial_state`.
 
 ## Implementation
 
@@ -69,10 +69,11 @@ D_s = (D - W^{-1} D^T W) / 2,   W = jacobian * |B|
   tile path (`GENEJAX_FUSE_Y_MAPS=1`), the non-toroidal `y_first_hyper`, and
   `prepare_field_terms`.
 - **Files.**
-  - `kinetic/static_operator.py`: switch, transposed maps, `skw_pre_*` and `skw_post`
+  - `kinetic/static_operator.py` & `kinetic/static_geometry.py`: switch, transposed maps, `skw_pre_*` and `skw_post`
     coefficients.
   - `kinetic/_stencils.py`: skew combination and `skew_parallel_derivative`.
   - `workflows/static_model.py`: Jacobian added to the operator context.
+  - `formal/`: machine-checked Lean 4 proof of the `W`-skew-adjointness identity.
 
 ## Verification so far
 

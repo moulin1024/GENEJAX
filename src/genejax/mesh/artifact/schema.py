@@ -29,6 +29,7 @@ def create_base_mesh_nc(
     initialize_product_arrays: bool = True,
     progress: Callable[[str], None] | None = None,
 ) -> dict[str, np.ndarray]:
+    """Create the base NetCDF mesh file containing grids, single-layer topology, and empty field groups."""
     log = progress if progress is not None else (lambda _message: None)
     stage_start = perf_counter()
     run = read_run_config(params_path)
@@ -85,6 +86,7 @@ def create_rz_grid(
     topo: dict[str, np.ndarray],
     n_phi: int,
 ) -> None:
+    """Create the ``RZ_grid`` group with compressed per-plane coordinates, indices, and masks."""
     group = mesh.createGroup("RZ_grid")
     dims = ("dim_phi", "dim_RZ")
 
@@ -109,8 +111,8 @@ def create_structured_rz_grid(mesh: Dataset, topo: dict[str, np.ndarray]) -> Non
 
     The legacy ``RZ_grid`` group remains the compatibility surface for existing
     readers.  This sidecar view preserves the Cartesian structure that generated
-    the point list, so future matrix-free field kernels can operate on
-    dense row/column tiles and reserve sparse handling for the cut-cell fringe.
+    the point list, so matrix-free and tile kernels can operate on dense
+    row/column tiles while masking the cut-cell fringe.
     """
 
     cart_i = np.asarray(topo["cart_i"], dtype=np.int32)
@@ -197,11 +199,13 @@ def create_structured_rz_grid(mesh: Dataset, topo: dict[str, np.ndarray]) -> Non
 
 
 def create_phi_grid(mesh: Dataset, n_phi: int) -> None:
+    """Create the uniform toroidal angle grid group ``phi_grid``."""
     group = mesh.createGroup("phi_grid")
     group.createVariable("phi", "f8", ("dim_phi",))[:] = 2.0 * np.pi * np.arange(n_phi, dtype=np.float64) / float(n_phi)
 
 
 def create_velocity_grids(mesh: Dataset, run) -> None:
+    """Create ``vp_grid`` and ``mu_grid`` groups from ``run.mesh`` velocity settings."""
     velocity = build_velocity_grid(run.mesh)
     vp_group = mesh.createGroup("vp_grid")
     vp_group.createDimension("dim_vp_grid", int(run.mesh.n_points_vp))
@@ -266,6 +270,7 @@ def create_field_groups(
     *,
     initialize: bool = True,
 ) -> None:
+    """Allocate the ``magnetic_field`` and ``parcon`` NetCDF groups and variables."""
     dims = ("dim_phi", "dim_RZ")
     magnetic = mesh.createGroup("magnetic_field")
     for name in (

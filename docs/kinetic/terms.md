@@ -129,10 +129,11 @@ For example, setting it to `"phi"` interpolates `fields["phi"]` and uses that
 coefficient in a parallel-velocity advection contribution. The same `dfdvp`
 provided to `build_static_vlasov_rhs` is reused for this subterm.
 
-Not yet migrated:
-
-- magnetic-moment and parallel-coupled pieces
-- structured packed production kernel specialization
+Production full static Vlasov terms (Arakawa bracket, curvature/mirror/flutter
+drifts, parallel FCI streaming, hyperdiffusion, and buffer damping) live in
+`kinetic/static_{operator,geometry,field_terms,species_kernel,plane_kernels}.py`
+and are lowered to native JAX Pallas-Triton GPU kernels under
+`backend/jax/kinetic_pallas/`.
 
 ## Collision
 
@@ -148,7 +149,9 @@ Package layout:
 - `contract.py`: term declaration, plan, subterm flags, diagnostics
 - `builder.py`: `build_collision_rhs`
 - `relaxation.py`: relaxation subterm
-- `moments.py`: velocity-space moment helpers
+
+Production BGK moment reductions and multi-species relaxation live in
+`kinetic/collision_operator.py` and `kinetic/velocity_space.py`.
 
 Implemented subterms:
 
@@ -169,18 +172,17 @@ The default plan expects:
 - `static_arrays["collision_frequency"]`
 
 The sharded RK real-field-stage smoke test includes a nonzero relaxation
-variant. It keeps static Vlasov zero, runs the real Ohm adapter and GMG field
+variant. It keeps static Vlasov zero, runs the real Ohm adapter and HYPRE field
 stage, and verifies the typed collision contribution and full-RHS composition
-inside the sharded runtime lifecycle.
+inside the runtime lifecycle.
 
 Architecture tests enforce this boundary:
 
 - `contract.py` cannot import `math_ops`
 - `builder.py` cannot import `math_ops`
 - `relaxation.py` cannot import `math_ops`, runtime, or field solver modules
-- `moments.py` may import quadrature/reduction primitives
-- `builder.py`, `relaxation.py`, `moments.py`, and `contract.py` have explicit
-  line-count budgets
+- `builder.py`, `relaxation.py`, and `contract.py` have explicit line-count
+  budgets
 
 ## Induction
 

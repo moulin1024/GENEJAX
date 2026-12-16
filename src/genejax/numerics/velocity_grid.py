@@ -29,6 +29,7 @@ def simpson_weights(points: np.ndarray) -> np.ndarray:
 
 
 def trapezoidal_weights(points: np.ndarray) -> np.ndarray:
+    """Return composite trapezoidal quadrature weights for sorted grid points."""
     points = np.asarray(points, dtype=np.float64)
     if points.size == 1:
         return np.ones(1, dtype=np.float64)
@@ -40,6 +41,7 @@ def trapezoidal_weights(points: np.ndarray) -> np.ndarray:
 
 
 def midpoint_weights(points: np.ndarray, *, quadratic: bool = False) -> np.ndarray:
+    """Return uniform or sqrt-spaced (quadratic) midpoint quadrature weights."""
     points = np.asarray(points, dtype=np.float64)
     if points.size == 1:
         return np.ones(1, dtype=np.float64)
@@ -50,6 +52,7 @@ def midpoint_weights(points: np.ndarray, *, quadratic: bool = False) -> np.ndarr
 
 
 def staggered_linspace(start: float, stop: float, n_points: int) -> np.ndarray:
+    """Return cell-centered points evenly staggered between ``start`` and ``stop``."""
     dx = (float(stop) - float(start)) / int(n_points)
     return float(start) + dx * (np.arange(n_points, dtype=np.float64) + 0.5)
 

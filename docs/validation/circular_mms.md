@@ -65,9 +65,9 @@ numerical equation.
 
 ## Regular test size and coverage
 
-The regular test uses one mesh with spacing 0.01, 16 toroidal planes, two
-species, 64 parallel-velocity points, eight magnetic-moment points, and three
-multigrid levels. It takes four RK4 steps of 0.025 to time 0.1, then resumes
+The regular test uses one single-layer mesh (`n_levels = 1`) with spacing
+0.01, 16 toroidal planes, two species, 64 parallel-velocity points, and eight
+magnetic-moment points. It takes four RK4 steps of 0.025 to time 0.1, then resumes
 from its step-two checkpoint for two further steps. No separate first-half
 run is needed. Runs retain only the final state. The generated mesh has 8959
 points, giving a distribution of shape `(16, 2, 8959, 64, 8)` (about 1.17 GB in
@@ -114,7 +114,7 @@ Pilot measurements showed approximately second-order spatial convergence and
 RK4 difference ratios of 15.7–16.2. These large runs are not repeated by pytest.
 
 `run_case(..., source_factory=...)` binds `PrescribedSources` to the loaded
-model. This optional interface is currently limited to single-layout GMG
+model. This optional interface is currently limited to single-layout HYPRE
 runs. The same factory must be supplied on restart; executable callbacks are
 not serialized. Initial and final Maxwell solves include their sources, and
 the prepared runner evaluates the forced Ohm equation at those endpoints as

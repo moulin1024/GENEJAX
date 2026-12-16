@@ -1,8 +1,15 @@
 # Solver v1 Completion Plan
 
-This document is the single source of truth for closing the solver v1 work.
-Each milestone must pass its gate before the next milestone starts.  The current
-completion status is recorded in `alignment_status` as `solver_v1`.
+This document records the historical contract used to close solver v1
+(`alignment_status`: `complete`).
+
+> **Post-v1 evolution:** After v1 closed, GeneJAX retired multi-level GMG and
+> the World-A backend/sectioned-runner stack. Current `main` uses HYPRE
+> BoomerAMG/PCG via XLA FFI (including distributed MPI R–Z solves via
+> `HypreRZFieldOwner`), single-layer `mesh_lvl_001` meshes, native JAX
+> Pallas-Triton GPU kinetic kernels, `ferk4` / `fe-lsrk54` integrators, and
+> unified `LoweredStageBundle` lowering. The milestone gate commands below are
+> preserved as the historical v1 record.
 
 ## Completion Definition
 
@@ -18,12 +25,11 @@ core production run path:
 - output cadence, checkpoint restart, runtime report, and diagnostics are stable
 - runtime source does not import retired solver modules
 
-Deferred beyond v1:
+Deferred beyond v1 (now implemented post-v1 except where noted):
 
-- mesh/RZ domain decomposition
-- distributed GMG or true distributed field solver
-- GENEX GMG numerical parity
-- multi-node performance tuning
+- mesh/RZ domain decomposition (implemented via `RZSharding` and `RZTileKernels`)
+- distributed field solver (implemented via distributed MPI HYPRE `HypreRZFieldOwner`; GMG retired)
+- multi-node performance tuning (ongoing per hardware target)
 - tightening production tolerance below `1e-10`
 
 ## Milestones

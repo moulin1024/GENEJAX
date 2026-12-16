@@ -2,32 +2,31 @@
 
 This page defines the boundary for backend-neutral field equation requests.
 
-## Planned Scope
+## Implemented Scope
 
 - quasineutrality request: implemented in `field_solver/equations`
 - Ampere request: implemented in `field_solver/equations`
 - Ohm law request: implemented in `field_solver/equations`
-- parallel magnetic perturbation request: planned
+- parallel magnetic perturbation (`bpar`): implemented (`source` and `field` modes)
 
 ## Design Goal
 
-Physics should declare equation requests. Solver backends decide whether those
-requests lower to direct solves, multigrid, matrix-free operators, or another
-implementation.
+Physics declares equation requests. Solver backends lower those requests to
+HYPRE (BoomerAMG+PCG via XLA FFI) or the sparse direct verification oracle.
 
 ## Current Adapter Slice
 
-The concrete adapter now lives under `field_solver/equations`:
+The concrete adapter lives under `field_solver/equations`:
 
 ```text
 physics coefficients
-  -> co/xi/lambda hierarchy
+  -> single-layer co/xi/lambda inputs
   -> FieldEquationRequest
-  -> solver policy
+  -> solver policy (HYPRE | direct)
 ```
 
-This keeps equation-specific formulas out of GMG internals and out of runtime
-stage orchestration.
+This keeps equation-specific formulas out of HYPRE/direct solver internals and
+out of runtime stage orchestration.
 
 ## Open Questions
 

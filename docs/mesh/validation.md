@@ -1,8 +1,9 @@
-# Mesh validation
+# Mesh Validation
 
-Validate generated meshes against an explicit GENEX reference artifact. The
-audit compares NetCDF dimensions, attributes, groups, and variables, including
-topology masks, coordinates, field-line mappings, and multigrid metadata.
+Validate generated meshes against an explicit GENEX reference artifact using
+`genejax-mesh-audit`. The audit compares NetCDF dimensions, attributes, groups,
+and variables—including R–Z topology masks, coordinates, single-layer
+`mesh_lvl_001` connectivity, magnetic geometry, and CSR field-line maps.
 
 ```bash
 genejax-mesh-audit params_in.txt --reference-mesh reference/mesh.nc \
@@ -11,9 +12,9 @@ genejax-mesh-audit params_in.txt --reference-mesh reference/mesh.nc \
 
 The reference file must already exist and must differ from the generated output
 path. The audit writes `solver_mesh.nc` and `mesh_oracle_audit.json` in the work
-directory. A successful comparison exits with status zero; differences exit
-with status one and appear in the JSON report. No second Python solver is run.
+directory. A successful comparison exits with status `0`; differences exit with
+status `1` and are itemized in the JSON report.
 
-For an existing pair of meshes, call
-`genejax.mesh.validation.compare.compare_mesh_files(actual, expected)`.
-Reference fixtures remain separate from implementation code.
+For programmatic comparison of an existing pair of mesh files, call
+`genejax.mesh.validation.compare.compare_mesh_files(actual, expected, atol=1e-9, rtol=0.0)`.
+Reference fixtures remain external to implementation code.

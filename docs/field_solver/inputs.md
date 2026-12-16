@@ -41,8 +41,9 @@ It computes the five velocity moments needed by the Maxwell sources:
 1, vp, vp^2, mu, vp * mu
 ```
 
-Then it applies the same coefficient rules as the legacy
-`field_inputs_kernel`.
+It applies the species and geometry weights (`abs_b`, `curl_normb_y`,
+`jacobian / abs_b^2`, `prefac_*`) and masks non-compute points for `b_qn` and
+`b_amps_law`.
 
 ## OhmInputs
 
@@ -66,8 +67,8 @@ The inputs package owns:
 
 The inputs package does not own:
 
-- field-equation coefficient hierarchies
-- GMG solve policy
+- field-equation coefficient assembly
+- HYPRE / direct solve policy
 - RK stage orchestration
 - collision/static/dynamic kinetic RHS construction
 - sharding collectives

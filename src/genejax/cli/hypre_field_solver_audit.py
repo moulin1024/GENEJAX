@@ -11,6 +11,7 @@ from genejax.field_solver.validation.annulus_mms import AnnulusMMSConfig, run_an
 
 
 def parse_args() -> argparse.Namespace:
+    """Parse ``genejax-hypre-field-solver-audit`` CLI arguments."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--n", type=int, default=64)
     parser.add_argument("--batch-size", type=int, default=2)
@@ -26,6 +27,7 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> int:
+    """Run the standalone annulus weighted-Poisson MMS audit through HYPRE."""
     args = parse_args()
     config = AnnulusMMSConfig(
         n=args.n,

@@ -25,10 +25,12 @@ def _resolve_parallel_stencil(parallel_stencil: str | None = None) -> str:
 
 
 def take_at(values, indices):
+    """Gather ``values`` along axis 0 at neighbor ``indices``."""
     return values[indices]
 
 
 def xz_first_derivatives(values, neighbor, prefac):
+    """Compute 4th-order centered ``(d/dx, d/dz)`` derivatives on the RZ mesh."""
     arr = values
     d_dx = prefac * (
         -take_at(arr, neighbor[(2, 0)]) / 12.0
@@ -46,6 +48,7 @@ def xz_first_derivatives(values, neighbor, prefac):
 
 
 def xz_second_order_derivatives(values, neighbor, prefac):
+    """Compute 2nd-order centered ``(d/dx, d/dz)`` derivatives on the RZ mesh."""
     arr = values
     d_dx = 0.5 * prefac * (take_at(arr, neighbor[(1, 0)]) - take_at(arr, neighbor[(-1, 0)]))
     d_dz = 0.5 * prefac * (take_at(arr, neighbor[(0, 1)]) - take_at(arr, neighbor[(0, -1)]))
@@ -63,6 +66,7 @@ def xz_distribution_stencils_and_arakawa(
     with_hyp_xz: bool,
     with_buffer_diffusion: bool,
 ):
+    """Compute fused RZ Arakawa bracket, 4th-order derivatives, hyperdiffusion, and buffer diffusion."""
 
     f = values
     f_xm2 = take_at(f, neighbor[(-2, 0)])
@@ -120,6 +124,7 @@ def xz_distribution_stencils_and_arakawa(
 
 
 def vp_terms_all(distribution, prefac_cd_vp, prefac_hyp_vp, *, with_hyp_vp: bool, halos=None):
+    """Compute 4th-order ``d/dv_parallel`` and hyperdiffusion across all ``(vp, mu)``."""
 
     from genejax.math_ops.stencils import vp_shift_with_halos
     if halos is None:
@@ -147,6 +152,7 @@ def vp_terms_all(distribution, prefac_cd_vp, prefac_hyp_vp, *, with_hyp_vp: bool
 
 
 def vp_terms_mu(distribution_mu, prefac_cd_vp, prefac_hyp_vp, *, with_hyp_vp: bool):
+    """Compute 4th-order ``d/dv_parallel`` and hyperdiffusion for a single ``mu`` slice."""
 
     zero1 = jnp.zeros_like(distribution_mu[..., :1])
     zero2 = jnp.zeros_like(distribution_mu[..., :2])
@@ -174,6 +180,7 @@ def vp_terms_mu(distribution_mu, prefac_cd_vp, prefac_hyp_vp, *, with_hyp_vp: bo
 
 
 def arakawa(zeta_base, psi_base, neighbor):
+    """Evaluate the unscaled 2nd-order Arakawa Jacobian ``J(zeta_base, psi_base)``."""
     z = {(ox, oz): take_at(zeta_base, neighbor[(ox, oz)]) for oz in (-1, 0, 1) for ox in (-1, 0, 1)}
     p = {(ox, oz): take_at(psi_base, neighbor[(ox, oz)]) for oz in (-1, 0, 1) for ox in (-1, 0, 1)}
     jplusplus = (z[(1, 0)] - z[(-1, 0)]) * (p[(0, 1)] - p[(0, -1)]) - (
@@ -195,6 +202,7 @@ def arakawa(zeta_base, psi_base, neighbor):
 
 
 def y_stencils(values, maps):
+    """Apply the four field-line interpolation maps ``(mm, m, p, pp)`` to a single plane."""
     return {
         "mm": padded_map_apply(values, maps["mm"]),
         "m": padded_map_apply(values, maps["m"]),
@@ -204,6 +212,7 @@ def y_stencils(values, maps):
 
 
 def y_stencils_toroidal(values, maps, phi_index):
+    """Apply field-line maps ``(mm, m, p, pp)`` to periodic neighbor planes around ``phi_index``."""
     n_phi = values.shape[0]
     return {
         "mm": padded_map_apply(values[(phi_index - 2) % n_phi], maps["mm"]),
@@ -214,6 +223,7 @@ def y_stencils_toroidal(values, maps, phi_index):
 
 
 def padded_map_apply(values, padded_map):
+    """Apply a padded CSR field-line interpolation map to ``values`` along axis 0."""
     indices = padded_map["indices"]
     weights = padded_map["data"]
     if values.ndim > 1 and values.size * indices.shape[1] > 1_000_000:
@@ -228,6 +238,7 @@ def padded_map_apply(values, padded_map):
 
 
 def y_first_hyper(center, maps, prefac, *, with_hyp_y: bool, parallel_stencil: str | None = None):
+    """Compute single-plane parallel derivative ``df/dy`` and optional parallel hyperdiffusion."""
     if _resolve_parallel_stencil(parallel_stencil) == "skew":
         raise NotImplementedError("the skew parallel stencil needs the toroidal stencil path")
 
@@ -257,6 +268,7 @@ def y_first_hyper_toroidal(
     with_hyp_y: bool,
     parallel_stencil: str | None = None,
 ):
+    """Compute toroidal parallel derivative (native or skew-symmetric) and hyperdiffusion."""
     stencil = _resolve_parallel_stencil(parallel_stencil)
     p = y_prefac_for(center, prefac)
     n_phi = len(values) if isinstance(values, tuple) else values.shape[0]
@@ -319,6 +331,7 @@ def _y_first_hyper_toroidal_native(center, values, maps, p, phi_index, n_phi, *,
 
 
 def y_prefac_for(values, prefac):
+    """Reshape 1-D parallel stencil prefactors to broadcast against ``values``."""
     if values.ndim == 1:
         return prefac
     trailing_shape = (1,) * (values.ndim - 1)
@@ -326,6 +339,7 @@ def y_prefac_for(values, prefac):
 
 
 def y_first(center, mapped, prefac):
+    """Combine center and mapped neighbor planes into the 4th-order parallel derivative."""
     p = y_prefac_for(center, prefac)
     return (
         p["cd_mm"] * mapped["mm"]

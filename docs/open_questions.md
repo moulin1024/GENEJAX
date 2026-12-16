@@ -1,44 +1,36 @@
 # Open Questions
 
-This page tracks remaining design decisions.  The first production-alignment
-target is now fixed: match the `TCV direct 1-level` GENEX checkpoint and
-`em_fields` output surface, while preserving the current Python GeneJAX
-mesh/run command shape as the migration interface.
+This page tracks genuinely open design decisions for post-v1 evolution.
 
-## Architecture
+## Parallelism & Sharding
 
-- Which public workflow records should remain stable after the first run CLI?
+- **Combined `vp + rz` sharding**: `RZSharding` currently rejects combined
+  `vp_partitions > 1` and `rz_partitions > 1`. What halo-scheduling and
+  field-team layout makes joint velocity + spatial partitioning worthwhile on
+  large multi-node runs?
+- **Sharded checkpoint I/O for `RZSharding` and multi-host `phi_species`**:
+  how should packed RZ ownership metadata be encoded cleanly in NetCDF
+  checkpoints so `run_case` output/restart works transparently across arbitrary
+  multi-host `phi_species` and `rz` partitions?
+- **Production launcher integration**: should Slurm/MPI coordinator setup remain
+  strictly in CLI/launch scripts or expose a dedicated cluster-harness helper
+  alongside `backend.jax_process.initialize_jax_distributed`?
 
-## Data Model
+## Operators & Solvers
 
-- How should dimensional metadata be represented without committing to a backend?
+- **Skew-symmetric parallel stencil (`GENEJAX_PARALLEL_STENCIL=skew`)**:
+  what long-time turbulence conservation and convergence benchmarks are needed
+  before deciding whether `skew` should be supported in the Pallas-Triton GPU
+  fused path?
+- **Common solver diagnostics**: which diagnostic fields should be guaranteed
+  identical across HYPRE (`BoomerAMG/PCG`) and `direct` field solvers in
+  runtime reports?
 
-## Parallelism
+## Runtime & Observers
 
-- Which JAX sharded surfaces move beyond the current direct gather/materialize
-  path first: source-reduced field inputs, rank-local stage evaluation, or a
-  distributed field solver?
-- Which production harness should own `jax.distributed.initialize(...)` and pass
-  coordinator/process arguments into the solver CLI?
-
-## Mesh Generation
-
-- Which structured mesh sidecars are first-class runtime inputs?
-- Which generated mesh products require exact equality with legacy output?
-
-## Operators And Solvers
-
-- Which diagnostics must be common across direct and multigrid solvers?
-- What additional MMS cases are needed before GMG becomes a default production
-  recommendation?
-
-## Runtime
-
-- How should observers report failures without controlling execution?
-
-## Validation
-
-- Which current GeneJAX one-step migration-regression checks can be retired
-  once the GENEX fixture coverage is broader?
-- When should the ten-step GENEX checkpoint/`em_fields` comparison become a
-  default gate instead of a milestone command?
+- **Failure reporting in observers**: what minimal failure-event payload should
+  observers record on mid-run divergence or non-finite steps without taking
+  control of execution flow?
+- **Prescribed sources on sharded layouts**: should `source_factory` remain
+  single-layout only or accept sharded coordinate callbacks for distributed MMS
+  verification?

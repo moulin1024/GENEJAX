@@ -7,6 +7,7 @@ import sys
 
 
 def main() -> int:
+    """Dispatch ``python -m genejax {mesh,run}`` to the owning CLI parser."""
     # Leave workflow arguments (including --help) with their owning parser.
     parser = argparse.ArgumentParser(description="GeneJAX mesh generation and solver")
     parser.add_argument("command", choices=("mesh", "run"))

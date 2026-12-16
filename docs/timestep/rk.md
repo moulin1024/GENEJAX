@@ -56,8 +56,8 @@ The contract tests cover two levels:
 - a fake stage evaluator verifies RK call order, stage indices, derivative
   extraction, and diagnostics retention
 - a smoke integration test runs the default classical RK4 stepper with the real
-  kinetic-field stage evaluator, real Ohm adapter, and real GMG field solve on a
-  small annulus hierarchy
+  kinetic-field stage evaluator, real Ohm adapter, and real HYPRE field solve
+  on a single-layer annulus mesh
 
 The RK4 smoke test uses a constant-RHS fixture so the final state can be checked
 against `state + dt * derivative` while still exercising all four RK stages. It
@@ -88,5 +88,6 @@ Forbidden direct dependencies:
 - `cli`
 
 This keeps multi-stage time integration separate from the kinetic-field stage
-implementation. The real stage evaluator can be passed in by a future runtime
-layer without making RK orchestration depend on field-solver internals.
+implementation. Production integrators (`timestep.integrators`,
+`timestep.bounded_runner`, `timestep.lsrk54_runner`) follow the same boundary
+by programming against the `LoweredStageBundle` protocol.

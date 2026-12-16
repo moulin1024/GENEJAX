@@ -131,6 +131,7 @@ def build_annulus_hierarchy(config: AnnulusMMSConfig) -> list[dict[str, Any]]:
 
 
 def finest_annulus_points(*, n: int, inner_radius: float, outer_radius: float):
+    """Generate active Cartesian indices and inner/boundary flags on a cut-cell annulus."""
     h = 1.0 / float(n + 1)
     grid_i, grid_j = np.meshgrid(
         np.arange(1, n + 2, dtype=np.int32),
@@ -153,6 +154,7 @@ def finest_annulus_points(*, n: int, inner_radius: float, outer_radius: float):
 
 
 def complete_inner_stencils(cart_i: np.ndarray, cart_j: np.ndarray, pinfo: np.ndarray) -> np.ndarray:
+    """Demote inner points lacking all four Cartesian neighbors to boundary points."""
     out = np.asarray(pinfo, dtype=np.int32).copy()
     active_set = {(int(i), int(j)) for i, j in zip(cart_i, cart_j, strict=True)}
     changed = True
@@ -169,6 +171,7 @@ def complete_inner_stencils(cart_i: np.ndarray, cart_j: np.ndarray, pinfo: np.nd
 
 
 def build_jax_operators(host_levels, static, config: AnnulusMMSConfig, jnp):
+    """Assemble the JAX five-point field operator for the annulus MMS test case."""
     co_levels = tuple(jnp.asarray(coefficient_values(level, config), dtype=jnp.float64) for level in host_levels)
     xi_levels = tuple(
         jnp.ones((int(level["inner0"].shape[0]),), dtype=jnp.float64)
@@ -182,6 +185,7 @@ def build_jax_operators(host_levels, static, config: AnnulusMMSConfig, jnp):
 
 
 def coefficient_values(level: dict[str, Any], config: AnnulusMMSConfig) -> np.ndarray:
+    """Evaluate the spatially varying elliptic weight ``co(x, y)`` on ``level``."""
     cart_i = np.asarray(level["cart_i"], dtype=np.float64)
     cart_j = np.asarray(level["cart_j"], dtype=np.float64)
     h = float(level["spacing"])
@@ -191,6 +195,7 @@ def coefficient_values(level: dict[str, Any], config: AnnulusMMSConfig) -> np.nd
 
 
 def manufactured_exact(level: dict[str, Any], config: AnnulusMMSConfig) -> np.ndarray:
+    """Evaluate the smooth manufactured exact solution on the annulus ``level``."""
     cart_i = np.asarray(level["cart_i"], dtype=np.float64)
     cart_j = np.asarray(level["cart_j"], dtype=np.float64)
     h = float(level["spacing"])

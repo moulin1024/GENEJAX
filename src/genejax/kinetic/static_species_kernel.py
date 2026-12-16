@@ -49,6 +49,7 @@ def static_species_kernel(
     use_lax_mu_map: bool = False,
     parallel_stencil: str | None = None,
 ):
+    """Evaluate the static Vlasov RHS for one species on one toroidal plane."""
 
     mass, charge, temp_scaling, prefac_bpar, with_em_flutter_param = species_params
     prefac_bps = jnp.sqrt(2.0 * mass * temp_scaling) * psolvers["rho_over_l"] / charge

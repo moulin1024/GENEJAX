@@ -52,25 +52,22 @@ The first implementation checkpoint is complete when:
 - the mesh package remains split along request, topology, products, artifact,
   and validation boundaries
 
-## Phase 2: GMG Field Solver Slice
+## Phase 2: Field Solver Slice (Historical GMG -> Production HYPRE)
 
-Phase 2 introduces the first standalone field-solver implementation without
-attaching it to the runtime workflow.
+Phase 2 originally introduced a standalone cut-cell geometric multigrid (GMG)
+field solver behind backend-neutral `FieldEquationRequest` contracts. That
+separation allowed GeneJAX to later replace GMG with HYPRE BoomerAMG/PCG via
+XLA FFI (`backend/jax/hypre/`) and simplify meshes to a single finest layer
+(`mesh_lvl_001`) without changing physics equation adapters:
 
-The first implementation checkpoint is complete when:
-
-- `genejax.field_solver` builds a compressed cut-cell GMG hierarchy
-- field input records expose Maxwell and Ohm source-buffer contracts
+- `genejax.field_solver` assembles the single-layer compressed cut-cell five-point
+  operator and exposes Maxwell and Ohm source-buffer contracts
 - dynamic Ohm input builders produce `lambda_ohm` and `b_ohm`
-- matrix-free five-point operator levels are rediscretized explicitly
-- batched GMG-preconditioned BiCGSTAB solves an annulus MMS problem
-- field equation adapters build quasineutrality, Ampere, and Ohm solver requests
-- field solve stage orchestration solves `phi`, `apar`, and optional `epar`
-- field-solver files stay split by hierarchy, operators, transfer, smoother,
-  Krylov, solver, equation adapters, stage orchestration, and validation
-
-The slice deliberately does not yet construct all production field sources or
-connect requests into the runtime stage lifecycle.
+- HYPRE BoomerAMG/PCG (GPU CUDA + CPU fallback, single-device and distributed
+  MPI R–Z) solves quasineutrality, Ampere, and Ohm systems
+- sparse direct solves (`direct`, including native banded LU on ROCm) remain as
+  a small-mesh verification oracle
+- annulus MMS validation guards solver accuracy and convergence
 
 ## Phase 3: Contract Tests And Small Runtime Records
 
@@ -149,3 +146,26 @@ Implementation checkpoints:
 - The production milestone gate compares the ten-step final checkpoint and
   `em_fields.nc` output surfaces against the checked-in GENEX
   `TCV direct 1-level` fixtures.
+
+## Post-v1 Completed Milestones
+
+Following v1 completion, the solver consolidated onto a leaner, higher-throughput
+architecture on `main`:
+
+- **HYPRE XLA FFI field solver & single-layer meshes**: retired multi-level GMG
+  and coarse mesh generation in favor of GPU/CPU HYPRE BoomerAMG+PCG (single
+  rank and distributed MPI R–Z via `HypreRZFieldOwner`) on single-layer
+  `mesh_lvl_001` meshes.
+- **Native JAX Pallas-Triton GPU kinetic kernels**: replaced standalone CUDA
+  C++ kinetic FFI with pure-JAX Pallas-Triton kernels
+  (`backend/jax/kinetic_pallas/`) and pinned-host 2N residual staging.
+- **Bounded & 2N low-storage time integration**: added `ferk4` and `fe-lsrk54`
+  with canonical Maxwellian initialization (`use_canonical_maxw`) and
+  skew-symmetric parallel stencil option (`GENEJAX_PARALLEL_STENCIL=skew`).
+- **Unified lowering & observer architecture**: retired legacy World-A backend
+  adapters and sectioned steppers so single-device and multi-axis sharded runs
+  (`phi`, `species`, `vp`, `mu`, `rz`) share `GyrokineticRhsOperator` ->
+  `lower_gyrokinetic_stage_bundle` -> `JaxLoweredStageBundle` and unified
+  observers (`ProfilingObserver`, `TimingObserver`).
+- **Formal verification**: added machine-checked Lean 4 proofs under `formal/`
+  for discrete numerical invariants.

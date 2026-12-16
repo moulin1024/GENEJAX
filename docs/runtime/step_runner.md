@@ -110,10 +110,10 @@ physics or field-solver internals directly.
 
 ## Opt-in timestep component profiling
 
-For single-layout GMG runs, enable synchronized component timing with:
+For HYPRE runs, enable synchronized component timing with:
 
 ```bash
-python -m genejax.cli.run params_in.txt --field-solver gmg --sharding single \
+genejax run params_in.txt --field-solver hypre --sharding single \
   --profile --profile-warmup-steps 3 --output-dir profiled_run
 ```
 
@@ -159,9 +159,9 @@ to `total`. Call counts describe the number of evaluations within each step.
 The endpoint builder keeps its original compilation boundaries, separate from
 the stage input kernel.
 Synchronization still adds overhead, so profiled totals need not match ordinary
-steady-state timings. With profiling disabled, the existing fused execution path
-is retained, and no profile file is written. Axis-sharded and direct-solver runs
-currently reject profiling rather than reporting incomplete component timings.
+steady-state timings. With profiling disabled, the production fused execution path runs with zero
+profiling overhead and no profile file is written. Direct-solver runs reject
+profiling rather than reporting incomplete component timings.
 
 Completed records are also written when the timestep loop raises an exception;
 a failed, incomplete step is excluded. A process killed externally may not flush

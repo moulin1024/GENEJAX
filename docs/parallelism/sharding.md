@@ -21,9 +21,8 @@ distribution: phi, species, mesh, v_parallel, mu
 fields:       phi, mesh
 ```
 
-The current production distributed axes are `phi`, `v_parallel`, `mu`, and
-`species`.  The `mesh` axis remains part of the state contract, but mesh/R-Z
-domain decomposition is deferred to a field-solver/domain-decomposition track.
+The production distributed axes are `phi`, `species`, `v_parallel`, `mu`, and
+`mesh` (R–Z domain decomposition via `RZSharding` and distributed MPI HYPRE).
 
 ## ShardingSpec
 
@@ -33,11 +32,7 @@ domain decomposition is deferred to a field-solver/domain-decomposition track.
 - `species`
 - `v_parallel`
 - `mu`
-- `mesh` (planned for field-solver/domain decomposition, not a current
-  production direct-run axis)
-
-The first vertical slice may require every value except `phi` to be `1`, but
-those dimensions still belong in the specification from day one.
+- `mesh` (`rz_partitions`, supported with `RZSharding` and `HypreRZFieldOwner`)
 
 ## RuntimeLayout
 
@@ -83,18 +78,17 @@ Single-process execution is represented by `single_process_layout(...)`, where
 local owned shapes equal global shapes. This keeps the API layout-aware before
 multi-process execution exists.
 
-`resolve_sharding_layout(...)` is the preferred boundary for converting
-requests into layouts. The first resolver supports one partitioned axis and
-full local visibility for all other axes.
+`resolve_sharding_layout(...)` converts `ShardingSpec` requests into a resolved
+`ShardingLayout`, supporting both single-axis and multi-axis Cartesian
+partitioning across `(phi, species, mesh, v_parallel, mu)`.
 
-`prepare_runtime_plan(...)` is the orchestration boundary that applies the
-resolver to one runtime plan. It fails fast if plan/static specs disagree, if
-plan/static layouts disagree, or if an explicit layout conflicts with the
-layout resolved from the spec.
+In the JAX backend, `PhiSpeciesSharding` (with
+`PhiSpeciesSharding.single_device` as the 1-partition special case) and
+`RZSharding` bind those logical partitions to a JAX device mesh.
 
 `RuntimeShardContext` binds a resolved layout to communication requirements.
-It is the record passed from runtime into stage construction when a stage needs
-to know both its local shard and the communication it must request.
+It is the record passed into stage construction when a stage needs to know both
+its local shard and the communication it must request.
 
 ## No Algorithm Duplication
 
@@ -113,54 +107,38 @@ boundary is wrong. The missing abstraction is likely one of:
 - named reductions over partitioned axes
 - backend lowering for a specific layout
 
-## Production phi decomposition
+## Production Multi-Axis Decomposition
 
-Use one JAX process per participating device. Each process owns a contiguous
-range of toroidal planes, including its distribution, Maxwell fields, Ohm
-field, collision buffers and RK stage buffers. The axisymmetric RZ geometry,
-map matrices and field-solver hierarchy are shared metadata on each process.
-Maxwell and Ohm equations are independent between phi planes, so each process
-solves its own planes with either `direct` or `gmg`. The current CLI names this
-mode `source_reduce`; phi requires no source reduction or field broadcast.
+With `--sharding phi_species`, each device owns its assigned tile across
+`--phi-partitions`, `--species-partitions`, `--vp-partitions`,
+`--mu-partitions`, and `--rz-partitions` (via `OwnedTileKernels` or
+`RZTileKernels` inside `JaxLoweredStageBundle`). Maxwell and Ohm equations are
+independent across `phi` planes, so each `phi` team solves its own planes with
+`hypre` (single-device `PhiFieldOwner` or distributed MPI R–Z
+`HypreRZFieldOwner`) or `direct`.
 
-Before each RK stage's production static RHS, the runner exchanges two periodic
-halo planes for the distribution and for packed phi/apar/bpar fields. The
-center kernel evaluates only owned planes. Nonlinear polarization computes its
-h2 stencil from the exchanged phi values. Collision, velocity moments, Ohm
-inputs, and induction operate on owned planes only. Endpoint Maxwell solves
-also remain local.
+Before each RK stage's static RHS, the kernel exchanges two periodic halo
+planes for the distribution and packed fields along `phi`, clamped width-2
+halos along `vp`, and edge-colored boundary rows along `rz` when partitioned.
+Halos use JAX `shard_map` and `lax.ppermute`; the full distribution is never
+gathered for stepping or field solves.
 
-Halos use JAX `shard_map` and `lax.ppermute` between neighboring devices. Only
-boundary messages have a global sharding descriptor; the distribution is never
-gathered. One-cell forwarding rounds support uneven partitions and even one
-owned plane per rank. Every process must own at least one plane. Two logical
-halo exchanges occur per stage (distribution and packed fields), eight per
-RK4 timestep; each exchange uses two forwarding rounds. Scalar health checks
-still use a process-wide reduction.
-
-For phi GMG, each RK stage solves Maxwell once before evaluating the kinetic
-RHS, retains those outputs, and then solves only Ohm from the resulting source.
-The endpoint performs one additional Maxwell solve: five Maxwell and four Ohm
-solves per RK4 timestep, matching the single-layout sectioned runner. The first
-stage retains the incoming fields for its kinetic RHS, also matching that runner.
-Maxwell and Ohm source construction and the combined induction RHS use the same
-model-bound compiled kernels as the single-layout runner. They are prepared once
-per run; phi-dependent induction coefficients are bound to the owned slice.
-Other sharding axes retain their source-reduction and derivative-reuse paths.
+For HYPRE RK4, each RK stage solves Maxwell and Ohm on the active field owner
+team, with an additional endpoint Maxwell solve per step. For `ferk4` and
+`fe-lsrk54`, intermediate stages extrapolate fields from the four-point
+endpoint history and solve Maxwell/Ohm once per steady step at the endpoint.
 
 Under Slurm, the CLI initializes JAX using launcher discovery before building
 the model. On Raven, keep the allocation's GPUs visible to all tasks and select
-one device per JAX process with `GENEJAX_JAX_LOCAL_DEVICE_IDS`. Hiding all but one
-GPU separately in each task caused NCCL 2.28.3 to fail with `invalid device
-ordinal`; the following binding completed the four-A100 validation. Inside a
-four-GPU allocation:
+one device per JAX process with `GENEJAX_JAX_LOCAL_DEVICE_IDS`:
 
 ```bash
 srun --ntasks=4 --gres=gpu:a100:4 --gpu-bind=none bash -c '
   export GENEJAX_JAX_LOCAL_DEVICE_IDS=$SLURM_LOCALID
-  exec python -m genejax.cli.run params_in.txt \
-    --sharding phi --distributed-backend jax --jax-mode distributed \
-    --field-solve-distribution source_reduce --field-solver gmg \
+  exec genejax run params_in.txt \
+    --sharding phi_species --phi-partitions 4 \
+    --distributed-backend jax --jax-mode distributed \
+    --field-solver hypre \
     --output-distribution sharded --output-dir phi_run
 '
 ```
@@ -169,21 +147,13 @@ For explicit startup, supply `--jax-coordinator-address HOST:PORT`,
 `--jax-process-count N`, and a distinct `--jax-process-id RANK` to each process.
 `GENEJAX_JAX_LOCAL_DEVICE_IDS` optionally selects comma-separated local device
 IDs. Python API callers initialize JAX before calling `run_case`; importing
-GeneJAX does not initialize the process group. The emulated `local` backend
-continues to gather/evaluate global state and is not a distributed-memory run.
+GeneJAX does not initialize the process group.
 
-Each rank writes its own checkpoint and fields under `rank_XXXXX`. Restart with
-`--restart-dir phi_run` and a namelist with `start_from_checkpoint=.true.` using
-the same partitioning. Profiling and prescribed sources currently support only
-the single-layout path.
-
-The opt-in two- and three-process gates compare production electromagnetic, nonlinear
-polarization, hyperdiffusion and BGK runs with unsharded direct/GMG results.
-They also exercise periodic halos for uneven and one-plane shards and reject
-non-scalar all-gathers in the phi runtime:
+The opt-in multi-process gates compare electromagnetic, nonlinear polarization,
+hyperdiffusion, and BGK runs against single-device references:
 
 ```bash
 JAX_PLATFORMS=cpu JAX_DISTRIBUTED_MULTIPROCESS=1 \
   python -m pytest -o addopts='' -q \
-  tests/test_run_workflow_jax_distributed_multiprocess.py -k phi
+  tests/test_run_workflow_jax_distributed_multiprocess.py
 ```

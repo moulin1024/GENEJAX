@@ -99,19 +99,19 @@ Before adding a new function or module, ask:
 - Does this change keep single-process execution as a layout, not a separate
   architecture?
 
-## Design-Only Phase Rule
+## Documentation & Architecture Enforcement
 
-Until the architecture is complete, source files are placeholders. Do not add
-dataclasses, numerical kernels, CLI entry points, tests that lock early behavior,
-or toy runtime implementations merely to make the tree executable.
+Documentation and package READMEs remain the living contract for the codebase:
 
-Acceptable changes in this phase:
-
-- documentation
-- package README files
-- empty `__init__.py` placeholders
-- notes that define future contracts without implementing them
-
-The intended bar is close to a complete documentation site. If a design choice
-cannot be explained clearly in the documentation, it is not ready to become
-code.
+- Layering boundaries and forbidden imports are enforced automatically by
+  `tests/test_architecture_layers.py`.
+- Public operator naming rules (`validate_operator_name`), single-layer static
+  operator budgets (`<= 350` LOC), and core lowering/integrator/observer
+  budgets (`<= 380` LOC) are enforced by `tests/test_operators.py` and
+  `tests/test_integrators_and_observers.py`.
+- Direct environment-variable reads (`os.environ` / `os.getenv`) outside
+  `model/policies.py`, `backend/jax_process.py`, and `cli/run.py` are rejected
+  by `tests/test_architecture_layers.py`.
+- Any change that alters a package boundary, public CLI flag, or solver policy
+  must update the corresponding `docs/` page and package `README.md` in the
+  same change.

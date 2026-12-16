@@ -11,6 +11,8 @@ import numpy as np
 
 @dataclass(frozen=True)
 class NormalizationConfig:
+    """Physical reference scales and derived plasma normalization factors."""
+
     l_ref: float
     b_ref: float
     t_ref: float
@@ -33,6 +35,8 @@ class NormalizationConfig:
 
 @dataclass(frozen=True)
 class GpuOffloadConfig:
+    """Legacy GENEX parameter-file GPU offload settings retained for config parity."""
+
     use_gpu_offload: bool
     gpu_offload_backend: int
     use_parallax_gpu_offload: bool
@@ -42,6 +46,8 @@ class GpuOffloadConfig:
 
 @dataclass(frozen=True)
 class MeshConfig:
+    """Spatial and velocity-space grid sizing and quadrature settings."""
+
     equilibrium_type: int
     spacing_rz: float
     n_points_phi: int
@@ -58,6 +64,8 @@ class MeshConfig:
 
 @dataclass(frozen=True)
 class NumericalEquilibriumConfig:
+    """Numerical magnetic equilibrium NetCDF file and masking options."""
+
     equilibrium_case: str
     path_to_netcdf: Path
     flip_z: bool
@@ -68,6 +76,8 @@ class NumericalEquilibriumConfig:
 
 @dataclass(frozen=True)
 class SineProfileConfig:
+    """Radial bounds and amplitudes for a sinusoidal background profile."""
+
     rho_min: float
     rho_max: float
     amp_min: float
@@ -76,6 +86,8 @@ class SineProfileConfig:
 
 @dataclass(frozen=True)
 class ProfileConfig:
+    """Background density and temperature profile configuration for a species."""
+
     density_type: str
     temperature_type: str
     density: float
@@ -86,6 +98,8 @@ class ProfileConfig:
 
 @dataclass(frozen=True)
 class SpeciesConfig:
+    """Physical parameters and initial distribution settings for one plasma species."""
+
     name: str
     mass: float
     charge: float
@@ -97,6 +111,8 @@ class SpeciesConfig:
 
 @dataclass(frozen=True)
 class TimeLoopConfig:
+    """Time-stepping horizon, cadence, integrator choice, and restart settings."""
+
     dt: float
     n_timesteps: int
     steps_diagnostics: int
@@ -107,6 +123,8 @@ class TimeLoopConfig:
 
 @dataclass(frozen=True)
 class GyrokineticSystemConfig:
+    """Feature switches for electromagnetic flutter, nonlinear polarization, and B_parallel."""
+
     with_em_flutter: bool
     with_nlin_polarization: bool
     with_bpar: bool
@@ -114,6 +132,8 @@ class GyrokineticSystemConfig:
 
 @dataclass(frozen=True)
 class NumericalSchemeConfig:
+    """Hyperdiffusion coefficients and boundary/axis buffer-zone damping parameters."""
+
     hyp_y: float
     hyp_xz: float
     hyp_vp: float
@@ -125,6 +145,8 @@ class NumericalSchemeConfig:
 
 @dataclass(frozen=True)
 class CollisionConfig:
+    """BGK collision operator model, relaxation mode, and moment floors."""
+
     coll_type: str
     relx_type: str
     dens_floor: float
@@ -133,6 +155,8 @@ class CollisionConfig:
 
 @dataclass(frozen=True)
 class InitialConditionConfig:
+    """Initial distribution perturbation mode, canonical Maxwellian switch, and noise seed."""
+
     initial_perturbation: str
     use_canonical_maxw: bool
     noise_level: float
@@ -141,6 +165,8 @@ class InitialConditionConfig:
 
 @dataclass(frozen=True)
 class FieldSolveConfig:
+    """Iterative field-solver tolerance and iteration-limit configuration."""
+
     smoother: str
     maxiter: int
     restol_zero: float
@@ -148,6 +174,8 @@ class FieldSolveConfig:
 
 @dataclass(frozen=True)
 class VelocityGrid:
+    """Discretized (v_parallel, mu) coordinates and quadrature weights."""
+
     vp: np.ndarray
     mu: np.ndarray
     vp_weights: np.ndarray
@@ -158,6 +186,8 @@ class VelocityGrid:
 
 @dataclass(frozen=True)
 class RunConfig:
+    """Top-level immutable configuration parsed from a GENEX parameter file."""
+
     gpu_offload: GpuOffloadConfig
     normalization: NormalizationConfig
     mesh: MeshConfig

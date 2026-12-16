@@ -4,36 +4,41 @@ This site documents the GeneJAX solver in `src/genejax`. Install the repository
 root and use `from genejax import RunRequest, run_case`, or the `genejax mesh`
 and `genejax run` commands.
 
-## Current Phase
+## Architecture Summary
 
-The solver is in an incremental implementation phase:
+GeneJAX is organized around a single unified lowering and execution pipeline:
 
-- documentation remains the contract before code grows
-- independently validated slices are implemented behind narrow package
-  boundaries
-- GENEX fixtures are the production audit oracle
-- GENEX fixtures and manufactured solutions are the numerical oracles
-- sharding remains part of the top-level design from day one
+- single-layer FCI mesh generation (`genejax.mesh`, `mesh_lvl_001`)
+- immutable physics operators (`GyrokineticRhsOperator`) separated from
+  sharding, memory policy, and backend lowering
+- unified JAX lowering (`lower_gyrokinetic_stage_bundle` ->
+  `JaxLoweredStageBundle`) over `PhiSpeciesSharding` (with single-device as a
+  1-partition layout) and `RZSharding`
+- HYPRE BoomerAMG/PCG field solves via XLA FFI (single-device and distributed
+  MPI R–Z) with `direct` retained as a small-mesh verification oracle
+- native JAX Pallas-Triton GPU kinetic kernels and 2N low-storage `fe-lsrk54`
+  residual staging
+- machine-checked Lean 4 proofs of discrete numerical invariants in `formal/`
 
 ## Core Runtime Shape
 
 ```text
 CaseSpec
-  -> ShardingSpec
+  -> ShardingSpec / ShardingLayout
   -> StaticModel
-  -> State
-  -> Runtime
+  -> GyrokineticRhsOperator -> LoweredStageBundle
+  -> DynamicState
+  -> Integrator / Runtime
   -> RuntimeEvent stream
   -> Observer
 ```
 
-Production runs, profiling, memory measurement, and output writing must share
-this one runtime path. They differ by observers, not by duplicated execution
-flows.
+Production runs, profiling, memory measurement, and output writing share this
+one runtime path. They differ by observers, not by duplicated execution flows.
 
 ## Main Design Constraint
 
-The solver must not expand this product into copied function families:
+The solver avoids expanding this product into copied function families:
 
 ```text
 operator x solver x sharding x fusion x diagnostics
@@ -55,24 +60,30 @@ steppers, and observers are separate variation axes.
 9. [Sharding](parallelism/sharding.md)
 10. [Mesh Generation](mesh/overview.md)
 11. [Field Solver](field_solver/overview.md)
-12. [Runtime Events](runtime/runtime_events.md)
-13. [Open Questions](open_questions.md)
+12. [Backend Lowering](backend/lowering.md)
+13. [Runtime Events](runtime/runtime_events.md)
+14. [Open Questions](open_questions.md)
 
 ## Site Sections
 
-- `overview/`: goals, project phase, and documentation bar
-- `architecture/`: layering, package ownership, and design rules
-- `model/`: case, static model, state, axes, and policies
-- `mesh/`: mesh generation design, artifact schema, and validation
-- `field_solver/`: HYPRE field-equation solves, direct oracle, and validation
-- `parallelism/`: sharding, layouts, collectives, and halos
-- `operators/`: physics operator contracts and solver policies
-- `timestep/`: coupled stage orchestration and future stepper integration
-- `runtime/`: lifecycle, events, and observers
-- `io/`: serialization and future external sinks
-- `backend/`: lowering boundaries and JAX-specific design
-- `validation/`: GENEX audit policy, migration-regression fixtures, and
-  architecture tests
+- `overview/`: goals, v1 completion contract, runtime hardening, and roadmap
+- `architecture/`: layering, package ownership, design rules, and formal
+  verification bridge
+- `model/`: case, static model, state, axes, storage, and policies
+- `mesh/`: single-layer FCI mesh generation, artifact schema, and validation
+- `field_solver/`: HYPRE XLA FFI field solves, direct oracle, and validation
+- `parallelism/`: multi-axis sharding, bounded/minimum memory execution,
+  collectives, and halos
+- `operators/` & `kinetic/`: physics operator contracts, FCI stencils, and
+  solver policies
+- `timestep/`: coupled stage boundaries, RK4, FERK4, and FE-LSRK54 integration
+- `runtime/`: lifecycle, events, observers, and reports
+- `io/`: event and report serialization
+- `backend/`: lowering protocols, communication lowering, and JAX/Pallas/HYPRE
+  implementation
+- `validation/`: GENEX audit oracles, circular MMS, fixtures, and architecture
+  tests
+- `manual/book/`: long-form bilingual design manual (English and Chinese)
 
 ```{toctree}
 :maxdepth: 2
@@ -93,6 +104,7 @@ open_questions
 architecture/architecture
 architecture/package_map
 architecture/design_rules
+architecture/sutrax_verification_bridge
 ```
 
 ```{toctree}
@@ -103,7 +115,6 @@ model/data_model
 model/static_model
 model/state_axes
 model/state_storage
-model/state_allocation
 model/policies
 ```
 
@@ -128,6 +139,14 @@ parallelism/runtime_layout
 parallelism/array_views
 parallelism/communication_requirements
 parallelism/collectives
+parallelism/bounded_memory_execution
+parallelism/fe_lsrk54
+parallelism/minimum_memory
+parallelism/rz_sharding
+parallelism/vp_sharding
+parallelism/mu_sharding
+parallelism/redundant_field_solves
+parallelism/grace_memory
 ```
 
 ```{toctree}
@@ -140,6 +159,7 @@ kinetic/overview
 kinetic/rhs_contract
 kinetic/terms
 kinetic/communication
+kinetic/skew_parallel_stencil
 operators/operator_contracts
 operators/field_equations
 operators/solver_policies
@@ -148,6 +168,7 @@ field_solver/inputs
 field_solver/ohm
 field_solver/equations
 field_solver/hypre
+field_solver/native_direct
 field_solver/stage
 field_solver/placement
 field_solver/validation
@@ -183,11 +204,7 @@ io/reports
 :caption: Backend
 
 backend/lowering
-backend/adapter
 backend/communication
-backend/local_adapter
-backend/local_execution
-backend/executable
 backend/jax
 ```
 
@@ -199,4 +216,13 @@ validation/audit_oracles
 validation/circular_mms
 validation/fixtures
 validation/architecture_tests
+validation/ci
+```
+
+```{toctree}
+:maxdepth: 1
+:caption: Design Manual
+
+manual/book/index.en
+manual/book/index
 ```

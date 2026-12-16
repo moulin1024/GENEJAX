@@ -18,6 +18,7 @@ from genejax.mesh.variables import (
 
 
 def write_plane_products(mesh: Dataset, products: EquilibriumMeshProducts, phi_index: int) -> None:
+    """Write equilibrium fields, derived geometry, and parallel-connection arrays for one plane."""
     magnetic = mesh["magnetic_field"]
     rz_grid = mesh["RZ_grid"]
     parcon = mesh["parcon"]
@@ -49,6 +50,7 @@ def write_axisymmetric_plane_products(
     products: EquilibriumMeshProducts,
     phi_indices: tuple[int, ...],
 ) -> None:
+    """Broadcast and write axisymmetric equilibrium products across ``phi_indices``."""
     if not phi_indices:
         return
     magnetic = mesh["magnetic_field"]
@@ -89,6 +91,7 @@ def write_buffer_zone(
     phi_index: int,
     params_path: Path,
 ) -> None:
+    """Compute and write the ``buf_zone`` damping mask for one toroidal plane."""
     write_buffer_zone_values(mesh, phi_index, compute_buffer_zone(mesh, products, phi_index, params_path))
 
 
@@ -98,6 +101,7 @@ def compute_buffer_zone(
     phi_index: int,
     params_path: Path,
 ) -> np.ndarray:
+    """Classify core, outer boundary, axis, and target-adjacent buffer zones on ``phi_index``."""
     params = read_run_config(params_path)
     size_boundary = int(params.numerical_scheme.buf_zone_size)
     size_axis = int(params.numerical_scheme.buf_zone_size_axis)
@@ -175,6 +179,7 @@ def compute_buffer_zone(
 
 
 def write_buffer_zone_values(mesh: Dataset, phi_index: int, values: np.ndarray) -> None:
+    """Write precomputed integer ``buf_zone`` values for a single toroidal plane."""
     write_phi_variable(mesh["RZ_grid"]["buf_zone"], phi_index, np.asarray(values, dtype=np.int32))
 
 
@@ -183,12 +188,14 @@ def write_axisymmetric_buffer_zone_values(
     phi_indices: tuple[int, ...],
     values: np.ndarray,
 ) -> None:
+    """Broadcast and write axisymmetric ``buf_zone`` values across ``phi_indices``."""
     if not phi_indices:
         return
     values32 = np.asarray(values, dtype=np.int32)
     write_axisymmetric_variable(mesh["RZ_grid"]["buf_zone"], phi_indices, values32)
 
 def mesh_spacing_from_level(mesh_level, r: np.ndarray, z: np.ndarray) -> float:
+    """Infer uniform R-Z grid spacing from adjacent Cartesian index differences."""
     cart_i = np.asarray(mesh_level["cart_i"][:], dtype=np.int32)
     cart_j = np.asarray(mesh_level["cart_j"][:], dtype=np.int32)
     order_i = np.argsort(cart_i)
@@ -203,6 +210,7 @@ def mesh_spacing_from_level(mesh_level, r: np.ndarray, z: np.ndarray) -> float:
 
 
 def write_map_matrix(mesh: Dataset, map_name: str, csr: dict[str, np.ndarray]) -> None:
+    """Write or overwrite a 1-based CSR field-line map matrix under ``map_matrices/<map_name>``."""
     group = mesh.groups.get("map_matrices")
     if group is None:
         group = mesh.createGroup("map_matrices")
@@ -225,6 +233,7 @@ def write_map_matrix(mesh: Dataset, map_name: str, csr: dict[str, np.ndarray]) -
 
 
 def assign_same_shape(variable, values: np.ndarray, group_name: str, variable_name: str) -> None:
+    """Assign ``values`` to a NetCDF ``variable`` after verifying exact shape agreement."""
     if tuple(variable.shape) != tuple(values.shape):
         raise ValueError(
             f"{group_name}/{variable_name} shape mismatch: template={tuple(variable.shape)} generated={values.shape}"
@@ -240,6 +249,7 @@ def write_magnetic_attributes(
     *,
     abs_b_max: float | None = None,
 ) -> None:
+    """Store flux normalization attributes (``psi_norm_fac``, ``psi_lo``, ``psi_up``, ``absB_max``)."""
     if "magnetic_field" not in mesh.groups:
         return
     magnetic = mesh["magnetic_field"]

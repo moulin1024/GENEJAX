@@ -18,6 +18,7 @@ def trace_fieldline(
     phi0: float = 0.0,
     return_cupy: bool = False,
 ) -> dict[str, np.ndarray]:
+    """Trace magnetic field lines by ``dphi`` using fixed-step RK4 on CPU or CuPy."""
     if _has_cupy_spline(eq):
         return _trace_fieldline_cupy(
             eq,

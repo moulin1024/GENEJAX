@@ -38,6 +38,8 @@ def balanced_csr_tables(matrices):
 
 
 class RZModelPlan:
+    """Static graph-partitioned RZ ownership, 1-ring distribution halos, and 2-ring field halos."""
+
     def __init__(self, model, parts):
         arrays = model.kinetic_static_arrays["static"]["static_arrays"]
         n = int(model.mesh["n_mesh"])
@@ -129,6 +131,7 @@ class RZModelPlan:
 
 
 def model_plan(model, parts):
+    """Return a weakref-cached ``RZModelPlan`` for ``(model, parts)``."""
     key = (id(model), parts)
     cached = _PLANS.get(key)
     if cached is not None and cached[0]() is model:
@@ -140,6 +143,8 @@ def model_plan(model, parts):
 
 @dataclass(frozen=True)
 class RZSharding(PhiSpeciesSharding):
+    """Spatial RZ-partitioned JAX mesh pairing packed kinetic ownership with unique field planes."""
+
     rz_plan: RZModelPlan
 
     @classmethod

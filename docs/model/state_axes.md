@@ -1,38 +1,29 @@
 # State Axes
 
-State records distinguish logical axes from physical storage.
+State records distinguish logical physics axes from physical device placement.
 
-## Initial Global Axes
+## Canonical Global Axes
 
 ```text
-distribution: phi, species, mesh, v_parallel, mu
-fields:       phi, mesh
+distribution: (phi, species, mesh, v_parallel, mu)
+fields:       (phi, mesh)
 ```
 
-`StateAxes.storage` names the storage interpretation. The current skeleton uses
-`"local"` by default. In a single-process layout, local and global shapes are
-identical; in future multi-process layouts, `DynamicState.sharding_layout`
-describes how local storage maps back to global logical axes.
+`StateAxes.storage` identifies how an array payload is interpreted (`"local"`,
+`"global"`, or `"backend"`). In single-device runs (`PhiSpeciesSharding.single_device`),
+local and global shapes coincide because every mesh axis has partition size `1`.
+In multi-device runs, `DynamicState.sharding_layout` records the active
+`ShardingLayout` describing how each physical shard maps back to the global
+logical axes.
 
-## Required Decisions
+## State Records (`genejax.state`)
 
-- Which axes are semantically global for all operators?
-- Which axis metadata travels with every state object?
-- How are local shard arrays named differently from global arrays?
-- How are backend-distributed arrays represented in documentation?
-
-## Placeholder Contract
-
-All future state contracts must explicitly say whether an API accepts:
-
-- global logical arrays
-- local physical shard arrays
-- backend-distributed arrays
-
-`DynamicState` carries optional `sharding_layout` metadata. Sharding-aware
-paths should now prefer `LocalArrayView` payloads so the state can say whether
-the distribution and fields are local, global, or backend-distributed.
-
-The fake allocation skeleton in `state.allocation` derives these views from a
-resolved `ShardingLayout`. It is a contract test tool, not a physical
-initializer.
+- `DynamicState`: holds the distribution payload, `FieldState` (`phi`, `apar`,
+  `bpar`, `epar`), time/step counters, optional `sharding_layout`, and
+  auxiliary metadata.
+- `FieldState`: bundles the four electromagnetic potentials/fields over
+  `(phi, mesh)` (or owned R–Z rows when `RZSharding` is active).
+- `LocalArrayView` (`genejax.sharding.views`): wraps an array payload together
+  with its `ArrayViewSpec` (logical axis names, global shape, local shape, and
+  storage kind) so sharding-aware APIs do not infer placement implicitly from
+  tensor rank.

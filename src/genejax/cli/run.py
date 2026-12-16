@@ -13,6 +13,7 @@ from genejax.workflows import RunRequest, run_case
 
 
 def parse_args() -> argparse.Namespace:
+    """Parse ``genejax run`` CLI arguments for solver, sharding, memory, and profiling options."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("namelist", type=Path)
     parser.add_argument("--mesh", type=Path, default=None)
@@ -58,6 +59,7 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> int:
+    """Initialize JAX (if distributed), run the case, and print the JSON runtime report."""
     args = parse_args()
     if args.jax_mode == "distributed" and args.distributed_backend == "jax":
         local_ids = os.environ.get("GENEJAX_JAX_LOCAL_DEVICE_IDS")

@@ -27,7 +27,7 @@ kinetic pre-dynamic RHS
 
 - implementing kinetic terms
 - implementing Ohm reductions
-- implementing GMG or field-equation assembly
+- implementing HYPRE solves or field-equation assembly
 - RK stage scheduling
 - backend lowering
 - runtime events
@@ -111,16 +111,13 @@ The current evaluator is executable but still narrow:
   callables.
 - The default callables use the real Ohm adapter and real field stage.
 - Unit tests use fake callables to validate ordering and diagnostics without
-  constructing full GMG caches.
-- A smoke integration test uses the real Ohm adapter and real GMG field stage
-  on a small annulus hierarchy to verify that `pre_dynamic -> OhmInputs ->
+  constructing full field-solver caches.
+- A smoke integration test uses the real Ohm adapter and real HYPRE field stage
+  on a single-layer annulus mesh to verify that `pre_dynamic -> OhmInputs ->
   epar -> dynamic -> total` is executable end to end.
-- Sharded RK reference tests can call this evaluator from real prepared stage
-  inputs while injecting fake Ohm/field-solver hooks. This exercises the real
-  stage orchestration boundary without requiring full field-solver fixtures in
-  every runtime test.
-- A sharded RK smoke test also uses the default Ohm adapter and real GMG field
-  stage on a small annulus fixture. The kinetic RHS remains simplified there so
-  the test isolates the runtime-to-field-solver bridge.
-
-This keeps the stage contract testable before the full runtime/RK path exists.
+- Sharded RK tests can call this evaluator from prepared stage inputs while
+  injecting fake Ohm/field-solver hooks, exercising the stage orchestration
+  boundary without requiring full field-solver fixtures in every test.
+- Production bounded-memory runs compose the same logical coupling inside
+  `JaxLoweredStageBundle` (`OwnedTileKernels` / `RZTileKernels` +
+  `JaxFieldBridge`).

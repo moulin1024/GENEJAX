@@ -13,6 +13,7 @@ from genejax.mesh.validation.compare import compare_mesh_files
 
 
 def parse_args() -> argparse.Namespace:
+    """Parse ``genejax-mesh-audit`` CLI arguments."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("namelist", nargs="?", type=Path)
     parser.add_argument("--params", type=Path, default=None)
@@ -27,6 +28,7 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> int:
+    """Generate a mesh, compare it against ``--reference-mesh``, and write the JSON audit."""
     args = parse_args()
     params_path = resolve_params_path(args).resolve()
     equilibrium_path = resolve_equilibrium_path(args, params_path).resolve()

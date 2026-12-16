@@ -1,93 +1,63 @@
 # Mesh Generation Pipeline
 
-This page defines the mesh generation pipeline.
+`genejax.mesh.pipeline.generate_mesh_nc` orchestrates preprocessing in modular
+stages so topology, field-line tracing, map construction, NetCDF I/O, and
+validation remain independently testable.
 
 ## Pipeline
 
 ```text
-resolve request
-  -> read parameters
-  -> read equilibrium
-  -> build equilibrium reference
-  -> build R-Z topology
-  -> build phi and velocity grids
-  -> build multigrid hierarchy
-  -> build per-plane geometry products
-  -> build map matrices and parcon masks
-  -> write mesh artifact
-  -> write validation report
+resolve inputs & geometry backend (numpy | cupy)
+  -> read RunConfig (genejax.io.params)
+  -> read 2D equilibrium & build B-spline reference (genejax.equilibrium.reference)
+  -> build single-layer R-Z Cartesian topology & masks (genejax.mesh.topology)
+  -> create base mesh.nc schema & grids (genejax.mesh.artifact.schema)
+  -> trace field lines & build CSR maps / derived geometry (genejax.mesh.products)
+  -> write per-plane / axisymmetric products & buffer zones (genejax.mesh.artifact.writers)
+  -> optional oracle comparison (genejax.mesh.validation.compare)
 ```
 
 ## Stage Responsibilities
 
-### Resolve Request
+### Request & Backend Resolution (`cli/mesh.py`, `mesh/backend.py`)
 
-Owns user intent and path resolution:
+Resolves parameters, equilibrium, output mesh paths, selected phi planes, and
+the geometry backend (`numpy` or `cupy`) via `resolve_geometry_backend`.
 
-- parameters path
-- equilibrium path
-- output mesh path
-- selected phi planes
-- backend policy for geometry product generation
+### Equilibrium Reference (`equilibrium/reference.py`, `numerics/bspline.py`)
 
-This belongs to `mesh` request design, not CLI argument parsing.
+Loads the 2D numerical equilibrium NetCDF file, applies `flip_z` conventions,
+and builds a 2D B-spline interpolant (`scipy`, `parallax-numpy`, or
+`parallax-cupy`) with divertor/vessel polygons and local flux regions.
 
-### Read Parameters
+### Single-Layer R–Z Topology (`mesh/topology.py`)
 
-Reads only the parts of the input configuration required for mesh generation:
+Selects active Cartesian points inside the plasma domain, classifies inner
+(`pinfo=1`), boundary (`pinfo=2`), and ghost (`pinfo=3`) points, corrects
+boundary districts, builds the 5×5 `index_neighbor` stencil table, and orders
+points consistently for both compressed and structured sidecar views. No coarse
+multigrid levels are built.
 
-- geometry dimensions
-- velocity grid dimensions
-- normalization references
-- equilibrium case/path
-- topology and multigrid settings
+### Geometry Products & Field-Line Maps (`mesh/tracing.py`, `mesh/mapping.py`, `mesh/products.py`)
 
-### Read Equilibrium
+For each unique plane (once and broadcast for axisymmetric equilibria):
 
-Produces a backend-neutral equilibrium reference. It should isolate file-format
-details from geometry product construction.
+- evaluates magnetic fields (`absB`, `normb_R`, `normb_Z`, `normb_tor`, `psi`,
+  `rho`, `theta`) and finite-difference curvature/metric derivatives
+- traces magnetic field lines by `+/- dphi` and `+/- 2*dphi` using
+  fixed-step classical RK4
+- builds cubic Lagrange interpolation maps in 1-based CSR form (`map_matrices/`)
+- constructs `not_in_target`, `maps_on_mesh`, and `parcon_*` masks
 
-### Build Topology
+### Artifact Writing (`mesh/artifact/schema.py`, `mesh/artifact/writers.py`)
 
-Produces the R-Z mesh topology and masks:
+Creates the NetCDF groups (`RZ_grid`, `RZ_grid_structured`, `phi_grid`,
+`vp_grid`, `mu_grid`, `multigrid/multigrid_plane001/mesh_lvl_001`,
+`magnetic_field`, `parcon`, `map_matrices`), writes plane products and
+`buf_zone` masks, and sets flux normalization attributes (`psi_norm_fac`,
+`psi_lo`, `psi_up`, `absB_max`).
 
-- R/Z point coordinates
-- active, boundary, ghost, and filler masks
-- Cartesian sidecar indexing
-- buffer-zone metadata
+### Validation (`mesh/validation/compare.py`, `cli/mesh_audit.py`)
 
-### Build Geometry Products
-
-Produces deterministic geometry products per phi plane:
-
-- magnetic field products
-- field-line lengths
-- field interpolation maps
-- parcon masks
-- map CSR data
-
-### Write Artifact
-
-Writes the mesh artifact using the documented schema. The writer should not own
-the physics algorithms that produced the data.
-
-## Design Rule
-
-Each stage should have a contract that can be validated independently. The
-pipeline should not become one large function that mixes path resolution,
-equilibrium parsing, topology generation, product construction, NetCDF writes,
-progress reporting, and validation.
-
-## Current Implementation Boundary
-
-The first implementation lives under `genejax.mesh`:
-
-- `pipeline.py`: orchestration only
-- `topology.py`: R-Z topology
-- `products.py`: geometry product bundle
-- `artifact/schema.py`: NetCDF schema creation
-- `artifact/writers.py`: NetCDF product writes
-- `validation/compare.py`: oracle NetCDF comparison
-
-This is intentionally split along the pipeline stages above, rather than kept
-as a single build-mesh workflow module.
+`compare_mesh_files` recursively verifies dimensions, attributes, groups, and
+numerical tolerances against a reference `mesh.nc` artifact.

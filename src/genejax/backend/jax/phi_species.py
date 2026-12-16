@@ -204,6 +204,8 @@ def _resolve_backend_layout(
 
 @dataclass(frozen=True)
 class PhiSpeciesSharding:
+    """Unified JAX device mesh and sharding contract for 1-device and multi-axis runs."""
+
     mesh: Mesh
     sharding_layout: ShardingLayout | None = field(default=None, kw_only=True)
 

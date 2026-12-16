@@ -12,10 +12,13 @@ from netCDF4 import Dataset
 
 @dataclass(frozen=True)
 class MeshComparison:
+    """Structured result of comparing two NetCDF mesh files."""
+
     ok: bool
     differences: tuple[dict[str, Any], ...]
 
     def report(self) -> dict[str, Any]:
+        """Serialize the comparison status and difference list to a JSON-friendly dict."""
         return {
             "ok": bool(self.ok),
             "difference_count": len(self.differences),
@@ -30,6 +33,7 @@ def compare_mesh_files(
     atol: float = 1.0e-9,
     rtol: float = 0.0,
 ) -> MeshComparison:
+    """Recursively compare dimensions, attributes, variables, and groups of two mesh NetCDF files."""
     differences: list[dict[str, Any]] = []
     with Dataset(actual_path) as actual, Dataset(expected_path) as expected:
         _compare_group("/", actual, expected, differences, float(atol), float(rtol))

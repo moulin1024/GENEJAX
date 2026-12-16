@@ -39,6 +39,8 @@ It is deterministic, requires no optional partitioner, and preserves balance.
 
 @dataclass(frozen=True)
 class HaloRound:
+    """One edge-colored round of pairwise RZ boundary ppermute transfers."""
+
     pairs: tuple
     send: np.ndarray
     receive: np.ndarray
@@ -188,6 +190,7 @@ class RZRows:
 
 
 def dependency_graph(neighbors, maps, n):
+    """Assemble the binary CSR stencil + field-line map adjacency graph over ``n`` rows."""
     rows, cols = [], []
     for ids in neighbors.values():
         rows.append(np.arange(n))
@@ -202,6 +205,7 @@ def dependency_graph(neighbors, maps, n):
 
 
 def rows_for_graph(groups, graph, *, depth=1):
+    """Expand owned RZ partitions by ``depth`` graph hops and build an ``RZRows`` schedule."""
     required = []
     for ids in groups:
         needed = ids

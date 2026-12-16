@@ -8,6 +8,8 @@ from genejax.model.policies import FieldDispatchPolicy
 
 
 class FieldOwner:
+    """Host-mediated gather/broadcast bridge delegating rank-2 field solves to one owner GPU."""
+
     def __init__(self, device, *, dispatch_policy: FieldDispatchPolicy | None = None):
         resolved = FieldDispatchPolicy.from_env() if dispatch_policy is None else dispatch_policy
         self.device = device

@@ -1,7 +1,10 @@
 # Bounded VP sharding — 2026-09-11
 
-Implementation branch: `feat/vp-sharding`, based on merged main `1c9adcb`.
-This round adds and validates VP ownership; RZ sharding is deferred.
+> **Status:** VP sharding is integrated on `main` (`OwnedTileKernels`,
+> `--vp-partitions`). RZ sharding has also since been implemented
+> ([rz_sharding.md](rz_sharding.md)), and the field solver moved from GMG4 to
+> HYPRE XLA FFI. The dated GH200 measurements below preserve the original
+> 2026-09-11 pre-HYPRE scaling sweep.
 
 ## Ownership and numerical contract
 

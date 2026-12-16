@@ -1,56 +1,50 @@
 # Mesh Generation
 
-Mesh generation builds GENEX-compatible geometry artifacts through
-`genejax.mesh.pipeline.generate_mesh_nc` and the `genejax mesh` command.
+Mesh generation builds single-layer, GENEX-compatible FCI geometry artifacts
+through `genejax.mesh.pipeline.generate_mesh_nc` and the `genejax mesh`
+command.
 
 ## Goal
 
-Produce a runtime mesh artifact from:
+Produce a deterministic, auditable NetCDF mesh artifact (`mesh.nc`) from:
 
-- case parameters
-- numerical equilibrium data
-- mesh topology settings
-- velocity grid settings
-- geometry product policies
+- case parameters (`params_in.txt`)
+- 2D numerical magnetic equilibrium data (NetCDF)
+- R–Z Cartesian spacing and domain masks
+- velocity grid and quadrature settings (`vp`, `mu`)
+- geometry backend policy (`numpy` or `cupy`)
 
-The output is a documented mesh product consumed by runtime initialization and
-field solvers.
+The resulting artifact is consumed by runtime initialization, kinetic FCI
+stencils, and the HYPRE / direct field solvers.
 
 ## Non-Goals
 
-- No runtime stepping.
-- No kinetic state initialization.
-- No field solve execution.
-- No dependencies on retired solver modules.
-- No hidden dependence on a previous serial-only architecture.
+- No runtime time stepping or kinetic state initialization.
+- No field solve execution or multi-level GMG hierarchy construction (GeneJAX
+  generates only the single finest R–Z layer `mesh_lvl_001`).
+- No dependence on external Fortran/PARALLAX executables at runtime.
 
-## First Design Boundary
+## Pipeline Boundary
 
 ```text
-MeshRequest
-  -> EquilibriumReference
-  -> MeshTopology
-  -> GeometryProducts
-  -> MeshArtifact
-  -> MeshValidationReport
+params_in.txt + equilibrium.nc
+  -> NumericalEquilibriumReference   (genejax.equilibrium.reference)
+  -> mesh_cart_topology              (genejax.mesh.topology)
+  -> EquilibriumMeshProducts         (genejax.mesh.products)
+  -> mesh.nc                         (genejax.mesh.artifact.{schema,writers})
+  -> MeshComparison                  (genejax.mesh.validation.compare)
 ```
-
-The exact record names are placeholders. The important boundary is that mesh
-generation produces a stable artifact and validation report before runtime code
-exists.
 
 ## Relation To Runtime Sharding
 
-Mesh generation is not itself the runtime sharding implementation, but it must
-preserve enough global axis and topology metadata for runtime layout planning.
+The mesh artifact exposes global axis sizes and geometry metadata needed by
+runtime layout resolution (`PhiSpeciesSharding` and `RZSharding`):
 
-In particular, the mesh artifact should make these facts explicit:
-
-- number of phi planes
-- R-Z point indexing and structured sidecar metadata
-- velocity grid sizes and quadrature metadata
-- multigrid hierarchy metadata
-- field-map sparsity and interpolation metadata
-
-Runtime sharding should consume this metadata instead of rediscovering it from
-ad hoc NetCDF group conventions.
+- number of toroidal planes (`dim_phi`) and R–Z points (`dim_RZ`)
+- compressed R–Z point indexing (`RZ_grid`) and dense Cartesian sidecar
+  metadata (`RZ_grid_structured`)
+- velocity grid coordinates (`vp_grid`, `mu_grid`)
+- single-layer point classification (`pinfo`, `district`, `index_neighbor`)
+  under `multigrid/multigrid_plane001/mesh_lvl_001`
+- sparse 1-based CSR field-line interpolation maps (`map_matrices/`) and
+  parallel-connection masks (`parcon/`)

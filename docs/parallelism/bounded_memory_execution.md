@@ -1,16 +1,16 @@
 # Bounded memory execution
 
-Production GMG/BGK runs select the bounded runner with `--memory-mode auto`
-(the default) for single-device and one-host `phi_species` execution.
-Use `--memory-mode bounded` to require it or `--memory-mode legacy` to retain
-the sectioned runner. Explicit bounded mode rejects unsupported physics/layouts;
-auto preserves the existing runner for prescribed sources, additional relaxation,
-profiling, and multi-process axis execution.
+Production HYPRE/BGK runs use the bounded runner (`BoundedRkRunner`) by default
+with `--memory-mode auto` or `--memory-mode bounded` across both single-device
+(`PhiSpeciesSharding.single_device`) and multi-device `phi_species` / `rz`
+layouts, and `FeLsrk54Runner` when `--time-stepping-scheme fe-lsrk54` is
+selected. (The legacy sectioned runner was retired; all production HYPRE runs
+share the unified `LoweredStageBundle` path.)
 
-Example using the existing four-device phi/species mesh:
+Example using a four-device phi/species mesh:
 
 ```sh
-python -m genejax.run params_in.txt --sharding phi_species \
+genejax run params_in.txt --field-solver hypre --sharding phi_species \
   --distributed-backend jax --phi-partitions 2 --species-partitions 2 \
   --memory-mode bounded
 ```
@@ -23,7 +23,7 @@ operators and buffer schedule also support classical RK4.
 The optional [mu-sharding extension](mu_sharding.md) partitions velocity bins
 inside this same bounded runner; its benchmark uses a fixed phi/species layout.
 
-The shared backend contract is `LocalBlock` in `backend/phi_species.py`.
+The shared backend contract is `LocalBlock` in `backend/jax/phi_species.py`.
 The existing mesh placement and halo exchange are reused. Each device owns its
 phi/species block with complete mesh and velocity dimensions.
 
@@ -38,14 +38,14 @@ phi/species block with complete mesh and velocity dimensions.
 - Maxwell and Ohm reductions retain field-sized outputs. Species contributions
   are summed, with the Ohm boundary identity applied once after reduction.
 
-The field-source arrays are transferred to mesh device 0. GMG Maxwell and Ohm
-solves execute there, and field results are placed back on the existing mesh.
-No field solve partitions a mesh plane over GPUs. The kinetic distribution is
-never gathered for these solves. Native phi/species initialization builds each
-shard separately using the existing global deterministic-noise offsets; it
-does not first allocate a global distribution on GPU 0. Legacy checkpoint
-loading, output, and existing multi-process execution retain their previous
-behavior.
+When `rz_partitions == 1`, field-source arrays are solved on the active owner
+device (`FieldOwner` or per-phi `PhiFieldOwner`) via HYPRE Maxwell and Ohm
+solves, and field results are placed back on the mesh. When `rz_partitions > 1`,
+`HypreRZFieldOwner` solves distributed MPI R–Z systems directly across each
+plane's RZ team. The kinetic distribution is never gathered for field solves.
+Native phi/species initialization builds each shard separately using the
+global deterministic-noise offsets; it does not first allocate a global
+distribution on GPU 0.
 
 ## Multi-host phi/species stepping
 
@@ -145,7 +145,7 @@ reported 18,672,844,800 bytes aliased across stage and accumulator outputs and
 measurements, not a measured end-to-end runtime peak.
 
 
-## GH200 smoke results (2026-09-10)
+## Historical GH200 smoke results (2026-09-10, pre-HYPRE GMG4)
 
 TCV-X21, rz=0.0064, phi=32, vp=80, mu=20, two species, GMG4, FERK4.
 Bounded tests used five warmup steps and ten timed steps; the prior sectioned

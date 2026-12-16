@@ -14,7 +14,8 @@ from typing import Any
 
 import jax
 import jax.numpy as jnp
-from jax.sharding import NamedSharding, PartitionSpec as P
+from jax.sharding import NamedSharding
+from jax.sharding import PartitionSpec as P
 
 from genejax.backend.jax.kinetic_pallas.kernels import call_host_plane_pallas
 from genejax.backend.jax.kinetic_pallas.packing import build_scalars

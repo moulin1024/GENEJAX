@@ -16,13 +16,15 @@ resources. All public workflows use this implementation.
 3. `PreparedRun` and its plan own solver and stepper resources. Policy records
    contain configuration, never runner callables. Preparation freezes the initial
    collision logarithm for that run; another preparation creates another runner.
-4. Direct, sectioned, and process-local production steppers share RK4 stage
-   scheduling. Their adapters retain kernel compilation, communication, and buffer
+4. Direct (`DirectRkRunner`), bounded RK4/FERK4 (`BoundedRkRunner`), and 2N
+   FE-LSRK54 (`FeLsrk54Runner`) production steppers share the unified
+   `LoweredStageBundle` / integrator boundary (`timestep/integrators.py`).
+   Backend lowering owns kernel compilation, communication, and buffer
    donation decisions. The kinetic layer owns induction arithmetic, including
    accumulation into an existing RHS buffer.
 5. CI runs the test suite independently on CPU, CUDA, and AMD ROCm. CPU checks
-   emulated phi sharding against single-process execution. GMG MMS runs within
-   the suite; GENEX fixture generation and comparison are not CI gates.
+   emulated multi-axis sharding against single-device execution. HYPRE MMS runs
+   within the suite; GENEX fixture generation and comparison are not CI gates.
 
 ## Python API migration
 
@@ -72,7 +74,7 @@ JAX_PLATFORMS=cpu JAX_ENABLE_X64=1 python -m pytest -q \
 JAX_PLATFORMS=cpu JAX_ENABLE_X64=1 JAX_DISTRIBUTED_MULTIPROCESS=1 \
   python -m pytest -o addopts="" -q tests/test_run_workflow_jax_distributed_multiprocess.py
 python tools/benchmark_prepared_run.py /path/to/case/params_in.txt \
-  --field-solver gmg --steps 10
+  --field-solver hypre --steps 10
 ```
 
 The benchmark uses the same initialization and preparation path as `run_case`.
@@ -95,7 +97,7 @@ The initial CPU baseline stopped after 178 passes, one skip, and eight failures:
 one size guard and seven missing-reference failures. A focused early review had
 also found two missing-equilibrium failures in the original package.
 
-Synthetic direct/GMG workflow comparisons, lifecycle and cache-isolation tests,
+Synthetic direct/HYPRE workflow comparisons, lifecycle and cache-isolation tests,
 independent induction stencil checks, and the full fixture-independent suite
 provide local validation. Synthetic cases exercise orchestration and do not
 establish TCV numerical parity or production-scale performance. Required external
@@ -113,15 +115,16 @@ Both `tools/benchmark_genejax_step_timing.py` and the prepared-run benchmark
 use the supported RK4 workflow. Unfinished experimental scripts are excluded
 from maintained tooling.
 
-Synthetic checks on this CPU (same synthetic mesh and initial state):
+Historical synthetic checks on CPU from the initial hardening baseline (pre-HYPRE,
+same synthetic mesh and initial state):
 
 | Solver | Warmed baseline | Warmed current | Comparison |
 | --- | ---: | ---: | --- |
 | Direct | 2.945 s | 2.909 s | 11 steps; identical distribution/phi/apar |
-| GMG | 2.346 ms | 2.383 ms | 101 steps; identical distribution/phi/apar |
+| Historical GMG (retired) | 2.346 ms | 2.383 ms | 101 steps; identical distribution/phi/apar |
 
-Direct timing overlapped other validation and is informational. The GMG
-comparison was rerun in isolation using the production preparation path; its
+Direct timing overlapped other validation and is informational. The historical
+GMG comparison was rerun in isolation using the production preparation path; its
 first-step latency was 1.367 s before and 1.375 s after. CPU device memory
 statistics were unavailable (`null`), so these measurements do not certify
 production peak-memory behavior. The synthetic fixture and state-lifetime tests

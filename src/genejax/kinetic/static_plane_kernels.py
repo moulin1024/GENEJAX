@@ -34,6 +34,7 @@ def static_stack_kernel(
     use_lax_mu_map: bool = False,
     parallel_stencil: str | None = None,
 ):
+    """Evaluate the static Vlasov RHS across all species on a single plane."""
 
     field_terms = prepare_field_terms(
         phi,
@@ -108,6 +109,7 @@ def static_toroidal_kernel(
     use_lax_mu_map: bool = False,
     parallel_stencil: str | None = None,
 ):
+    """Evaluate the full toroidal static Vlasov RHS over all planes and species."""
 
     use_external_vp_terms = dfdvp_stack is not None and hyp_vp_stack is not None
     if not use_external_vp_terms:
@@ -198,6 +200,7 @@ def static_toroidal_center_kernel(
     use_lax_mu_map: bool = False,
     parallel_stencil: str | None = None,
 ):
+    """Evaluate the toroidal static Vlasov RHS for a contiguous window of owned planes."""
 
     start = jnp.asarray(local_start, dtype=jnp.int32)
     size = int(local_size)

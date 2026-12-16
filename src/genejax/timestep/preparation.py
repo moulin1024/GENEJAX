@@ -6,6 +6,7 @@ from genejax.runtime.resources import SolverResources
 
 
 def prepare_solver_resources(model) -> SolverResources:
+    """Build run-owned Maxwell and Ohm field-solver callables from ``model.policies['field']``."""
     policy = model.policies.get("field")
     if policy is None:
         return SolverResources()

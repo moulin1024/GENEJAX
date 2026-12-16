@@ -93,21 +93,27 @@ into separate hand-written function families.
 
 ## Package Shape
 
-The top-level implementation starts as placeholder packages for these
-responsibility groups:
+The implementation is organized into focused responsibility packages:
 
 ```text
-case        input intent and path resolution
-model       backend-neutral physics and numerics records
-state       dynamic global-state contract
-operators   backend-neutral physics operators
-timestep    time integration composition
-sharding    axes, shard ranges, layouts, collectives
-backend     lowering to executable implementations
-runtime     planning, execution lifecycle, event stream
-observers   event consumers for output, profile, memory
-io          external file formats
-cli         argument parsing only
+case          input intent and path resolution
+equilibrium   2D numerical equilibrium splines and vessel polygons
+mesh          single-layer FCI mesh generation and NetCDF schema
+numerics      velocity quadrature, B-splines, and RK integrators
+model         backend-neutral physics records and execution policies
+state         dynamic global-state contract
+math_ops      pure array stencils, interpolation, and quadrature
+kinetic       kinetic physics terms, Vlasov, and BGK collision operators
+field_solver  field-equation adapters, single-layer assembly, and direct oracle
+operators     backend-neutral physics operators (GyrokineticRhsOperator)
+timestep      time integration (RK4, FERK4, FE-LSRK54) and stage boundaries
+sharding      axes, shard ranges, RZ graph partitions, layouts, collectives
+backend       lowering protocols and JAX/Pallas-Triton/HYPRE XLA FFI backend
+runtime       planning, execution lifecycle, prepared runs, event stream
+observers     event consumers for timing, profiling, and memory
+io            parameter files, NetCDF/HDF5 state I/O, and report serializers
+workflows     high-level run_case and mesh-generation orchestration
+cli           argument parsing only
 ```
 
 Files are allowed to be small, but packages should not be created merely to

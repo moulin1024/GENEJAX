@@ -27,6 +27,7 @@ def prepare_field_terms(
     with_nlin_polarization: bool,
     parallel_stencil: str | None = None,
 ):
+    """Compute single-plane spatial and parallel derivatives of ``(phi, apar, bpar, h2)``."""
     if resolve_parallel_stencil(parallel_stencil) == "skew":
         raise NotImplementedError("the skew parallel stencil needs the toroidal field-term path")
 
@@ -86,6 +87,7 @@ def prepare_field_terms_toroidal(
     with_nlin_polarization: bool,
     parallel_stencil: str | None = None,
 ):
+    """Compute toroidal spatial and parallel derivatives of ``(phi, apar, bpar, h2)`` at ``phi_index``."""
     stencil = resolve_parallel_stencil(parallel_stencil)
     phi = phi_all[phi_index]
     apar = apar_all[phi_index]

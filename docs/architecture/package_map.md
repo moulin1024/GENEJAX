@@ -1,28 +1,30 @@
 # Package Map
 
 The source tree is organized into clean responsibility layers with HYPRE
-(CUDA + CPU fallback via XLA FFI) as the production field solver and a small
-SciPy/JAX banded direct solver as a verification oracle.
-
-This map should eventually become the documentation site's package guide.
+(CUDA + CPU fallback via XLA FFI) as the production field solver, native JAX
+Pallas-Triton GPU kinetic kernels, and a sparse direct solver as a small-mesh
+verification oracle.
 
 ```text
 genejax/
-  case/        input intent and path resolution
-  model/       backend-neutral physics and numerics records
-  math_ops/    pure mathematical array operators
-  kinetic/     kinetic physics terms and RHS composition
-  state/       dynamic global-state contract
-  mesh/        mesh generation contracts and artifact schema
-  field_solver/ field-equation contracts, direct oracle, and validation
-  operators/   backend-neutral physics operators
-  timestep/    time integration composition
-  sharding/    axes, shard ranges, layouts, collectives
-  backend/     lowering to executable implementations
-  runtime/     planning, execution lifecycle, event stream
-  observers/   event consumers for output, profile, memory
-  io/          external file formats and serialized runtime outputs
-  cli/         argument parsing only
+  case/         input intent and path resolution
+  equilibrium/  2D numerical equilibrium splines and domain predicates
+  mesh/         single-layer FCI mesh generation and NetCDF schema
+  numerics/     velocity grids, B-splines, and explicit RK schemes
+  model/        backend-neutral physics records and execution policies
+  math_ops/     pure mathematical array operators
+  kinetic/      kinetic physics terms, Vlasov, and BGK operators
+  state/        dynamic global-state contract
+  field_solver/ field-equation contracts, single-layer assembly, direct oracle, validation
+  operators/    backend-neutral physics operators (GyrokineticRhsOperator)
+  timestep/     time integration (RK4, FERK4, FE-LSRK54) and stage boundaries
+  sharding/     axes, shard ranges, RZ partitioning, layouts, collectives
+  backend/      lowering protocols and JAX / Pallas-Triton / HYPRE FFI backend
+  runtime/      planning, prepared runs, execution lifecycle, event stream
+  observers/    event consumers for timing, profiling, and memory
+  io/           external file formats and serialized runtime outputs
+  workflows/    high-level run_case and initialization orchestration
+  cli/          argument parsing only
 ```
 
 ## Dependency Direction
@@ -68,5 +70,4 @@ runtime -> cli
 runtime -> io
 ```
 
-The exact import graph should become an architecture test before implementation
-starts.
+This import graph is enforced automatically by `tests/test_architecture_layers.py`.

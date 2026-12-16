@@ -34,7 +34,8 @@ in redundant mode and compares four FERK4 steps against an unsharded run.
 Both the unit test and multi-host worker now inspect **optimized** HLO,
 including asynchronous GPU all-reduces, to reject a full-mesh diagnostic group.
 
-2026-09-11 rz=0.0024 trial: benchmark job 1760499 is
+Historical 2026-09-11 rz=0.0024 trial (pre-HYPRE GMG4; current `main` uses
+HYPRE XLA FFI): benchmark job 1760499 is
 16 x 1 x 4 x 2 on 128 GPUs; numerical gate 1760500 uses the small
 production-velocity case on four hosts. Both were submitted with the
 validated CSR/tuple-stencil setup, conditional striped halos, local prefix

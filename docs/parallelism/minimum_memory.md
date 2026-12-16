@@ -2,8 +2,8 @@
 
 Opt in with `RunRequest(..., memory_mode="minimum", cache_endpoint_rhs=False)`
 or CLI `--memory-mode minimum`. This is a memory-priority policy, HBM-only by default,
-for the existing bounded production GMG/BGK RK4/FERK4 path, not a different
-integrator or a claim of mathematically minimal storage.
+for the bounded production HYPRE/BGK RK4/FERK4/FE-LSRK54 path, not a different
+physics model or a claim of mathematically minimal storage.
 
 ## What changes
 
@@ -111,7 +111,7 @@ cached execution. Cases include odd local mu extents, phi/species, VP and RZ/mu
 ownership. The multi-host numerical worker can compare minimum-mode shards
 against the normal cached reference using the same environment switch.
 
-## Completed minimum-mode comparison
+## Historical minimum-mode comparison (pre-HYPRE GMG4)
 
 Final two-point stencil plus Maxwell-moment tiling passes all seven new CPU
 tests and the two-node GPU numerical gate **1763206**. The five existing RZ

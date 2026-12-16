@@ -1,63 +1,53 @@
 # Backend Communication
 
-Backend communication has two layers:
+Communication requirements are declared declaratively by physics operators
+(`genejax.sharding.CommunicationPlan`) and lowered to JAX collectives during
+stage-bundle construction.
 
-- scheduler/executor records for trace-only fake execution
-- payload-transforming adapters for local and JAX data movement
+## Declarative Requirements (`genejax.operators` -> `genejax.sharding`)
 
-## Scheduler
+`GyrokineticRhsOperator.communication` aggregates backend-neutral requirements
+from its constituent terms:
 
-`schedule_communication_actions(...)` converts lowered communication actions
-into a `CommunicationSchedule`.
+- `HaloRequirement(axis, width, boundary)`: e.g. periodic `phi` width 2 for
+  the parallel field-line stencil, clamped `v_parallel` width 2 for the 4th-order
+  `vp` stencil, and `mesh` stencil/map adjacency for R–Z partitioning.
+- `ReductionRequirement(axis, operation)`: e.g. `sum` over `species`,
+  `v_parallel`, and `mu` for Maxwell/Ohm field moments and BGK collision
+  moments.
+- `GatherRequirement(axis, target)`: when global views are requested by a
+  field-solve distribution policy.
 
-The scheduler:
+## Lowering To JAX Collectives (`resolve_operator_communication`)
 
-- preserves action order
-- assigns stable step indices
-- returns an empty schedule for single-process layouts
+`genejax.backend.jax.stage_bundle.resolve_operator_communication(operator, layout, model=model)`
+validates every declared requirement against the active `PhiSpeciesSharding` or
+`RZSharding` mesh and emits an immutable tuple of lowered collective records:
 
-It does not perform dependency analysis beyond this first ordering contract.
+| Requirement | Partitioned Axis | Lowered Collective |
+|---|---|---|
+| `HaloRequirement("phi", width<=2, "periodic")` | `phi` (`parts > 1`) | `jax.lax.ppermute` ring halo exchange |
+| `HaloRequirement("v_parallel", width<=2, "clamped")` | `vp` (`parts > 1`) | `jax.lax.ppermute` clamped neighbor exchange |
+| `HaloRequirement("mesh", ...)` | `rz` (`parts > 1`) | `RZRows.exchange` edge-colored pairwise `ppermute` |
+| `ReductionRequirement(axis, op)` | `species`, `vp`, `mu` (`parts > 1`) | `jax.lax.p<op>` (e.g. `psum`) |
+| `GatherRequirement(axis, target)` | any partitioned axis | `jax.lax.all_gather` |
 
-## Fake Executor
+When an axis has `parts == 1` (including single-device runs via
+`PhiSpeciesSharding.single_device`), no collective is emitted for that axis.
+Invalid halo widths, undersized velocity shards, or R–Z halos without an
+`RZSharding` plan raise `ValueError` at lowering time before compilation.
 
-`FakeCommunicationExecutor` consumes a `CommunicationSchedule` and returns a
-`CommunicationTrace`.
+## Execution Inside `shard_map`
 
-The executor uses a `FakeCommunicationAdapter`, so capability checks share the
-same adapter contract that real backends will implement.
-
-Each step becomes:
-
-- `executed` when backend capabilities support the action
-- `skipped` with reason `unsupported` when pending communication is allowed
-- an error when unsupported actions are disallowed
-
-No arrays are gathered, reduced, exchanged, scattered, or broadcast.
-
-## Payload Adapters
-
-`LocalCommunicationAdapter` performs the same lowered actions with in-memory
-`numpy` arrays. It is the ordering and shape oracle for small tests.
-
-`JaxCommunicationAdapter` performs the same lowered actions with `jax.numpy`
-arrays. Version 1 supports:
-
-- gather along a declared axis, currently exercised for `phi`
-- broadcast/replicate global arrays to rank-indexed backend arrays
-- `sum`, `max`, and `min` reductions over a declared axis
-- clipped halo exchange for `none` and `clamped` boundaries
-
-Periodic halo exchange, device placement, JIT, and real cross-device
-collectives remain intentionally unsupported.
-
-`execute_local_communication_actions(...)` and
-`execute_jax_communication_actions(...)` are the prepared-execution bridges.
-Both collect rank distributions, require shared action sequences, and return
-the same `results` plus `required_actions` contract so runtime code can swap
-the runner without changing physics inputs.
-
-## Purpose
-
-This layer fixes communication traces and payload transformation before real
-collective adapters exist. Backend adapters should be replaceable without
-changing runtime, model, state, or physics contracts.
+- **Toroidal (`phi`) & velocity (`vp`) halos**: executed directly inside
+  `OwnedTileKernels` and `RZTileKernels` via `jax.lax.ppermute` over the
+  corresponding mesh axis.
+- **R–Z spatial halos**: scheduled on host by
+  `genejax.sharding.rz_partition.RZRows` using edge-colored pairwise rounds so
+  only unique remote boundary rows are transferred per step.
+- **Moment reductions**: Maxwell, Ohm, and BGK collision moments reduce locally
+  first and exchange only compact mesh-sized moment arrays via `jax.lax.psum`
+  over partitioned `species`, `vp`, and `mu` axes.
+- **Distributed HYPRE field solves**: when `rz_partitions > 1`,
+  `HypreRZFieldOwner` exchanges global-row sparse linear systems directly across
+  MPI ranks inside HYPRE without gathering full R–Z fields onto one device.

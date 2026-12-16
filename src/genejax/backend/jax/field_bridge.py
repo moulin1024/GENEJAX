@@ -23,11 +23,13 @@ from genejax.state import FieldState
 
 @jax.jit
 def unpack_maxwell_diagnostics(ds: Any):
+    """Unpack ``(2, 3)`` Maxwell diagnostic arrays into quasineutrality and Ampere tuples."""
     return tuple(tuple(ds[row, col] for col in range(3)) for row in range(2))
 
 
 @jax.jit
 def unpack_ohm_diagnostics(ds: Any):
+    """Unpack a 3-element Ohm diagnostic array into ``(residual, rel_residual, iterations)``."""
     return tuple(ds[col] for col in range(3))
 
 

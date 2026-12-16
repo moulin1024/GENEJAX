@@ -51,6 +51,7 @@ def static_operator_cache(
     physics_policy: PhysicsPolicy | None = None,
     kernel_policy: KernelTuningPolicy | None = None,
 ) -> dict[str, object]:
+    """Build or reuse cached static Vlasov geometry arrays, prefactors, and jitted kernels."""
     physics = PhysicsPolicy.from_env() if physics_policy is None else physics_policy
     kernel = KernelTuningPolicy.from_env() if kernel_policy is None else kernel_policy
     parallel_stencil = physics.parallel_stencil

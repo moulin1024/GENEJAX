@@ -129,6 +129,7 @@ def materialize_operator_coeffs(coeffs):
 
 
 def is_base_lambda_operator(coeffs) -> bool:
+    """Return whether ``coeffs`` stores separated base stencil and ``lambda`` terms."""
     return isinstance(coeffs, dict) and "coeffs_base" in coeffs and "lambda" in coeffs
 
 

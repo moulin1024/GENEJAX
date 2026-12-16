@@ -1,114 +1,78 @@
 # JAX Backend
 
-This page defines the JAX-specific lowering boundary. The backend supports
-JAX-backed multi-axis sharding (`phi`, `rz`, `vp`, `mu`, `species`),
-device-resident field ownership (`PhiFieldOwner`, `HypreRZFieldOwner`), and
-native CUDA/HYPRE XLA FFI extensions (`backend/jax/hypre/`, `cuda_kinetic.py`).
-HYPRE is the default production solver; `direct` remains an explicit small-mesh
-verification oracle.
+`genejax.backend.jax` implements the concrete JAX lowering target for
+single-device, single-host multi-GPU, and multi-process distributed runs.
 
-## Current Responsibilities
+## Module Layout
 
-- accept `LoweredArray(storage="backend")` payloads
-- gather `phi` shards into a global backend array
-- broadcast one global array to rank-indexed backend arrays
-- reduce `sum`, `max`, and `min` over a declared axis
-- build clipped halo-visible backend arrays for `none` and `clamped`
-- execute shared communication actions from prepared rank executions
-- build `jax.sharding.Mesh` / `NamedSharding` objects for single-axis array
-  placement when enough devices are visible
-- report JAX process topology through `JaxProcessContext`: process index/count,
-  local devices, primary-writer status, and coordinator address
-- run `genejax-run --distributed-backend jax --sharding phi|vp|mu|sp`
-  through the HYPRE-default path
-- run `--jax-mode distributed` through a process-local field-solve runtime branch:
-  the timestep state carries only the current process shard, and primary output
-  materializes a global state before writing files
-- pass the explicit local two-process gate for `phi`, `v_parallel`, `mu`, and
-  `species` direct/source-reduce runs.  Uneven process-local shards, such as the
-  current `mu=3` two-process smoke case, are materialized by padding shards to the
-  maximum local extent before `process_allgather`, then trimming each gathered
-  shard back to its owned range before concatenation.
+- `stage_bundle.py`: `JaxLoweredStageBundle`, `lower_gyrokinetic_stage_bundle`,
+  `resolve_operator_communication`, and cubic field-extrapolation helpers.
+- `phi_species.py`: `PhiSpeciesSharding` multi-axis JAX device mesh over
+  `(phi, species, vp, mu)` plus `PhiSpeciesSharding.single_device(...)` as the
+  1-partition layout.
+- `rz.py`: `RZSharding` and `RZModelPlan` adding R–Z spatial partitioning with
+  sparse boundary halos (`genejax.sharding.rz_partition`).
+- `owned_tiles.py` & `rz_tiles.py`: `OwnedTileKernels` and `RZTileKernels`
+  compiling fused Vlasov + BGK collision and RK stage updates under
+  `jax.shard_map`, with halo exchanges and velocity/species reductions.
+- `kinetic_pallas/`: native JAX Pallas-Triton GPU kinetic kernels
+  (`kernels.py`), packed geometry/stencil tables (`packing.py`), and the
+  host-resident 2N pinned-memory residual stage (`host_stage.py`,
+  `PallasHostResidualStage`).
+- `field_bridge.py`, `field_owner.py`, `phi_field_owner.py`: `JaxFieldBridge`
+  and device-resident field ownership (`FieldOwner`, `PhiFieldOwner`) mediating
+  Maxwell/Ohm solves and source-mode `bpar` reconstruction.
+- `residual_register.py`: `build_residual_register` selecting device/HBM or
+  pinned-host 2N LSRK54 residual registers (`DeviceResidualRegister`,
+  `PinnedHostResidualRegister`, `PallasHostResidualStage`).
+- `hypre/`: XLA FFI bindings to HYPRE (`loader.py`, `packing.py`, `runners.py`,
+  `runtime.py`, `rz_owner.py`) providing GPU/CPU BoomerAMG+PCG solves on a
+  single rank or distributed MPI R–Z partitions (`HypreRZFieldOwner`).
+- `backend/jax_process.py`: `JaxProcessContext` and
+  `initialize_jax_distributed(...)` for multi-process coordinator setup and
+  primary-only output guards.
 
-The prototype performs payload transformation with `jax.numpy` operations:
-concatenate for gather, slice for clipped halos, direct reductions for
-`sum`/`max`/`min`, and replicated backend-array records for broadcast. The local
-backend remains the oracle in tests for ordering and shape semantics.
+## Sharding & Execution Modes
 
-`execute_jax_communication_actions(...)` is the prepared-execution bridge. It
-collects rank-local lowered distributions, validates that every rank declares
-the same communication actions, executes them with `JaxCommunicationAdapter`,
-and returns the same `results`/`required_actions` shape as the local runner.
-`apply_jax_communication_actions(...)` converts those results into
-`AppliedCommunicationContext`.
+- **Single-device (`--sharding single`)**: runs through
+  `PhiSpeciesSharding.single_device(...)` and `JaxLoweredStageBundle` with zero
+  collective overhead.
+- **Multi-axis sharded (`--sharding phi_species`)**: partitions across any
+  combination of `--phi-partitions`, `--species-partitions`, `--vp-partitions`,
+  `--mu-partitions`, and `--rz-partitions` (where the product equals the
+  visible device count).
+- **Distributed processes (`--distributed-backend jax --jax-mode distributed`)**:
+  initializes JAX distributed via `initialize_jax_distributed`, keeps dynamic
+  state sharded across processes, and restricts checkpoint/report output to
+  process `0` unless sharded output is selected.
+- **Memory modes (`--memory-mode auto|bounded|minimum`)**: `bounded` keeps
+  device-resident buffers with buffer donation; `minimum` disables cached
+  endpoint RHS and enables fused 2N LSRK54 / rolling-ring or pinned-host
+  residual staging.
 
-`jax_backend_capabilities()` returns:
+## Native GPU Kernels & FFI
 
-- local arrays supported
-- global replicated arrays supported
-- backend arrays supported
-- halo exchange supported for clipped boundaries
-- reduction supported
-- gather supported
+- **Kinetic kernels**: compiled in pure JAX using Pallas-Triton
+  (`backend/jax/kinetic_pallas/`) on CUDA GPUs, with standard XLA/JAX tile
+  kernels on CPU or when Pallas is disabled. No standalone CUDA C++ kinetic FFI
+  library is required.
+- **Field solver**: HYPRE is loaded dynamically via XLA FFI
+  (`backend/jax/hypre/loader.py`) using `GENEJAX_HYPRE_ROOT` (GPU CUDA/HYPRE
+  when available, with CPU HYPRE fallback). `direct` remains an explicit
+  small-mesh verification oracle.
 
-## Distributed Direct Runtime
-
-`RunRequest.distributed_backend="jax"` now distinguishes `jax_mode`:
-
-- `single_host`: use visible local devices and keep process index/count as
-  `0/1`.
-- `distributed`: read `jax.process_index()` and `jax.process_count()` from the
-  active JAX runtime.  Output writing is primary-only, so only process `0`
-  creates checkpoints, diagnostics, and reports.
-
-The distributed route is process-local for the dynamic state.  In compatibility
-mode the RK stage may still materialize the full distribution before the
-owner/global field solve; `source_reduce` is the field-source boundary that
-narrows this path without changing the public run request.
-The production distributed axes are `phi`, `v_parallel`, `mu`, and `species`.
-`mesh`/R-Z domain decomposition is deferred to a field-solver/domain-decomposition
-track and is not an audited JAX distributed surface.
-
-The opt-in two-process gate is:
+## Distributed Verification Gate
 
 ```bash
 JAX_DISTRIBUTED_MULTIPROCESS=1 python -m pytest \
   tests/test_run_workflow_jax_distributed_multiprocess.py -q
 ```
 
-The lighter API smoke gate remains:
+## Layering Boundaries
 
-```bash
-JAX_DISTRIBUTED_MULTIPROCESS=1 python -m pytest -m jax_distributed \
-  tests/test_run_workflow_jax_distributed_multiprocess.py -q
-```
+`genejax.backend.jax` must not:
 
-## Field-Solver Boundary
-
-The field-solver distribution policy accepts:
-
-- `owner_broadcast`: current owner/global solve and broadcast contract.
-- `source_reduce`: reduced field-source input contract.  It is executable in
-  process-local sharded runs and reports source-reduce diagnostics.
-- `distributed_solver`: distributed MPI RZ HYPRE field solves are enabled
-  through `sharding="phi_species"` with `rz_partitions > 1` (`HypreRZFieldOwner`).
-
-## Still Pending
-
-- JIT or compilation strategy
-- periodic halo exchange
-- distributed field solve, instead of owner/global solve
-
-## Forbidden Responsibilities
-
-- defining physics operator semantics
-- command-line parsing
-- output/profile/memory observer behavior
-- importing legacy `genejax`
-- importing kinetic, field solver, timestep, runtime, IO, or CLI packages
-
-## Open Questions
-
-- How are compile artifacts reported?
-- Which harness owns `jax.distributed.initialize(...)` in production?
-- When does the field solver move from `source_reduce` to a distributed solver?
+- redefine physics operator semantics outside `genejax.operators` /
+  `genejax.kinetic`
+- parse CLI arguments or own observer/file-output logic
+- import runtime orchestration or workflow entry points

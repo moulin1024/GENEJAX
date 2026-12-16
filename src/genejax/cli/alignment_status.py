@@ -10,6 +10,7 @@ from genejax.validation import build_alignment_status
 
 
 def parse_args() -> argparse.Namespace:
+    """Parse ``genejax-alignment-status`` CLI arguments."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo-root", type=Path, default=Path.cwd())
     parser.add_argument("--output", type=Path, default=None)
@@ -17,6 +18,7 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> int:
+    """Build and emit the solver alignment status JSON report."""
     args = parse_args()
     report = build_alignment_status(args.repo_root)
     text = json.dumps(report, indent=2) + "\n"

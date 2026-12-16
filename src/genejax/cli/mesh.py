@@ -12,6 +12,7 @@ from genejax.mesh.pipeline import generate_mesh_nc
 
 
 def parse_args() -> argparse.Namespace:
+    """Parse ``genejax mesh`` CLI arguments."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("namelist", nargs="?", type=Path)
     parser.add_argument("--params", type=Path, default=None, help="Alias for the positional namelist.")
@@ -39,6 +40,7 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> int:
+    """Generate a single-layer ``mesh.nc`` artifact and print its JSON report."""
     args = parse_args()
     params_path = resolve_params_path(args)
     output_mesh = resolve_output_mesh(args, params_path)
@@ -71,6 +73,7 @@ def main() -> int:
 
 
 def resolve_params_path(args: argparse.Namespace) -> Path:
+    """Resolve and validate the namelist path from positional or ``--params`` CLI args."""
     if args.params is not None and args.namelist is not None:
         raise SystemExit("pass either positional namelist or --params, not both")
     path = args.params if args.params is not None else args.namelist
@@ -83,12 +86,14 @@ def resolve_params_path(args: argparse.Namespace) -> Path:
 
 
 def resolve_output_mesh(args: argparse.Namespace, params_path: Path) -> Path:
+    """Resolve the destination mesh NetCDF path (defaults to ``mesh.nc`` beside ``params_path``)."""
     if args.output_mesh is not None:
         return Path(args.output_mesh)
     return params_path.parent / "mesh.nc"
 
 
 def resolve_equilibrium_path(args: argparse.Namespace, params_path: Path) -> Path:
+    """Resolve the equilibrium NetCDF path from CLI override or ``&equi_numerical_params``."""
     if args.equilibrium is not None:
         path = Path(args.equilibrium)
         if not path.is_absolute():

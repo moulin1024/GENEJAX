@@ -27,6 +27,8 @@ DISTRICT_DOME = 818
 
 @dataclass(frozen=True)
 class MeshPlane:
+    """Single toroidal plane R-Z coordinates, Cartesian indices, and point lookup."""
+
     r: np.ndarray
     z: np.ndarray
     x_ind: np.ndarray
@@ -361,6 +363,7 @@ def _lagrange_1d_cupy(x, nodes):
 
 
 def csr_row_has_entries(csr: dict[str, np.ndarray]) -> np.ndarray:
+    """Return boolean mask of rows with at least one nonzero entry in a 1-based CSR map."""
     row_pointer = np.asarray(csr["i"], dtype=np.int64)
     return row_pointer[:-1] < row_pointer[1:]
 
@@ -431,6 +434,7 @@ def build_not_in_target_cupy(
     district: np.ndarray,
     not_filler: np.ndarray | None = None,
 ) -> np.ndarray:
+    """CuPy-accelerated ``not_in_target`` mask matching ``build_not_in_target``."""
     import cupy as cp
 
     r = cp.asarray(mesh.r, dtype=cp.float64)
@@ -467,6 +471,7 @@ def build_not_in_target_cupy(
 
 
 def numerical_target_mask_cupy(eq: NumericalEquilibriumReference, r, z):
+    """CuPy-accelerated PARALLAX target predicate for axisymmetric numerical equilibria."""
     import cupy as cp
 
     psi = eq.psi_spline.ev_many(r, z, ((0, 0),), return_cupy=True)[0]
@@ -501,6 +506,7 @@ def points_inside_polygon_cupy(
     polygon_x: np.ndarray,
     polygon_y: np.ndarray,
 ):
+    """CuPy-accelerated ray-casting point-in-polygon predicate."""
     import cupy as cp
 
     px = cp.asarray(polygon_x, dtype=cp.float64)

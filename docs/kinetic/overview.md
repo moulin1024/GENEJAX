@@ -21,48 +21,34 @@ math_ops
 ## Non-Responsibilities
 
 - field solves
-- GMG or field-equation assembly
+- HYPRE solves or field-equation assembly
 - RK stage scheduling
 - sharding collectives
 - backend lowering
 - observer/runtime events
 
-## Current Skeleton
+## Package Surface
 
-The package contains:
+The package contains both the declarative term contracts and the production
+JAX Vlasov/BGK operators:
 
-- `KineticTermRequest`
-- `KineticTermInputs`
-- `KineticTermResult`
-- `KineticRHSComponents`
-- `KineticPreDynamicDiagnostics`
-- `KineticDynamicDiagnostics`
-- `KineticFullDiagnostics`
-- `StaticVlasovPlan`
-- `StaticVlasovSubterms`
-- `StaticVlasovDiagnostics`
-- `CollisionPlan`
-- `CollisionSubterms`
-- `CollisionDiagnostics`
-- `InductionPlan`
-- `InductionSubterms`
-- `InductionDiagnostics`
-- `build_pre_dynamic_kinetic_rhs`
-- `build_dynamic_kinetic_rhs`
-- `build_full_kinetic_rhs`
-- `combine_pre_dynamic_rhs`
-- `combine_pre_dynamic_terms`
-- `combine_dynamic_terms`
-- `combine_full_kinetic_terms`
-- `finish_rhs_with_dynamic`
-- executable `static_vlasov` `vp_advection`, `phi_advection`, and
-  `field_vp_advection` subterms
-- `static_vlasov` field-coupled coefficient interpolation helper
-- executable `collision` relaxation subterm
-- executable `induction` parallel-electric-field subterm
+- Term contracts and builders (`kinetic/types.py`, `kinetic/rhs.py`,
+  `kinetic/pre_dynamic.py`, `kinetic/dynamic.py`, `kinetic/terms/`):
+  `KineticTermRequest`, `KineticTermInputs`, `KineticTermResult`,
+  `KineticRHSComponents`, `StaticVlasovPlan`, `CollisionPlan`, `InductionPlan`,
+  and stage composition helpers (`build_pre_dynamic_kinetic_rhs`,
+  `build_dynamic_kinetic_rhs`, `combine_*`, `finish_rhs_with_dynamic`).
+- Production static Vlasov kernels (`kinetic/static_operator.py`,
+  `kinetic/static_geometry.py`, `kinetic/static_field_terms.py`,
+  `kinetic/static_species_kernel.py`, `kinetic/static_plane_kernels.py`,
+  `kinetic/_stencils.py`): 4th-order FCI parallel stencils (native and
+  skew-symmetric), Arakawa Poisson bracket, hyperdiffusion, and buffer damping.
+- Production BGK collision operator (`kinetic/collision_operator.py`,
+  `kinetic/velocity_space.py`): multi-species moments, Coulomb logarithm, and
+  Maxwellian relaxation.
 
-The full production static Vlasov and collision operators have not been
-migrated yet.  The implemented subterms establish the intended pattern:
+GPU-accelerated fused kernels lower these same formulas into native JAX
+Pallas-Triton kernels under `genejax.backend.jax.kinetic_pallas`.
 
 ```text
 KineticTermInputs

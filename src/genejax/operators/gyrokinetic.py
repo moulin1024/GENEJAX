@@ -23,6 +23,7 @@ from genejax.kinetic.types import KineticTermInputs, KineticTermResult
 from genejax.model.policies import PhysicsPolicy, resolve_execution_policies
 from genejax.operators.algebra import _OperatorMixin, sum_operators
 from genejax.operators.contracts import OperatorSpec, PhysicsOperator, join_communication
+from genejax.sharding import CommunicationPlan
 
 
 @dataclass(frozen=True)

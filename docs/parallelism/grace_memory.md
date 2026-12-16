@@ -75,8 +75,9 @@ are logical managed allocations; the summarizer labels them
 
 ## Numerical and scaling limits
 
-The existing GMG4 field configuration retains its 15-iteration cap and may
-miss the requested tolerance. A successful short finite run is a capacity
+The historical GH200 probe above used the retired GMG4 configuration with a
+15-iteration cap (current `main` uses HYPRE BoomerAMG/PCG on single-layer
+meshes). A successful short finite run is a capacity
 result, not proof of field convergence or long-time stability. The timestep
 remains 0.0004 for this probe; stability at the finer mesh must be assessed
 separately for a production trajectory.
