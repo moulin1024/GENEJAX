@@ -201,11 +201,7 @@ def test_backend_lowering_boundaries() -> None:
                     assert module.startswith(contract_allowed), (
                         f"{path} imports forbidden module {module}"
                     )
-                if path.name not in (
-                    "jax_collective_shapes.py",
-                    "jax_collectives.py",
-                    "jax_process.py",
-                ):
+                if path.name != "jax_process.py":
                     assert not module.startswith(contract_forbidden), (
                         f"{path} imports forbidden module {module}"
                     )
@@ -349,7 +345,6 @@ def test_no_direct_env_reads_in_physics_or_kernel_layers() -> None:
         SOURCE_ROOT / "model" / "policies.py",
         SOURCE_ROOT / "backend" / "jax_process.py",
         SOURCE_ROOT / "cli" / "run.py",
-        SOURCE_ROOT / "mesh" / "domain_grid.py",
     }
     for path in SOURCE_ROOT.rglob("*.py"):
         if path in allowed_env_files:

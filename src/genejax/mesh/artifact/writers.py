@@ -202,19 +202,6 @@ def mesh_spacing_from_level(mesh_level, r: np.ndarray, z: np.ndarray) -> float:
     return float(np.median(values)) if values.size else 0.0
 
 
-def write_map_matrices(mesh: Dataset, products: EquilibriumMeshProducts) -> None:
-    if "map_matrices" not in mesh.groups:
-        return
-    group = mesh["map_matrices"]
-    for map_name, csr in products.map_matrices.items():
-        if map_name not in group.groups:
-            continue
-        target = group[map_name]
-        assign_same_shape(target["i"], np.asarray(csr["i"], dtype=np.int32), map_name, "i")
-        assign_same_shape(target["j"], np.asarray(csr["j"], dtype=np.int32), map_name, "j")
-        assign_same_shape(target["val"], np.asarray(csr["val"], dtype=np.float64), map_name, "val")
-
-
 def write_map_matrix(mesh: Dataset, map_name: str, csr: dict[str, np.ndarray]) -> None:
     group = mesh.groups.get("map_matrices")
     if group is None:
@@ -235,44 +222,6 @@ def write_map_matrix(mesh: Dataset, map_name: str, csr: dict[str, np.ndarray]) -
     target.createVariable("i", "i4", ("dimi",))[:] = indptr
     target.createVariable("j", "i4", ("nnz",))[:] = indices
     target.createVariable("val", "f8", ("nnz",))[:] = values
-
-
-def create_map_matrices(mesh: Dataset, products: EquilibriumMeshProducts) -> None:
-    group = mesh.createGroup("map_matrices")
-    for map_name, csr in products.map_matrices.items():
-        target = group.createGroup(map_name)
-        indptr = np.asarray(csr["i"], dtype=np.int32)
-        indices = np.asarray(csr["j"], dtype=np.int32)
-        values = np.asarray(csr["val"], dtype=np.float64)
-        target.createDimension("dimi", int(indptr.size))
-        target.createDimension("nnz", int(indices.size))
-        target.createVariable("i", "i4", ("dimi",))[:] = indptr
-        target.createVariable("j", "i4", ("nnz",))[:] = indices
-        target.createVariable("val", "f8", ("nnz",))[:] = values
-
-
-def write_not_in_target(mesh: Dataset, phi_index: int, values: np.ndarray) -> None:
-    write_phi_variable(mesh["parcon"]["not_in_target"], phi_index, np.asarray(values, dtype=np.float64))
-
-
-def write_maps_on_mesh(mesh: Dataset, phi_index: int, values: np.ndarray) -> None:
-    write_phi_variable(mesh["parcon"]["maps_on_mesh"], phi_index, np.asarray(values, dtype=np.float64))
-
-
-def write_parcon(mesh: Dataset, phi_index: int, name: str, values: np.ndarray) -> None:
-    write_phi_variable(mesh["parcon"][name], phi_index, np.asarray(values, dtype=np.int32))
-
-
-def mask_fieldline_lengths(mesh: Dataset, phi_index: int, keep: np.ndarray) -> None:
-    parcon = mesh["parcon"]
-    keep = np.asarray(keep, dtype=bool)
-    for _map_name, fll_name, _parcon_name, _multiplier in MAP_SPECS:
-        values = np.where(
-            keep,
-            read_phi_variable(parcon[fll_name], phi_index, dtype=np.float64),
-            0.0,
-        )
-        write_phi_variable(parcon[fll_name], phi_index, values)
 
 
 def assign_same_shape(variable, values: np.ndarray, group_name: str, variable_name: str) -> None:

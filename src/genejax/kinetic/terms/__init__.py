@@ -7,7 +7,6 @@ from genejax.kinetic.terms.collision import (
     CollisionSubterms,
     build_collision_rhs,
     collision_relaxation_rhs,
-    collision_velocity_moments,
 )
 from genejax.kinetic.terms.communication import (
     TermCommunication,
@@ -53,7 +52,6 @@ __all__ = [
     "build_static_vlasov_field_coefficient",
     "build_static_vlasov_rhs",
     "collision_relaxation_rhs",
-    "collision_velocity_moments",
     "combine_kinetic_term_communication",
     "expand_epar_for_distribution",
     "induction_epar_rhs",

@@ -382,14 +382,6 @@ def district_for_points_cupy(
     return district
 
 
-def point_inside(district: int, *, extend_beyond_wall: bool) -> bool:
-    if district in (DISTRICT_CLOSED, DISTRICT_SOL, DISTRICT_PRIVFLUX):
-        return True
-    if district in (DISTRICT_WALL, DISTRICT_DOME):
-        return bool(extend_beyond_wall)
-    return False
-
-
 def points_inside(district: np.ndarray, *, extend_beyond_wall: bool) -> np.ndarray:
     inside = np.isin(district, [DISTRICT_CLOSED, DISTRICT_SOL, DISTRICT_PRIVFLUX])
     if extend_beyond_wall:
@@ -508,29 +500,6 @@ def corrected_district(
             exclusion_polygon=exclusion_polygon,
         )
     return out
-
-
-def normal_to_boundary(index_neighbor: np.ndarray, pinfo: np.ndarray, idx0: int) -> tuple[int, int]:
-    disc = np.zeros((3, 3), dtype=np.int32)
-    for i_shift in (-1, 0, 1):
-        for j_shift in (-1, 0, 1):
-            neighbor = int(index_neighbor[idx0, j_shift + 2, i_shift + 2])
-            if neighbor == 0:
-                value = 0
-            else:
-                point_type = int(pinfo[neighbor - 1])
-                if point_type == 1:
-                    value = 2
-                elif point_type == 2:
-                    value = 1
-                else:
-                    value = 0
-            disc[j_shift + 1, i_shift + 1] = value
-    nbx = int(disc[1, 2] - disc[1, 0])
-    nby = int(disc[2, 1] - disc[0, 1])
-    if nbx == 0 and nby == 0:
-        raise RuntimeError(f"boundary normal could not be determined for mesh point {idx0 + 1}")
-    return nbx, nby
 
 
 def normals_to_boundary(

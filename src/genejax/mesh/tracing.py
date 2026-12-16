@@ -73,17 +73,6 @@ def trace_fieldline(
     return {"r": r, "z": z, "phi": phi, "arclength": np.abs(length)}
 
 
-def fieldline_length(
-    eq: NumericalEquilibriumReference,
-    r0: np.ndarray,
-    z0: np.ndarray,
-    dphi: float,
-    *,
-    substeps: int,
-) -> np.ndarray:
-    return trace_fieldline(eq, r0, z0, dphi, substeps=substeps)["arclength"]
-
-
 def _has_cupy_spline(eq: NumericalEquilibriumReference) -> bool:
     return type(eq.psi_spline).__name__ == "ParallaxBSpline2DCuPy"
 

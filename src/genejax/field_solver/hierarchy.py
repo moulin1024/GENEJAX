@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import cached_property
-from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -27,12 +26,6 @@ class FieldSolverStatic:
 
         arrays = self.field_solver_arrays
         return build_banded_solver(arrays["indices"], arrays["indptr"])
-
-
-def as_namespace(static: FieldSolverStatic) -> SimpleNamespace:
-    """Return a namespace with the historical ``field_solver_arrays`` attribute."""
-
-    return SimpleNamespace(field_solver_arrays=static.field_solver_arrays)
 
 
 def make_static_from_levels(

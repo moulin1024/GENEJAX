@@ -8,8 +8,6 @@ from typing import Any
 
 import numpy as np
 
-from genejax.mesh.products import EquilibriumMeshProducts
-
 
 @dataclass(frozen=True)
 class NormalizationConfig:
@@ -171,59 +169,4 @@ class RunConfig:
     collisions: CollisionConfig
     initial_condition: InitialConditionConfig
     field_solve: FieldSolveConfig
-    metadata: dict[str, Any]
-
-
-@dataclass(frozen=True)
-class FieldState:
-    phi: np.ndarray
-    apar: np.ndarray
-    bpar: np.ndarray
-
-
-@dataclass(frozen=True)
-class SpeciesState:
-    name: str
-    distribution: np.ndarray
-
-
-@dataclass(frozen=True)
-class MomentProducts:
-    density: dict[str, np.ndarray]
-    parallel_flow: dict[str, np.ndarray]
-    energy: dict[str, np.ndarray]
-    charge_density: np.ndarray
-    metadata: dict[str, Any]
-
-
-@dataclass(frozen=True)
-class FieldEquationInputs:
-    co_qn: np.ndarray
-    b_qn: np.ndarray
-    b_amps_law: np.ndarray
-    b_bpar: np.ndarray
-    metadata: dict[str, Any]
-
-
-@dataclass(frozen=True)
-class SimulationState:
-    time: float
-    step_index: int
-    fields: FieldState
-    species: tuple[SpeciesState, ...]
-    metadata: dict[str, Any]
-
-
-@dataclass(frozen=True)
-class StateDerivative:
-    fields: FieldState
-    species: tuple[SpeciesState, ...]
-    metadata: dict[str, Any]
-
-
-@dataclass(frozen=True)
-class StaticContext:
-    run: RunConfig
-    equilibrium: EquilibriumMeshProducts
-    velocity: VelocityGrid
     metadata: dict[str, Any]

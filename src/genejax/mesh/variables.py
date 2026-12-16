@@ -11,10 +11,6 @@ def read_phi_variable(variable: Any, phi_index: int, *, dtype=None) -> np.ndarra
     return np.asarray(variable[int(phi_index), :], dtype=dtype)
 
 
-def read_all_phi_variable(variable: Any, n_phi: int, *, dtype=None) -> np.ndarray:
-    return np.asarray(variable[:], dtype=dtype)
-
-
 def write_phi_variable(variable: Any, phi_index: int, values: np.ndarray) -> None:
     variable[int(phi_index), :] = values
 

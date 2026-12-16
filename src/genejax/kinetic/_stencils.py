@@ -52,60 +52,6 @@ def xz_second_order_derivatives(values, neighbor, prefac):
     return d_dx, d_dz
 
 
-def xz_distribution_stencils(
-    values,
-    neighbor,
-    prefac_cd_xz,
-    prefac_hyp_xz,
-    prefac_buffer,
-    *,
-    with_hyp_xz: bool,
-    with_buffer_diffusion: bool,
-):
-
-    f = values
-    f_xm2 = take_at(f, neighbor[(-2, 0)])
-    f_xm1 = take_at(f, neighbor[(-1, 0)])
-    f_xp1 = take_at(f, neighbor[(1, 0)])
-    f_xp2 = take_at(f, neighbor[(2, 0)])
-    f_zm2 = take_at(f, neighbor[(0, -2)])
-    f_zm1 = take_at(f, neighbor[(0, -1)])
-    f_zp1 = take_at(f, neighbor[(0, 1)])
-    f_zp2 = take_at(f, neighbor[(0, 2)])
-    d_dx = prefac_cd_xz * (
-        -f_xp2 / 12.0 + 2.0 * f_xp1 / 3.0 - 2.0 * f_xm1 / 3.0 + f_xm2 / 12.0
-    )
-    d_dz = prefac_cd_xz * (
-        -f_zp2 / 12.0 + 2.0 * f_zp1 / 3.0 - 2.0 * f_zm1 / 3.0 + f_zm2 / 12.0
-    )
-    if with_hyp_xz:
-        hyp_x = (
-            f_xm2
-            - 8.0 * f_xm1
-            + 2.0 * take_at(f, neighbor[(-1, 1)])
-            + 20.0 * f
-            + 2.0 * take_at(f, neighbor[(1, -1)])
-            - 8.0 * f_xp1
-            + f_xp2
-        )
-        hyp_z = (
-            f_zm2
-            - 8.0 * f_zm1
-            + 2.0 * take_at(f, neighbor[(-1, -1)])
-            + 2.0 * take_at(f, neighbor[(1, 1)])
-            - 8.0 * f_zp1
-            + f_zp2
-        )
-        hyp_xz = -prefac_hyp_xz * (hyp_x + hyp_z)
-    else:
-        hyp_xz = jnp.zeros_like(f)
-    if with_buffer_diffusion:
-        dif_xz = prefac_buffer * (f_xm1 + f_xp1 + f_zm1 + f_zp1 - 4.0 * f)
-    else:
-        dif_xz = jnp.zeros_like(f)
-    return d_dx, d_dz, hyp_xz, dif_xz
-
-
 def xz_distribution_stencils_and_arakawa(
     zeta_base,
     values,
@@ -387,15 +333,4 @@ def y_first(center, mapped, prefac):
         + p["cd_o"] * center
         + p["cd_p"] * mapped["p"]
         + p["cd_pp"] * mapped["pp"]
-    )
-
-
-def y_hyper(center, mapped, prefac):
-    p = y_prefac_for(center, prefac)
-    return -(
-        p["hyp_mm"] * mapped["mm"]
-        + p["hyp_m"] * mapped["m"]
-        + p["hyp_o"] * center
-        + p["hyp_p"] * mapped["p"]
-        + p["hyp_pp"] * mapped["pp"]
     )

@@ -7,7 +7,6 @@ from genejax.kinetic.terms.collision.contract import (
     CollisionPlan,
     CollisionSubterms,
 )
-from genejax.kinetic.terms.collision.moments import collision_velocity_moments
 from genejax.kinetic.terms.collision.relaxation import collision_relaxation_rhs
 
 __all__ = [
@@ -17,5 +16,4 @@ __all__ = [
     "CollisionSubterms",
     "build_collision_rhs",
     "collision_relaxation_rhs",
-    "collision_velocity_moments",
 ]

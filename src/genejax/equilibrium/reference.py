@@ -378,17 +378,6 @@ def rk4_trace(
     return {"r": r, "z": z, "phi": phi, "arclength": np.abs(length)}
 
 
-def rk4_fieldline_length(
-    eq: NumericalEquilibriumReference,
-    r0: np.ndarray,
-    z0: np.ndarray,
-    dphi: float,
-    *,
-    substeps: int,
-) -> np.ndarray:
-    return rk4_trace(eq, r0, z0, dphi, substeps=substeps)["arclength"]
-
-
 def norm_b_cartesian(
     eq: NumericalEquilibriumReference,
     xc: np.ndarray,

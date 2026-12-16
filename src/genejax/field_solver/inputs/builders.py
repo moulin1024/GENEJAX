@@ -5,7 +5,7 @@ from __future__ import annotations
 import jax
 import jax.numpy as jnp
 
-from genejax.field_solver.inputs.types import MaxwellFieldInputs, OhmInputs
+from genejax.field_solver.inputs.types import MaxwellFieldInputs
 from genejax.math_ops.layout import mesh_array_to_tile as _mesh_array_to_tile
 from genejax.math_ops.quadrature import field_moment_weights as _field_moment_weights
 from genejax.math_ops.quadrature import field_velocity_moments as _field_velocity_moments
@@ -20,12 +20,6 @@ def build_maxwell_field_inputs(distribution, arrays) -> MaxwellFieldInputs:
         b_amps_law=_jitted_maxwell_b_amps_law_kernel(distribution, arrays),
         b_bpar=_jitted_maxwell_b_bpar_kernel(distribution, arrays),
     )
-
-
-def build_ohm_inputs(lambda_ohm, b_ohm) -> OhmInputs:
-    """Wrap precomputed Ohm-law buffers in the field-input contract."""
-
-    return OhmInputs(lambda_ohm=lambda_ohm, b_ohm=b_ohm)
 
 
 def maxwell_field_inputs_kernel(distribution, arrays):

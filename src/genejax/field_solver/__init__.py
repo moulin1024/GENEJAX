@@ -1,9 +1,5 @@
 """Standalone field-equation solvers."""
 
-from genejax.field_solver.boundary import (
-    field_solver_requires_global_inputs,
-    validate_field_solver_stage_boundary,
-)
 from genejax.field_solver.hierarchy import FieldSolverStatic
 from genejax.field_solver.placement import (
     FieldSolverPlacement,
@@ -14,6 +10,4 @@ __all__ = [
     "FieldSolverPlacement",
     "FieldSolverStatic",
     "field_solver_communication_plan",
-    "field_solver_requires_global_inputs",
-    "validate_field_solver_stage_boundary",
 ]

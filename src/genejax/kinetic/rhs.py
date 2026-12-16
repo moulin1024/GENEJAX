@@ -15,17 +15,6 @@ from genejax.kinetic.types import (
 )
 
 
-def combine_pre_dynamic_rhs(static_rhs, collision_rhs) -> KineticRHSComponents:
-    """Combine static and collision terms into the pre-dynamic RHS."""
-
-    pre_dynamic = static_rhs + collision_rhs
-    return KineticRHSComponents(
-        static=static_rhs,
-        collision=collision_rhs,
-        pre_dynamic=pre_dynamic,
-    )
-
-
 def combine_pre_dynamic_terms(
     static_result: KineticTermResult,
     collision_result: KineticTermResult,
@@ -41,16 +30,6 @@ def combine_pre_dynamic_terms(
             static=static_result.diagnostics,
             collision=collision_result.diagnostics,
         ),
-    )
-
-
-def finish_rhs_with_dynamic(pre_dynamic_rhs, dynamic_rhs) -> KineticRHSComponents:
-    """Combine pre-dynamic and dynamic terms into the total RHS."""
-
-    return KineticRHSComponents(
-        pre_dynamic=pre_dynamic_rhs,
-        dynamic=dynamic_rhs,
-        total=pre_dynamic_rhs + dynamic_rhs,
     )
 
 

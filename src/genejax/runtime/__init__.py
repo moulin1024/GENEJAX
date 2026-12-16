@@ -9,7 +9,6 @@ from genejax.runtime.observers import (
     ObserverSet,
     RuntimeObserver,
 )
-from genejax.runtime.prepare import prepare_runtime_plan
 from genejax.runtime.report import RuntimeReport, build_runtime_report
 from genejax.runtime.step import run_one_step
 from genejax.runtime.types import (
@@ -34,7 +33,6 @@ __all__ = [
     "RuntimeRunResult",
     "RuntimeStepResult",
     "build_runtime_report",
-    "prepare_runtime_plan",
     "run_one_step",
     "run_steps",
     "runtime_event",

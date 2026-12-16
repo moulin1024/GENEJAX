@@ -143,12 +143,6 @@ def field_matvec_batched(coeffs, x, static):
     return out.at[:, arrays["ghost0"]].set(x[:, arrays["ghost0"]], unique_indices=True)
 
 
-def field_operator_residual_batched(coeffs, x, rhs, static):
-    """Return ``A @ x - rhs`` for validation and diagnostics."""
-
-    return field_matvec_batched(coeffs, x, static) - rhs
-
-
 def _stencil_inner_values(coeffs, stencil_values):
     if is_base_lambda_operator(coeffs):
         base_values = jnp.sum(coeffs["coeffs_base"] * stencil_values, axis=2)

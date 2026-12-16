@@ -1,14 +1,7 @@
-"""Magnetic-equilibrium interfaces and numerical-equilibrium helpers."""
+"""Numerical magnetic-equilibrium helpers."""
 
 from __future__ import annotations
 
-from .interface import (
-    EquilibriumMetadata,
-    MagneticEquilibrium,
-    NumericalEquilibrium,
-    load_equilibrium,
-    load_numerical_equilibrium,
-)
 from .numerical_2d import read_numerical_equilibrium_2d
 from .params import read_int_order_from_params, read_normalization_from_params
 from .reference import (
@@ -24,7 +17,6 @@ from .reference import (
     points_inside_polygon,
     poloidal_theta,
     read_reference_equilibrium,
-    rk4_fieldline_length,
     rk4_trace,
 )
 from .types import (
@@ -49,11 +41,8 @@ __all__ = [
     "DISTRICT_SOL",
     "DISTRICT_WALL",
     "SOLVED_DISTRICTS",
-    "EquilibriumMetadata",
     "FluxRegion",
     "GridLimits",
-    "MagneticEquilibrium",
-    "NumericalEquilibrium",
     "NumericalEquilibrium2D",
     "NumericalEquilibriumReference",
     "TWO_PI",
@@ -61,8 +50,6 @@ __all__ = [
     "evaluate_derived_geometry",
     "evaluate_fields",
     "in_divertor_vessel",
-    "load_equilibrium",
-    "load_numerical_equilibrium",
     "norm_b_cartesian",
     "numerical_target_mask",
     "points_inside_polygon",
@@ -71,6 +58,5 @@ __all__ = [
     "read_int_order_from_params",
     "read_normalization_from_params",
     "read_reference_equilibrium",
-    "rk4_fieldline_length",
     "rk4_trace",
 ]
