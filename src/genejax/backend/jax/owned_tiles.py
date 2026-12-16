@@ -105,13 +105,19 @@ class OwnedTileKernels:
                 "vp_lambda_weights": adjoint_vp_weights(weights, a["vp"]),
                 "vp2_lambda_weights": adjoint_vp_weights(weights * a["vp"][:, None], a["vp"]),
             }
-        if model.prescribed_sources is not None or model.plans["collision"].include_relaxation:
+        self.has_static = bool(self.static.get("production_static_rhs", False))
+        self.has_collision = bool(self.collision.get("production_collision_rhs", False))
+        if model.plans["collision"].include_relaxation and not np.all(
+            np.asarray(self.collision.get("collision_frequency", 0.0)) == 0.0
+        ):
             raise ValueError(
-                "bounded tiles currently require production BGK without prescribed sources or extra relaxation"
+                "bounded tiles currently require production BGK without extra relaxation"
             )
 
         self._use_skew = resolved.physics.parallel_stencil == "skew"
-        self.use_kinetic_pallas = resolved.kernel.fused_kinetic_pallas and pallas_kinetic_available()
+        self.use_kinetic_pallas = (
+            self.has_static and resolved.kernel.fused_kinetic_pallas and pallas_kinetic_available()
+        )
         if self.use_kinetic_pallas:
             self._init_pallas_static()
             vp_host = np.asarray(self.static["static_arrays"]["vp"], dtype=np.float64)
@@ -188,14 +194,23 @@ class OwnedTileKernels:
         """Enable pure-JAX pinned-host 2N LSRK residual staging."""
         self.host_residual = PallasHostResidualStage(self)
 
+    def set_cached_collog(self, collog: Any) -> None:
+        """Bind a precomputed fixed-initial Coulomb logarithm onto this tile bundle."""
+        self.collog = collog
+        self.cached = collog is not None
+
     def _coefficients(self, f):
         count = f.shape[1]
         start = jax.lax.axis_index("species") * count if self.layout is not None else 0
-        local_collision = _species_arrays(
-            self.collision["collision_arrays"],
-            {"mass", "charge", "temp_scaling", "prefac_bps"},
-            start,
-            count,
+        local_collision = (
+            _species_arrays(
+                self.collision["collision_arrays"],
+                {"mass", "charge", "temp_scaling", "prefac_bps"},
+                start,
+                count,
+            )
+            if self.has_collision
+            else None
         )
         local_induction = _species_arrays(
             self.induction, {"mass", "charge", "temp_scaling"}, start, count
@@ -209,11 +224,15 @@ class OwnedTileKernels:
         local_ohm = _species_arrays(
             self.ohm_arrays, {"lambda_psolvers", "b_psolvers", "prefac_bps"}, start, count
         )
-        species = jax.lax.dynamic_slice_in_dim(self.static["static_species_params"], start, count)
+        species = (
+            jax.lax.dynamic_slice_in_dim(self.static["static_species_params"], start, count)
+            if self.has_static
+            else None
+        )
         return (
             start,
             species,
-            self._mu_arrays(local_collision, f),
+            self._mu_arrays(local_collision, f) if local_collision is not None else None,
             self._mu_arrays(local_induction, f),
             self._mu_arrays(local_maxwell, f),
             self._mu_arrays(local_ohm, f),
@@ -303,6 +322,8 @@ class OwnedTileKernels:
         return moments
 
     def _coulomb_log(self, f):
+        if not self.has_collision:
+            return jnp.zeros((f.shape[0], f.shape[2]), dtype=f.dtype)
         moments = self._collision_moment_stack(f, self._coefficients(f)[2])
         return _jax_coulomb_logarithm(moments, self.collision["collision_params"])
 
@@ -360,7 +381,7 @@ class OwnedTileKernels:
         coeff = self._coefficients(f)
         moments = (
             self._collision_moment_stack(f, coeff[2])
-            if (self.block.species_parts > 1 or self.velocity_axes)
+            if (self.has_collision and (self.block.species_parts > 1 or self.velocity_axes))
             else None
         )
         vh = vp_halos(f, self.block.vp_parts) if self.block.vp_parts > 1 else None
@@ -372,16 +393,21 @@ class OwnedTileKernels:
         )
 
     def _pre(self, f, field, f_halos, field_halos, index, coeff, collog, previous=None):
-        tile = stencil_tile(f, f_halos, index, previous, stack=False)
-        ft = stencil_tile(field, field_halos, index)
-        static = self._static_center(
-            tile,
-            ft,
-            coeff,
-            self._mu_arrays(self.static["static_arrays"], tile[2]),
-            self.static["static_psolvers"],
-            boundary=self._vp_boundary(coeff, index),
-        )
+        if self.has_static:
+            tile = stencil_tile(f, f_halos, index, previous, stack=False)
+            ft = stencil_tile(field, field_halos, index)
+            static = self._static_center(
+                tile,
+                ft,
+                coeff,
+                self._mu_arrays(self.static["static_arrays"], tile[2]),
+                self.static["static_psolvers"],
+                boundary=self._vp_boundary(coeff, index),
+            )
+        else:
+            static = jnp.zeros_like(f[index])
+        if not self.has_collision:
+            return static
         return static + self._collision_part(f[index], index, coeff, collog)
 
     def _derivative(self, f, field, fh, eh, index, coeff, collog, epar, previous=None):
@@ -400,7 +426,6 @@ class OwnedTileKernels:
     def _pallas_prep(self, f, phi, apar, bpar, epar, collog):
         field = jnp.stack((phi, apar, bpar), axis=-1)
         coeff = self._coefficients(f)
-        moments = self._collision_moment_stack(f, coeff[2])
         fh = phi_halos(f, self.block.phi_parts)
         eh = phi_halos(field, self.block.phi_parts)
         vh = vp_halos(f, self.block.vp_parts) if self.block.vp_parts > 1 else None
@@ -414,14 +439,18 @@ class OwnedTileKernels:
             with_nlin_polarization=self._with_nlin_polarization,
             use_skew=self._use_skew,
         )
-        coll_params = prepare_coll_params_2d(
-            moments,
-            collog if self.cached else None,
-            self.collision["collision_arrays"],
-            self.collision["collision_params"],
-            species_offset=coeff[0],
-            n_sp_local=f.shape[1],
-        )
+        if self.has_collision:
+            moments = self._collision_moment_stack(f, coeff[2])
+            coll_params = prepare_coll_params_2d(
+                moments,
+                collog if self.cached else None,
+                self.collision["collision_arrays"],
+                self.collision["collision_params"],
+                species_offset=coeff[0],
+                n_sp_local=f.shape[1],
+            )
+        else:
+            coll_params = jnp.zeros((f.shape[0], f.shape[1], f.shape[2], 1, 4), dtype=f.dtype)
         local_static = self._mu_arrays(self.static["static_arrays"], f)
         return (
             fh,

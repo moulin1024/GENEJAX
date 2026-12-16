@@ -122,9 +122,9 @@ def test_vp_guardrails(tmp_path):
                                      n_phi=4, vp_parts=parts, n_vp=size)
     params = write_phi_case(tmp_path, n_phi=4, n_mu=4, n_vp=80)
     base = RunRequest.from_paths(params)
-    with pytest.raises(ValueError, match="bounded phi_species"):
+    with pytest.raises(ValueError, match="phi_species"):
         replace(base, vp_partitions=2)
-    with pytest.raises(ValueError, match="bounded phi_species"):
+    with pytest.raises(ValueError, match="memory_mode"):
         replace(base, vp_partitions=2, sharding="phi_species", distributed_backend="jax", memory_mode="legacy")
 
 

@@ -25,7 +25,12 @@ def test_request_rejects_third_species(tmp_path):
     from phi_distributed_case import write_phi_case
     request = RunRequest.from_paths(write_phi_case(tmp_path, n_phi=4))
     with pytest.raises(ValueError, match="at most 2"):
-        replace(request, sharding="species", run=replace(request.run, species=(*request.run.species, request.run.species[0])))
+        replace(
+            request,
+            sharding="phi_species",
+            distributed_backend="jax",
+            run=replace(request.run, species=(*request.run.species, request.run.species[0])),
+        )
 
 
 @pytest.mark.parametrize("order", ["phi_mu_species", "mu_phi_species", "species_mu_phi"])

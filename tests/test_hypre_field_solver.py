@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gc
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -289,12 +290,16 @@ def test_field_solver_runtime_registry_resolves_hypre() -> None:
 
 
 def test_import_genejax_does_not_eagerly_import_hypre_backend() -> None:
+    src_dir = str(Path(__file__).resolve().parents[1] / "src")
+    env = dict(os.environ)
+    env["PYTHONPATH"] = src_dir + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
     proc = subprocess.run(
         [
             sys.executable,
             "-c",
             "import sys, genejax; assert 'genejax.backend.jax.hypre' not in sys.modules",
         ],
+        env=env,
         capture_output=True,
         text=True,
         check=False,

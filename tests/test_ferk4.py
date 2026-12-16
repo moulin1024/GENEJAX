@@ -1,4 +1,4 @@
-"""FERK4 history, solve schedule and nonlinear temporal order."""
+"""FERK4 field extrapolation, schedule, and nonlinear temporal order."""
 
 from dataclasses import replace
 from types import SimpleNamespace
@@ -7,15 +7,15 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from genejax.field_solver.stage import FieldSolveDiagnostics, FieldSolveOutputs
-from genejax.state import DynamicState, FieldState
-from genejax.timestep.ferk4_runner import (
+from genejax.backend.jax.stage_bundle import (
     ENDPOINT_WEIGHTS,
     HALF_STEP_WEIGHTS,
-    Ferk4Runner,
-    predict_fields,
     predict_field_pair,
+    predict_fields,
 )
+from genejax.field_solver.stage import FieldSolveDiagnostics
+from genejax.state import DynamicState, FieldState
+from genejax.timestep.integrators import FERK4Integrator
 
 
 @pytest.mark.parametrize("node,weights", [(0.5, HALF_STEP_WEIGHTS), (1.0, ENDPOINT_WEIGHTS)])
@@ -31,61 +31,69 @@ def test_cubic_prediction(node, weights):
 
 def test_batched_field_prediction_and_diagnostics():
     from genejax.timestep.bounded_runner import _unpack_maxwell_diagnostics, _unpack_ohm_diagnostics
+
     rng = np.random.default_rng(721)
     names = ("phi", "apar", "bpar", "epar")
-    history = [FieldState(**{name: jnp.asarray(rng.normal(size=(4, 7))) for name in names})
-               for _ in range(4)]
+    history = [
+        FieldState(**{name: jnp.asarray(rng.normal(size=(4, 7))) for name in names})
+        for _ in range(4)
+    ]
     for actual, weights in zip(predict_field_pair(history), (HALF_STEP_WEIGHTS, ENDPOINT_WEIGHTS)):
         expected = predict_fields(history, weights)
         for name in names:
             np.testing.assert_allclose(getattr(actual, name), getattr(expected, name), rtol=1e-14, atol=1e-14)
-    ds = jnp.asarray([[.5, .01, 7], [1.5, .03, 9]])
+    ds = jnp.asarray([[0.5, 0.01, 7], [1.5, 0.03, 9]])
     np.testing.assert_array_equal(_unpack_maxwell_diagnostics(ds), ds)
     np.testing.assert_array_equal(_unpack_ohm_diagnostics(ds[0]), ds[0])
 
 
-class ScalarFerk4(Ferk4Runner):
-    """Nonlinear solved field E(u)=u, RHS=u E, exact u=1/(1-t)."""
+class _ScalarFerk4Bundle:
+    """Nonlinear solved field E(u)=u, RHS=u*E, exact u=1/(1-t)."""
 
     def __init__(self):
-        self.history, self.endpoint_rhs, self.expected = [], None, None
         self.counts = dict(maxwell=0, ohm=0, rhs=0)
-        self.static_model = SimpleNamespace(
-            policies={"field": {"policy": SimpleNamespace(bpar_mode="zero")}},
-            prescribed_sources=None,
-            field_static=None,
-            field_caches=None,
-        )
-        self.field_solver = self.solve
-        self._field_inputs = lambda f, t: f
-        self.ohm_input_runner = lambda f, pre: f
-        self.ohm_solver = self.ohm
-        self.pre_dynamic_kernel = self.rhs
-        self.total_rhs_kernel = lambda pre, f, epar: pre + f * epar / 3
-        self.state_update_kernel = lambda f, k, scale: f + scale * k
-        self.stage_update_kernel = self.state_update_kernel
-        self.accumulated_update_kernel = self.state_update_kernel
-        self._stage_diagnostics = lambda d: d
+        self.source_bpar_mode = False
 
-    def solve(self, f, *args, **kwargs):
-        self.counts["maxwell"] += 1
-        return FieldSolveOutputs(
-            phi=f, apar=f, bpar=f * 0, epar=None, diagnostics=FieldSolveDiagnostics(None, None)
-        )
+    def log_for(self, distribution):
+        return 1.0
 
-    def ohm(self, f, **kwargs):
-        self.counts["ohm"] += 1
-        return f, None
+    def place_fields(self, fields):
+        return fields
 
-    def rhs(self, f, phi, *args):
+    def source_bpar(self, distribution, fields):
+        return fields
+
+    def _rhs(self, u, args):
         self.counts["rhs"] += 1
-        return f * (phi + args[0]) / 3
+        phi, apar, _bpar, epar, _log = args
+        return u * (phi + apar + epar) / 3.0
 
-    def _solve_endpoint_fields(self, state, guess):
-        self.solve(state.distribution)
-        return replace(
-            state, fields=replace(state.fields, phi=state.distribution, apar=state.distribution)
-        )
+    def solve_maxwell(self, u, fields):
+        self.counts["maxwell"] += 1
+        return FieldState(phi=u, apar=u, bpar=u * 0.0, epar=fields.epar), FieldSolveDiagnostics(None, None)
+
+    def solve_ohm(self, u, fields, log, *, retain_endpoint_rhs=False):
+        self.counts["ohm"] += 1
+        out = replace(fields, epar=u)
+        retained = self._rhs(u, (out.phi, out.apar, out.bpar, out.epar, log)) if retain_endpoint_rhs else None
+        return out, None, retained
+
+    def rk4_first(self, original, args, w, s):
+        k = self._rhs(original, args)
+        return original + w * k, original + s * k
+
+    def rk4_cached_first(self, original, cached, w, s):
+        return original + w * cached, original + s * cached
+
+    def rk4_advance(self, original, acc, stage, args, w, s):
+        k = self._rhs(stage, args)
+        return acc + w * k, original + s * k
+
+    def rk4_final(self, stage, acc, args, w):
+        return acc + w * self._rhs(stage, args)
+
+    def synchronize(self, values):
+        pass
 
 
 def initial():
@@ -105,14 +113,15 @@ def initial():
 def test_ferk4_fourth_order_and_endpoint_reuse():
     errors = []
     for n in (20, 40, 80):
-        runner = ScalarFerk4()
+        bundle = _ScalarFerk4Bundle()
+        runner = FERK4Integrator(bundle, cache_endpoint_rhs=True, predict_fields_fn=predict_fields)
         plan = SimpleNamespace(dt=0.4 / n, execution=SimpleNamespace(axis="single"))
         state = initial()
         for step in range(n):
-            before = runner.counts.copy()
+            before = bundle.counts.copy()
             state = runner.step(plan, state).state
             if step >= 3:
-                assert {k: runner.counts[k] - before[k] for k in before} == dict(
+                assert {k: bundle.counts[k] - before[k] for k in before} == dict(
                     maxwell=1, ohm=1, rhs=4
                 )
         errors.append(abs(float(state.distribution) - 1 / 0.6))
@@ -121,18 +130,21 @@ def test_ferk4_fourth_order_and_endpoint_reuse():
 
 
 def test_changed_dt_and_restart_rebuild_history():
-    runner = ScalarFerk4()
+    bundle = _ScalarFerk4Bundle()
+    runner = FERK4Integrator(bundle, cache_endpoint_rhs=True, predict_fields_fn=predict_fields)
     plan = SimpleNamespace(dt=0.01, execution=SimpleNamespace(axis="single"))
     state = initial()
     for _ in range(5):
         state = runner.step(plan, state).state
     assert len(runner.history) == 4
-    before = runner.counts.copy()
+    before = bundle.counts.copy()
     plan.dt = 0.005
     result = runner.step(plan, state)
     assert len(runner.history) == 2
-    assert runner.counts["maxwell"] - before["maxwell"] == 5
-    fresh = ScalarFerk4().step(plan, state)
+    assert bundle.counts["maxwell"] - before["maxwell"] == 5
+    fresh = FERK4Integrator(_ScalarFerk4Bundle(), cache_endpoint_rhs=True, predict_fields_fn=predict_fields).step(
+        plan, state
+    )
     np.testing.assert_allclose(result.state.distribution, fresh.state.distribution, rtol=1.0e-14)
 
 
@@ -143,14 +155,5 @@ def test_request_selects_ferk4_and_rejects_unsupported_solver(tmp_path):
     params = _write_case(tmp_path, scheme="ferk4")
     request = RunRequest.from_paths(params, field_solver="hypre")
     assert request.run.time_loop.time_stepping_scheme == "ferk4"
-    with pytest.raises(ValueError, match="ferk4 requires HYPRE"):
+    with pytest.raises(ValueError, match="ferk4"):
         RunRequest.from_paths(params, field_solver="direct")
-
-
-def test_unprepared_ferk4_does_not_silently_run_rk4():
-    from genejax.runtime import RuntimePlan
-    from genejax.timestep.sectioned_runner import sectioned_rk4_runner_for_plan
-
-    plan = RuntimePlan(static_model=None, dt=0.01, time_stepping_scheme="ferk4")
-    with pytest.raises(ValueError, match="requires prepare_run"):
-        sectioned_rk4_runner_for_plan(plan)

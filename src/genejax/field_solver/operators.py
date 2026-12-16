@@ -13,20 +13,16 @@ def build_operator_hierarchy_from_components(
     lambda_levels: tuple[object, ...],
     static,
 ) -> tuple[dict[str, object], ...]:
-    """Assemble rediscretized five-point operators for all field-mesh levels."""
+    """Assemble the single-layer five-point field operator."""
 
-    levels = static.field_solver_arrays["levels"]
-    n_levels = int(static.field_solver_arrays.get("n_levels", len(levels)))
-    operators = []
-    for level_index in range(n_levels):
-        coeffs, diag = assemble_level_operator_coeffs(
-            co_levels[level_index],
-            xi_levels[level_index],
-            lambda_levels[level_index],
-            levels[level_index],
-        )
-        operators.append({"coeffs": coeffs, "diag": diag})
-    return tuple(operators)
+    level = static.field_solver_arrays["levels"][0]
+    coeffs, diag = assemble_level_operator_coeffs(
+        co_levels[0],
+        xi_levels[0],
+        lambda_levels[0],
+        level,
+    )
+    return ({"coeffs": coeffs, "diag": diag},)
 
 
 def build_operator_base_hierarchy_from_components(
@@ -34,19 +30,15 @@ def build_operator_base_hierarchy_from_components(
     xi_levels: tuple[object, ...],
     static,
 ) -> tuple[dict[str, object], ...]:
-    """Assemble the static part of rediscretized five-point operators."""
+    """Assemble the static part of the single-layer five-point field operator."""
 
-    levels = static.field_solver_arrays["levels"]
-    n_levels = int(static.field_solver_arrays.get("n_levels", len(levels)))
-    operators = []
-    for level_index in range(n_levels):
-        coeffs_base, diag_base = assemble_level_operator_base_coeffs(
-            co_levels[level_index],
-            xi_levels[level_index],
-            levels[level_index],
-        )
-        operators.append({"coeffs_base": coeffs_base, "diag_base": diag_base})
-    return tuple(operators)
+    level = static.field_solver_arrays["levels"][0]
+    coeffs_base, diag_base = assemble_level_operator_base_coeffs(
+        co_levels[0],
+        xi_levels[0],
+        level,
+    )
+    return ({"coeffs_base": coeffs_base, "diag_base": diag_base},)
 
 
 def build_operator_hierarchy_from_base_lambda_terms(
@@ -54,26 +46,22 @@ def build_operator_hierarchy_from_base_lambda_terms(
     lambda_levels: tuple[object, ...],
     static,
 ) -> tuple[dict[str, object], ...]:
-    """Build operator levels that keep base coefficients and lambda separate."""
+    """Build single-layer operator keeping base coefficients and lambda separate."""
 
-    levels = static.field_solver_arrays["levels"]
-    n_levels = int(static.field_solver_arrays.get("n_levels", len(levels)))
-    operators = []
-    for level_index in range(n_levels):
-        lambda_values = lambda_levels[level_index]
-        diag = add_lambda_to_diag_base(
-            base_levels[level_index]["diag_base"],
-            lambda_values,
-            levels[level_index],
-        )
-        operators.append(
-            {
-                "coeffs_base": base_levels[level_index]["coeffs_base"],
-                "lambda": lambda_values,
-                "diag": diag,
-            }
-        )
-    return tuple(operators)
+    level = static.field_solver_arrays["levels"][0]
+    lambda_values = lambda_levels[0]
+    diag = add_lambda_to_diag_base(
+        base_levels[0]["diag_base"],
+        lambda_values,
+        level,
+    )
+    return (
+        {
+            "coeffs_base": base_levels[0]["coeffs_base"],
+            "lambda": lambda_values,
+            "diag": diag,
+        },
+    )
 
 
 def assemble_level_operator_coeffs(co, xi, lambda_, level: dict[str, Any]):

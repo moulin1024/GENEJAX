@@ -13,9 +13,55 @@ from genejax.model.policies import ExecutionPolicies, resolve_execution_policies
 from genejax.operators.gyrokinetic import GyrokineticRhsOperator, build_gyrokinetic_rhs_operator
 from genejax.state import FieldState
 
+HALF_STEP_WEIGHTS = (-5 / 16, 21 / 16, -35 / 16, 35 / 16)
+ENDPOINT_WEIGHTS = (-1.0, 4.0, -6.0, 4.0)
+
+
+@jax.jit
+def _extrapolate(weights, *values):
+    return sum(weight * value for weight, value in zip(weights, values, strict=True))
+
+
+def predict_fields(history, weights):
+    """Cubic extrapolation of the solved electromagnetic endpoint history."""
+    return FieldState(
+        **{
+            name: _extrapolate(weights, *(getattr(fields, name) for fields in history))
+            for name in ("phi", "apar", "bpar", "epar")
+        }
+    )
+
+
+@jax.jit
+def _predict_pair_arrays(history):
+    return tuple(
+        tuple(_extrapolate(weights, *values) for values in zip(*history, strict=True))
+        for weights in (HALF_STEP_WEIGHTS, ENDPOINT_WEIGHTS)
+    )
+
+
+def predict_field_pair(history):
+    """Submit both field-only predictions together, without packing copies."""
+    names = ("phi", "apar", "bpar", "epar")
+    arrays = tuple(tuple(getattr(fields, name) for name in names) for fields in history)
+    return tuple(
+        FieldState(**dict(zip(names, values, strict=True)))
+        for values in _predict_pair_arrays(arrays)
+    )
+
 
 def _cached_rk4_update(original: Any, rhs: Any, weight: float, scale: float):
     return original + weight * rhs, original + scale * rhs
+
+
+@jax.jit
+def _forced_rk4_advance(original: Any, accumulated: Any, rhs: Any, weight: float, scale: float):
+    return accumulated + weight * rhs, original + scale * rhs
+
+
+@jax.jit
+def _forced_rk4_final(accumulated: Any, rhs: Any, weight: float):
+    return accumulated + weight * rhs
 
 
 # Cache storage transfers to an output buffer on consumption.
@@ -62,6 +108,13 @@ class JaxLoweredStageBundle:
     def source_bpar_mode(self) -> bool:
         return self.static_model.policies["field"]["policy"].bpar_mode == "source"
 
+    @property
+    def has_prescribed_sources(self) -> bool:
+        return self.static_model.prescribed_sources is not None
+
+    def set_stage_time(self, stage_time: float) -> None:
+        self._field_bridge.set_stage_time(stage_time)
+
     def log_for(self, distribution: Any) -> Any:
         return self.tiles.log_for(distribution)
 
@@ -96,6 +149,8 @@ class JaxLoweredStageBundle:
         weight_dt: float,
         scale_dt: float,
     ) -> tuple[Any, Any]:
+        if self.has_prescribed_sources:
+            return cached_rk4_update(original, self._field_bridge.pop_forced_rhs(), weight_dt, scale_dt)
         return self.tiles.first(original, *stage_args, weight_dt, scale_dt)
 
     def rk4_cached_first(
@@ -116,6 +171,10 @@ class JaxLoweredStageBundle:
         weight_dt: float,
         scale_dt: float,
     ) -> tuple[Any, Any]:
+        if self.has_prescribed_sources:
+            return _forced_rk4_advance(
+                original, accumulated, self._field_bridge.pop_forced_rhs(), weight_dt, scale_dt
+            )
         return self.tiles.advance(original, accumulated, stage, *stage_args, weight_dt, scale_dt)
 
     def rk4_final(
@@ -125,6 +184,8 @@ class JaxLoweredStageBundle:
         stage_args: tuple[Any, ...],
         weight_dt: float,
     ) -> Any:
+        if self.has_prescribed_sources:
+            return _forced_rk4_final(accumulated, self._field_bridge.pop_forced_rhs(), weight_dt)
         return self.tiles.final(stage, accumulated, *stage_args, weight_dt)
 
     def synchronize(self, values: Any) -> None:

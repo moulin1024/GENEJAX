@@ -35,75 +35,31 @@ def solve_field_stage_direct(
 
     ohm_inputs = kwargs.get("ohm_inputs")
     n_phi = int(np.asarray(field_inputs.b_qn).shape[0])
-    arrays = static.field_solver_arrays
-    if "indptr" in arrays and int(arrays.get("nnz", 0)) > 0:
-        qn_requests = [
-            assemble_quasineutrality_request(
-                field_inputs.co_qn[phi_index],
-                field_inputs.b_qn[phi_index],
-                static,
-                caches,
-            )
-            for phi_index in range(n_phi)
-        ]
-        amp_requests = [
-            assemble_ampere_request(field_inputs.b_amps_law[phi_index], static, caches)
-            for phi_index in range(n_phi)
-        ]
-        phi_values, qn_info = solve_field_requests_direct(qn_requests, static)
-        apar_values, amp_info = solve_field_requests_direct(amp_requests, static)
-        if ohm_inputs is not None:
-            ohm_requests = [
-                assemble_ohm_request(
-                    ohm_inputs.lambda_ohm[phi_index],
-                    ohm_inputs.b_ohm[phi_index],
-                    static,
-                    caches,
-                )
-                for phi_index in range(n_phi)
-            ]
-            epar_output, ohm_info = solve_field_requests_direct(ohm_requests, static)
-        else:
-            epar_output = None
-            ohm_info = _zero_diagnostics(n_phi)
-        zeros = np.zeros_like(np.asarray(field_inputs.b_bpar), dtype=np.float64)
-        return FieldSolveOutputs(
-            phi=phi_values,
-            apar=apar_values,
-            bpar=zeros,
-            epar=epar_output,
-            diagnostics=FieldSolveDiagnostics(
-                quasineutrality=qn_info,
-                ampere=amp_info,
-                ohm=ohm_info,
-            ),
+    qn_requests = [
+        assemble_quasineutrality_request(
+            field_inputs.co_qn[phi_index],
+            field_inputs.b_qn[phi_index],
+            static,
+            caches,
         )
-
-    qn_requests = []
-    amp_requests = []
-    ohm_requests = []
-    for phi_index in range(n_phi):
-        qn_requests.append(
-            assemble_quasineutrality_request(
-                field_inputs.co_qn[phi_index],
-                field_inputs.b_qn[phi_index],
-                static,
-                caches,
-            )
-        )
-        amp_requests.append(assemble_ampere_request(field_inputs.b_amps_law[phi_index], static, caches))
-        if ohm_inputs is not None:
-            ohm_requests.append(
-                assemble_ohm_request(
-                    ohm_inputs.lambda_ohm[phi_index],
-                    ohm_inputs.b_ohm[phi_index],
-                    static,
-                    caches,
-                )
-            )
+        for phi_index in range(n_phi)
+    ]
+    amp_requests = [
+        assemble_ampere_request(field_inputs.b_amps_law[phi_index], static, caches)
+        for phi_index in range(n_phi)
+    ]
     phi_values, qn_info = solve_field_requests_direct(qn_requests, static)
     apar_values, amp_info = solve_field_requests_direct(amp_requests, static)
-    if ohm_requests:
+    if ohm_inputs is not None:
+        ohm_requests = [
+            assemble_ohm_request(
+                ohm_inputs.lambda_ohm[phi_index],
+                ohm_inputs.b_ohm[phi_index],
+                static,
+                caches,
+            )
+            for phi_index in range(n_phi)
+        ]
         epar_output, ohm_info = solve_field_requests_direct(ohm_requests, static)
     else:
         epar_output = None
@@ -120,89 +76,6 @@ def solve_field_stage_direct(
             ohm=ohm_info,
         ),
     )
-
-
-def _solve_quasineutrality_batch_direct_csr(field_inputs, static, caches):
-    data = jnp.stack(
-        [
-            _assemble_direct_csr_data(
-                field_inputs.co_qn[phi_index],
-                caches.quasineutrality["xi_levels"][0],
-                caches.quasineutrality["lambda_levels"][0],
-                static,
-            )
-            for phi_index in range(int(np.asarray(field_inputs.b_qn).shape[0]))
-        ],
-        axis=0,
-    )
-    rhs = jnp.stack([_assemble_direct_rhs(field_inputs.b_qn[i], static) for i in range(data.shape[0])], axis=0)
-    return _solve_csr_data_batch(data, rhs, static)
-
-
-def _solve_ampere_batch_direct_csr(field_inputs, static, caches):
-    requests = [
-        assemble_ampere_request(field_inputs.b_amps_law[phi_index], static, caches)
-        for phi_index in range(int(np.asarray(field_inputs.b_amps_law).shape[0]))
-    ]
-    return _solve_field_requests_jax_csr(requests, static)
-
-
-def _solve_ohm_batch_direct_csr(ohm_inputs, static, caches):
-    arrays = static.field_solver_arrays
-    inner0 = arrays["inner0"]
-    data = jnp.stack(
-        [
-            _assemble_direct_csr_data(
-                caches.ohm["co_levels"][0],
-                caches.ohm["xi_levels"][0],
-                ohm_inputs.lambda_ohm[phi_index][inner0],
-                static,
-            )
-            for phi_index in range(int(np.asarray(ohm_inputs.b_ohm).shape[0]))
-        ],
-        axis=0,
-    )
-    rhs = jnp.stack([_assemble_direct_rhs(ohm_inputs.b_ohm[i], static) for i in range(data.shape[0])], axis=0)
-    return _solve_csr_data_batch(data, rhs, static)
-
-
-def _assemble_direct_csr_data(co, xi, lambda_, static):
-    arrays = static.field_solver_arrays
-    co = jnp.asarray(co, dtype=jnp.float64)
-    xi = jnp.asarray(xi, dtype=jnp.float64)
-    lambda_ = jnp.asarray(lambda_, dtype=jnp.float64)
-    fes = arrays["fes"]
-    co_center = co[fes[:, 4] - 1]
-    c0 = co[fes[:, 0] - 1] + co_center
-    c1 = co[fes[:, 1] - 1] + co_center
-    c2 = co[fes[:, 2] - 1] + co_center
-    c3 = co[fes[:, 3] - 1] + co_center
-    c4 = -(c0 + c1 + c2 + c3)
-    two_h2_inv = 1.0 / (2.0 * arrays["spacing_f"] * arrays["spacing_f"])
-    xiv = xi * two_h2_inv
-    stencil_values = jnp.stack(
-        [
-            -xiv * c0,
-            -xiv * c1,
-            -xiv * c2,
-            -xiv * c3,
-            -xiv * c4 + lambda_,
-        ],
-        axis=1,
-    )
-    inner_values = jnp.take_along_axis(stencil_values, arrays["inner_order"], axis=1)
-    data = jnp.zeros((arrays["nnz"],), dtype=jnp.float64)
-    data = data.at[arrays["inner_positions"].reshape(-1)].set(inner_values.reshape(-1))
-    data = data.at[arrays["boundary_positions"]].set(arrays["boundary_values"])
-    return data.at[arrays["ghost_positions"]].set(1.0)
-
-
-def _assemble_direct_rhs(source, static):
-    arrays = static.field_solver_arrays
-    source = jnp.asarray(source, dtype=jnp.float64)
-    rhs = jnp.zeros((arrays["n_points"],), dtype=jnp.float64)
-    rhs = rhs.at[arrays["inner0"]].set(source[arrays["inner0"]])
-    return rhs.at[arrays["boundary0"]].set(arrays["boundary_rhs"])
 
 
 def solve_field_requests_direct(requests, static) -> tuple[np.ndarray, EquationSolveDiagnostics]:

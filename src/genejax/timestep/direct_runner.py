@@ -18,7 +18,6 @@ from genejax.numerics.time_integration import StepResult
 from genejax.runtime import RuntimePlan
 from genejax.state import DynamicState
 from genejax.timestep.schedule import run_rk4_schedule
-from genejax.timestep.sectioned_runner import sectioned_rk4_runner_for_plan
 from genejax.timestep.stage import evaluate_kinetic_field_stage
 from genejax.timestep.stage_inputs import (
     StageInputOverlays,
@@ -31,7 +30,9 @@ def step_direct_case(plan: RuntimePlan, state: DynamicState) -> StepResult:
 
     static_model = plan.static_model
     if static_model.policies["field"].get("solver") == "hypre":
-        return sectioned_rk4_runner_for_plan(plan).step(plan, state)
+        if plan.stepper is None:
+            raise RuntimeError("HYPRE stepping requires a prepared stepper on RuntimePlan")
+        return plan.stepper.step(plan, state)
 
     def solve(stage_state, guess):
         return solve_fields_for_state(

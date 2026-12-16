@@ -9,25 +9,23 @@ from genejax.runtime.profiling import COMPONENTS
 
 def write_step_profile(path: Path, records, *, warmup_steps: int):
     measured = records[warmup_steps:]
-    keys = (*COMPONENTS, "rest", "total")
+    seen_keys: list[str] = []
+    for row in measured:
+        for key in row["seconds"]:
+            if key not in seen_keys and key not in {"rest", "total"}:
+                seen_keys.append(key)
+    keys = (*seen_keys, "rest", "total") if seen_keys else (*COMPONENTS, "rest", "total")
     report = {
-        "schema": "genejax.step_profile.v3",
+        "schema": "genejax.step_profile.v4",
         "units": "seconds",
-        "scope": "single-layout HYPRE RK4; synchronized host wall time; initialization and output excluded",
+        "scope": "production HYPRE + Pallas-Triton runner; synchronized host wall time; initialization and output excluded",
         "definitions": {
-            "static_rhs_collision": "Fused static Vlasov and collision RHS, including composition and any prescribed kinetic source, summed over all evaluations",
-            "exchange": "Zero: no inter-device exchange in the supported single layout",
-            "maxwell_solver": "Maxwell solver calls, including the endpoint solve; input construction excluded",
-            "ohm_solver": "Ohm solver calls; input construction excluded",
-            "maxwell_inputs_stage": "Maxwell input construction for the four RK stages, including any stage Maxwell sources",
-            "maxwell_inputs_endpoint": "Endpoint Maxwell input construction using the production endpoint builder; sources excluded",
-            "ohm_inputs": "Ohm coefficient and source construction from the distribution and pre-dynamic RHS",
-            "induction_rhs": "Dynamic induction RHS plus completion of the total kinetic RHS",
-            "rk_stage_update": "Three intermediate RK distribution updates",
-            "rk_accumulation_initial": "First weighted RK accumulation into a new buffer",
-            "rk_accumulation_update": "Remaining three weighted RK accumulations with buffer donation",
-            "input_synchronization": "Input readiness waits and recursive input inspection before all component calls",
-            "rest": "Residual host orchestration, buffer release, record construction, uninstrumented source corrections and profiling overhead",
+            "maxwell": "Maxwell source evaluation + HYPRE quasineutrality/Ampere solve + broadcast",
+            "ohm": "Ohm source evaluation + HYPRE Ohm solve + broadcast",
+            "kinetic_fused": "Fused kinetic RHS + RK4/FERK4 stage update",
+            "lsrk_stage": "Fused 2N LSRK54 kinetic + residual + state update (device or pinned_host)",
+            "input_synchronization": "Input readiness waits before instrumented section calls",
+            "rest": "Residual host orchestration, buffer release, and profiling overhead",
             "total": "Entire synchronized timestep, excluding observers and output",
         },
         "caveat": "Profiling preserves the production fused kernels but introduces synchronization; timings may differ from unprofiled execution.",
@@ -36,10 +34,10 @@ def write_step_profile(path: Path, records, *, warmup_steps: int):
         "measured_steps": len(measured),
         "summary": {
             key: {
-                "mean": statistics.mean(row["seconds"][key] for row in measured),
-                "median": statistics.median(row["seconds"][key] for row in measured),
-                "min": min(row["seconds"][key] for row in measured),
-                "max": max(row["seconds"][key] for row in measured),
+                "mean": statistics.mean(row["seconds"].get(key, 0.0) for row in measured),
+                "median": statistics.median(row["seconds"].get(key, 0.0) for row in measured),
+                "min": min(row["seconds"].get(key, 0.0) for row in measured),
+                "max": max(row["seconds"].get(key, 0.0) for row in measured),
             }
             for key in keys
         } if measured else None,

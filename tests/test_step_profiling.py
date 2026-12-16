@@ -12,28 +12,6 @@ from test_run_workflow import _write_case
 
 def test_profile_matches_fused_run_and_records_components(tmp_path):
     params = _write_case(tmp_path, n_timesteps=2, deterministic_noise=True)
-    from netCDF4 import Dataset
-
-    params.write_text(params.read_text().replace("n_levels = 1", "n_levels = 2"))
-    with Dataset(tmp_path / "mesh.nc", "a") as ds:
-        plane = ds["multigrid/multigrid_plane001"]
-        fine = plane["mesh_lvl_001"]
-        coarse = plane.createGroup("mesh_lvl_002")
-        coarse.setncattr("spacing_f", 2.0)
-        coarse.createDimension("n_points", 9)
-        for name in ("cart_i", "cart_j", "pinfo"):
-            coarse.createVariable(name, "i4", ("n_points",))[:] = fine[name][:]
-        for name, size in [
-            ("restriction_lvl_001_to_002", 9),
-            ("restriction_inner_lvl_001_to_002", 1),
-            ("prolongation_lvl_002_to_001", 9),
-        ]:
-            transfer = plane.createGroup(name)
-            transfer.createDimension("rows", size + 1)
-            transfer.createDimension("nnz", size)
-            transfer.createVariable("i", "i4", ("rows",))[:] = np.arange(1, size + 2)
-            transfer.createVariable("j", "i4", ("nnz",))[:] = np.arange(1, size + 1)
-            transfer.createVariable("val", "f8", ("nnz",))[:] = np.ones(size)
     request = RunRequest.from_paths(params, output_dir=tmp_path / "normal")
     normal = run_case(request)
     profiled = run_case(replace(
@@ -56,19 +34,16 @@ def test_profile_matches_fused_run_and_records_components(tmp_path):
     assert [row["warmup"] for row in report["steps"]] == [True, False]
     for row in report["steps"]:
         assert row["calls"] == dict(
-            static_rhs_collision=4, maxwell_solver=5, ohm_solver=4, exchange=0,
-            maxwell_inputs_stage=4, maxwell_inputs_endpoint=1, ohm_inputs=4,
-            induction_rhs=4, rk_stage_update=3, rk_accumulation_initial=1,
-            rk_accumulation_update=3, input_synchronization=33,
+            maxwell=5, ohm=4, kinetic_fused=4, input_synchronization=13,
         )
-        assert row["seconds"]["exchange"] == 0
         assert all(value >= 0 for value in row["seconds"].values())
-        assert sum(row["seconds"][name] for name in (*COMPONENTS, "rest")) == pytest.approx(row["seconds"]["total"])
+        sec_keys = [k for k in row["seconds"] if k != "total"]
+        assert sum(row["seconds"][name] for name in sec_keys) == pytest.approx(row["seconds"]["total"])
     assert report["summary"]["total"]["mean"] == report["steps"][1]["seconds"]["total"]
 
 
 @pytest.mark.parametrize("options", [
-    {"field_solver": "direct"}, {"sharding": "phi"}, {"profile_warmup_steps": -1},
+    {"field_solver": "direct"}, {"profile_warmup_steps": -1},
 ])
 def test_profile_rejects_unsupported_requests(tmp_path, options):
     with pytest.raises(ValueError, match="profil"):

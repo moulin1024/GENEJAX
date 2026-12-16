@@ -9,7 +9,7 @@ from test_run_workflow import _write_case
 def write_phi_case(root, *, n_phi=9, n_mu=3, n_vp=8):
     params = _write_case(root, n_timesteps=2, n_phi=n_phi, n_mu=n_mu, n_vp=n_vp, deterministic_noise=True)
     text = params.read_text().replace("dt = 0.001", "dt = 0.00001").replace("0.0005486", "1.0")
-    text = text.replace("n_levels = 1", "n_levels = 2\n  spacing_RZ = 1.0")
+    text = text.replace("n_levels = 1", "n_levels = 1\n  spacing_RZ = 1.0")
     text += """
 &params_gyrokinetic_system
  with_em_flutter=.true.
@@ -50,23 +50,6 @@ def write_phi_case(root, *, n_phi=9, n_mu=3, n_vp=8):
         level.createVariable("index_neighbor", "i4", ("n_points", "stencil", "stencil"))[:] = (
             neighbors
         )
-        plane = ds["multigrid/multigrid_plane001"]
-        coarse = plane.createGroup("mesh_lvl_002")
-        coarse.setncattr("spacing_f", 2.0)
-        coarse.createDimension("n_points", 9)
-        for name in ("cart_i", "cart_j", "pinfo"):
-            coarse.createVariable(name, "i4", ("n_points",))[:] = level[name][:]
-        for name, size in (
-            ("restriction_lvl_001_to_002", 9),
-            ("restriction_inner_lvl_001_to_002", 1),
-            ("prolongation_lvl_002_to_001", 9),
-        ):
-            transfer = plane.createGroup(name)
-            transfer.createDimension("rows", size + 1)
-            transfer.createDimension("nnz", size)
-            transfer.createVariable("i", "i4", ("rows",))[:] = np.arange(1, size + 2)
-            transfer.createVariable("j", "i4", ("nnz",))[:] = np.arange(1, size + 1)
-            transfer.createVariable("val", "f8", ("nnz",))[:] = 1.0
         maps = ds.createGroup("map_matrices")
         for name in ("negative2", "negative1", "positive1", "positive2"):
             group = maps.createGroup(f"map_{name}_plane001")

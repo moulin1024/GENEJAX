@@ -8,15 +8,18 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from genejax.backend.jax.kinetic_pallas import pallas_kinetic_available
+from genejax.backend.jax.owned_tiles import OwnedTileKernels
 from genejax.backend.jax.phi_species import PhiSpeciesSharding
 from genejax.field_solver.inputs.builders import maxwell_field_inputs_kernel
 from genejax.field_solver.ohm.builders import ohm_inputs_from_distribution_kernel
-from genejax.backend.jax.owned_tiles import OwnedTileKernels
+from genejax.kinetic.terms.collision import build_collision_rhs
+from genejax.kinetic.terms.induction import build_induction_rhs
+from genejax.kinetic.terms.static_vlasov import build_static_vlasov_rhs
+from genejax.kinetic.types import KineticTermInputs
 from genejax.state import DynamicState, FieldState
 from genejax.timestep.bounded_runner import BoundedRkRunner
-from genejax.timestep.ferk4_runner import Ferk4Runner
 from genejax.timestep.preparation import prepare_solver_resources
-from genejax.timestep.sectioned_runner import SectionedRk4Runner
 from genejax.workflows import RunRequest, build_static_model_from_request
 from phi_distributed_case import write_phi_case
 
@@ -35,6 +38,8 @@ def model_state(tmp_path, n_phi=4, n_mu=3):
     (1, 1, 4), (1, 2, 4), (2, 2, 4), (4, 1, 4), (4, 2, 16)])
 @pytest.mark.parametrize("use_pallas", [False, True])
 def test_owned_rhs_moments_updates_and_communication(tmp_path, phi_parts, species_parts, n_phi, use_pallas, monkeypatch):
+    if use_pallas and not pallas_kinetic_available():
+        pytest.skip("Pallas-Triton requires GPU")
     monkeypatch.setenv("GENEJAX_DISABLE_KINETIC_PALLAS", "0" if use_pallas else "1")
     if jax.local_device_count() < phi_parts * species_parts:
         pytest.skip("requires four CPU/GPU devices")
@@ -45,12 +50,27 @@ def test_owned_rhs_moments_updates_and_communication(tmp_path, phi_parts, specie
                                       species_count=2, n_phi=n_phi)
     owned = layout.place_state(state)
     kernels = OwnedTileKernels(model, layout=layout)
-    reference = SectionedRk4Runner(model, resources=prepare_solver_resources(model))
     fields = state.fields
-    pre = reference.pre_dynamic_kernel(state.distribution, fields.phi, fields.apar, fields.bpar, 0.)
+    static_rhs = build_static_vlasov_rhs(
+        KineticTermInputs(
+            state.distribution,
+            {"phi": fields.phi, "apar": fields.apar, "bpar": fields.bpar},
+            model.kinetic_static_arrays["static"],
+        )
+    ).rhs
+    coll_arrays = {**model.kinetic_static_arrays["collision"], "collision_target": state.distribution}
+    coll_rhs = build_collision_rhs(
+        KineticTermInputs(state.distribution, {}, coll_arrays),
+        plan=model.plans["collision"],
+    ).rhs
+    pre = static_rhs + coll_rhs
     expected_ohm = ohm_inputs_from_distribution_kernel(state.distribution, pre, model.ohm_arrays)
-    expected_pre = np.asarray(pre).copy()  # reference induction donates pre
-    expected_rhs = reference.total_rhs_kernel(pre, state.distribution, fields.epar)
+    expected_pre = np.asarray(pre).copy()
+    ind_rhs = build_induction_rhs(
+        KineticTermInputs(state.distribution, {"epar": fields.epar}, model.kinetic_static_arrays["induction"]),
+        plan=model.plans["induction"],
+    ).rhs
+    expected_rhs = pre + ind_rhs
     f, fields = owned.distribution, owned.fields
     log = kernels.log_for(f)
     args = (fields.phi, fields.apar, fields.bpar, fields.epar, log)
@@ -97,12 +117,12 @@ def test_owned_rhs_moments_updates_and_communication(tmp_path, phi_parts, specie
 def test_bounded_ferk4_matches_existing_and_restart(tmp_path, cache):
     model, state = model_state(tmp_path)
     resources = prepare_solver_resources(model)
-    old = Ferk4Runner(model, resources=resources)
+    ref = BoundedRkRunner(model, resources=resources, cache_endpoint_rhs=False)
     new = BoundedRkRunner(model, resources=resources, cache_endpoint_rhs=cache)
     plan = SimpleNamespace(dt=1.e-6, execution=SimpleNamespace(axis="single"), time_stepping_scheme="ferk4")
     baseline = state
     for i in range(5):
-        baseline = old.step(plan, baseline).state
+        baseline = ref.step(plan, baseline).state
         state = new.step(plan, state).state
         np.testing.assert_allclose(state.distribution, baseline.distribution, rtol=2.e-10, atol=2.e-11)
         for name in ("phi", "apar", "bpar", "epar"):

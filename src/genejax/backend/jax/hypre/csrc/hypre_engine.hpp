@@ -1046,7 +1046,7 @@ public:
         if (use_gpu) {
 #ifdef GENEJAX_HYPRE_CUDA
             if (device_id >= 0 && !check_cuda(cudaSetDevice(device_id), "cudaSetDevice", err)) return false;
-            HYPRE_Initialize();
+            if (!HYPRE_Initialized()) HYPRE_Initialize();
             HYPRE_SetUmpireDevicePoolSize((size_t)umpire_pool_mb * 1024ULL * 1024ULL);
             HYPRE_SetMemoryLocation(HYPRE_MEMORY_DEVICE);
             HYPRE_SetExecutionPolicy(HYPRE_EXEC_DEVICE);
@@ -1059,7 +1059,7 @@ public:
             return false;
 #endif
         } else {
-            HYPRE_Initialize();
+            if (!HYPRE_Initialized()) HYPRE_Initialize();
             HYPRE_SetMemoryLocation(HYPRE_MEMORY_HOST);
             HYPRE_SetExecutionPolicy(HYPRE_EXEC_HOST);
         }
@@ -1146,7 +1146,7 @@ public:
         plans.clear();
         models.clear();
         if (initialized) {
-            HYPRE_Finalize();
+            if (!HYPRE_Finalized()) HYPRE_Finalize();
             initialized = false;
         }
     }

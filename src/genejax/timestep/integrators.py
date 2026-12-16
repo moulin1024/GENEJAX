@@ -95,7 +95,11 @@ class RK4Integrator:
         accumulated = None
         stage = original
         diagnostics = []
+        stage_times = (state.time, state.time + 0.5 * plan.dt, state.time + 0.5 * plan.dt, state.time + plan.dt)
+        set_time = getattr(self.bundle, "set_stage_time", None)
         for index, (weight, next_scale) in enumerate(RK4_STAGES, start=1):
+            if set_time is not None:
+                set_time(stage_times[index - 1])
             solved, diag = obs.observe_section("maxwell", maxwell_fn, stage, fields)
             stage_fields = fields if index == 1 else solved
             stage_fields, ohm_diag, _ = obs.observe_section("ohm", ohm_fn, stage, stage_fields, log, False)
@@ -107,7 +111,11 @@ class RK4Integrator:
             )
             diagnostics.append(diag)
         stage = None
+        if set_time is not None:
+            set_time(state.time + plan.dt)
         endpoint_fields, diag = obs.observe_section("maxwell", maxwell_fn, accumulated, fields)
+        if getattr(self.bundle, "has_prescribed_sources", False):
+            endpoint_fields, _, _ = obs.observe_section("ohm", ohm_fn, accumulated, endpoint_fields, log, False)
         next_state = replace(
             state,
             distribution=accumulated,

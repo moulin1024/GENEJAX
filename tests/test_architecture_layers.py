@@ -109,24 +109,6 @@ def test_runtime_step_runner_boundaries() -> None:
         "__init__.py": (
             "genejax.runtime",
         ),
-        "communication_report.py": (
-            "genejax.backend",
-            "genejax.runtime",
-            "genejax.sharding",
-        ),
-        "execution.py": (
-            "genejax.backend",
-            "genejax.model",
-            "genejax.runtime",
-            "genejax.sharding",
-            "genejax.state",
-            "genejax.timestep",
-        ),
-        "sharded_step.py": (
-            "genejax.backend",
-            "genejax.numerics.time_integration",
-            "genejax.runtime",
-        ),
     }
     default_allowed = (
         "genejax.runtime",
@@ -142,17 +124,15 @@ def test_runtime_step_runner_boundaries() -> None:
         "genejax.mesh",
         "genejax.io",
         "genejax.cli",
+        "genejax.backend",
     )
     for path in root.rglob("*.py"):
         file_allowed = allowed.get(path.name, default_allowed)
-        file_forbidden = forbidden
-        if path.name not in ("communication_report.py", "execution.py", "sharded_step.py"):
-            file_forbidden = (*forbidden, "genejax.backend")
         for module in _imported_modules(path):
             if not module.startswith("genejax."):
                 continue
             assert module.startswith(file_allowed), f"{path} imports forbidden module {module}"
-            assert not module.startswith(file_forbidden), f"{path} imports forbidden module {module}"
+            assert not module.startswith(forbidden), f"{path} imports forbidden module {module}"
 
 
 def test_sharding_layer_has_no_domain_imports() -> None:
@@ -222,12 +202,9 @@ def test_backend_lowering_boundaries() -> None:
                         f"{path} imports forbidden module {module}"
                     )
                 if path.name not in (
-                    "jax_backend.py",
                     "jax_collective_shapes.py",
                     "jax_collectives.py",
-                    "jax_data.py",
                     "jax_process.py",
-                    "jax_sharding.py",
                 ):
                     assert not module.startswith(contract_forbidden), (
                         f"{path} imports forbidden module {module}"

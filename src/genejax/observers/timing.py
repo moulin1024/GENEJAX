@@ -1,4 +1,4 @@
-"""Wall-clock step section observer replacing inline runner timing flags."""
+"""Wall-clock step section and profiling observers."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from collections.abc import Callable
 from typing import Any, TypeVar
 
 from genejax.observers.contracts import NullObserver, RuntimeObserver
-from genejax.runtime.profiling import synchronize
+from genejax.runtime.profiling import StepProfiler, synchronize
 
 T = TypeVar("T")
 
@@ -48,7 +48,59 @@ class TimingObserver:
         self._step_start = None
 
 
-def build_timing_observer(*, enabled: bool) -> RuntimeObserver:
-    """Return ``TimingObserver`` when enabled, else zero-overhead ``NullObserver``."""
+class ProfilingObserver(TimingObserver):
+    """RuntimeObserver recording per-step section profiles into ``StepProfiler.records``."""
 
+    def __init__(self) -> None:
+        super().__init__()
+        self.profiler = StepProfiler()
+        self._calls: dict[str, int] = {}
+        self._elapsed: float = 0.0
+
+    def on_step_start(self) -> None:
+        super().on_step_start()
+        self._calls = {"input_synchronization": 0}
+        self._timing = {"input_synchronization": 0.0}
+        self._elapsed = 0.0
+
+    def observe_section(self, name: str, fn: Callable[..., T], *args: Any, **kwargs: Any) -> T:
+        wait_start = time.perf_counter()
+        synchronize((args, kwargs))
+        start = time.perf_counter()
+        self._timing["input_synchronization"] += start - wait_start
+        self._calls["input_synchronization"] += 1
+        result = fn(*args, **kwargs)
+        synchronize(result)
+        self._timing[name] = self._timing.get(name, 0.0) + (time.perf_counter() - start)
+        self._calls[name] = self._calls.get(name, 0) + 1
+        return result
+
+    def on_step_end(self) -> None:
+        if self._step_start is None:
+            return
+        self._elapsed = time.perf_counter() - self._step_start
+        self.last_timing = {
+            **self._timing,
+            "other": max(0.0, self._elapsed - sum(self._timing.values())),
+        }
+        self._step_start = None
+
+    def record_step(self, step: int, sim_time: float) -> None:
+        total = self._elapsed
+        rest = max(0.0, total - sum(self._timing.values()))
+        self.profiler.records.append(
+            {
+                "step": int(step),
+                "time": float(sim_time),
+                "seconds": {**self._timing, "rest": rest, "total": total},
+                "calls": dict(self._calls),
+            }
+        )
+
+
+def build_timing_observer(*, enabled: bool, profile: bool = False) -> RuntimeObserver:
+    """Return ``ProfilingObserver``, ``TimingObserver``, or zero-overhead ``NullObserver``."""
+
+    if profile:
+        return ProfilingObserver()
     return TimingObserver() if enabled else NullObserver()

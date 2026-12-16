@@ -20,7 +20,6 @@ from genejax.backend.jax.phi_species import (
     stencil_tile,
     vp_halos,
 )
-from genejax.backend.jax.phi_species_kernels import mesh_local_static_kernel
 from genejax.backend.jax.residual_register import (
     DeviceResidualRegister,
     PinnedHostResidualRegister,
@@ -32,6 +31,8 @@ from genejax.backend.jax.stage_bundle import (
     JaxLoweredStageBundle,
     cached_rk4_update,
     lower_gyrokinetic_stage_bundle,
+    predict_field_pair,
+    predict_fields,
 )
 
 __all__ = [
@@ -53,9 +54,10 @@ __all__ = [
     "build_residual_register",
     "cached_rk4_update",
     "lower_gyrokinetic_stage_bundle",
-    "mesh_local_static_kernel",
     "model_plan",
     "phi_halos",
+    "predict_field_pair",
+    "predict_fields",
     "shard_map",
     "stencil_tile",
     "unpack_maxwell_diagnostics",

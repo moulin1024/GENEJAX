@@ -351,6 +351,9 @@ static ffi::Error SolveGeneralCudaImpl(
 static ffi::Error SolveMaxwellCpuImpl(
     ffi::RemainingArgs args, ffi::RemainingRets rets, ffi::Dictionary attrs)
 {
+    if (args.size() != 5 || rets.size() != 3) {
+        return ffi::Error::InvalidArgument("genejax_hypre_solve_maxwell_cpu expects 5 args, 3 rets");
+    }
     auto model_id_attr = attrs.get<int64_t>("model_id");
     if (!model_id_attr) return model_id_attr.error();
     auto co = args.get<ffi::AnyBuffer>(0);
@@ -376,6 +379,9 @@ static ffi::Error SolveMaxwellCpuImpl(
 static ffi::Error SolveOhmCpuImpl(
     ffi::RemainingArgs args, ffi::RemainingRets rets, ffi::Dictionary attrs)
 {
+    if (args.size() != 3 || rets.size() != 2) {
+        return ffi::Error::InvalidArgument("genejax_hypre_solve_ohm_cpu expects 3 args, 2 rets");
+    }
     auto model_id_attr = attrs.get<int64_t>("model_id");
     if (!model_id_attr) return model_id_attr.error();
     auto lam = args.get<ffi::AnyBuffer>(0);
@@ -396,6 +402,9 @@ static ffi::Error SolveOhmCpuImpl(
 static ffi::Error SolveGeneralCpuImpl(
     ffi::RemainingArgs args, ffi::RemainingRets rets, ffi::Dictionary attrs)
 {
+    if (args.size() != 5 || rets.size() != 2) {
+        return ffi::Error::InvalidArgument("genejax_hypre_solve_general_cpu expects 5 args, 2 rets");
+    }
     auto model_id_attr = attrs.get<int64_t>("model_id");
     if (!model_id_attr) return model_id_attr.error();
     auto co = args.get<ffi::AnyBuffer>(0);

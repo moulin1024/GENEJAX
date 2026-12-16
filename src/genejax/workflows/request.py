@@ -52,40 +52,41 @@ class RunRequest:
 
     def __post_init__(self) -> None:
         if str(self.run.time_loop.time_stepping_scheme).lower() == "fe-lsrk54" and (
-            self.memory_mode not in {"minimum", "bounded"} or self.cache_endpoint_rhs or self.profile
-            or self.sharding not in {"single", "phi_species"}):
-            raise ValueError("fe-lsrk54 requires unprofiled minimum memory or bounded memory, single/phi_species, and no generic RHS cache")
+            self.memory_mode not in {"minimum", "bounded"}
+            or self.cache_endpoint_rhs
+            or self.sharding not in {"single", "phi_species"}
+        ):
+            raise ValueError(
+                "fe-lsrk54 requires minimum or bounded memory, single/phi_species sharding, and no generic RHS cache"
+            )
         if self.rz_partitions < 1 or self.rz_partitions & (self.rz_partitions - 1):
             raise ValueError("RZ partition count must be a positive power of two")
-        if self.rz_partitions > 1 and (self.sharding != "phi_species" or self.memory_mode == "legacy"):
-            raise ValueError("RZ partitions require bounded phi_species execution")
+        if self.rz_partitions > 1 and self.sharding != "phi_species":
+            raise ValueError("RZ partitions require phi_species execution")
         if self.vp_partitions < 1:
             raise ValueError("vp partition count must be positive")
-        if self.vp_partitions > 1 and (self.sharding != "phi_species" or self.memory_mode == "legacy"):
-            raise ValueError("vp partitions require bounded phi_species execution")
-        if self.memory_mode not in {"auto", "bounded", "minimum", "legacy"}:
-            raise ValueError("memory_mode must be auto, bounded, minimum, or legacy")
+        if self.vp_partitions > 1 and self.sharding != "phi_species":
+            raise ValueError("vp partitions require phi_species execution")
+        if self.memory_mode not in {"auto", "bounded", "minimum"}:
+            raise ValueError("memory_mode must be auto, bounded, or minimum")
         if self.memory_mode == "minimum" and self.cache_endpoint_rhs:
             raise ValueError("minimum memory mode recomputes the endpoint RHS; disable cache_endpoint_rhs")
         if self.mu_partitions < 1:
             raise ValueError("mu partition count must be positive")
-        if self.mu_partitions > 1 and (self.sharding != "phi_species" or self.memory_mode == "legacy"):
-            raise ValueError("mu partitions require bounded phi_species execution")
+        if self.mu_partitions > 1 and self.sharding != "phi_species":
+            raise ValueError("mu partitions require phi_species execution")
         if self.phi_partitions < 1 or self.species_partitions < 1:
             raise ValueError("phi and species partition counts must be positive")
         if self.species_partitions > 2:
             raise ValueError("at most 2 species partitions are supported (ion and electron)")
-        if self.sharding in {"species", "sp", "phi_species"}:
+        if self.sharding == "phi_species":
             if len(self.run.species) > 2:
                 raise ValueError("species sharding supports at most 2 species (ion and electron)")
             charges = [float(s.charge) for s in self.run.species]
             if len(charges) != 2 or sum(c > 0 for c in charges) != 1 or sum(c < 0 for c in charges) != 1:
                 raise ValueError("species sharding requires one ion and one electron")
-        if self.sharding == "phi_species":
             if self.distributed_backend != "jax" or self.jax_mode not in {"single_host", "distributed"}:
                 raise ValueError("phi_species requires the JAX backend")
-            if self.jax_mode == "distributed" and self.memory_mode == "legacy":
-                raise ValueError("distributed phi_species requires bounded execution")
             if self.jax_mode == "distributed" and self.run.time_loop.start_from_checkpoint:
                 raise NotImplementedError("multi-host phi_species checkpoint loading is not supported yet")
             if self.field_solver != "hypre":
@@ -94,13 +95,8 @@ class RunRequest:
             raise ValueError("explicit phi/species partitions require sharding='phi_species'")
         if self.profile_warmup_steps < 0:
             raise ValueError("profile_warmup_steps must be non-negative")
-        if self.profile and (
-            self.field_solver != "hypre"
-            or self.sharding != "single"
-            or self.distributed_backend != "local"
-            or self.jax_mode != "single_host"
-        ):
-            raise ValueError("profiling currently requires single-layout HYPRE with a local backend")
+        if self.profile and self.field_solver != "hypre":
+            raise ValueError("profiling requires HYPRE execution")
 
     @property
     def n_timesteps(self) -> int:
@@ -199,9 +195,10 @@ class RunRequest:
 
 
 def is_axis_sharded_request(request: RunRequest) -> bool:
-    """Return whether the request uses a distribution-axis layout."""
+    """Legacy single-axis sharding is retired; all multi-device runs use ``phi_species``."""
 
-    return request.sharding in {"phi", "v_parallel", "mu", "species"}
+    del request
+    return False
 
 
 def field_policy_for_request(
@@ -271,10 +268,9 @@ def _validate_request(
         raise ValueError("genejax-run supports rk4, ferk4 or fe-lsrk54")
     if scheme in {"ferk4", "fe-lsrk54"} and (
         _normalize_field_solver(field_solver) != "hypre"
-        or sharding not in {"single", "phi", "phi_species"}
-        or (sharding == "phi" and distributed_backend != "jax")
+        or _normalize_sharding(sharding) not in {"single", "phi_species"}
     ):
-        raise ValueError("ferk4 requires HYPRE with single or JAX phi execution")
+        raise ValueError("ferk4 and fe-lsrk54 require HYPRE with single or phi_species execution")
     if int(run.time_loop.n_timesteps) < 0:
         raise ValueError("n_timesteps must be non-negative")
     if _normalize_field_solver(field_solver) not in {"direct", "hypre"}:
@@ -285,24 +281,13 @@ def _validate_request(
         raise ValueError("iterative_atol must be positive")
     if iterative_maxiter is not None and int(iterative_maxiter) <= 0:
         raise ValueError("iterative_maxiter must be positive")
-    if str(field_solve_distribution) not in {
-        "owner_broadcast",
-        "equation_split",
-        "source_reduce",
-        "distributed_solver",
-    }:
-        raise ValueError(
-            "field_solve_distribution must be owner_broadcast, equation_split, source_reduce, "
-            "or distributed_solver"
-        )
-    if str(field_solve_distribution) == "distributed_solver":
-        raise NotImplementedError(
-            "distributed field solver mode is selected via sharding='phi_species' with rz_partitions > 1"
-        )
+    if str(field_solve_distribution) not in {"owner_broadcast", "source_reduce"}:
+        raise ValueError("field_solve_distribution must be owner_broadcast or source_reduce")
     normalized_sharding = _normalize_sharding(sharding)
-    if normalized_sharding not in {"single", "phi", "v_parallel", "mu", "species", "phi_species"}:
-        raise NotImplementedError(
-            "genejax run_case currently supports sharding='single'|'phi'|'vp'|'mu'|'sp'"
+    if normalized_sharding not in {"single", "phi_species"}:
+        raise ValueError(
+            f"unsupported sharding mode {sharding!r}; use 'single' or 'phi_species' "
+            "(with phi/species/mu/vp/rz partition counts)"
         )
     if _normalize_distributed_backend(distributed_backend) not in {"local", "jax"}:
         raise ValueError("distributed_backend must be 'local' or 'jax'")
@@ -310,7 +295,7 @@ def _validate_request(
         raise ValueError("jax_mode must be 'single_host' or 'distributed'")
     _normalize_jax_process_count(jax_process_count)
     if normalized_sharding == "single" and _normalize_distributed_backend(distributed_backend) == "jax":
-        raise ValueError("distributed_backend='jax' requires axis sharding")
+        raise ValueError("distributed_backend='jax' requires sharding='phi_species'")
     if _normalize_jax_mode(jax_mode) == "distributed" and _normalize_distributed_backend(distributed_backend) != "jax":
         raise ValueError("jax_mode='distributed' requires distributed_backend='jax'")
     if jax_coordinator_address is not None and _normalize_distributed_backend(distributed_backend) != "jax":
@@ -318,11 +303,6 @@ def _validate_request(
     normalized_output = _normalize_output_distribution(output_distribution)
     if normalized_output not in {"auto", "sharded", "global"}:
         raise ValueError("output_distribution must be auto, sharded, or global")
-    if _normalize_distributed_backend(distributed_backend) == "jax" and _normalize_jax_mode(jax_mode) == "distributed":
-        if normalized_sharding != "phi_species" and str(field_solve_distribution) != "source_reduce":
-            raise ValueError("JAX distributed process-local v1 requires field_solve_distribution='source_reduce'")
-        if normalized_output == "global":
-            raise ValueError("JAX distributed process-local v1 does not support global distribution output")
     if bool(run.time_loop.start_from_checkpoint) and restart_dir is None:
         raise ValueError("start_from_checkpoint requires restart_dir")
 

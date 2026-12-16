@@ -352,7 +352,7 @@ def write_case(root: Path, *, spacing, nphi=16, nvp=64, nmu=12):
  length_mu=24.0
  quad_type_vp='simpson'
  grid_type_mu='gauss-laguerre'
- n_levels=3
+ n_levels=1
  int_order=3
 /
 &equi_numerical_params

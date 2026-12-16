@@ -60,25 +60,28 @@ def test_zero_steps_has_summary_without_history():
 
 
 def test_prepared_runs_isolate_collision_data_and_do_not_mutate_policy(monkeypatch):
-    import genejax.timestep.sectioned_runner as module
+    import jax
+    import genejax.timestep.bounded_runner as module
     from genejax.field_solver.stage import FieldSolvePolicy
 
     class Runner:
-        def __init__(self, model, *, cached_collog, resources):
+        def __init__(self, model, *, cached_collog, resources, **kwargs):
             self.collog = cached_collog
             self.cached_collog = cached_collog
             self.static_model = model
+            self.owner = jax.sharding.SingleDeviceSharding(jax.local_devices()[0])
 
         def step(self, plan, state):
             return state.distribution + self.collog
 
-    monkeypatch.setattr(module, "SectionedRk4Runner", Runner)
+    monkeypatch.setattr(module, "BoundedRkRunner", Runner)
+    monkeypatch.setattr(module, "supports_bounded", lambda *a, **kw: True)
     policy = FieldPolicy(solver="hypre", policy=FieldSolvePolicy())
     model = StaticModel(policies={"field": policy})
-    state = DynamicState(time=0.0, step=0, distribution=10.0)
+    state = DynamicState(time=0.0, step=0, distribution=np.asarray(10.0))
 
     def step(plan, state):
-        return module.sectioned_rk4_runner_for_plan(plan).step(plan, state)
+        return plan.stepper.step(plan, state)
 
     first = prepare_run(
         RuntimePlan(model, 0.1, cached_collision_logarithm=1.0, resources=SolverResources()),
@@ -91,11 +94,9 @@ def test_prepared_runs_isolate_collision_data_and_do_not_mutate_policy(monkeypat
         step,
     )
     assert first.plan.stepper is not second.plan.stepper
-    assert first.step_function(first.plan, state) == 11.0
-    assert second.step_function(second.plan, state) == 12.0
-    assert first.step_function(first.plan, state) == 11.0
-    with pytest.raises(ValueError, match="prepare the run again"):
-        first.step_function(replace(first.plan, cached_collision_logarithm=3.), state)
+    assert float(first.step_function(first.plan, state)) == 11.0
+    assert float(second.step_function(second.plan, state)) == 12.0
+    assert float(first.step_function(first.plan, state)) == 11.0
     assert dict(model.policies) == {"field": policy}
     with pytest.raises(TypeError):
         model.policies["field"] = {}

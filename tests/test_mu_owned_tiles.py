@@ -106,7 +106,7 @@ def test_mu_guardrails(tmp_path):
                                  n_phi=4, mu_parts=3, n_mu=20)
     model_state(tmp_path, n_mu=8)
     base = RunRequest.from_paths(tmp_path / "params_in.txt")
-    with pytest.raises(ValueError, match="bounded phi_species"):
+    with pytest.raises(ValueError, match="phi_species"):
         replace(base, mu_partitions=2)
-    with pytest.raises(ValueError, match="bounded phi_species"):
+    with pytest.raises(ValueError, match="memory_mode"):
         replace(base, mu_partitions=2, sharding="phi_species", distributed_backend="jax", memory_mode="legacy")

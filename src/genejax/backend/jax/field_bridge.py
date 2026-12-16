@@ -6,10 +6,12 @@ from dataclasses import replace
 from typing import Any
 
 import jax
+import jax.numpy as jnp
 import numpy as np
 from jax.sharding import SingleDeviceSharding
 
 from genejax.field_solver.inputs import MaxwellFieldInputs, OhmInputs
+from genejax.field_solver.ohm.builders import ohm_inputs_from_distribution_kernel
 from genejax.field_solver.stage import (
     EquationSolveDiagnostics,
     FieldInitialGuess,
@@ -82,6 +84,16 @@ class JaxFieldBridge:
 
         self.batch_field_dispatch = resolved_dispatch.batch_field_dispatch
         self.bpar_only = minimum_memory or rz_sharded or on_gpu or policies.physics.bpar_only
+        self._stage_time: float = 0.0
+        self._forced_rhs: Any | None = None
+
+    def set_stage_time(self, stage_time: float) -> None:
+        self._stage_time = float(stage_time)
+
+    def pop_forced_rhs(self) -> Any:
+        rhs = self._forced_rhs
+        self._forced_rhs = None
+        return rhs
 
     def _to_owner(self, value: Any) -> Any:
         return None if value is None else jax.device_put(value, self.owner)
@@ -141,7 +153,16 @@ class JaxFieldBridge:
             ), FieldSolveDiagnostics(
                 *[EquationSolveDiagnostics(row[0], row[1], int(row[2])) for row in ds]
             )
-        source = MaxwellFieldInputs(*map(self._to_owner, self.tiles.maxwell(distribution)))
+        co_qn, b_qn, b_amps, b_bpar = map(self._to_owner, self.tiles.maxwell(distribution))
+        prescribed = self.static_model.prescribed_sources
+        if prescribed is not None:
+            qn_src, amp_src, bpar_src = prescribed.maxwell(
+                jnp.asarray(self._stage_time, dtype=jnp.float64)
+            )
+            b_qn = b_qn + self._to_owner(qn_src)
+            b_amps = b_amps + self._to_owner(amp_src)
+            b_bpar = b_bpar + self._to_owner(bpar_src)
+        source = MaxwellFieldInputs(co_qn=co_qn, b_qn=b_qn, b_amps_law=b_amps, b_bpar=b_bpar)
         outputs = self.resources.field_solver(
             source,
             self.static_model.field_static,
@@ -165,6 +186,23 @@ class JaxFieldBridge:
         *,
         retain_endpoint_rhs: bool = False,
     ) -> tuple[FieldState, Any, Any | None]:
+        prescribed = self.static_model.prescribed_sources
+        if prescribed is not None:
+            _, _, pre = self.tiles.ohm_cached(distribution, fields.phi, fields.apar, fields.bpar, log)
+            t_arr = jnp.asarray(self._stage_time, dtype=jnp.float64)
+            forced_pre = pre + self._to_owner(prescribed.kinetic(t_arr))
+            lam, b_ohm = ohm_inputs_from_distribution_kernel(
+                distribution, forced_pre, self.static_model.ohm_arrays
+            )
+            b_ohm = b_ohm + self._to_owner(prescribed.ohm(t_arr))
+            epar, diag = self.resources.ohm_solver(
+                OhmInputs(lambda_ohm=self._to_owner(lam), b_ohm=self._to_owner(b_ohm)),
+                initial_guess=self._to_owner(fields.epar),
+            )
+            fields = self.place_fields(replace(fields, epar=epar))
+            forced_rhs = self.tiles.finish_rhs(forced_pre, distribution, fields.epar)
+            self._forced_rhs = forced_rhs
+            return fields, diag, (forced_rhs if retain_endpoint_rhs else None)
         kernel = self.tiles.ohm_cached if retain_endpoint_rhs else self.tiles.ohm
         values = kernel(distribution, fields.phi, fields.apar, fields.bpar, log)
         if self.phi_field_owner is not None:

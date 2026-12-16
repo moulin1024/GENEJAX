@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 
-from genejax.backend.types import LoweredArray
 from genejax.kinetic.terms.collision import CollisionPlan, build_collision_rhs
 from genejax.kinetic.terms.induction import build_induction_rhs
 from genejax.model import StageContext, StaticModel
@@ -170,9 +171,9 @@ def _phi_mesh_layout(*, rank: int, start: int, end: int) -> ShardingLayout:
     )
 
 
-def _lowered(name: str, payload, layout: ShardingLayout) -> LoweredArray:
+def _lowered(name: str, payload, layout: ShardingLayout):
     payload = np.asarray(payload)
-    return LoweredArray(
+    return SimpleNamespace(
         name=name,
         storage="local",
         axis_names=("phi",),

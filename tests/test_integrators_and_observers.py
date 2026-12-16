@@ -14,11 +14,10 @@ import pytest
 from genejax.backend.jax.residual_register import DeviceResidualRegister
 from genejax.backend.stage_bundle import LoweredStageBundle, ResidualRegister
 from genejax.observers import (
-    SECTION_ATTRIBUTES,
     NullObserver,
+    ProfilingObserver,
     RuntimeObserver,
     TimingObserver,
-    attach_section_profiler,
     build_timing_observer,
 )
 from genejax.state import DynamicState, FieldState
@@ -291,10 +290,14 @@ def test_observers_and_section_profiler_attachment() -> None:
     null_obs.on_step_end()
     assert null_obs.last_timing is None
 
-    dummy_runner = SimpleNamespace(**{attr: (lambda x=i: x) for i, (attr, _) in enumerate(SECTION_ATTRIBUTES)})
-    profiler = attach_section_profiler(dummy_runner, endpoint_input_builder=lambda x: x)
-    assert dummy_runner.profiler is profiler
-    assert hasattr(dummy_runner, "endpoint_input_builder")
+    prof_obs = build_timing_observer(enabled=False, profile=True)
+    assert isinstance(prof_obs, ProfilingObserver)
+    prof_obs.on_step_start()
+    assert prof_obs.observe_section("maxwell", lambda a, b: a + b, 2, 3) == 5
+    prof_obs.on_step_end()
+    prof_obs.record_step(1, 0.1)
+    assert len(prof_obs.profiler.records) == 1
+    assert prof_obs.profiler.records[0]["calls"]["maxwell"] == 1
 
 
 def test_device_residual_register_rejects_unknown_storage() -> None:
@@ -307,7 +310,6 @@ def test_slice4_modules_respect_loc_budget() -> None:
         SOURCE_ROOT / "observers" / "__init__.py",
         SOURCE_ROOT / "observers" / "contracts.py",
         SOURCE_ROOT / "observers" / "timing.py",
-        SOURCE_ROOT / "observers" / "profiler.py",
         SOURCE_ROOT / "backend" / "stage_bundle.py",
         SOURCE_ROOT / "backend" / "jax" / "field_bridge.py",
         SOURCE_ROOT / "backend" / "jax" / "residual_register.py",
@@ -316,15 +318,7 @@ def test_slice4_modules_respect_loc_budget() -> None:
         SOURCE_ROOT / "timestep" / "integrators.py",
         SOURCE_ROOT / "timestep" / "bounded_runner.py",
         SOURCE_ROOT / "timestep" / "lsrk54_runner.py",
-        SOURCE_ROOT / "timestep" / "profiled_runner.py",
     )
     for path in new_core_files:
         loc = len(path.read_text(encoding="utf-8").splitlines())
         assert loc <= 380, f"{path.name} exceeded 380 LOC budget ({loc} lines)"
-
-    for path in (
-        SOURCE_ROOT / "timestep" / "process_local_slicing.py",
-        SOURCE_ROOT / "timestep" / "process_local_runner.py",
-    ):
-        loc = len(path.read_text(encoding="utf-8").splitlines())
-        assert loc <= 500, f"{path.name} exceeded 500 LOC review threshold ({loc} lines)"

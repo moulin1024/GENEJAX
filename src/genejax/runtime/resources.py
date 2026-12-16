@@ -16,6 +16,3 @@ class ExecutionSpec:
 class SolverResources:
     field_solver: Callable[..., Any] | None = None
     ohm_solver: Callable[..., Any] | None = None
-    ohm_input_runner: Callable[..., Any] | None = None
-    maxwell_input_kernel: Callable[..., Any] | None = None
-    induction_rhs_kernel: Callable[..., Any] | None = None

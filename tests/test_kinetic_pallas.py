@@ -17,6 +17,8 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+pytestmark = pytest.mark.gpu
+
 from genejax.backend.jax.kinetic_pallas import pallas_kinetic_available
 from genejax.backend.jax.owned_tiles import OwnedTileKernels
 from genejax.backend.jax.rz_tiles import RZTileKernels

@@ -1,23 +1,12 @@
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 import numpy as np
 import pytest
 from netCDF4 import Dataset
 
-from genejax.field_solver.inputs import (
-    MaxwellFieldInputs,
-    OhmInputs,
-)
-from genejax.runtime import RunRetention, RuntimeReport, RuntimeRunResult
-from genejax.runtime.materialization import (
-    gather_state_from_axis,
-    local_rank_layouts,
-    process_local_context,
-    split_state_by_axis,
-)
+from genejax.runtime import RuntimeReport, RuntimeRunResult
 from genejax.state import DynamicState, FieldState
 from genejax.workflows import (
     RunRequest,
@@ -26,7 +15,7 @@ from genejax.workflows import (
     run_case,
     solve_fields_for_state,
 )
-from genejax.workflows.output import write_initial_outputs, write_run_outputs
+from genejax.workflows.output import write_run_outputs
 
 ORACLE_TOLERANCE = 1.0e-10
 
@@ -34,7 +23,7 @@ ORACLE_TOLERANCE = 1.0e-10
 def test_run_request_rejects_unimplemented_distributed_solver(tmp_path: Path) -> None:
     params = _write_case(tmp_path)
 
-    with pytest.raises(NotImplementedError, match="distributed field solver"):
+    with pytest.raises(ValueError, match="field_solve_distribution"):
         RunRequest.from_paths(params, field_solve_distribution="distributed_solver")
 
 
@@ -42,123 +31,41 @@ def test_run_request_rejects_distributed_jax_mode_without_jax_backend(tmp_path: 
     params = _write_case(tmp_path)
 
     with pytest.raises(ValueError, match="requires distributed_backend='jax'"):
-        RunRequest.from_paths(params, field_solver="direct", sharding="phi", jax_mode="distributed")
+        RunRequest.from_paths(
+            params,
+            field_solver="hypre",
+            sharding="phi_species",
+            jax_mode="distributed",
+        )
 
 
-def test_jax_distributed_guardrails_reject_unsafe_modes(tmp_path: Path) -> None:
+def test_run_request_guardrails_reject_retired_and_invalid_modes(tmp_path: Path) -> None:
     params = _write_case(tmp_path)
 
-    for axis in ("phi", "vp", "mu", "sp"):
-        request = RunRequest.from_paths(
-            params,
-            field_solver="direct",
-            field_solve_distribution="source_reduce",
-            sharding=axis,
-            distributed_backend="jax",
-            jax_mode="distributed",
-        )
-        assert request.sharding in {"phi", "v_parallel", "mu", "species"}
+    for axis in ("phi", "vp", "mu", "sp", "v_parallel", "species"):
+        with pytest.raises(ValueError, match="unsupported sharding mode"):
+            RunRequest.from_paths(params, field_solver="hypre", sharding=axis)
 
-    with pytest.raises(ValueError, match="source_reduce"):
+    with pytest.raises(ValueError, match="requires sharding='phi_species'"):
+        RunRequest.from_paths(params, field_solver="hypre", sharding="single", distributed_backend="jax")
+    with pytest.raises(ValueError, match="phi_species requires HYPRE"):
         RunRequest.from_paths(
             params,
             field_solver="direct",
-            field_solve_distribution="owner_broadcast",
-            sharding="phi",
+            sharding="phi_species",
             distributed_backend="jax",
-            jax_mode="distributed",
         )
-    with pytest.raises(ValueError, match="global distribution output"):
+    with pytest.raises(ValueError, match="phi_species requires the JAX backend"):
         RunRequest.from_paths(
             params,
-            field_solver="direct",
-            field_solve_distribution="source_reduce",
-            sharding="phi",
-            distributed_backend="jax",
-            jax_mode="distributed",
-            output_distribution="global",
+            field_solver="hypre",
+            sharding="phi_species",
+            distributed_backend="local",
         )
-
-
-@pytest.mark.parametrize(
-    ("axis", "process_index", "process_count", "expected_shape", "expected_slice", "field_shape"),
-    [
-        ("phi", 15, 16, (2, 2, 9, 80, 20), (30, 32), (2, 9)),
-        ("species", 1, 2, (32, 1, 9, 80, 20), (1, 2), (32, 9)),
-        ("v_parallel", 15, 16, (32, 2, 9, 5, 20), (75, 80), (32, 9)),
-        ("mu", 9, 10, (32, 2, 9, 80, 2), (18, 20), (32, 9)),
-    ],
-)
-def test_process_local_initial_state_allocates_only_local_axis_slice(
-    tmp_path: Path,
-    axis: str,
-    process_index: int,
-    process_count: int,
-    expected_shape: tuple[int, ...],
-    expected_slice: tuple[int, int],
-    field_shape: tuple[int, int],
-) -> None:
-    params = _write_case(tmp_path, n_timesteps=0, n_phi=32, n_vp=80, n_mu=20)
-    request = RunRequest.from_paths(params, output_dir=tmp_path / "out", field_solver="direct", sharding=axis)
-    static_model = build_static_model_from_request(request)
-    context = process_local_context(
-        {
-            "phi": 32,
-            "species": 2,
-            "mesh": 9,
-            "v_parallel": 80,
-            "mu": 20,
-        },
-        axis=request.sharding,
-        process_index=process_index,
-        process_count=process_count,
-        primary_writer=False,
-    )
-
-    state = allocate_initial_state_from_request(request, static_model, process_context=context)
-
-    assert state.distribution.shape == expected_shape
-    assert state.fields.phi.shape == field_shape
-    assert context.process_local_slice == expected_slice
-    assert dict(state.sharding_layout.metadata)["storage"] == "process_local"
-
-
-@pytest.mark.parametrize(
-    ("axis", "process_count"),
-    [("phi", 4), ("species", 2), ("v_parallel", 4), ("mu", 2)],
-)
-def test_process_local_initial_noise_uses_global_axis_indices(
-    tmp_path: Path,
-    axis: str,
-    process_count: int,
-) -> None:
-    params = _write_case(tmp_path, n_timesteps=0, n_phi=8, n_mu=4, deterministic_noise=True)
-    with Dataset(params.parent / "mesh.nc", "a") as ds:
-        ds["parcon"]["not_in_target"][:] = np.ones((8, 9), dtype=np.float64)
-    request = RunRequest.from_paths(params, output_dir=tmp_path / "out", field_solver="direct", sharding=axis)
-    static_model = build_static_model_from_request(request)
-    global_state = allocate_initial_state_from_request(request, static_model)
-
-    for process_index in range(process_count):
-        context = process_local_context(
-            {
-                "phi": 8,
-                "species": 2,
-                "mesh": 9,
-                "v_parallel": 8,
-                "mu": 4,
-            },
-            axis=request.sharding,
-            process_index=process_index,
-            process_count=process_count,
-            primary_writer=process_index == 0,
-        )
-        local_state = allocate_initial_state_from_request(request, static_model, process_context=context)
-        start, end = context.process_local_slice
-        np.testing.assert_allclose(
-            local_state.distribution,
-            _slice_distribution_axis(global_state.distribution, request.sharding, start, end),
-        )
+    with pytest.raises(ValueError, match="memory_mode"):
+        RunRequest.from_paths(params, field_solver="hypre", memory_mode="legacy")
+    with pytest.raises(ValueError, match="profiling requires HYPRE"):
+        RunRequest.from_paths(params, field_solver="direct", profile=True)
 
 
 def test_run_case_emits_events_report_and_outputs(tmp_path: Path) -> None:
@@ -224,345 +131,11 @@ def test_restart_from_checkpoint_continues_single_process_run(tmp_path: Path) ->
     assert _relative_l2(restarted.run_result.state.fields.apar, reference.run_result.state.fields.apar) <= ORACLE_TOLERANCE
 
 
-def test_phi_sharded_restart_continues_from_global_checkpoint(tmp_path: Path) -> None:
-    params = _write_case(tmp_path, n_timesteps=1)
-    first = run_case(
-        RunRequest.from_paths(params, output_dir=tmp_path / "first", field_solver="direct", sharding="phi")
-    )
-
-    restart_params = _write_case(tmp_path, n_timesteps=1, start_from_checkpoint=True)
-    restarted = run_case(
-        RunRequest.from_paths(
-            restart_params,
-            output_dir=tmp_path / "restart",
-            field_solver="direct",
-            sharding="phi",
-            restart_dir=first.output_dir,
-        )
-    )
-    reference_params = _write_case(tmp_path, n_timesteps=2)
-    reference = run_case(
-        RunRequest.from_paths(reference_params, output_dir=tmp_path / "reference", field_solver="direct")
-    )
-
-    assert restarted.run_result.state.step == 2
-    assert dict(restarted.run_result.state.sharding_layout.metadata)["storage"] == "global_primary_materialized"
-    assert _relative_l2(restarted.run_result.state.distribution, reference.run_result.state.distribution) <= ORACLE_TOLERANCE
-    assert _relative_l2(restarted.run_result.state.fields.phi, reference.run_result.state.fields.phi) <= ORACLE_TOLERANCE
-    assert _relative_l2(restarted.run_result.state.fields.apar, reference.run_result.state.fields.apar) <= ORACLE_TOLERANCE
-
-
 def test_run_request_rejects_non_rk4(tmp_path: Path) -> None:
     params = _write_case(tmp_path, scheme="euler")
 
     with pytest.raises(ValueError, match="rk4"):
         RunRequest.from_paths(params)
-
-
-@pytest.mark.parametrize("native_direct", [False, True])
-def test_phi_emulated_run_matches_single_process(tmp_path: Path, monkeypatch, native_direct: bool) -> None:
-    # Two local ranks with uneven phi slices exercise halo/gather boundaries.
-    params = _write_case(tmp_path, n_timesteps=3, n_phi=5, deterministic_noise=True)
-    single = run_case(
-        RunRequest.from_paths(
-            params,
-            output_dir=tmp_path / "single",
-            field_solver="direct",
-            sharding="single",
-        ),
-        retention=RunRetention(step_results=True),
-    )
-    if native_direct:
-        from genejax.field_solver.stage import direct
-
-        monkeypatch.setattr(direct, "_uses_rocm", lambda: True)
-
-        def unsupported(*args, **kwargs):
-            raise AssertionError("native fallback must not call JAX spsolve")
-
-        monkeypatch.setattr(direct, "jax_spsolve", unsupported)
-    sharded = run_case(
-        RunRequest.from_paths(
-            params,
-            output_dir=tmp_path / "phi",
-            field_solver="direct",
-            sharding="phi",
-        ),
-        retention=RunRetention(step_results=True),
-    )
-
-    assert sharded.run_result.state.sharding_layout.process_count == 2
-    metadata = dict(sharded.run_result.state.sharding_layout.metadata)
-    assert metadata["mode"] == "phi"
-    assert metadata["storage"] == "global_primary_materialized"
-    assert metadata["materialization"] == "gather_to_primary"
-    assert single.run_result.completed_steps == sharded.run_result.completed_steps == 3
-    assert len(single.run_result.step_results) == len(sharded.run_result.step_results) == 3
-    for actual_step, expected_step in zip(
-        sharded.run_result.step_results, single.run_result.step_results, strict=True
-    ):
-        actual, expected = actual_step.state, expected_step.state
-        assert (actual.step, actual.time) == (expected.step, expected.time)
-        np.testing.assert_allclose(
-            actual.distribution, expected.distribution, rtol=ORACLE_TOLERANCE, atol=1e-12
-        )
-        for name in ("phi", "apar", "bpar", "epar"):
-            np.testing.assert_allclose(
-                getattr(actual.fields, name), getattr(expected.fields, name),
-                rtol=ORACLE_TOLERANCE, atol=1e-12, err_msg=f"{name} at step {actual.step}",
-            )
-    assert (tmp_path / "phi" / "genejax_run_summary.json").exists()
-    with (tmp_path / "phi" / "genejax_run_summary.json").open(encoding="utf-8") as handle:
-        summary = json.load(handle)
-    assert dict(summary["metadata"])["sharding_materialization"] == "gather_to_primary"
-
-
-@pytest.mark.parametrize(
-    ("axis", "n_phi"),
-    [
-        ("phi", 4),
-        ("phi", 5),
-        ("v_parallel", 4),
-        ("mu", 4),
-        ("species", 4),
-    ],
-)
-def test_axis_split_gather_roundtrip_preserves_global_state(
-    tmp_path: Path,
-    axis: str,
-    n_phi: int,
-) -> None:
-    params = _write_case(tmp_path, n_phi=n_phi)
-    request = RunRequest.from_paths(params, field_solver="direct", sharding=axis)
-    static_model = build_static_model_from_request(request)
-    state = allocate_initial_state_from_request(request, static_model)
-    axis_sizes = {
-        "phi": n_phi,
-        "species": len(request.run.species),
-        "mesh": int(static_model.mesh["n_mesh"]),
-        "v_parallel": int(static_model.velocity_grid.vp.size),
-        "mu": int(static_model.velocity_grid.mu.size),
-    }
-    rank_states = split_state_by_axis(state, local_rank_layouts(axis_sizes, axis=axis, parts=2), axis=axis)
-    gathered = gather_state_from_axis(rank_states, axis=axis, fields=state.fields)
-
-    np.testing.assert_array_equal(gathered.distribution, state.distribution)
-    assert gathered.distribution.dtype == state.distribution.dtype
-    assert gathered.sharding_layout.process_count == 2
-    assert dict(gathered.sharding_layout.metadata)["primary_writer"] is True
-
-
-@pytest.mark.parametrize("axis", ["v_parallel", "mu", "species"])
-def test_other_axis_local_sharded_run_case_matches_single_process(tmp_path: Path, axis: str) -> None:
-    params = _write_case(tmp_path, n_timesteps=1)
-    single = run_case(
-        RunRequest.from_paths(
-            params,
-            output_dir=tmp_path / "single",
-            field_solver="direct",
-            sharding="single",
-        )
-    )
-    sharded = run_case(
-        RunRequest.from_paths(
-            params,
-            output_dir=tmp_path / axis,
-            field_solver="direct",
-            sharding=axis,
-        )
-    )
-
-    metadata = dict(sharded.run_result.state.sharding_layout.metadata)
-    assert metadata["mode"] == axis
-    assert _relative_l2(sharded.run_result.state.distribution, single.run_result.state.distribution) <= ORACLE_TOLERANCE
-    assert _relative_l2(sharded.run_result.state.fields.phi, single.run_result.state.fields.phi) <= ORACLE_TOLERANCE
-    assert _relative_l2(sharded.run_result.state.fields.apar, single.run_result.state.fields.apar) <= ORACLE_TOLERANCE
-
-
-def test_jax_sharded_run_case_matches_single_process(tmp_path: Path) -> None:
-    pytest.importorskip("jax")
-    params = _write_case(tmp_path, n_timesteps=1)
-    single = run_case(
-        RunRequest.from_paths(
-            params,
-            output_dir=tmp_path / "single",
-            field_solver="direct",
-            sharding="single",
-        )
-    )
-    sharded = run_case(
-        RunRequest.from_paths(
-            params,
-            output_dir=tmp_path / "jax",
-            field_solver="direct",
-            sharding="phi",
-            distributed_backend="jax",
-        )
-    )
-
-    report_metadata = dict(sharded.report.metadata)
-    assert report_metadata["distributed_backend"] == "jax"
-    assert report_metadata["jax_mode"] == "single_host"
-    assert report_metadata["jax_process_index"] == 0
-    assert report_metadata["jax_process_count"] == 1
-    assert report_metadata["primary_writer"] is True
-    assert _relative_l2(sharded.run_result.state.distribution, single.run_result.state.distribution) <= ORACLE_TOLERANCE
-    assert _relative_l2(sharded.run_result.state.fields.phi, single.run_result.state.fields.phi) <= ORACLE_TOLERANCE
-    assert _relative_l2(sharded.run_result.state.fields.apar, single.run_result.state.fields.apar) <= ORACLE_TOLERANCE
-
-
-@pytest.mark.parametrize("axis", ["phi", "v_parallel", "mu", "species"])
-def test_jax_distributed_process_local_run_case_matches_single_process(tmp_path: Path, axis: str) -> None:
-    pytest.importorskip("jax")
-    params = _write_case(tmp_path, n_timesteps=1)
-    single = run_case(
-        RunRequest.from_paths(
-            params,
-            output_dir=tmp_path / "single",
-            field_solver="direct",
-            sharding="single",
-        )
-    )
-    distributed = run_case(
-        RunRequest.from_paths(
-            params,
-            output_dir=tmp_path / "distributed",
-            field_solver="direct",
-            field_solve_distribution="source_reduce",
-            sharding=axis,
-            distributed_backend="jax",
-            jax_mode="distributed",
-        )
-    )
-
-    report_metadata = dict(distributed.report.metadata)
-    assert report_metadata["distributed_backend"] == "jax"
-    assert report_metadata["jax_mode"] == "distributed"
-    assert report_metadata["runtime_storage"] == "process_local"
-    assert report_metadata["distribution_storage"] == "process_local"
-    assert report_metadata["output_distribution"] == "sharded"
-    assert report_metadata["global_distribution_gather_count"] == 0
-    assert report_metadata["process_local_axis"] == axis
-    assert report_metadata["process_local_process_index"] == 0
-    assert report_metadata["primary_writer"] is True
-    assert distributed.report.step_count == 1
-    assert distributed.run_result.step_results == ()
-    assert distributed.run_result.state.sharding_layout.process_count == 1
-    assert dict(distributed.run_result.state.sharding_layout.metadata)["storage"] == "process_local"
-    assert _relative_l2(distributed.run_result.state.distribution, single.run_result.state.distribution) <= ORACLE_TOLERANCE
-    assert _relative_l2(distributed.run_result.state.fields.phi, single.run_result.state.fields.phi) <= ORACLE_TOLERANCE
-    assert _relative_l2(distributed.run_result.state.fields.apar, single.run_result.state.fields.apar) <= ORACLE_TOLERANCE
-    assert (tmp_path / "distributed" / "genejax_run_summary.json").exists()
-    assert (tmp_path / "distributed" / "rank_00000" / "part_1" / "checkpoint_1.nc").exists()
-    assert (tmp_path / "distributed" / "rank_00000" / "manifest.json").exists()
-    with (tmp_path / "distributed" / "genejax_run_summary.json").open(encoding="utf-8") as handle:
-        summary = json.load(handle)
-    assert summary["rank_manifests"] == [str(tmp_path / "distributed" / "rank_00000" / "manifest.json")]
-
-
-def test_jax_sharded_restart_continues_from_global_checkpoint(tmp_path: Path) -> None:
-    pytest.importorskip("jax")
-    params = _write_case(tmp_path, n_timesteps=1)
-    first = run_case(
-        RunRequest.from_paths(
-            params,
-            output_dir=tmp_path / "first",
-            field_solver="direct",
-            sharding="phi",
-            distributed_backend="jax",
-        )
-    )
-
-    restart_params = _write_case(tmp_path, n_timesteps=1, start_from_checkpoint=True)
-    restarted = run_case(
-        RunRequest.from_paths(
-            restart_params,
-            output_dir=tmp_path / "restart",
-            field_solver="direct",
-            sharding="phi",
-            distributed_backend="jax",
-            restart_dir=first.output_dir,
-        )
-    )
-    reference_params = _write_case(tmp_path, n_timesteps=2)
-    reference = run_case(
-        RunRequest.from_paths(reference_params, output_dir=tmp_path / "reference", field_solver="direct")
-    )
-
-    assert restarted.run_result.state.step == 2
-    assert _relative_l2(restarted.run_result.state.distribution, reference.run_result.state.distribution) <= ORACLE_TOLERANCE
-    assert _relative_l2(restarted.run_result.state.fields.phi, reference.run_result.state.fields.phi) <= ORACLE_TOLERANCE
-    assert _relative_l2(restarted.run_result.state.fields.apar, reference.run_result.state.fields.apar) <= ORACLE_TOLERANCE
-
-
-@pytest.mark.parametrize("axis", ["phi", "species", "v_parallel", "mu"])
-def test_process_local_restart_reads_shard_and_legacy_global_hyperslab(tmp_path: Path, axis: str) -> None:
-    params = _write_case(tmp_path / "case", n_timesteps=0, n_phi=4, n_mu=4)
-    request = RunRequest.from_paths(params, output_dir=tmp_path / "global", field_solver="direct", sharding=axis)
-    static_model = build_static_model_from_request(request)
-    global_state = allocate_initial_state_from_request(request, static_model)
-    run_result = RuntimeRunResult(state=global_state)
-    report = RuntimeReport(final_step=0, final_time=0.0, step_count=0, event_count=0)
-    write_run_outputs(request, global_state, run_result, report)
-
-    context = process_local_context(
-        {"phi": 4, "species": 2, "mesh": 9, "v_parallel": 8, "mu": 4},
-        axis=axis,
-        process_index=1,
-        process_count=2,
-        primary_writer=False,
-    )
-    local_state = allocate_initial_state_from_request(request, static_model, process_context=context)
-    sharded_request = RunRequest.from_paths(
-        params,
-        output_dir=tmp_path / "sharded",
-        field_solver="direct",
-        sharding=axis,
-        output_distribution="sharded",
-    )
-    write_initial_outputs(sharded_request, local_state, process_context=context)
-
-    restart_params = _write_case(tmp_path / "restart", n_timesteps=0, n_phi=4, n_mu=4, start_from_checkpoint=True)
-    legacy_restart = RunRequest.from_paths(
-        restart_params,
-        output_dir=tmp_path / "legacy_restart",
-        field_solver="direct",
-        sharding=axis,
-        restart_dir=request.paths.output_dir,
-    )
-    sharded_restart = RunRequest.from_paths(
-        restart_params,
-        output_dir=tmp_path / "sharded_restart",
-        field_solver="direct",
-        sharding=axis,
-        restart_dir=sharded_request.paths.output_dir,
-    )
-    legacy_state = allocate_initial_state_from_request(legacy_restart, static_model, process_context=context)
-    sharded_state = allocate_initial_state_from_request(sharded_restart, static_model, process_context=context)
-    start, end = context.process_local_slice
-
-    expected = _slice_distribution_axis(global_state.distribution, axis, start, end)
-    np.testing.assert_allclose(legacy_state.distribution, expected)
-    np.testing.assert_allclose(sharded_state.distribution, expected)
-
-
-def test_phi_source_reduce_keeps_field_sources_local() -> None:
-    from genejax.timestep.process_local_runner import (
-        _reduce_or_gather_maxwell_sources,
-        _reduce_or_gather_ohm_sources,
-    )
-
-    array = np.ones((2, 3), dtype=np.float64)
-    maxwell = MaxwellFieldInputs(
-        co_qn=array,
-        b_qn=array * 2.0,
-        b_amps_law=array * 3.0,
-        b_bpar=array * 4.0,
-    )
-    ohm = OhmInputs(lambda_ohm=array * 5.0, b_ohm=array * 6.0)
-
-    assert _reduce_or_gather_maxwell_sources(maxwell, axis="phi", process_count=4) is maxwell
-    assert _reduce_or_gather_ohm_sources(ohm, axis="phi", process_count=4) is ohm
 
 
 def test_non_primary_writer_does_not_create_output_directory(tmp_path: Path) -> None:
@@ -799,9 +372,22 @@ def _species_params(name: str) -> str:
 """
 
 
-@pytest.mark.parametrize(('solver', 'sharding'), [('direct', 'single'), ('hypre', 'phi')])
-def test_prescribed_sources_reject_unsupported_execution(tmp_path: Path, solver: str, sharding: str) -> None:
+@pytest.mark.parametrize(
+    ("solver", "sharding", "backend"),
+    [("direct", "single", "local"), ("hypre", "phi_species", "jax")],
+)
+def test_prescribed_sources_reject_unsupported_execution(
+    tmp_path: Path,
+    solver: str,
+    sharding: str,
+    backend: str,
+) -> None:
     params = _write_case(tmp_path, n_timesteps=0)
-    request = RunRequest.from_paths(params, field_solver=solver, sharding=sharding)
-    with pytest.raises(ValueError, match='prescribed sources currently require single-layout HYPRE'):
+    request = RunRequest.from_paths(
+        params,
+        field_solver=solver,
+        sharding=sharding,
+        distributed_backend=backend,
+    )
+    with pytest.raises(ValueError, match="prescribed sources currently require single-layout HYPRE"):
         run_case(request, source_factory=lambda model: None)

@@ -17,7 +17,7 @@ For CUDA, install the appropriate JAX wheel and then install `.[dev]`.
 
 ```bash
 genejax mesh params_in.txt
-genejax run params_in.txt --field-solver gmg
+genejax run params_in.txt --field-solver hypre
 ```
 
 `python -m genejax`, `python -m genejax.mesh`, and `python -m genejax.run`
@@ -25,8 +25,9 @@ provide the same workflows. Run and mesh commands also retain their dotted
 and hyphenated console aliases. Use `genejax run --help` for solver, sharding,
 restart, and output options.
 
-The default field solver is GMG, and the default output directory is
-`genejax_run/` beside the namelist. The run workflow uses RK4.
+The default field solver is HYPRE (with native JAX Pallas-Triton kinetic kernels
+on GPU), and the default output directory is `genejax_run/` beside the namelist.
+The default time-stepping scheme is RK4 (with `ferk4` and `fe-lsrk54` also supported).
 
 ## Python interface
 
@@ -34,7 +35,7 @@ The default field solver is GMG, and the default output directory is
 from pathlib import Path
 from genejax import RunRequest, run_case
 
-request = RunRequest.from_paths(Path("params_in.txt"), field_solver="gmg")
+request = RunRequest.from_paths(Path("params_in.txt"), field_solver="hypre")
 artifacts = run_case(request)
 report = artifacts.report
 ```

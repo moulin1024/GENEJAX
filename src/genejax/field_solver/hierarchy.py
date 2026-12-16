@@ -41,14 +41,14 @@ def make_static_from_levels(
 ) -> FieldSolverStatic:
     """Build the solver static object from a JAX-typed hierarchy."""
 
-    if not levels:
-        raise ValueError("field solver hierarchy must contain at least one level")
+    if len(levels) != 1:
+        raise ValueError(f"single-layer field solver expects exactly 1 level, got {len(levels)}")
     finest = levels[0]
     csr = _jaxify_csr_template(finest, array_api)
     return FieldSolverStatic(
         field_solver_arrays={
             "levels": levels,
-            "n_levels": len(levels),
+            "n_levels": 1,
             "n_points": int(finest["n_points"]),
             "nnz": csr["nnz"],
             "spacing_f": finest["spacing"],
@@ -148,11 +148,7 @@ def make_host_level(
         if index_neighbor is not None
         else field_equation_stencil_from_cells(cart_i, cart_j, pinfo)
     )
-    boundary_rows = (
-        _dirichlet_boundary_rows(index_neighbor, pinfo, boundary0)
-        if index_neighbor is not None
-        else _identity_boundary_rows(boundary0)
-    )
+    boundary_rows = _identity_boundary_rows(boundary0)
     indptr, indices, row_order = _allocate_eq_matrix(
         int(cart_i.size),
         inner0 + 1,
@@ -204,11 +200,6 @@ def _field_equation_stencil_from_neighbors(index_neighbor: np.ndarray, inner0: n
     fes[:, 3] = ineigh[rows, sn + 1, sn]
     fes[:, 4] = rows + 1
     return fes
-
-
-def _dirichlet_boundary_rows(index_neighbor: np.ndarray, pinfo: np.ndarray, boundary0: np.ndarray) -> dict[str, np.ndarray]:
-    del index_neighbor, pinfo
-    return _identity_boundary_rows(boundary0)
 
 
 def _identity_boundary_rows(boundary0: np.ndarray) -> dict[str, np.ndarray]:

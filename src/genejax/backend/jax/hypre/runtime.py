@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import atexit
 import ctypes as ct
+import hashlib
 import itertools
 import os
 import shutil
@@ -238,7 +239,9 @@ def register_local_model(
         solve_policy.atol,
         solve_policy.maxiter,
         hypre_policy,
-        None if xi_override is None else hash(np.asarray(xi_override, dtype=np.float64).tobytes()),
+        None
+        if xi_override is None
+        else hashlib.sha256(np.asarray(xi_override, dtype=np.float64).tobytes()).digest(),
     )
     with _RUNTIME_LOCK:
         cached = _MODEL_CACHE.get(cache_key)

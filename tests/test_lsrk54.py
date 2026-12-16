@@ -6,7 +6,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from genejax.timestep.lsrk54_runner import A, B, C, field_weights
-from genejax.timestep.ferk4_runner import predict_fields
+from genejax.backend.jax.stage_bundle import predict_fields
 from genejax.workflows import RunRequest, build_static_model_from_request, build_step_context
 from genejax.workflows.execution import runtime_context_for_request, solve_initial_fields_for_runtime_state
 from genejax.workflows.initial_state import allocate_initial_state_from_request
@@ -236,7 +236,7 @@ def test_coupled_runner_against_full_storage(tmp_path, monkeypatch, storage, tim
 
 def test_rejects_three_register_configuration(tmp_path):
     params = write_phi_case(tmp_path)
-    with pytest.raises(ValueError,match='minimum memory'):
+    with pytest.raises(ValueError,match='minimum or bounded memory'):
         RunRequest.from_paths(params,time_stepping_scheme='fe-lsrk54')
 
 

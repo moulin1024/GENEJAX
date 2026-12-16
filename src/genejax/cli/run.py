@@ -25,35 +25,34 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--iterative-maxiter", type=int, default=None)
     parser.add_argument(
         "--field-solve-distribution",
-        choices=("owner_broadcast", "equation_split", "source_reduce", "distributed_solver"),
+        choices=("owner_broadcast", "source_reduce"),
         default="owner_broadcast",
     )
     parser.add_argument(
         "--sharding",
-        choices=("single", "single_process", "phi", "vp", "v_parallel", "mu", "sp", "species", "phi_species"),
+        choices=("single", "single_process", "phi_species"),
         default="single",
     )
     parser.add_argument("--distributed-backend", choices=("local", "jax"), default="local")
     parser.add_argument("--jax-mode", choices=("single_host", "distributed"), default="single_host")
-    parser.add_argument("--jax-axis", choices=("phi", "vp", "v_parallel", "mu", "sp", "species"), default=None)
     parser.add_argument("--jax-process-count", default="auto")
     parser.add_argument("--phi-partitions", type=int, default=1)
     parser.add_argument("--species-partitions", type=int, default=1)
     parser.add_argument("--mu-partitions", type=int, default=1,
-                        help="Mu partitions within bounded phi_species execution.")
+                        help="Mu partitions within phi_species execution.")
     parser.add_argument("--vp-partitions", type=int, default=1,
-                        help="Parallel-velocity partitions within bounded phi_species execution.")
+                        help="Parallel-velocity partitions within phi_species execution.")
     parser.add_argument("--rz-partitions", type=int, default=1,
                         help="Spatial RZ partitions with distributed HYPRE and unique field-plane owners.")
-    parser.add_argument("--memory-mode", choices=("auto", "bounded", "minimum", "legacy"), default="auto",
-                        help="minimum bounds local stencil scratch to two mu points and disables RHS caching.")
+    parser.add_argument("--memory-mode", choices=("auto", "bounded", "minimum"), default="auto",
+                        help="minimum disables RHS caching and enables 2N fused LSRK / rolling-ring execution.")
     parser.add_argument("--cache-endpoint-rhs", action="store_true",
                         help="Retain one full endpoint RHS in bounded FERK4; default recomputes it.")
     parser.add_argument("--jax-coordinator-address", default=None)
     parser.add_argument("--jax-process-id", type=int, default=None, help="Rank for explicit JAX startup; otherwise discover from the launcher.")
     parser.add_argument("--output-distribution", choices=("auto", "sharded", "global"), default="auto")
     parser.add_argument("--restart-dir", type=Path, default=None)
-    parser.add_argument("--profile", action="store_true", help="Record synchronized timestep components (single-layout HYPRE).")
+    parser.add_argument("--profile", action="store_true", help="Record synchronized timestep section profiles (HYPRE).")
     parser.add_argument("--profile-warmup-steps", type=int, default=3, help="Initial steps excluded from profile averages (default: 3).")
     return parser.parse_args()
 
@@ -78,7 +77,7 @@ def main() -> int:
         iterative_atol=args.iterative_atol,
         iterative_maxiter=args.iterative_maxiter,
         field_solve_distribution=args.field_solve_distribution,
-        sharding=args.jax_axis if args.jax_axis is not None else args.sharding,
+        sharding=args.sharding,
         distributed_backend=args.distributed_backend,
         jax_mode=args.jax_mode,
         jax_process_count=args.jax_process_count,

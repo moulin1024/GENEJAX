@@ -12,7 +12,7 @@ from genejax.cli import mesh, run
 
 
 def test_run_dispatch_preserves_options_exit_status_and_argv(monkeypatch):
-    argv = ["genejax", "run", "case.txt", "--field-solver", "direct", "--sharding", "vp"]
+    argv = ["genejax", "run", "case.txt", "--field-solver", "hypre", "--sharding", "phi_species"]
     monkeypatch.setattr(sys, "argv", argv)
     seen = []
 
@@ -23,8 +23,8 @@ def test_run_dispatch_preserves_options_exit_status_and_argv(monkeypatch):
     monkeypatch.setattr(run, "main", run_main)
     assert entrypoint.main() == 7
     assert seen[0].namelist == Path("case.txt")
-    assert seen[0].field_solver == "direct"
-    assert seen[0].sharding == "vp"
+    assert seen[0].field_solver == "hypre"
+    assert seen[0].sharding == "phi_species"
     assert sys.argv is argv
 
 

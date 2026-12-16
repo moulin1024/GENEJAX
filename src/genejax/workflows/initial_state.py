@@ -13,7 +13,7 @@ import numpy as np
 from netCDF4 import Dataset
 
 from genejax.io.state import RunConfig, SpeciesConfig, VelocityGrid
-from genejax.model import ShardingTransportPolicy, StaticModel
+from genejax.model import StaticModel, resolve_execution_policies
 from genejax.runtime.materialization import (
     assert_process_local_distribution,
     local_rank_layouts,
@@ -32,6 +32,7 @@ def allocate_initial_state_from_request(
     *,
     layout_builder: LayoutBuilder | None = None,
     process_context=None,
+    device_sharding=None,
 ) -> DynamicState:
     """Allocate a real numeric initial state for the run path."""
 
@@ -61,17 +62,29 @@ def allocate_initial_state_from_request(
         species_count=len(request.run.species),
         velocity=velocity,
     )
+    active_policies = resolve_execution_policies(request.policies, model=static_model)
+    fused_initial_broadcast = bool(active_policies.sharding.fused_initial_broadcast)
     if request.sharding == "phi_species" and process_context is None:
-        from genejax.backend.jax.phi_species import PhiSpeciesSharding
-
-        placement = PhiSpeciesSharding.build(
-            phi_parts=request.phi_partitions, species_parts=request.species_partitions,
-            species_count=len(request.run.species), n_phi=int(mesh["n_phi"]),
-            mu_parts=request.mu_partitions, n_mu=int(velocity.mu.size),
-            vp_parts=request.vp_partitions, n_vp=int(velocity.vp.size)) if request.rz_partitions == 1 else None
-        if request.rz_partitions > 1:
+        if device_sharding is not None:
+            placement = device_sharding
+        elif request.rz_partitions > 1:
             from genejax.backend.jax.rz import RZSharding
+
             placement = RZSharding.from_request(request, static_model)
+        else:
+            from genejax.backend.jax.phi_species import PhiSpeciesSharding
+
+            placement = PhiSpeciesSharding.build(
+                phi_parts=request.phi_partitions,
+                species_parts=request.species_partitions,
+                species_count=len(request.run.species),
+                n_phi=int(mesh["n_phi"]),
+                mu_parts=request.mu_partitions,
+                n_mu=int(velocity.mu.size),
+                vp_parts=request.vp_partitions,
+                n_vp=int(velocity.vp.size),
+                transport_policy=active_policies.sharding,
+            )
         packed_mesh_size = (placement.rz_plan.packed_size if request.rz_partitions > 1 else int(mesh["n_mesh"]))
         shape = (int(mesh["n_phi"]), len(request.run.species), packed_mesh_size,
                  int(velocity.vp.size), int(velocity.mu.size))
@@ -88,7 +101,8 @@ def allocate_initial_state_from_request(
                 phi_start=index[0].start or 0, phi_end=index[0].stop or shape[0],
                 species_start=index[1].start or 0, species_end=index[1].stop or shape[1],
                 vp_start=index[3].start or 0, vp_end=index[3].stop or shape[3],
-                mu_start=index[4].start or 0, mu_end=index[4].stop or shape[4], **extra)
+                mu_start=index[4].start or 0, mu_end=index[4].stop or shape[4],
+                fused_initial_broadcast=fused_initial_broadcast, **extra)
             if request.rz_partitions > 1:
                 result = result * rows.owned_valid[rank][None, None, :, None, None]
             return result
@@ -99,6 +113,7 @@ def allocate_initial_state_from_request(
             mesh,
             velocity,
             request.run,
+            fused_initial_broadcast=fused_initial_broadcast,
             **slices,
         )
     field_phi_size = distribution.shape[0] if process_context is not None and process_context.axis == "phi" else int(mesh["n_phi"])
@@ -176,6 +191,7 @@ def _initial_distribution(
     mu_start: int = 0,
     mu_end: int | None = None,
     mesh_rows=None,
+    fused_initial_broadcast: bool = False,
 ) -> np.ndarray:
     if run is None:
         raise ValueError("run config is required for current GeneJAX-compatible initialization")
@@ -277,8 +293,7 @@ def _initial_distribution(
     local_n_phi = int(phi_end) - int(phi_start)
     if local_n_phi <= 0:
         raise ValueError("local phi slice must contain at least one plane")
-    fused_initial = (ShardingTransportPolicy.from_env().fused_initial_broadcast
-                     and _uses_deterministic_initial_noise(run))
+    fused_initial = fused_initial_broadcast and _uses_deterministic_initial_noise(run)
     f = f_plane if fused_initial else jnp.broadcast_to(f_plane[None, ...], (local_n_phi,) + f_plane.shape)
     if _uses_deterministic_initial_noise(run):
         f = _apply_full_toroidal_deterministic_noise_jax(

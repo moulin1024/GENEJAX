@@ -60,7 +60,6 @@ class RZTileKernels(OwnedTileKernels):
 
     def _pallas_prep(self, f, phi, apar, bpar, epar, collog):
         coeff = self._coefficients(f)
-        moments = self._collision_moment_stack(f, coeff[2])
         ghosts = self.rz.distribution.exchange(f, axis=2, include_owned=False)
         ghost_halos = phi_halos(ghosts, self.block.phi_parts)
         fh = phi_halos(f, self.block.phi_parts)
@@ -87,14 +86,18 @@ class RZTileKernels(OwnedTileKernels):
         slots = self.rz.fields.rank_array(self.rz.f_to_field)
         fields_packed = fields_packed_ext[:, :, slots]
 
-        coll_params = prepare_coll_params_2d(
-            moments,
-            collog if self.cached else None,
-            self.collision["collision_arrays"],
-            self.collision["collision_params"],
-            species_offset=coeff[0],
-            n_sp_local=f.shape[1],
-        )
+        if self.has_collision:
+            moments = self._collision_moment_stack(f, coeff[2])
+            coll_params = prepare_coll_params_2d(
+                moments,
+                collog if self.cached else None,
+                self.collision["collision_arrays"],
+                self.collision["collision_params"],
+                species_offset=coeff[0],
+                n_sp_local=f.shape[1],
+            )
+        else:
+            coll_params = jnp.zeros((f.shape[0], f.shape[1], f.shape[2], 1, 4), dtype=f.dtype)
         rz_rank = jax.lax.axis_index("rz")
         packed_static = jax.tree_util.tree_map(lambda a: a[rz_rank], self._rz_pallas_static)
         local_static = OwnedTileKernels._mu_arrays(self, self.static["static_arrays"], f)
@@ -113,7 +116,7 @@ class RZTileKernels(OwnedTileKernels):
     # Pure-JAX fallback helpers (used on CPU or when Pallas is disabled)
     def _setup(self, f, phi, apar, bpar, collog):
         coeff = self._coefficients(f)
-        moments = self._collision_moment_stack(f, coeff[2])
+        moments = self._collision_moment_stack(f, coeff[2]) if self.has_collision else None
         ghosts = self.rz.distribution.exchange(f, axis=2, include_owned=False)
         ghost_phi = phi_halos(ghosts, self.block.phi_parts)
         field = jnp.stack((phi, apar, bpar), axis=-1)
@@ -142,7 +145,8 @@ class RZTileKernels(OwnedTileKernels):
         psolvers = self.rz.spatial_arrays(self.static["static_psolvers"], extended=True)
         rhs = self._static_center(tile, fields, coeff, arrays, psolvers)
         rhs = rhs[:, : self.rz.distribution.width]
-        rhs = rhs + self._collision_part(f[index], index, coeff, collog)
+        if self.has_collision:
+            rhs = rhs + self._collision_part(f[index], index, coeff, collog)
         return self.rz.distribution.mask(rhs, axis=1)
 
     def _scatter_sources(self, values):

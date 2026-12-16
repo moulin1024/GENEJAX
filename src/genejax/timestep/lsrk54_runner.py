@@ -14,10 +14,11 @@ from typing import Any
 
 import jax
 
+from genejax.backend.jax.stage_bundle import _extrapolate, predict_fields
 from genejax.model.policies import ExecutionPolicies, resolve_execution_policies
+from genejax.observers import ProfilingObserver
 from genejax.state import FieldState
 from genejax.timestep.bounded_runner import BoundedRkRunner
-from genejax.timestep.ferk4_runner import _extrapolate, predict_fields
 from genejax.timestep.integrators import (
     CK54_A as A,
 )
@@ -128,13 +129,16 @@ class FeLsrk54Runner(BoundedRkRunner):
         self._lsrk_integrator.reuse_endpoint_rhs = self.reuse_endpoint_rhs
         self._lsrk_integrator.extrapolate_endpoint_guess_enabled = self.extrapolate_endpoint_guess
         self._lsrk_integrator.batch_predict = self.batch_predict
-        return self._lsrk_integrator.step(
+        result = self._lsrk_integrator.step(
             plan,
             state,
             solve_maxwell=self._maxwell,
             solve_ohm=self._ohm_for_integrator,
             predict_endpoint_guess_fn=predict_endpoint_guess,
         )
+        if isinstance(self.observer, ProfilingObserver):
+            self.observer.record_step(result.state.step, result.state.time)
+        return result
 
 
 __all__ = [

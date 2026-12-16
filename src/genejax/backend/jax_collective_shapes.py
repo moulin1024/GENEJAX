@@ -4,8 +4,6 @@ from __future__ import annotations
 
 from typing import Any
 
-from genejax.backend.errors import LocalCommunicationError
-
 
 def concatenate_process_shards(gathered: Any, *, axis_index: int, process_count: int):
     """Concatenate equal-sized process shards from JAX process_allgather."""
@@ -15,11 +13,11 @@ def concatenate_process_shards(gathered: Any, *, axis_index: int, process_count:
 
     values = _jnp().asarray(gathered)
     if values.ndim == 0 or int(values.shape[0]) != int(process_count):
-        raise LocalCommunicationError("JAX process_allgather did not return per-process shards")
+        raise ValueError("JAX process_allgather did not return per-process shards")
     if axis_index < 0:
         axis_index += values.ndim - 1
     if not 0 <= axis_index < values.ndim - 1:
-        raise LocalCommunicationError("axis_index is outside the gathered shard rank")
+        raise ValueError("axis_index is outside the gathered shard rank")
     values = _jnp().moveaxis(values, 0, axis_index)
     shape = list(values.shape)
     shape[axis_index] *= shape[axis_index + 1]
@@ -51,7 +49,7 @@ def concatenate_padded_process_shards(
 
     values = _jnp().asarray(gathered)
     if values.ndim == 0 or int(values.shape[0]) != int(process_count):
-        raise LocalCommunicationError("JAX process_allgather did not return per-process shards")
+        raise ValueError("JAX process_allgather did not return per-process shards")
     shards = tuple(
         _trim_padded_shard(
             values[index],
@@ -76,7 +74,7 @@ def sum_process_shards(gathered: Any, *, process_count: int):
 
     values = _jnp().asarray(gathered)
     if values.ndim == 0 or int(values.shape[0]) != int(process_count):
-        raise LocalCommunicationError("JAX process_allgather did not return per-process shards")
+        raise ValueError("JAX process_allgather did not return per-process shards")
     return _jnp().sum(values, axis=0)
 
 
@@ -87,11 +85,11 @@ def pad_axis_to_max_shard(array: Any, *, axis_index: int, global_axis_size: int,
     if axis_index < 0:
         axis_index += values.ndim
     if not 0 <= axis_index < values.ndim:
-        raise LocalCommunicationError("axis_index is outside the shard rank")
+        raise ValueError("axis_index is outside the shard rank")
     max_size = _max_owned_size(global_axis_size, process_count)
     local_size = int(values.shape[axis_index])
     if local_size > max_size:
-        raise LocalCommunicationError("local shard is larger than the maximum owned range")
+        raise ValueError("local shard is larger than the maximum owned range")
     if local_size == max_size:
         return values
     pad_width = [(0, 0)] * values.ndim
@@ -118,7 +116,7 @@ def _trim_padded_shard(
 
 def _max_owned_size(global_size: int, process_count: int) -> int:
     if process_count <= 0:
-        raise LocalCommunicationError("process_count must be positive")
+        raise ValueError("process_count must be positive")
     base = int(global_size) // int(process_count)
     return base + (1 if int(global_size) % int(process_count) else 0)
 

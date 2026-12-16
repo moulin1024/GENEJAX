@@ -372,7 +372,7 @@ def test_canonical_maxwellian_mesh_generation_and_run_workflow(tmp_path: Path):
  length_mu=16.0
  quad_type_vp='simpson'
  grid_type_mu='gauss-laguerre'
- n_levels=2
+ n_levels=1
  int_order=3
 /
 &equi_numerical_params

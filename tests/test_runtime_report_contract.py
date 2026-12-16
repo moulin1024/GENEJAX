@@ -6,18 +6,14 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from genejax.backend import CommunicationAdapterResult, LoweredArray
-from genejax.backend.types import LoweredCommunicationAction
 from genejax.model import StaticModel
 from genejax.runtime import (
     EventCounter,
     RunRetention,
     RuntimePlan,
     build_runtime_report,
-    build_stage_communication_report,
     run_steps,
 )
-from genejax.sharding import AppliedCommunicationContext
 from genejax.state import DynamicState
 
 
@@ -95,41 +91,6 @@ def test_runtime_report_excludes_dynamic_payload_arrays() -> None:
 
     assert distribution not in report_payload.values()
     json.dumps(report_payload)
-
-
-def test_stage_communication_report_is_json_friendly() -> None:
-    action = LoweredCommunicationAction(
-        kind="gather",
-        axis="phi",
-        payload=(("target", "all"),),
-    )
-    gathered = LoweredArray(
-        name="distribution",
-        storage="global",
-        axis_names=("phi",),
-        global_shape=(8,),
-        local_shape=(8,),
-        payload=np.arange(8),
-    )
-    adapter_result = CommunicationAdapterResult(
-        action=action,
-        output=gathered,
-        output_storage="global",
-        output_shape=(8,),
-        metadata=(("operation", "local_gather"),),
-    )
-    report = build_stage_communication_report(
-        2,
-        required_actions=(action,),
-        results=(adapter_result,),
-        applied=AppliedCommunicationContext(field_solver_input=gathered),
-    )
-
-    assert report.stage_index == 2
-    assert report.required_actions[0].kind == "gather"
-    assert report.executed_actions[0].output_shape == (8,)
-    assert report.applied.field_solver_input_shape == (8,)
-    json.dumps(asdict(report))
 
 
 def _incrementing_step(plan, state):

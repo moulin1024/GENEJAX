@@ -29,7 +29,7 @@ class RuntimePlan:
     stepper: Any | None = None
     metadata: tuple[tuple[str, Any], ...] = ()
     time_stepping_scheme: str = "rk4"
-    memory_mode: str = "legacy"
+    memory_mode: str = "bounded"
     cache_endpoint_rhs: bool = False
     device_sharding: Any | None = None
 
