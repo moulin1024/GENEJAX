@@ -258,12 +258,12 @@ class ShardingTransportPolicy:
 
 @dataclass(frozen=True)
 class KernelTuningPolicy:
-    """Backend kernel lowering and native FFI dispatch switches."""
+    """Backend kernel lowering and Pallas-Triton dispatch switches."""
 
     static_lax_map_axes: tuple[str, ...] = ("phi",)
     bspline_raw_kernel: bool = True
     bspline_profile: bool = False
-    fused_kinetic_ffi: bool = True
+    fused_kinetic_pallas: bool = True
 
     def __post_init__(self) -> None:
         unknown = set(self.static_lax_map_axes) - _VALID_STATIC_LAX_AXES
@@ -276,16 +276,14 @@ class KernelTuningPolicy:
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> KernelTuningPolicy:
         source = _env_map(env)
-        disable_ffi = _parse_bool_word(source, "GENEJAX_DISABLE_KINETIC_FFI") or _parse_bool_word(
-            source, "GENEJAX_DISABLE_CUDA_KINETIC"
-        )
+        disable_pallas = _parse_bool_word(source, "GENEJAX_DISABLE_KINETIC_PALLAS")
         return cls(
             static_lax_map_axes=_parse_static_lax_map_axes(
                 source.get("GENEJAX_STATIC_LAX_MAP_AXES", "")
             ),
             bspline_raw_kernel=not _parse_bool_word(source, "GENEJAX_BSPLINE_DISABLE_RAW_KERNEL"),
             bspline_profile=_parse_bool_word(source, "GENEJAX_BSPLINE_PROFILE"),
-            fused_kinetic_ffi=not disable_ffi,
+            fused_kinetic_pallas=not disable_pallas,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -293,7 +291,7 @@ class KernelTuningPolicy:
             "static_lax_map_axes": list(self.static_lax_map_axes),
             "bspline_raw_kernel": self.bspline_raw_kernel,
             "bspline_profile": self.bspline_profile,
-            "fused_kinetic_ffi": self.fused_kinetic_ffi,
+            "fused_kinetic_pallas": self.fused_kinetic_pallas,
         }
 
 

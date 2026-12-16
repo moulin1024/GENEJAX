@@ -49,7 +49,7 @@ def test_execution_policies_defaults_and_json_serialization() -> None:
     encoded = json.dumps(policies.to_dict())
     decoded = json.loads(encoded)
     assert decoded["physics"]["parallel_stencil"] == "native"
-    assert decoded["kernel"]["fused_kinetic_ffi"] is True
+    assert decoded["kernel"]["fused_kinetic_pallas"] is True
     assert decoded["kernel"]["static_lax_map_axes"] == ["phi"]
 
 
@@ -71,7 +71,7 @@ def test_execution_policies_from_env_parses_all_groups() -> None:
         "GENEJAX_VP_MESH_ORDER": "phi_vp_2x2",
         "GENEJAX_FUSED_INITIAL_BROADCAST": "1",
         "GENEJAX_STATIC_LAX_MAP_AXES": "phi,mu",
-        "GENEJAX_DISABLE_KINETIC_FFI": "1",
+        "GENEJAX_DISABLE_KINETIC_PALLAS": "1",
         "GENEJAX_BSPLINE_DISABLE_RAW_KERNEL": "true",
         "GENEJAX_BSPLINE_PROFILE": "on",
         "GENEJAX_TIMING": "1",
@@ -95,7 +95,7 @@ def test_execution_policies_from_env_parses_all_groups() -> None:
     assert policies.sharding.vp_mesh_order == "phi_vp_2x2"
     assert policies.sharding.fused_initial_broadcast is True
     assert policies.kernel.static_lax_map_axes == ("mu", "phi")
-    assert policies.kernel.fused_kinetic_ffi is False
+    assert policies.kernel.fused_kinetic_pallas is False
     assert policies.kernel.bspline_raw_kernel is False
     assert policies.kernel.bspline_profile is True
     assert policies.observability.timing_enabled is True

@@ -88,12 +88,18 @@ def phi_halos(value, parts, *, schedule=None, selection=None, transport_policy: 
     if schedule not in {"ring", "paired", "striped"}:
         raise ValueError("halo schedule must be ring, paired or striped")
     if parts == 2 and value.shape[0] >= 2:
-        # Both periodic neighbors of each rank are the same peer. Pack both
-        # directions into one bidirectional ppermute instead of two serial hops.
         edges = [(0, 1), (1, 0)]
         if value.shape[0] == 2:
             recv = jax.lax.ppermute(value, "phi", edges)
             return recv, recv
+        if value.ndim >= 5:
+            # Zero-copy ppermute directly on contiguous boundary slices avoids
+            # concatenating/slicing full 5D halo buffers and allows XLA's LHS
+            # to overlap both NVLink P2P transfers independently behind compute.
+            return (
+                jax.lax.ppermute(value[-2:], "phi", edges),
+                jax.lax.ppermute(value[:2], "phi", edges),
+            )
         packed = jnp.concatenate((value[-2:], value[:2]), axis=0)
         recv = jax.lax.ppermute(packed, "phi", edges)
         return recv[:2], recv[2:]

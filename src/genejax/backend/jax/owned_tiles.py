@@ -1,4 +1,4 @@
-"""Owned phi/vp/mu/species tiles backed by the unified CUDA/CPU kinetic FFI.
+"""Owned phi/vp/mu/species tiles backed by native JAX Pallas-Triton GPU kernels.
 
 Only two boundary planes cross phi ranks. Species communication contains
 collision moments or field sources. Mu communicates only raw moments and
@@ -14,8 +14,7 @@ import numpy as np
 from jax.sharding import PartitionSpec as P
 
 from genejax.backend.jax.compat import shard_map
-from genejax.backend.jax.kinetic_ffi import (
-    EXTRA_ARG_OFFSET,
+from genejax.backend.jax.kinetic_pallas import (
     MODE_FERK4_ADVANCE,
     MODE_FERK4_FINAL,
     MODE_FERK4_FIRST,
@@ -26,15 +25,15 @@ from genejax.backend.jax.kinetic_ffi import (
     MODE_OHM,
     MODE_OHM_CACHED,
     MODE_RHS,
-    FfiHostResidualStage,
+    PallasHostResidualStage,
     build_scalars,
-    call_finish_rhs_ffi,
-    call_kinetic_stage_ffi,
-    call_velocity_moments_ffi,
-    kinetic_ffi_available,
+    call_finish_rhs_pallas,
+    call_kinetic_stage_pallas,
     pack_static_kinetic_arrays,
+    pallas_kinetic_available,
     prepare_coll_params_2d,
-    prepare_fields_packed_toroidal,
+    prepare_fields_packed_pallas,
+    velocity_moments_cublas,
 )
 from genejax.backend.jax.phi_species import LocalBlock, phi_halos, stencil_tile, vp_halos
 from genejax.field_solver.inputs.builders import maxwell_b_bpar_kernel, maxwell_field_inputs_kernel
@@ -111,20 +110,13 @@ class OwnedTileKernels:
                 "bounded tiles currently require production BGK without prescribed sources or extra relaxation"
             )
 
-        n_vp_local = int(self.static["static_arrays"]["vp"].shape[0]) // self.block.vp_parts
-        n_mu_local = int(self.static["static_arrays"]["mu"].shape[0]) // self.block.mu_parts
-        global_n_sp = int(self.collision["collision_arrays"]["mass"].shape[0])
         self._use_skew = resolved.physics.parallel_stencil == "skew"
-        self.use_kinetic_ffi = resolved.kernel.fused_kinetic_ffi and kinetic_ffi_available(
-            n_vp_local=n_vp_local,
-            n_mu_local=n_mu_local,
-            global_n_sp=global_n_sp,
-        )
-        if self.use_kinetic_ffi:
-            self._init_ffi_static()
+        self.use_kinetic_pallas = resolved.kernel.fused_kinetic_pallas and pallas_kinetic_available()
+        if self.use_kinetic_pallas:
+            self._init_pallas_static()
             vp_host = np.asarray(self.static["static_arrays"]["vp"], dtype=np.float64)
-            self._ffi_inv_dv = float(1.0 / (vp_host[1] - vp_host[0]))
-            self._ffi_flags = {
+            self._pallas_inv_dv = float(1.0 / (vp_host[1] - vp_host[0]))
+            self._pallas_flags = {
                 key: bool(self.static.get(key, False))
                 for key in (
                     "with_bpar",
@@ -159,7 +151,7 @@ class OwnedTileKernels:
             self._advance, (d, d, d, f, f, f, f, f, P(), P()), (d, d), donate=(1, 2)
         )
         self.final = self._lift(self._final, (d, d, f, f, f, f, f, P()), d, donate=(1,))
-        if self.use_kinetic_ffi:
+        if self.use_kinetic_pallas:
             self.lsrk_first_fused = self._lift(
                 self._lsrk_first_fused, (d, f, f, f, f, f, P(), P()), (d, d), donate=(0,)
             )
@@ -179,8 +171,8 @@ class OwnedTileKernels:
                 self._lsrk_cached_first_fused, (d, d, P(), P()), (d, d), donate=(0, 1)
             )
 
-    def _init_ffi_static(self) -> None:
-        self._ffi_static = pack_static_kinetic_arrays(
+    def _init_pallas_static(self) -> None:
+        self._pallas_static = pack_static_kinetic_arrays(
             self.static["static_arrays"],
             parallel_stencil=self.policies.physics.parallel_stencil,
         )
@@ -193,10 +185,8 @@ class OwnedTileKernels:
         return jax.jit(fn, donate_argnums=donate)
 
     def enable_lsrk_host_residual(self) -> None:
-        """Enable single-FFI-call host-offloaded 2N LSRK residual staging."""
-        if not self.use_kinetic_ffi:
-            raise RuntimeError("pinned_host residual storage requires the fused kinetic FFI backend")
-        self.host_residual = FfiHostResidualStage(self)
+        """Enable pure-JAX pinned-host 2N LSRK residual staging."""
+        self.host_residual = PallasHostResidualStage(self)
 
     def _coefficients(self, f):
         count = f.shape[1]
@@ -273,13 +263,13 @@ class OwnedTileKernels:
 
     def _collision_moment_stack(self, f, arrays):
         params = self.collision["collision_params"]
-        if self.use_kinetic_ffi:
+        if self.use_kinetic_pallas:
             vp = arrays["vp"][:, None]
             mu = arrays["mu"][None, :]
             w = jnp.pi * arrays["vp_weights"][:, None] * arrays["mu_weights"][None, :]
             vp2 = vp * vp
             weights = jnp.stack((w, w * vp, w * vp2, w * vp2 * vp, w * mu, w * vp * mu), axis=0)
-            m = call_velocity_moments_ffi(f, weights)
+            m = velocity_moments_cublas(f, weights)
             prefac_bps = arrays.get(
                 "prefac_bps",
                 jnp.sqrt(2.0 * arrays["mass"] * arrays["temp_scaling"])
@@ -317,7 +307,7 @@ class OwnedTileKernels:
         return _jax_coulomb_logarithm(moments, self.collision["collision_params"])
 
     # ------------------------------------------------------------------
-    # Pure-JAX fallback helpers (used only when kinetic FFI is disabled)
+    # Pure-JAX fallback helpers (used on CPU or when Pallas is disabled)
     # ------------------------------------------------------------------
     @staticmethod
     def _vp_boundary(coeff, index, *, with_phi=False):
@@ -405,24 +395,24 @@ class OwnedTileKernels:
         )[0]
 
     # ------------------------------------------------------------------
-    # Unified kinetic FFI preparation & dispatch
+    # Native JAX Pallas-Triton preparation & dispatch
     # ------------------------------------------------------------------
-    def _ffi_prep(self, f, phi, apar, bpar, epar, collog):
+    def _pallas_prep(self, f, phi, apar, bpar, epar, collog):
         field = jnp.stack((phi, apar, bpar), axis=-1)
         coeff = self._coefficients(f)
         moments = self._collision_moment_stack(f, coeff[2])
         fh = phi_halos(f, self.block.phi_parts)
         eh = phi_halos(field, self.block.phi_parts)
         vh = vp_halos(f, self.block.vp_parts) if self.block.vp_parts > 1 else None
-        fields_packed = prepare_fields_packed_toroidal(
+        fields_packed = prepare_fields_packed_pallas(
             field,
             eh,
             epar,
-            self.static["static_arrays"],
+            self._pallas_static,
             self.static["static_psolvers"],
-            with_bpar=self._ffi_flags["with_bpar"],
+            with_bpar=self._pallas_flags["with_bpar"],
             with_nlin_polarization=self._with_nlin_polarization,
-            parallel_stencil=self.policies.physics.parallel_stencil,
+            use_skew=self._use_skew,
         )
         coll_params = prepare_coll_params_2d(
             moments,
@@ -437,7 +427,7 @@ class OwnedTileKernels:
             fh,
             vh,
             None,
-            self._ffi_static,
+            self._pallas_static,
             fields_packed,
             coll_params,
             coeff,
@@ -445,7 +435,7 @@ class OwnedTileKernels:
             local_static["mu"],
         )
 
-    def _ffi_stage(
+    def _pallas_stage(
         self,
         mode,
         f,
@@ -459,16 +449,14 @@ class OwnedTileKernels:
         b=0.0,
         dt=0.0,
         extra_args=(),
-        result_types,
-        aliases=None,
         is_last: bool = False,
         include_induction: bool = True,
     ):
         fh, vh, f_ghosts, packed_static, fields_packed, coll_params, coeff, vp_loc, mu_loc = (
-            self._ffi_prep(f, phi, apar, bpar, epar, collog)
+            self._pallas_prep(f, phi, apar, bpar, epar, collog)
         )
         scalars = build_scalars(self.static["static_psolvers"], a=a, b=b, dt=dt)
-        return call_kinetic_stage_ffi(
+        return call_kinetic_stage_pallas(
             mode=mode,
             f=f,
             f_halos=fh,
@@ -481,10 +469,8 @@ class OwnedTileKernels:
             vp=vp_loc,
             mu=mu_loc,
             scalars=scalars,
-            flags=self._ffi_flags,
+            flags=self._pallas_flags,
             extra_args=extra_args,
-            result_types=result_types,
-            input_output_aliases=aliases,
             is_last=is_last,
             include_induction=include_induction,
             use_skew=self._use_skew,
@@ -498,7 +484,7 @@ class OwnedTileKernels:
 
     def _maxwell_local(self, f, *, bpar_only: bool = False):
         coeff = self._coefficients(f)[4]
-        if self.use_kinetic_ffi:
+        if self.use_kinetic_pallas:
             vp = coeff["vp"][:, None]
             mu = coeff["mu"][None, :]
             w = jnp.pi * coeff["vp_weights"][:, None] * coeff["mu_weights"][None, :]
@@ -507,7 +493,7 @@ class OwnedTileKernels:
                 if bpar_only
                 else jnp.stack((w, w * vp, w * vp * vp, w * mu, w * vp * mu), axis=0)
             )
-            m = call_velocity_moments_ffi(f, weights)
+            m = velocity_moments_cublas(f, weights)
 
             def project(idx, key, *, bps: bool = False):
                 weight = coeff[key] * (coeff["prefac_bps"] if bps else 1.0)
@@ -540,9 +526,9 @@ class OwnedTileKernels:
         return self._ohm_impl(f, phi, apar, bpar, collog, retain=True)
 
     def _ohm_impl(self, f, phi, apar, bpar, collog, *, retain: bool):
-        if self.use_kinetic_ffi:
+        if self.use_kinetic_pallas:
             fh, vh, f_ghosts, packed_static, fields_packed, coll_params, coeff, vp_loc, mu_loc = (
-                self._ffi_prep(f, phi, apar, bpar, None, collog)
+                self._pallas_prep(f, phi, apar, bpar, None, collog)
             )
             ohm_c = coeff[5]
             ohm_vw = ohm_velocity_weights(ohm_c["vp"], ohm_c["vp_weights"], ohm_c["mu_weights"])
@@ -550,9 +536,7 @@ class OwnedTileKernels:
                 (ohm_c["lambda_psolvers"], ohm_c["b_psolvers"], ohm_c["prefac_bps"]), axis=-1
             )
             scalars = build_scalars(self.static["static_psolvers"])
-            mom_t = jax.ShapeDtypeStruct((f.shape[0], f.shape[1], f.shape[2]), f.dtype)
-            res_t = (mom_t, mom_t, jax.ShapeDtypeStruct(f.shape, f.dtype)) if retain else (mom_t, mom_t)
-            out = call_kinetic_stage_ffi(
+            out = call_kinetic_stage_pallas(
                 mode=MODE_OHM_CACHED if retain else MODE_OHM,
                 f=f,
                 f_halos=fh,
@@ -565,9 +549,8 @@ class OwnedTileKernels:
                 vp=vp_loc,
                 mu=mu_loc,
                 scalars=scalars,
-                flags=self._ffi_flags,
+                flags=self._pallas_flags,
                 extra_args=(ohm_vw, ohm_sp),
-                result_types=res_t,
                 include_induction=False,
                 use_skew=self._use_skew,
             )
@@ -593,9 +576,9 @@ class OwnedTileKernels:
         """Donate the retained pre-dynamic RHS and accumulate dynamic induction."""
         coeff_all = self._coefficients(f)
         vh = vp_halos(f, self.block.vp_parts) if self.block.vp_parts > 1 else None
-        if self.use_kinetic_ffi:
-            return call_finish_rhs_ffi(
-                pre, f, epar, vh, self._is_compute_array(), coeff_all[1], self._ffi_inv_dv
+        if self.use_kinetic_pallas:
+            return call_finish_rhs_pallas(
+                pre, f, epar, vh, self._is_compute_array(), coeff_all[1], self._pallas_inv_dv
             )
         coeff = coeff_all[3]
 
@@ -615,11 +598,8 @@ class OwnedTileKernels:
     # Kinetic RHS & RK/LSRK stage update kernels
     # ------------------------------------------------------------------
     def _rhs(self, f, phi, apar, bpar, epar, collog):
-        if self.use_kinetic_ffi:
-            return self._ffi_stage(
-                MODE_RHS, f, phi, apar, bpar, epar, collog,
-                result_types=jax.ShapeDtypeStruct(f.shape, f.dtype),
-            )
+        if self.use_kinetic_pallas:
+            return self._pallas_stage(MODE_RHS, f, phi, apar, bpar, epar, collog)
         field, fh, eh, coeff = self._setup(f, phi, apar, bpar, collog)
         return jax.lax.map(
             lambda i: self._derivative(f, field, fh, eh, i, coeff, collog, epar),
@@ -627,11 +607,10 @@ class OwnedTileKernels:
         )
 
     def _first(self, original, phi, apar, bpar, epar, collog, weight, next_scale):
-        if self.use_kinetic_ffi:
-            out_t = jax.ShapeDtypeStruct(original.shape, original.dtype)
-            return self._ffi_stage(
+        if self.use_kinetic_pallas:
+            return self._pallas_stage(
                 MODE_FERK4_FIRST, original, phi, apar, bpar, epar, collog,
-                a=weight, b=next_scale, result_types=(out_t, out_t),
+                a=weight, b=next_scale,
             )
         field, fh, eh, coeff = self._setup(original, phi, apar, bpar, collog)
 
@@ -642,10 +621,9 @@ class OwnedTileKernels:
         return jax.lax.map(plane, jnp.arange(original.shape[0]))
 
     def _lsrk_first(self, f, phi, apar, bpar, epar, collog, dt):
-        if self.use_kinetic_ffi:
-            return self._ffi_stage(
-                MODE_LSRK_FIRST, f, phi, apar, bpar, epar, collog,
-                dt=dt, result_types=jax.ShapeDtypeStruct(f.shape, f.dtype),
+        if self.use_kinetic_pallas:
+            return self._pallas_stage(
+                MODE_LSRK_FIRST, f, phi, apar, bpar, epar, collog, dt=dt,
             )
         field, fh, eh, coeff = self._setup(f, phi, apar, bpar, collog)
         return jax.lax.map(
@@ -654,12 +632,10 @@ class OwnedTileKernels:
         )
 
     def _lsrk_residual(self, f, residual, phi, apar, bpar, epar, collog, a, dt):
-        if self.use_kinetic_ffi:
-            return self._ffi_stage(
+        if self.use_kinetic_pallas:
+            return self._pallas_stage(
                 MODE_LSRK_RESIDUAL, f, phi, apar, bpar, epar, collog,
                 a=a, dt=dt, extra_args=(residual,),
-                result_types=jax.ShapeDtypeStruct(residual.shape, residual.dtype),
-                aliases={EXTRA_ARG_OFFSET: 0},
             )
         field, fh, eh, coeff = self._setup(f, phi, apar, bpar, collog)
 
@@ -675,26 +651,17 @@ class OwnedTileKernels:
         return f + b * residual, residual
 
     def _lsrk_first_fused(self, f, phi, apar, bpar, epar, collog, b, dt):
-        f_t = jax.ShapeDtypeStruct(f.shape, f.dtype)
-        ring_t = jax.ShapeDtypeStruct((3, *f.shape[1:]), f.dtype)
-        f_out, res_out, _ = self._ffi_stage(
-            MODE_LSRK_FIRST_FUSED, f, phi, apar, bpar, epar, collog,
-            b=b, dt=dt, result_types=(f_t, f_t, ring_t), aliases={0: 0},
+        return self._pallas_stage(
+            MODE_LSRK_FIRST_FUSED, f, phi, apar, bpar, epar, collog, b=b, dt=dt,
         )
-        return f_out, res_out
 
     def _lsrk_stage_fused_impl(
         self, f, residual, phi, apar, bpar, epar, collog, a, b, dt, *, is_last: bool
     ):
-        f_t = jax.ShapeDtypeStruct(f.shape, f.dtype)
-        ring_t = jax.ShapeDtypeStruct((3, *f.shape[1:]), f.dtype)
-        f_out, res_out, _ = self._ffi_stage(
+        return self._pallas_stage(
             MODE_LSRK_STAGE_FUSED, f, phi, apar, bpar, epar, collog,
-            a=a, b=b, dt=dt, extra_args=(residual,),
-            result_types=(f_t, f_t, ring_t), aliases={0: 0, EXTRA_ARG_OFFSET: 1},
-            is_last=is_last,
+            a=a, b=b, dt=dt, extra_args=(residual,), is_last=is_last,
         )
-        return f_out, res_out
 
     def _lsrk_stage_fused(self, f, residual, phi, apar, bpar, epar, collog, a, b, dt):
         return self._lsrk_stage_fused_impl(
@@ -707,15 +674,11 @@ class OwnedTileKernels:
         )
 
     def _advance(self, original, accumulated, stage, phi, apar, bpar, epar, collog, weight, next_scale):
-        if self.use_kinetic_ffi:
-            f_t = jax.ShapeDtypeStruct(stage.shape, stage.dtype)
-            ring_t = jax.ShapeDtypeStruct((3, *stage.shape[1:]), stage.dtype)
-            acc, nxt, _ = self._ffi_stage(
+        if self.use_kinetic_pallas:
+            return self._pallas_stage(
                 MODE_FERK4_ADVANCE, stage, phi, apar, bpar, epar, collog,
                 a=weight, b=next_scale, extra_args=(original, accumulated),
-                result_types=(f_t, f_t, ring_t), aliases={EXTRA_ARG_OFFSET + 1: 0, 0: 1},
             )
-            return acc, nxt
         field, fh, eh, coeff = self._setup(stage, phi, apar, bpar, collog)
 
         def body(i, buffers):
@@ -732,12 +695,10 @@ class OwnedTileKernels:
         return acc, nxt
 
     def _final(self, stage, accumulated, phi, apar, bpar, epar, collog, weight):
-        if self.use_kinetic_ffi:
-            return self._ffi_stage(
+        if self.use_kinetic_pallas:
+            return self._pallas_stage(
                 MODE_FERK4_FINAL, stage, phi, apar, bpar, epar, collog,
                 a=weight, extra_args=(accumulated,),
-                result_types=jax.ShapeDtypeStruct(accumulated.shape, accumulated.dtype),
-                aliases={EXTRA_ARG_OFFSET: 0},
             )
         field, fh, eh, coeff = self._setup(stage, phi, apar, bpar, collog)
 

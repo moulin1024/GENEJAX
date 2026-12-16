@@ -1,4 +1,4 @@
-"""Static array packing and per-stage 2D field/collision preparation for kinetic FFI."""
+"""Static array packing, cuBLAS velocity moments, and 2D field/collision prep for Pallas kinetic kernels."""
 
 from __future__ import annotations
 
@@ -143,13 +143,25 @@ def pack_static_kinetic_arrays(
         axis=1,
     )
     geom = _build_geom_matrix(static_arrays, use_skew=use_skew)
-    return {
+    result: dict[str, jax.Array] = {
         "csr_indptr": jnp.asarray(csr_indptr, dtype=jnp.int32),
         "csr_indices": jnp.asarray(csr_indices, dtype=jnp.int32),
         "csr_data": jnp.asarray(csr_data, dtype=jnp.float64),
         "neighbors": jnp.asarray(neighbors, dtype=jnp.int32),
         "geom": jnp.asarray(geom, dtype=jnp.float64),
     }
+    # Retain fixed-width 2D padded forward maps when uniform & compact (e.g. 16-pt bicubic)
+    # so Triton can statically pipeline the map gather loop with compile-time bounds.
+    if (
+        not use_skew
+        and all("indices" in maps[name] and "data" in maps[name] for name in _FORWARD_MAPS)
+    ):
+        widths = {int(np.asarray(maps[name]["indices"]).shape[1]) for name in _FORWARD_MAPS}
+        if len(widths) == 1 and 0 < next(iter(widths)) <= 32:
+            for d_idx, name in enumerate(_FORWARD_MAPS):
+                result[f"map_idx_{d_idx}"] = jnp.asarray(maps[name]["indices"], dtype=jnp.int32)
+                result[f"map_w_{d_idx}"] = jnp.asarray(maps[name]["data"], dtype=jnp.float64)
+    return result
 
 
 def pack_rz_static_kinetic_arrays(
@@ -169,7 +181,10 @@ def pack_rz_static_kinetic_arrays(
     maps = static_arrays["maps"]
     yp = static_arrays["y_prefac"]
     global_geom = _build_geom_matrix(static_arrays, use_skew=use_skew)
-    global_nb = {key: np.asarray(static_arrays["neighbor"][key], dtype=np.int32) for key in _NEIGHBOR_ORDER}
+    global_nb = {
+        key: np.asarray(static_arrays["neighbor"][key], dtype=np.int32)
+        for key in _NEIGHBOR_ORDER
+    }
 
     map_specs: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]] = []
     for name in _FORWARD_MAPS:
@@ -198,7 +213,9 @@ def pack_rz_static_kinetic_arrays(
         identity = np.arange(n_owned, dtype=np.int32)
         for m_idx, key in enumerate(_NEIGHBOR_ORDER):
             local_nb = dist_rev[global_nb[key][own_ids]]
-            neighbors_all[rank, :, m_idx] = np.where(own_valid & (local_nb >= 0), local_nb, identity)
+            neighbors_all[rank, :, m_idx] = np.where(
+                own_valid & (local_nb >= 0), local_nb, identity
+            )
 
         idx_parts = []
         dat_parts = []
@@ -222,8 +239,12 @@ def pack_rz_static_kinetic_arrays(
                         dat_parts.append(vv.astype(np.float64, copy=False))
                         offset += int(lc.size)
                 indptr_all[rank, m_id, local_row + 1] = offset
-        rank_indices.append(np.concatenate(idx_parts) if offset > 0 else np.zeros((0,), dtype=np.int32))
-        rank_data.append(np.concatenate(dat_parts) if offset > 0 else np.zeros((0,), dtype=np.float64))
+        rank_indices.append(
+            np.concatenate(idx_parts) if offset > 0 else np.zeros((0,), dtype=np.int32)
+        )
+        rank_data.append(
+            np.concatenate(dat_parts) if offset > 0 else np.zeros((0,), dtype=np.float64)
+        )
 
     max_nnz = max((arr.size for arr in rank_indices), default=0)
     cap = max(max_nnz, 1)
@@ -242,6 +263,27 @@ def pack_rz_static_kinetic_arrays(
         "neighbors": jnp.asarray(neighbors_all, dtype=jnp.int32),
         "geom": jnp.asarray(geom_all, dtype=jnp.float64),
     }
+
+
+def velocity_moments_cublas(f: jax.Array, weights: jax.Array) -> jax.Array:
+    """Compute velocity moments ``(n_phi, n_sp, n_mesh, K)`` via per-plane cuBLAS DGEMM.
+
+    Iterates over the leading ``n_phi`` axis via ``lax.map`` so each GEMM operates on a single
+    toroidal plane (keeping cuBLAS autotuner scratch 16x+ smaller on 40 GB GPUs while still
+    saturating HBM bandwidth).
+    ``weights`` has shape ``(K, n_vp, n_mu)``; ``f`` has shape ``(n_phi, n_sp, n_mesh, n_vp, n_mu)``.
+    """
+    n_k = int(weights.shape[0])
+    v_size = int(weights.shape[1]) * int(weights.shape[2])
+    w_t = jnp.swapaxes(weights.reshape((n_k, v_size)), 0, 1)  # (V, K)
+    tail_shape = f.shape[1:-2] + (n_k,)
+
+    def _plane_dot(f_plane: jax.Array) -> jax.Array:
+        return jnp.dot(f_plane.reshape((-1, v_size)), w_t).reshape(tail_shape)
+
+    if int(f.shape[0]) <= 1:
+        return _plane_dot(f[0])[None]
+    return jax.lax.map(_plane_dot, f)
 
 
 def prepare_fields_packed_toroidal(
@@ -307,7 +349,9 @@ def prepare_fields_packed_toroidal(
             native = y_first(vals_all[pidx], st, y_prefac)
             if not use_skew:
                 return native
-            return skew_parallel_derivative(vals_all[pidx], vals_all, maps, y_prefac, pidx, native)
+            return skew_parallel_derivative(
+                vals_all[pidx], vals_all, maps, y_prefac, pidx, native
+            )
 
         return jax.vmap(one)(phi_indices)
 
@@ -336,7 +380,7 @@ def prepare_fields_packed_toroidal(
             dh2dy,
             dh2dz,
         ),
-        axis=-1,
+        axis=1,
     )
 
 
@@ -405,8 +449,15 @@ def prepare_coll_params_2d(
     )
 
 
-def build_scalars(psolvers: dict[str, Any], *, a: Any = 0.0, b: Any = 0.0, dt: Any = 0.0) -> jax.Array:
-    """Pack 10 stage scalar constants consumed by the fused kinetic FFI kernel."""
+def build_scalars(
+    psolvers: dict[str, Any],
+    *,
+    a: Any = 0.0,
+    b: Any = 0.0,
+    dt: Any = 0.0,
+    host_mode: Any = 0.0,
+) -> jax.Array:
+    """Pack 10 stage scalar constants consumed by the fused Pallas kinetic kernel."""
     return jnp.asarray(
         [
             psolvers["prefac_arakawa"],
@@ -418,7 +469,7 @@ def build_scalars(psolvers: dict[str, Any], *, a: Any = 0.0, b: Any = 0.0, dt: A
             a,
             b,
             dt,
-            0.0,
+            host_mode,
         ],
         dtype=jnp.float64,
     )

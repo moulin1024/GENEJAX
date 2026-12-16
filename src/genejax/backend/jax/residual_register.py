@@ -43,7 +43,7 @@ class DeviceResidualRegister:
         cached_rhs: Any | None = None,
         observer: Any | None = None,
     ) -> tuple[Any, Any]:
-        if getattr(self.tiles, "use_kinetic_ffi", False):
+        if getattr(self.tiles, "use_kinetic_pallas", False):
             if stage_index == 0:
                 if cached_rhs is not None:
                     return _observe(

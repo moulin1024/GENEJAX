@@ -1,8 +1,8 @@
 # backend.jax
 
 Owns concrete JAX/XLA lowering: device meshes, shard-mapped kinetic kernels,
-field bridges/owners, residual storage registers, and native CUDA/HYPRE XLA FFI
-extensions.
+field bridges/owners, residual storage registers, native JAX Pallas-Triton
+kinetic kernels, and the distributed HYPRE XLA FFI field solver.
 
 ## Responsibilities
 
@@ -10,10 +10,10 @@ extensions.
   executables (`stage_bundle.py`, `owned_tiles.py`, `rz_tiles.py`).
 - Couple distributed kinetic stages to field solves (`field_bridge.py`,
   `phi_field_owner.py`, `field_owner.py`, `hypre/`).
-- Manage device and host-offloaded 2N residual registers (`residual_register.py`,
-  `kinetic_ffi/host_stage.py`).
-- Compile and cache unified CUDA/CPU XLA FFI backends (`_cuda_build.py`,
-  `kinetic_ffi/`, `hypre/`).
+- Implement fused Pallas-Triton GPU kinetic kernels and pinned-host 2N residual
+  registers (`residual_register.py`, `kinetic_pallas/`).
+- Compile and cache the distributed HYPRE XLA FFI backend (`_cuda_build.py`,
+  `hypre/`).
 
 ## Forbidden Imports
 

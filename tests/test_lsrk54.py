@@ -157,7 +157,7 @@ def test_coupled_runner_against_full_storage(tmp_path, monkeypatch, storage, tim
     if storage == "hbm":
         assert owned.plan.stepper.residual_storage == "hbm"
         assert getattr(owned.plan.stepper.tiles, "host_residual", None) is None
-        names = ("lsrk_first_fused", "lsrk_stage_fused") if owned.plan.stepper.tiles.use_kinetic_ffi else ("lsrk_first", "lsrk_residual")
+        names = ("lsrk_first_fused", "lsrk_stage_fused") if owned.plan.stepper.tiles.use_kinetic_pallas else ("lsrk_first", "lsrk_residual")
         for name in names:
             original = getattr(owned.plan.stepper.tiles, name)
             def checked(*args, _original=original):
@@ -257,7 +257,7 @@ def test_retention_rejected_before_consuming_state():
     (8, 2, 2, 1, 1, 2),
     (32, 2, 1, 1, 1, 2),
 ])
-def test_ffi_host_stage_ownership_and_numerics(tmp_path, n_phi, phi, rz, vp, mu, sp):
+def test_host_stage_ownership_and_numerics(tmp_path, n_phi, phi, rz, vp, mu, sp):
     parts = phi * rz * vp * mu * sp
     if jax.device_count() < parts:
         pytest.skip("requires up to eight devices")
@@ -287,7 +287,8 @@ def test_ffi_host_stage_ownership_and_numerics(tmp_path, n_phi, phi, rz, vp, mu,
     state = layout.place_state(state)
     cls = RZTileKernels if rz > 1 else OwnedTileKernels
     tiles = cls(model, layout=layout, minimum_memory=True)
-    assert tiles.use_kinetic_ffi
+    if jax.local_devices()[0].platform == "gpu":
+        assert tiles.use_kinetic_pallas
     tiles.enable_lsrk_host_residual()
     host = tiles.host_residual
 
@@ -307,7 +308,10 @@ def test_ffi_host_stage_ownership_and_numerics(tmp_path, n_phi, phi, rz, vp, mu,
         np.testing.assert_allclose(current, reference, rtol=3e-10, atol=3e-11)
         if stage == 4:
             assert residual is None
+        elif jax.local_devices()[0].platform == "gpu":
+            assert isinstance(residual, tuple) and len(residual) == n_phi // phi
+            assert all(plane.sharding.memory_kind == "pinned_host" for plane in residual)
         else:
-            assert residual == host.handle_id
+            assert residual is not None
     host.close()
     host.close()  # Idempotent close.

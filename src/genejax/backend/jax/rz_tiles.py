@@ -1,11 +1,11 @@
-"""Bounded owned-RZ kinetic tiles backed by the unified CUDA/CPU kinetic FFI."""
+"""Bounded owned-RZ kinetic tiles backed by native JAX Pallas-Triton GPU kernels."""
 
 from __future__ import annotations
 
 import jax
 import jax.numpy as jnp
 
-from genejax.backend.jax.kinetic_ffi import (
+from genejax.backend.jax.kinetic_pallas import (
     pack_rz_static_kinetic_arrays,
     prepare_coll_params_2d,
     prepare_fields_packed_toroidal,
@@ -34,8 +34,8 @@ class RZTileKernels(OwnedTileKernels):
         self.ohm = self._lift(self._ohm, (d, f, f, f, f), (u, u))
         self.ohm_cached = self._lift(self._ohm_cached, (d, f, f, f, f), (u, u, d))
 
-    def _init_ffi_static(self) -> None:
-        self._rz_ffi_static = pack_rz_static_kinetic_arrays(
+    def _init_pallas_static(self) -> None:
+        self._rz_pallas_static = pack_rz_static_kinetic_arrays(
             self.static["static_arrays"],
             self.rz,
             parallel_stencil=self.policies.physics.parallel_stencil,
@@ -58,7 +58,7 @@ class RZTileKernels(OwnedTileKernels):
             self.rz.distribution.mask(source, axis=1),
         )
 
-    def _ffi_prep(self, f, phi, apar, bpar, epar, collog):
+    def _pallas_prep(self, f, phi, apar, bpar, epar, collog):
         coeff = self._coefficients(f)
         moments = self._collision_moment_stack(f, coeff[2])
         ghosts = self.rz.distribution.exchange(f, axis=2, include_owned=False)
@@ -80,12 +80,12 @@ class RZTileKernels(OwnedTileKernels):
             epar_pad,
             ext_static,
             self.static["static_psolvers"],
-            with_bpar=self._ffi_flags["with_bpar"],
+            with_bpar=self._pallas_flags["with_bpar"],
             with_nlin_polarization=self._with_nlin_polarization,
             parallel_stencil=self.policies.physics.parallel_stencil,
         )
         slots = self.rz.fields.rank_array(self.rz.f_to_field)
-        fields_packed = fields_packed_ext[:, slots, :]
+        fields_packed = fields_packed_ext[:, :, slots]
 
         coll_params = prepare_coll_params_2d(
             moments,
@@ -96,7 +96,7 @@ class RZTileKernels(OwnedTileKernels):
             n_sp_local=f.shape[1],
         )
         rz_rank = jax.lax.axis_index("rz")
-        packed_static = jax.tree_util.tree_map(lambda a: a[rz_rank], self._rz_ffi_static)
+        packed_static = jax.tree_util.tree_map(lambda a: a[rz_rank], self._rz_pallas_static)
         local_static = OwnedTileKernels._mu_arrays(self, self.static["static_arrays"], f)
         return (
             fh,
@@ -110,7 +110,7 @@ class RZTileKernels(OwnedTileKernels):
             local_static["mu"],
         )
 
-    # Pure-JAX fallback helpers (used only when kinetic FFI is disabled)
+    # Pure-JAX fallback helpers (used on CPU or when Pallas is disabled)
     def _setup(self, f, phi, apar, bpar, collog):
         coeff = self._coefficients(f)
         moments = self._collision_moment_stack(f, coeff[2])
@@ -160,7 +160,7 @@ class RZTileKernels(OwnedTileKernels):
         return self.rz.distribution.mask(super()._bpar(f), axis=1)
 
     def _ohm_impl(self, f, phi, apar, bpar, collog, *, retain: bool):
-        if self.use_kinetic_ffi:
+        if self.use_kinetic_pallas:
             return super()._ohm_impl(f, phi, apar, bpar, collog, retain=retain)
         field, fh, eh, coeff = self._setup(f, phi, apar, bpar, collog)
 

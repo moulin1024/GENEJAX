@@ -33,9 +33,9 @@ def model_state(tmp_path, n_phi=4, n_mu=3):
 
 @pytest.mark.parametrize("phi_parts,species_parts,n_phi", [
     (1, 1, 4), (1, 2, 4), (2, 2, 4), (4, 1, 4), (4, 2, 16)])
-@pytest.mark.parametrize("use_ffi", [False, True])
-def test_owned_rhs_moments_updates_and_communication(tmp_path, phi_parts, species_parts, n_phi, use_ffi, monkeypatch):
-    monkeypatch.setenv("GENEJAX_DISABLE_KINETIC_FFI", "0" if use_ffi else "1")
+@pytest.mark.parametrize("use_pallas", [False, True])
+def test_owned_rhs_moments_updates_and_communication(tmp_path, phi_parts, species_parts, n_phi, use_pallas, monkeypatch):
+    monkeypatch.setenv("GENEJAX_DISABLE_KINETIC_PALLAS", "0" if use_pallas else "1")
     if jax.local_device_count() < phi_parts * species_parts:
         pytest.skip("requires four CPU/GPU devices")
     model, state = model_state(tmp_path, n_phi=n_phi)
